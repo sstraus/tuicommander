@@ -91,6 +91,7 @@ impl RuntimeOwner {
         effect: &NeutralEffect,
         runtime: &EgoAcpConfig,
         root: PathBuf,
+        credentials: &super::factory_credentials::FactoryCredentials,
     ) -> Result<BTreeMap<String, Value>, String> {
         let run = self.store.neutral_execution(&effect.key.fence.run)?;
         if run.effect(&effect.key)? != effect {
@@ -119,18 +120,26 @@ impl RuntimeOwner {
         request.limits.timeout_ms = request.limits.timeout_ms.min(remaining as u64);
         request.validate(runtime)?;
         let host = super::neutral_model_mcp::ModelMcpHost::new(self, effect.key.clone())?;
-        run_request(manager, &request, runtime, root, host, |session| {
-            self.neutral_effect_command(
-                &effect.key.fence.run,
-                EffectCommand::ResumeModel {
-                    key: effect.key.clone(),
-                    previous,
-                    session,
-                    results_digest,
-                },
-            )
-            .map(|_| ())
-        })
+        run_request(
+            manager,
+            &request,
+            runtime,
+            root,
+            Some((credentials, self, &effect.key.fence.run)),
+            host,
+            |session| {
+                self.neutral_effect_command(
+                    &effect.key.fence.run,
+                    EffectCommand::ResumeModel {
+                        key: effect.key.clone(),
+                        previous,
+                        session,
+                        results_digest,
+                    },
+                )
+                .map(|_| ())
+            },
+        )
         .await
     }
 }

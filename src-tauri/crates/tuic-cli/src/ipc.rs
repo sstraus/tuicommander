@@ -271,7 +271,7 @@ pub fn ensure_running() -> io::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        tuic_ipc::process::background_command("open")
             .arg("-a")
             .arg("TUICommander")
             .spawn()
@@ -281,11 +281,11 @@ pub fn ensure_running() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // Try desktop entry first, fall back to direct binary
-        let result = std::process::Command::new("xdg-open")
+        let result = tuic_ipc::process::background_command("xdg-open")
             .arg("tuic://")
             .spawn();
         if result.is_err() {
-            std::process::Command::new("tuicommander")
+            tuic_ipc::process::background_command("tuicommander")
                 .spawn()
                 .map_err(|e| {
                     io::Error::new(e.kind(), format!("Failed to launch TUICommander: {e}"))
@@ -296,9 +296,11 @@ pub fn ensure_running() -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        std::process::Command::new(format!("{local_app_data}\\TUICommander\\TUICommander.exe"))
-            .spawn()
-            .map_err(|e| io::Error::new(e.kind(), format!("Failed to launch TUICommander: {e}")))?;
+        tuic_ipc::process::background_command(format!(
+            "{local_app_data}\\TUICommander\\TUICommander.exe"
+        ))
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("Failed to launch TUICommander: {e}")))?;
     }
 
     // Wait for socket to become available (up to 10s)

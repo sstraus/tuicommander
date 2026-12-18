@@ -47,7 +47,7 @@ TUICommander uses an Obsidian-style plugin system. Plugins extend the Activity C
 
 ## Quick Start: External Plugin
 
-1. Create a directory: `~/.config/com.tuic.commander/plugins/my-plugin/`
+1. Create `~/Library/Application Support/com.tuic.commander/plugins/my-plugin/` on macOS, `~/.config/com.tuic.commander/plugins/my-plugin/` on Linux, or `%APPDATA%/com.tuic.commander/plugins/my-plugin/` on Windows.
 2. Create `manifest.json`:
 
 ```json
@@ -715,7 +715,7 @@ const reclaimed = await host.trimBuildArtifact("/Users/me/project/target", ["/Us
 
 ### Story count (capability-gated)
 
-#### host.getStoryCount(repoPath) -> Promise<StoryCountSnapshot>
+#### `host.getStoryCount(repoPath) -> Promise<StoryCountSnapshot>`
 
 Available from app 2.1.2. Deploy the matching host before Stories Ticker 1.1.0;
 older hosts do not enforce `minAppVersion` and cannot load `stories:read` plugins.
@@ -727,7 +727,7 @@ stories and no story-type filter. This fixed aggregate call exposes no story
 content and grants no arbitrary story action access. Backend failure rejects;
 there is no native or filesystem fallback.
 
-#### host.watchStoryCount(repoPath, callback) -> Promise<Disposable>
+#### `host.watchStoryCount(repoPath, callback) -> Promise<Disposable>`
 
 Requires `stories:read`. Subscribe before the initial count read. The callback
 invalidates the snapshot after story, backend-selection, workflow or repository

@@ -113,13 +113,14 @@ fn installed(config: &Path, project: &Path) -> Result<(PathBuf, String), String>
     if !Path::new(path).is_absolute() {
         return Err("Wiz installPath must be absolute".into());
     }
-    let root = std::fs::canonicalize(path).map_err(|e| format!("Wiz installation: {e}"))?;
+    let root = tuic_ipc::paths::canonicalize_verbatim(path)
+        .map_err(|e| format!("Wiz installation: {e}"))?;
     let version = entry["version"].as_str().ok_or("Wiz version is missing")?;
     Ok((root, version.into()))
 }
 
 fn script(root: &Path) -> Result<(PathBuf, String), String> {
-    let path = std::fs::canonicalize(root.join(ENTRY))
+    let path = tuic_ipc::paths::canonicalize_verbatim(root.join(ENTRY))
         .map_err(|e| format!("Wiz connector missing: {e}"))?;
     if !path.starts_with(root) {
         return Err("Wiz connector escapes installation".into());
@@ -143,7 +144,7 @@ fn store_root(project: &Path) -> PathBuf {
     let Some(common) = std::fs::read_to_string(gitdir.join("commondir")).ok() else {
         return project.into();
     };
-    std::fs::canonicalize(gitdir.join(common.trim()))
+    tuic_ipc::paths::canonicalize_verbatim(gitdir.join(common.trim()))
         .ok()
         .and_then(|common| common.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| project.into())
@@ -297,7 +298,8 @@ fn resolve_detected(
 // Runtime location is process identity, not durable approval identity. It is
 // nevertheless always canonicalized and checked against the repository boundary.
 fn trusted_node(node: &Path, project: &Path) -> Result<PathBuf, String> {
-    let node = std::fs::canonicalize(node).map_err(|e| format!("Node runtime: {e}"))?;
+    let node =
+        tuic_ipc::paths::canonicalize_verbatim(node).map_err(|e| format!("Node runtime: {e}"))?;
     if repository_owned(&node, project) {
         return Err("Node runtime must not be repository-owned".into());
     }

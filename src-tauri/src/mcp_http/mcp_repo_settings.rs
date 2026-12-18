@@ -70,7 +70,7 @@ pub(super) fn set(state: &Arc<AppState>, patch: &Map<String, Value>, path: &str)
     updated.repos.insert(path.to_owned(), entry);
     match config::save_repo_settings(base, updated) {
         Ok(()) => {
-            crate::settings::api::publish_change(state, "repositories", true);
+            crate::settings_changes::publish_change(state, "repositories", true);
             let mut result = get(path);
             result["ok"] = json!(true);
             result

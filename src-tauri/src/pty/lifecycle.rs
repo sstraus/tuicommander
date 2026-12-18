@@ -1,4 +1,5 @@
 use super::*;
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// Get the platform-appropriate default shell when no override is configured.
 pub(crate) fn default_shell() -> String {
@@ -338,7 +339,10 @@ where
             let lease = crate::worktree::claim_checkout_use(cwd)?;
             // Avoid resolving a different symlink spelling in portable-pty.
             if lease.is_some() {
-                command.cwd(cwd.canonicalize().map_err(|error| error.to_string())?);
+                command.cwd(
+                    cwd.canonicalize_verbatim()
+                        .map_err(|error| error.to_string())?,
+                );
             }
             lease
         }
@@ -1420,6 +1424,10 @@ pub(crate) struct SilenceState {
     /// turn source. A legacy completion-only notifier cannot disable adapters.
     /// Foreground identity withdrawal retires this authority.
     pub(crate) native_state: NativeActivity,
+    /// An OSC 7770 marker (a hook or the agent itself) opened a turn. From
+    /// then on an OSC 7501 report cannot open one: it only closes or waits.
+    /// Retired with `native_state` when the agent identity changes.
+    pub(crate) hook_turns: bool,
     /// ego's last coarse state was busy. Once ego's turn frames are seen, its
     /// turn owns the shell state, and a busy outside a turn means work ego
     /// still owns (a subagent or background exec): agent working, input ready.
@@ -1548,6 +1556,7 @@ impl SilenceState {
             completion_turn_epoch: 0,
             evidence: TurnEvidence::default(),
             native_state: NativeActivity::Unseen,
+            hook_turns: false,
             native_owned_work: false,
             codex_stop_requested_at: None,
             cached_screen_activity: AgentScreenActivity::Unknown,

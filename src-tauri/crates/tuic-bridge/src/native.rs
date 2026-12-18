@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tuic_ipc::paths::CanonicalPath as _;
 
 pub(crate) const EXTENSION_ID: &str = "eefbgjmmpaimpeaflioojmdipmfchefo";
 const MAX_FRAME: usize = 1024 * 1024;
@@ -219,7 +220,7 @@ pub(crate) async fn install(
     if !profile.is_absolute() || !repo.is_absolute() {
         return Err("Profile and repository must be absolute paths".into());
     }
-    let repo = repo.canonicalize().map_err(|e| e.to_string())?;
+    let repo = repo.canonicalize_verbatim().map_err(|e| e.to_string())?;
     tuic_ipc::review_agents::repository_key(&repo).ok_or("Not a repository")?;
     let health = ipc(endpoint, "GET", "/health", None).await?;
     let identity = health["instance_id"]
@@ -260,7 +261,7 @@ pub(crate) async fn install(
     std::fs::write(&manifest_path, manifest.to_string()).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
-        let status = std::process::Command::new("reg")
+        let status = tuic_ipc::process::background_command("reg")
             .args([
                 "add",
                 r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.tuic.design_mode",

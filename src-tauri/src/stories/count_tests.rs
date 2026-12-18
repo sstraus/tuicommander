@@ -21,7 +21,7 @@ fn create(store: &StoryStore, plan: &str, title: &str) -> Story {
 fn open_count_uses_all_plan_open_projection_without_content() {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let project_dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let project = std::fs::canonicalize(project_dir.path()).unwrap();
+    let project = tuic_ipc::paths::canonical_path(project_dir.path()).unwrap();
     let _guard = crate::config::set_config_dir_override(dir.path().to_path_buf());
     crate::story_adapter::binding::set_override(&project, "native").unwrap();
     let store = StoryStore::open().unwrap();
@@ -90,7 +90,7 @@ fn open_count_uses_all_plan_open_projection_without_content() {
 fn empty_count_is_zero_but_unavailable_backend_is_an_error() {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let project = std::fs::canonicalize(repo.path()).unwrap();
+    let project = tuic_ipc::paths::canonical_path(repo.path()).unwrap();
     let _guard = crate::config::set_config_dir_override(dir.path().to_path_buf());
     crate::story_adapter::binding::set_override(&project, "native").unwrap();
     let reply = serde_json::to_value(

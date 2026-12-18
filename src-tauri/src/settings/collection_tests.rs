@@ -274,7 +274,7 @@ async fn a_separate_process_writer_invalidates_the_expected_revision() {
     let first = patch(&service, revision, vec![create("alpha")])
         .await
         .unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let status = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
         .args([
             "--ignored",
             "--exact",

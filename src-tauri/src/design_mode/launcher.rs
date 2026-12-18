@@ -3,6 +3,8 @@ use crate::AppState;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use tuic_ipc::paths::CanonicalPath as _;
 const EXTENSION_ID: &str = "eefbgjmmpaimpeaflioojmdipmfchefo";
 fn browser(choice: Option<&str>) -> Result<(String, PathBuf), String> {
     if let Some(choice) = choice
@@ -74,7 +76,7 @@ async fn profile_running(profile: &Path) -> Result<bool, String> {
     // Chromium checks its socket before the lock PID. Do not send a launch message:
     // even a browser whose PID cannot be inspected must keep its profile ownership.
     let socket = profile.join("SingletonSocket");
-    let socket = std::fs::canonicalize(&socket).unwrap_or(socket);
+    let socket = tuic_ipc::paths::canonicalize_verbatim(&socket).unwrap_or(socket);
     if matches!(
         tokio::time::timeout(
             std::time::Duration::from_millis(250),
@@ -146,7 +148,7 @@ async fn profile_running(profile: &Path) -> Result<bool, String> {
 #[cfg(unix)]
 fn same_profile_path(left: &Path, right: &Path) -> bool {
     left == right
-        || matches!((left.canonicalize(), right.canonicalize()), (Ok(left), Ok(right)) if left == right)
+        || matches!((left.canonicalize_verbatim(), right.canonicalize_verbatim()), (Ok(left), Ok(right)) if left == right)
 }
 
 #[cfg(windows)]
@@ -230,7 +232,7 @@ async fn launch_with_discovery(
     if endpoint.is_empty() {
         return Err("This instance has no bound local IPC endpoint".into());
     }
-    let output = tokio::process::Command::new(bridge)
+    let output = tuic_ipc::process::background_tokio_command(bridge)
         .arg("--design-install")
         .arg(&profile)
         .arg(repo)
@@ -258,7 +260,7 @@ async fn launch_with_discovery(
         None => onboarding(&profile)?,
     };
     ensure_profile_closed(&profile).await?;
-    let mut command = std::process::Command::new(executable);
+    let mut command = tuic_ipc::process::background_command(executable);
     command
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg(format!(

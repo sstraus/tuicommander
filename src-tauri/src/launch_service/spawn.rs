@@ -519,6 +519,7 @@ pub(crate) fn merge_mcp_params_into_args(
 /// A validated launch description, independent of the calling transport.
 #[derive(Clone, Debug)]
 pub(crate) struct SpawnRequest {
+    pub(crate) handoff: crate::bots::handoff::Handoff,
     pub prompt: String,
     pub keep_open: bool,
     pub env: std::collections::HashMap<String, String>,
@@ -544,6 +545,7 @@ impl SpawnRequest {
             &prompt,
         );
         Self {
+            handoff: Default::default(),
             prompt,
             pty_description,
             keep_open: false,
@@ -620,7 +622,8 @@ pub(crate) fn spawn_with_identity(
         ));
     }
     let keep_open = request.keep_open;
-    let prompt = request.prompt.clone();
+    request.handoff.validate().map_err(SpawnError::Message)?;
+    let mut prompt = request.prompt.clone();
     let caller_env = &request.env;
     let pty_description = request.pty_description.clone();
     if state.session_maps.sessions.len() >= MAX_CONCURRENT_SESSIONS {
@@ -701,6 +704,50 @@ pub(crate) fn spawn_with_identity(
         .or_else(|| {
             mcp_session_id.and_then(|sid| state.mcp.to_session.get(sid).map(|e| e.value().clone()))
         });
+
+    let mut parent_contract = caller_tuic.as_deref().and_then(|parent| {
+        state
+            .session_maps
+            .session_states
+            .get(parent)
+            .and_then(|session| session.engagement_contract.clone())
+    });
+    // ACP bot parents have no PTY SessionState. Their durable bot binding is
+    // the same identity used by the ACP launch manager.
+    if parent_contract.is_none()
+        && let Some(parent) = caller_tuic.as_deref()
+    {
+        parent_contract = crate::bots::contracts::for_launch(
+            &crate::db::path(crate::db::TUIC_DB),
+            &crate::config::config_dir(),
+            parent,
+            None,
+        )
+        .map_err(SpawnError::Message)?
+        .map(|contract| contract.binding);
+    }
+    let engagement = crate::bots::contracts::for_launch(
+        &crate::db::path(crate::db::TUIC_DB),
+        &crate::config::config_dir(),
+        &session_id,
+        parent_contract.as_ref(),
+    )
+    .map_err(SpawnError::Message)?;
+    if engagement.is_some() && (request.print_mode || effective_agent_type.is_none()) {
+        return Err(SpawnError::Message(
+            "Engagement contracts require a supported interactive harness".into(),
+        ));
+    }
+
+    prompt = request
+        .handoff
+        .prompt(
+            &prompt,
+            engagement
+                .as_ref()
+                .map(|contract| contract.binding.version.as_str()),
+        )
+        .map_err(SpawnError::Message)?;
 
     // Resolved before any side effect: it decides whether this spawn makes a
     // child, and so which capability set the child gets.
@@ -941,21 +988,45 @@ pub(crate) fn spawn_with_identity(
     if let Some(agent_type) = effective_agent_type.as_deref() {
         let spawned_child = caller_tuic.is_some() || mcp_session_id.is_some();
         cmd.env("TUIC_SPAWNED_CHILD", if spawned_child { "1" } else { "0" });
-        launch_args = crate::agent_hook_launch::launch_args_for(
-            agent_type,
-            &binary_path,
-            &launch_args,
-            &crate::config::config_dir(),
-            &attachment_dir,
-            spawned_child,
-        );
-        crate::launch_instructions::apply_env_for(
-            &mut cmd,
-            agent_type,
-            &launch_args,
-            &crate::config::config_dir(),
-            spawned_child,
-        );
+        if let Some(contract) = &engagement {
+            let instructions = crate::launch_instructions::prepare_contract(
+                &attachment_dir,
+                agent_type,
+                spawned_child,
+                &contract.text,
+                &crate::config::load_app_config(),
+                &agents_cfg,
+            )
+            .map_err(SpawnError::Message)?;
+            launch_args = crate::agent_hook_launch::launch_args_with_contract(
+                agent_type,
+                &binary_path,
+                &launch_args,
+                &crate::config::config_dir(),
+                &attachment_dir,
+                &instructions,
+            )
+            .map_err(SpawnError::Message)?;
+            instructions
+                .apply_env(&mut cmd, agent_type)
+                .map_err(SpawnError::Message)?;
+        } else {
+            launch_args = crate::agent_hook_launch::launch_args_for(
+                agent_type,
+                &binary_path,
+                &launch_args,
+                &crate::config::config_dir(),
+                &attachment_dir,
+                spawned_child,
+            );
+            crate::launch_instructions::apply_env_for(
+                &mut cmd,
+                agent_type,
+                &launch_args,
+                &crate::config::config_dir(),
+                spawned_child,
+            );
+        }
     }
     let skip_trust_dialog = effective_agent_type
         .as_deref()
@@ -979,7 +1050,7 @@ pub(crate) fn spawn_with_identity(
                 ("Cannot resolve Codex spawn cwd for trust override").into(),
             ));
         };
-        let cwd = match std::fs::canonicalize(&cwd) {
+        let cwd = match tuic_ipc::paths::canonicalize_verbatim(&cwd) {
             Ok(path) => path,
             Err(error) => {
                 return Err(SpawnError::Message(format!(
@@ -1190,6 +1261,15 @@ pub(crate) fn spawn_with_identity(
         None,
         published_parent.clone(),
     );
+    if let Some(contract) = &engagement {
+        contract.record(
+            &mut state
+                .session_maps
+                .session_states
+                .entry(session_id.clone())
+                .or_default(),
+        );
+    }
     crate::prompt_receipt::adopt_mcp_instructions(state, &session_id);
     let cwd_str = effective_cwd.clone();
 

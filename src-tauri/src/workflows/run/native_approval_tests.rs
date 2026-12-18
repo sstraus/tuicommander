@@ -104,6 +104,7 @@ fn native_approval_routes_decline_and_expiration_without_auto_approval() {
             .start_neutral(
                 &workflows,
                 &NeutralStartRequest {
+                    handoff: Default::default(),
                     publication: PublicationRef {
                         project: project.clone(),
                         id: publication.id,

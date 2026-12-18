@@ -2121,6 +2121,27 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
         Err(error) => return serde_json::json!({"error": error.to_string()}),
     };
     match action {
+        AgentAction::Question { question } => {
+            if !caller.is_owner() {
+                return serde_json::json!({"error":"Questions use the same local or authenticated access as normal agent mail"});
+            }
+            let Some(peer) =
+                super::mcp_transport_ancillary::resolve_mcp_origin_session(state, mcp_session_id)
+            else {
+                return serde_json::json!({"error":"Register the bot MCP connection before asking a question"});
+            };
+            let result = crate::bots::questions::request_at(
+                &crate::db::path(crate::db::TUIC_DB),
+                &peer,
+                &question,
+                crate::db::retention::now_ms(),
+            );
+            crate::boss_attention::changed(state);
+            match result {
+                Ok(ticket) => serde_json::json!({"ticket":ticket}),
+                Err(error) => serde_json::json!({"error":error}),
+            }
+        }
         AgentAction::TaskGet { task_id } => {
             handle_task(state, caller, &task_id, false, mcp_session_id)
         }

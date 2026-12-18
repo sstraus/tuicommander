@@ -71,6 +71,8 @@ export type AcpTranscriptEntry = { messageId?: string; inherited?: boolean; hist
 			};
 	  }
 	| { id: string; kind: "freshStart"; at: number }
+	/** Host-owned history marker; never splits message/tool folding. */
+	| { id: string; kind: "historyMarker"; text: string }
 	| { id: string; kind: "agent"; text: string }
 	| { id: string; kind: "thought"; text: string }
 	| { id: string; kind: "tool"; call: AcpToolCall }
@@ -179,7 +181,7 @@ function appendChunk(
 	inherited?: boolean,
 ): void {
 	if (!text) return;
-	const last = entries.at(-1);
+	const last = entries.findLast((entry) => entry.kind !== "historyMarker");
 	if (
 		last?.kind === kind &&
 		last.inherited === inherited &&
@@ -687,6 +689,16 @@ export const acpTranscript = {
 					});
 					s.nextId += 1;
 				}
+			}),
+		);
+	},
+
+	/** Insert host history metadata without starting a new transcript identity. */
+	noteHistory(sessionId: AcpSessionId, text: string): void {
+		setState(
+			produce((s: TranscriptState) => {
+				(s.sessions[sessionId] ??= []).push({ id: `e${s.nextId}`, kind: "historyMarker", text });
+				s.nextId += 1;
 			}),
 		);
 	},

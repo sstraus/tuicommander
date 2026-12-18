@@ -16,7 +16,7 @@ fn attachment_cleanup_removes_only_ended_session_and_startup_orphans() {
     assert_eq!(std::fs::read(live.join("fresh.txt")).unwrap(), b"live");
     // Record a real process that has exited: startup must reclaim a crashed owner,
     // while the critic regression below protects a still-live owner.
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
         .arg("--list")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

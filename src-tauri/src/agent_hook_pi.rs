@@ -205,7 +205,7 @@ mod tests {
         let dir = tempfile::TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
         let source = dir.path().join("tuic.mjs");
         std::fs::write(&source, pi_extension_source()).unwrap();
-        let output = std::process::Command::new("node")
+        let output = tuic_ipc::process::background_command("node")
             .args([
                 "--input-type=module",
                 "-e",

@@ -30,6 +30,32 @@ type CommandTableEntry = { map: (args: Record<string, unknown>, p: ArgEncoder) =
  * The `p` helper encodes a required argument for URL usage (throws if missing).
  */
 export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
+	bot_question: { map: (args) => ({ method: "POST", path: "/bots/questions", body: args.input }) },
+	bot_request: { map: (args) => ({ method: "POST", path: "/bots/requests", body: args.input }) },
+	create_bot: { map: (args) => ({ method: "POST", path: "/bots", body: args.input }) },
+	bot_hand: { map: (args) => ({ method: "POST", path: "/bots/hand", body: args.input }) },
+	bot_cutover: {
+		map: (args, p) => ({ method: "POST", path: `/bots/${p("id")}/cutover`, body: { repositories: args.repositories } }),
+	},
+	bot_workspace: { map: (_args, p) => ({ method: "GET", path: `/bots/${p("id")}/workspace` }) },
+	get_bot: { map: (_args, p) => ({ method: "GET", path: `/bots/${p("id")}` }) },
+	suggest_bot_notes_folder: {
+		map: (_args, p) => ({ method: "GET", path: `/bots/notes-folder?botType=${p("botType")}` }),
+	},
+	list_bots: { map: (args) => ({ method: "GET", path: `/bots?includeDeleted=${args.includeDeleted ?? false}` }) },
+	update_bot: { map: (args, p) => ({ method: "PUT", path: `/bots/${p("id")}`, body: args.input }) },
+	delete_bot: {
+		map: (args, p) => ({ method: "DELETE", path: `/bots/${p("id")}`, body: { confirmed: args.confirmed } }),
+	},
+	bot_session: { map: (_args, p) => ({ method: "POST", path: `/bots/${p("id")}/session` }) },
+	bot_submit: { map: (args, p) => ({ method: "POST", path: `/bots/${p("id")}/work`, body: { text: args.text } }) },
+	bot_rotate: { map: (_args, p) => ({ method: "POST", path: `/bots/${p("id")}/rotate` }) },
+	bot_pause: { map: (args, p) => ({ method: "POST", path: `/bots/${p("id")}/pause`, body: { paused: args.paused } }) },
+	bot_stop_children: { map: (_args, p) => ({ method: "POST", path: `/bots/${p("id")}/stop-children` }) },
+	bot_history: { map: (_args, p) => ({ method: "GET", path: `/bots/${p("id")}/history` }) },
+	bot_mark_read: {
+		map: (args, p) => ({ method: "POST", path: `/bots/${p("id")}/read`, body: { through: args.through } }),
+	},
 	boss_attention: { map: () => ({ method: "GET", path: "/agents/attention" }) },
 	answer_outside_request: {
 		map: (args) => ({
@@ -166,6 +192,8 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			path: "/system/notification-sound",
 			// `device` rides along: notifications.ts always sends it, so dropping it
 			// here would play every browser-mode sound on the default output.
+			// `file` stays out on purpose: sound files are desktop-only, and an HTTP
+			// client must not name a host path to play.
 			body: { sound: args.sound, volume: args.volume, device: args.device ?? null },
 		}),
 	},
@@ -2340,6 +2368,16 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		}),
 	},
 
+	list_custom_mods: { map: () => ({ method: "GET", path: "/custom-mods" }) },
+	read_custom_mod: {
+		map: (_args, p) => ({ method: "GET", path: `/custom-mods/source?id=${p("id")}&sha256=${p("sha256")}` }),
+	},
+	review_custom_mod: {
+		map: (_args, p) => ({ method: "GET", path: `/custom-mods/review?id=${p("id")}&sha256=${p("sha256")}` }),
+	},
+	set_custom_mod_enabled: {
+		map: (args) => ({ method: "PUT", path: "/custom-mods/enabled", body: { id: args.id, enabled: args.enabled } }),
+	},
 	// --- Plugins ---
 	list_user_plugins: {
 		map: (args) => ({
@@ -2725,6 +2763,8 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
  * This is NOT a feature gap — these commands have no meaning off the host machine.
  */
 export const INTENTIONALLY_UNMAPPED: ReadonlySet<string> = new Set<string>([
+	"report_custom_mod_status", // Desktop runtime owns these observations
+	"request_custom_mod_approval", // Rust-owned native dialog only
 	"remove_safe_worktrees", // Native confirmation; HTTP only previews.
 	// Native updater resources and Channels belong to the calling desktop webview.
 	"install_app_update",

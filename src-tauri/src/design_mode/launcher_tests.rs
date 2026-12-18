@@ -116,7 +116,8 @@ async fn first_run_page_is_useful_without_a_server_and_escapes_paths() {
     }
     for mode in ["setup", "explicit", "discovered", "running", "silent"] {
         let _ = std::fs::remove_file(root.join("browser-args"));
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        let mut command =
+            tuic_ipc::process::background_tokio_command(std::env::current_exe().unwrap());
         match mode {
             "silent" => {
                 command.env("TUIC_DESIGN_SILENT", "1");
@@ -173,7 +174,9 @@ fn branded_chrome_returns_actionable_error_before_launch() {
 #[tokio::test]
 async fn profile_running_reused_pid_is_stale() {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let hostname = std::process::Command::new("hostname").output().unwrap();
+    let hostname = tuic_ipc::process::background_command("hostname")
+        .output()
+        .unwrap();
     assert!(hostname.status.success());
     let owner = format!(
         "{}-{}",
@@ -200,7 +203,7 @@ impl Drop for ProfileOwner {
 // The child is an OS process with real argv, not a mocked process-table response.
 // It claims a profile using the browser-only --user-data-dir argument.
 fn profile_owner(profile: &Path, split_flag: bool) -> ProfileOwner {
-    let mut command = std::process::Command::new("/bin/sh");
+    let mut command = tuic_ipc::process::background_command("/bin/sh");
     command.args(["-c", "printf R; read value"]);
     if split_flag {
         command.arg("--user-data-dir").arg(profile);
@@ -224,7 +227,9 @@ fn profile_owner(profile: &Path, split_flag: bool) -> ProfileOwner {
 }
 
 fn write_owner_lock(profile: &Path, pid: u32, foreign: bool) -> PathBuf {
-    let hostname = std::process::Command::new("hostname").output().unwrap();
+    let hostname = tuic_ipc::process::background_command("hostname")
+        .output()
+        .unwrap();
     assert!(hostname.status.success());
     let hostname = String::from_utf8(hostname.stdout).unwrap();
     let host = if foreign {

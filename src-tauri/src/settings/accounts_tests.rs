@@ -178,7 +178,7 @@ async fn binding_uses_registered_remote_and_stale_revision_writes_nothing() {
         vec!["init", "--quiet"],
         vec!["remote", "add", "origin", "git@github.com:team/project.git"],
     ] {
-        let result = std::process::Command::new("git")
+        let result = tuic_ipc::process::background_command("git")
             .args(args)
             .current_dir(&repo)
             .output()

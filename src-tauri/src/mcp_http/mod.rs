@@ -1,3 +1,5 @@
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 mod account_routes;
 pub(crate) mod acp_mcp;
 mod acp_routes;
@@ -5,12 +7,14 @@ mod action_slices;
 mod agent_routes;
 pub(crate) mod auth;
 mod automation_routes;
+mod automation_webhook;
 #[cfg(feature = "desktop")]
 mod browser_routes;
 mod caller_role;
 pub(crate) mod capability_gate;
 mod claude_routes;
 pub(crate) mod config_routes;
+mod custom_mod_routes;
 #[cfg(feature = "dictation")]
 mod dictation_routes;
 mod ego_routes;
@@ -1910,6 +1914,32 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
             "/github/work-item-visit",
             post(crate::work_item_visits::endpoint),
         )
+        .route(
+            "/bots",
+            get(crate::bots::http_list).post(crate::bots::http_create),
+        )
+        .route(
+            "/bots/{id}",
+            get(crate::bots::http_get)
+                .put(crate::bots::http_update)
+                .delete(crate::bots::http_delete),
+        )
+        .route("/bots/notes-folder", get(crate::bots::http_notes_folder))
+        .route("/bots/{id}/session", post(crate::bots::http_session))
+        .route("/bots/{id}/work", post(crate::bots::http_submit))
+        .route("/bots/{id}/rotate", post(crate::bots::http_rotate))
+        .route("/bots/{id}/pause", post(crate::bots::http_pause))
+        .route(
+            "/bots/{id}/stop-children",
+            post(crate::bots::http_stop_children),
+        )
+        .route("/bots/questions", post(crate::bots::http_question))
+        .route("/bots/requests", post(crate::bots::http_request))
+        .route("/bots/{id}/workspace", get(crate::bots::http_workspace))
+        .route("/bots/{id}/cutover", post(crate::bots::http_cutover))
+        .route("/bots/hand", post(crate::bots::http_hand))
+        .route("/bots/{id}/history", get(crate::bots::http_history))
+        .route("/bots/{id}/read", post(crate::bots::http_mark_read))
         .route("/timeline/list", post(crate::timeline::endpoint_list))
         .route("/timeline/record", post(crate::timeline::endpoint_record))
         .route(
@@ -2232,6 +2262,10 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
             "/config/scratchpad-path",
             get(config_routes::get_scratchpad_path),
         )
+        .route("/custom-mods", get(custom_mod_routes::list))
+        .route("/custom-mods/source", get(custom_mod_routes::source))
+        .route("/custom-mods/review", get(custom_mod_routes::review))
+        .route("/custom-mods/enabled", put(custom_mod_routes::set_enabled))
         // Plugins
         .route("/plugins/list", get(git_routes::list_user_plugins_http))
         // MCP status + instructions
@@ -2660,10 +2694,15 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
 /// reads `/health` before it trades the password for a token, and the target may
 /// be a daemon or a desktop, so both routers take this list from here.
 fn public_routes(state: Arc<AppState>, cors: tower_http::cors::CorsLayer) -> Router {
+    let webhook = with_server_limits(
+        automation_webhook::routes().with_state(state.clone()),
+        REQUEST_TIMEOUT,
+    );
     Router::new()
         .route("/health", get(session::health))
         .layer(cors)
         .with_state(state)
+        .merge(webhook)
 }
 
 /// Build a minimal router for the `tuic-remote` binary.
@@ -4703,7 +4742,7 @@ mod tests {
             .create_plan(NewPlan {
                 project: project
                     .path()
-                    .canonicalize()
+                    .canonical_path()
                     .unwrap()
                     .to_string_lossy()
                     .into(),
@@ -4771,7 +4810,7 @@ mod tests {
             .create_plan(NewPlan {
                 project: project
                     .path()
-                    .canonicalize()
+                    .canonical_path()
                     .unwrap()
                     .to_string_lossy()
                     .to_string(),
@@ -5167,7 +5206,7 @@ mod tests {
             .create_plan(NewPlan {
                 project: project
                     .path()
-                    .canonicalize()
+                    .canonical_path()
                     .unwrap()
                     .to_string_lossy()
                     .to_string(),
@@ -5369,7 +5408,7 @@ mod tests {
             "a receipt carries the identity and nothing else"
         );
 
-        let owner = project.path().canonicalize().unwrap();
+        let owner = project.path().canonical_path().unwrap();
         let stored = crate::progress::ProgressStore::open()
             .unwrap()
             .list(&owner.to_string_lossy(), &Default::default())
@@ -5647,7 +5686,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let owner = project
             .path()
-            .canonicalize()
+            .canonical_path()
             .unwrap()
             .to_string_lossy()
             .into_owned();
@@ -7717,6 +7756,7 @@ mod tests {
         "story",
         "progress",
         "ui",
+        "custom",
         "plugin_dev_guide",
         "settings",
         "debug",
@@ -7941,6 +7981,7 @@ mod tests {
             "ui",
             "settings",
             "debug",
+            "custom",
             "plugin_dev_guide",
         ] {
             assert!(
@@ -8659,28 +8700,28 @@ mod tests {
 
     fn create_git_repo_at(dir: tempfile::TempDir) -> tempfile::TempDir {
         let path = dir.path();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .args(["init"])
             .current_dir(path)
             .output()
             .unwrap();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .args(["config", "user.email", "test@test.com"])
             .current_dir(path)
             .output()
             .unwrap();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .args(["config", "user.name", "Test"])
             .current_dir(path)
             .output()
             .unwrap();
         std::fs::write(path.join("README.md"), "test").unwrap();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .args(["add", "."])
             .current_dir(path)
             .output()
             .unwrap();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .args(["commit", "-m", "initial"])
             .current_dir(path)
             .output()
@@ -9385,7 +9426,7 @@ mod tests {
 
         const WAVES: usize = 8;
         const FOLLOWERS: usize = 7;
-        let path = std::fs::canonicalize(
+        let path = tuic_ipc::paths::canonical_path(
             std::env::var_os("TUIC_BENCH_REPO").expect("set TUIC_BENCH_REPO to a local checkout"),
         )
         .unwrap();
@@ -9472,7 +9513,7 @@ mod tests {
             .unwrap();
         let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
         #[cfg(unix)]
-        let expected = format!("{}/linked", repo.path().canonicalize().unwrap().display());
+        let expected = format!("{}/linked", repo.path().canonical_path().unwrap().display());
         #[cfg(windows)]
         let expected = format!(
             "{}/linked",
@@ -9481,9 +9522,9 @@ mod tests {
         assert_eq!(rows[0]["path"], expected);
         assert_eq!(
             std::path::Path::new(rows[0]["path"].as_str().unwrap())
-                .canonicalize()
+                .canonical_path()
                 .unwrap(),
-            linked.canonicalize().unwrap()
+            linked.canonical_path().unwrap()
         );
         assert_eq!(rows[0]["safe"], false);
         assert!(rows[0]["reason"].as_str().unwrap().contains("untracked"));
@@ -9540,7 +9581,7 @@ mod tests {
             .unwrap();
         let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
         #[cfg(unix)]
-        let expected = format!("{}/linked", repo.path().canonicalize().unwrap().display());
+        let expected = format!("{}/linked", repo.path().canonical_path().unwrap().display());
         #[cfg(windows)]
         let expected = format!(
             "{}/linked",
@@ -9549,9 +9590,9 @@ mod tests {
         assert_eq!(rows[0]["path"], expected);
         assert_eq!(
             std::path::Path::new(rows[0]["path"].as_str().unwrap())
-                .canonicalize()
+                .canonical_path()
                 .unwrap(),
-            linked.canonicalize().unwrap()
+            linked.canonical_path().unwrap()
         );
         assert_eq!(rows[0]["safe"], false);
         assert!(rows[0]["reason"].as_str().unwrap().contains("branch"));
@@ -9648,7 +9689,7 @@ mod tests {
             .unwrap();
         let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
         #[cfg(unix)]
-        let expected = format!("{}/linked", repo.path().canonicalize().unwrap().display());
+        let expected = format!("{}/linked", repo.path().canonical_path().unwrap().display());
         #[cfg(windows)]
         let expected = format!(
             "{}/linked",
@@ -9657,9 +9698,9 @@ mod tests {
         assert_eq!(rows[0]["path"], expected);
         assert_eq!(
             std::path::Path::new(rows[0]["path"].as_str().unwrap())
-                .canonicalize()
+                .canonical_path()
                 .unwrap(),
-            linked.canonicalize().unwrap()
+            linked.canonical_path().unwrap()
         );
         assert_eq!(rows[0]["safe"], false);
         assert!(
@@ -10418,7 +10459,7 @@ mod tests {
         );
         // Cleanup
         let wt_path = result["worktree_path"].as_str().unwrap();
-        let _ = std::process::Command::new("git")
+        let _ = tuic_ipc::process::background_command("git")
             .args(["worktree", "remove", "--force", wt_path])
             .current_dir(repo_path)
             .output();
@@ -10451,7 +10492,7 @@ mod tests {
         );
         // Cleanup
         let wt_path = result["worktree_path"].as_str().unwrap();
-        let _ = std::process::Command::new("git")
+        let _ = tuic_ipc::process::background_command("git")
             .args(["worktree", "remove", "--force", wt_path])
             .current_dir(repo_path)
             .output();

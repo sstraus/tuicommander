@@ -81,6 +81,7 @@ fn agent_catalogue_follows_the_caller_role() {
             "wait",
             "task_get",
             "task_cancel",
+            "question",
             "help"
         ]
     );
@@ -190,7 +191,7 @@ async fn managed_workflow_mail_uses_verified_caller_and_persisted_filter() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let path = project.path().canonicalize().unwrap();
+    let path = project.path().canonical_path().unwrap();
     let path = path.to_str().unwrap();
     let state = role_state();
     insert_managed_test_session(&state, ROLE_CHILD, path);
@@ -296,4 +297,55 @@ async fn managed_workflow_mail_uses_verified_caller_and_persisted_filter() {
         call(inbox, child, local).await.get("error").is_some(),
         "role fallback reopened the restricted reader"
     );
+}
+
+// Catches: the catalogue drops the question field, or outer role dispatch still
+// refuses a Bot question even though its inner handler is implemented.
+#[tokio::test]
+async fn ordinary_bot_question_is_advertised_and_dispatched_without_role_escalation() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(root.path().to_owned());
+    let state = test_state();
+    let bot = crate::bots::create_at(&crate::db::path(crate::db::TUIC_DB), serde_json::from_value(serde_json::json!({
+        "name":"Question Bot", "botType":"orchestrator", "harness":"ego",
+        "runConfig":{"name":"fixture", "command":"ego", "args":["acp"]},
+        "repositoryScope":"all_registered_read_write", "notesFolder":"/notes", "triggersPaused":false,
+        "contractVersion":"1", "currentSessionBinding":"question-session"
+    })).unwrap(), 1).unwrap();
+    register_peer(&state, &bot.id, "Question Bot", ROLE_CHILD_MCP);
+    assert_eq!(
+        crate::mcp_http::caller_role::resolve(&state, Some(ROLE_CHILD_MCP)),
+        crate::mcp_http::caller_role::CallerRole::Agent
+    );
+    let definition = agent_definition(&state, ROLE_CHILD_MCP);
+    assert!(
+        agent_actions(&definition)
+            .iter()
+            .any(|action| action == "question")
+    );
+    assert!(definition["inputSchema"]["properties"]["question"].is_object());
+    let reply = mcp_transport::handle_mcp_tool_call(
+        &state,
+        cap_addr(),
+        "agent",
+        &serde_json::json!({"action":"question", "question":"Which branch?"}),
+        Some(ROLE_CHILD_MCP),
+    )
+    .await;
+    assert_eq!(reply["ticket"]["botId"], bot.id, "{reply}");
+    assert_eq!(reply["ticket"]["sessionId"], "question-session");
+    assert_eq!(reply["ticket"]["question"], "Which branch?");
+    assert!(reply["ticket"]["answer"].is_null());
+    assert_eq!(state.acp.chat_snapshots().len(), 0);
+    register_peer(&state, ROLE_PARENT, "Not a Bot", ROLE_PARENT_MCP);
+    let refused = mcp_transport::handle_mcp_tool_call(
+        &state,
+        cap_addr(),
+        "agent",
+        &serde_json::json!({"action":"question", "question":"Do not create a ticket"}),
+        Some(ROLE_PARENT_MCP),
+    )
+    .await;
+    assert!(refused.get("ticket").is_none(), "{refused}");
+    assert!(refused.get("error").is_some(), "{refused}");
 }

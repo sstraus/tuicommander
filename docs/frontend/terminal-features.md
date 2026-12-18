@@ -37,6 +37,12 @@ soft-wrapped continuation rows. This does not enable reflow or join the text
 into wider rows. MCP session creation without dimensions starts at 80 columns
 and 24 rows; callers can supply dimensions before starting output.
 
+In an ego reply, whose answers start at column 0, one gutter runs from the
+first 💬 sentence to the last one, across the tables, lists, headings and plain
+paragraphs between them. A tool row (`✓`/`✗`), an `εgo:` notice, the busy line
+or a prompt echo ends it. Indented agents keep the narrower rule: the gutter
+joins answers only across blank rows and indented headings.
+
 ## Mobile composer focus
 
 The composer border highlights only while its textarea has focus. Tapping the mic releases editor focus without changing the insertion range. Recording uses the red mic icon, not an extra accent border. Keyboard navigation retains the mic focus ring. The blue slash key marks an available action, not retained focus.

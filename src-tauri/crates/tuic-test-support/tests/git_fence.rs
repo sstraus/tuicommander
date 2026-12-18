@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use tuic_test_support::{git_ceiling_directories, test_temp_root};
 
 fn git(dir: &Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new("git")
+    tuic_ipc::process::background_command("git")
         .args(args)
         .current_dir(dir)
         .output()
@@ -80,7 +80,7 @@ fn a_relative_root_is_refused() {
 fn git_location_overrides_are_cleared_at_startup() {
     if std::env::var_os("TUIC_FENCE_CHILD").is_none() {
         let exe = std::env::current_exe().expect("current exe");
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = tuic_ipc::process::background_command(exe);
         cmd.args(["--exact", "git_location_overrides_are_cleared_at_startup"])
             .env("TUIC_FENCE_CHILD", "1");
         for key in tuic_test_support::GIT_LOCATION_OVERRIDES {
@@ -115,12 +115,13 @@ fn an_inherited_template_dir_is_replaced() {
             "#!/bin/sh\n",
         )
         .unwrap();
-        let out = std::process::Command::new(std::env::current_exe().expect("current exe"))
-            .args(["--exact", "an_inherited_template_dir_is_replaced"])
-            .env("TUIC_FENCE_CHILD", "1")
-            .env("GIT_TEMPLATE_DIR", personal.path())
-            .output()
-            .expect("run the child test binary");
+        let out =
+            tuic_ipc::process::background_command(std::env::current_exe().expect("current exe"))
+                .args(["--exact", "an_inherited_template_dir_is_replaced"])
+                .env("TUIC_FENCE_CHILD", "1")
+                .env("GIT_TEMPLATE_DIR", personal.path())
+                .output()
+                .expect("run the child test binary");
         assert!(
             out.status.success(),
             "child failed: {}{}",
@@ -140,7 +141,7 @@ fn an_inherited_template_dir_is_replaced() {
 #[test]
 fn a_symlink_followed_by_dotdot_fences_the_real_parent() {
     let base = tempfile::tempdir_in(test_temp_root()).expect("base dir");
-    let base = std::fs::canonicalize(base.path()).unwrap();
+    let base = tuic_ipc::paths::canonical_path(base.path()).unwrap();
     std::fs::create_dir_all(base.join("real/a/b")).unwrap();
     std::fs::create_dir_all(base.join("elsewhere")).unwrap();
     std::os::unix::fs::symlink(base.join("real/a/b"), base.join("elsewhere/link")).unwrap();

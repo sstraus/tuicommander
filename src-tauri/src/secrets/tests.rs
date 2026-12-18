@@ -119,7 +119,7 @@ fn encoded_and_line_wrapped_secret_cannot_escape_output_masking() {
 
 #[tokio::test]
 async fn child_environment_and_pipe_capture_do_not_echo_secret_to_result() {
-    let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    let exe = tuic_ipc::paths::canonical_path(std::env::current_exe().unwrap()).unwrap();
     let argv = vec![
         exe.to_string_lossy().into_owned(),
         "--exact".into(),
@@ -128,7 +128,7 @@ async fn child_environment_and_pipe_capture_do_not_echo_secret_to_result() {
         "--nocapture".into(),
     ];
     let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
-    let cwd = std::fs::canonicalize(crate::test_support::test_temp_root()).unwrap();
+    let cwd = tuic_ipc::paths::canonical_path(crate::test_support::test_temp_root()).unwrap();
     let opened = state
         .secrets
         .open(
@@ -841,7 +841,7 @@ fn gitea_curl_argv() -> Vec<String> {
 #[tokio::test]
 async fn secret_run_accepts_env_variable_header_for_http_api() {
     let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
-    let cwd = std::fs::canonicalize(crate::test_support::test_temp_root()).unwrap();
+    let cwd = tuic_ipc::paths::canonical_path(crate::test_support::test_temp_root()).unwrap();
     assert!(policy::validate_argv(&gitea_curl_argv()).is_ok());
     for extra in [None, Some("Gitea account lookup")] {
         let mut args = serde_json::json!({"action": "run", "names": ["GITEA_TOKEN"], "argv": gitea_curl_argv(), "cwd": cwd});

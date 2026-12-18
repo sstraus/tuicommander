@@ -1,0 +1,97 @@
+{
+  "action": "save_script",
+  "expected_version": 0,
+  "script": {
+    "id": {
+      "namespace": "project",
+      "name": "ledger.step",
+      "version": 1
+    },
+    "purpose": "Perform one fresh model role or native sample check of the bounded ledger workflow.",
+    "program": "python3",
+    "source": {
+      "type": "file",
+      "path": "scripts/workflows/ledger_step.py"
+    },
+    "config": {
+      "fields": {
+        "ego_program": {
+          "value_type": "string",
+          "required": true,
+          "default": "ego"
+        },
+        "profile": {
+          "value_type": "string",
+          "required": true,
+          "default": ""
+        },
+        "effort": {
+          "value_type": "string",
+          "required": true,
+          "default": "medium"
+        }
+      }
+    },
+    "inputs": {
+      "fields": {
+        "action": {
+          "value_type": "string",
+          "required": true,
+          "default": null
+        },
+        "options": {
+          "value_type": "object",
+          "required": true,
+          "default": null
+        }
+      }
+    },
+    "subject": {
+      "required": true,
+      "fields": {
+        "fields": {
+          "workspace": {
+            "value_type": "workspace_reference",
+            "required": true,
+            "default": null
+          }
+        }
+      }
+    },
+    "outputs": {
+      "fields": {
+        "state": {
+          "value_type": "object",
+          "required": true,
+          "default": null
+        }
+      }
+    },
+    "outcomes": [
+      "ok"
+    ],
+    "policy": {
+      "version": 1,
+      "timeout_secs": 240,
+      "input_bytes": 262144,
+      "stdout_bytes": 262144,
+      "stderr_bytes": 65536,
+      "artifact_limit": 0,
+      "resources": [
+        "ledger-workspace"
+      ],
+      "hold_resources_for_run": true,
+      "environment_refs": {},
+      "secret_refs": {},
+      "mutation": true,
+      "retry": "never",
+      "reconciliation": {
+        "type": "manual",
+        "procedure": "Inspect the exact run directory .tuic-ledger/<sha256(run id)>, transcript, solution digest, check receipt and host process-stop evidence. Preserve evidence and resolve the uncertain effect through the host before starting a new run. Never replay a model call or solution write silently."
+      },
+      "output": {
+        "type": "structured"
+      }
+    }
+  }
+}

@@ -35,7 +35,16 @@ export type WorkspaceRemovalSafety = "safe" | "requires_force" | "unknown";
 
 /** Backend-authored checklist; the frontend only renders its verdict and text. */
 export interface ArchiveChecklist {
-	checks: Array<{ passed: boolean; label: string }>;
+	checks: Array<{ passed: boolean; label: string; kind?: "files" | "commits" | "sessions" | "submodule" }>;
+	checkout_path?: string;
+	repo_path?: string;
+	repo_name?: string;
+	workspace_id?: string;
+	dirty_entries?: import("../components/GitPanel/types").ChangedFile[];
+	files_more?: string;
+	outside_commits?: Array<{ hash: string; subject: string; author_date: string; pushed: boolean | null }>;
+	commits_more?: string;
+	sessions?: Array<{ session_id: string; name: string }>;
 	can_delete: boolean;
 	/** Clean, session-free checkout without integration proof: the folder can go, the branch stays. */
 	can_remove_keeping_branch?: boolean;

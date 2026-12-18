@@ -27,8 +27,9 @@ matrix leg); the lane and partition jobs say which OS broke.
 
 If a partition is interrupted, rerun only that job: it downloads the original
 archive (retained 7 days) and does not rebuild. If the archive expired, rerun the
-archive lane and its partitions. The partition verifies that the archive was built
-from the same commit. Native archives set `GGML_NATIVE=OFF`, clear only restored
+archive lane and its partitions. The partition verifies that the archive has the
+same native input key; its producer commit can differ when only unread paths
+changed. Native archives set `GGML_NATIVE=OFF`, clear only restored
 `whisper-rs-sys` build outputs and fingerprints (the dependency does not track
 changes to that environment variable), and check the Windows ggml libraries
 with `scripts/check-ggml-x86-baseline.sh`. An archive must not inherit the
@@ -80,19 +81,27 @@ target dir that no later candidate could restore, and evicted older entries.
 
 Decisions:
 
-- The compiler store is a sibling of the checkout, at `${{ github.workspace }}-sccache`.
-  The path has no `.` or `..` segments: the cache action rejects those segments
-  when it saves an archive. Keeping the store outside the checkout also keeps
-  it out of repository-inspection tests.
-- Only a default-branch run saves the Rust target caches. Other refs can
-  restore those caches. All native build jobs opt in to `cache-on-failure`;
-  a cache miss builds everything and skips no check or test.
-- The current CI cache layout uses a bounded local sccache store per build lane
-  instead of the earlier GitHub object backend. Keep or remove it per lane
-  after measuring a warm comparable run. Follow the [public verification
-  procedure](ci.md#public-verification-after-the-release-cycle).
-- Run `workflow_dispatch` on `main` after a change to `Cargo.lock` or a runner
-  image bump if the next release should not start cold.
+- Pass artifacts can restore an unchanged native archive or a passing partition's
+  JUnit inventory across SHAs. Aggregates still validate the current results.
+- Compiler stores stay outside the source checkout. Each default-branch lane
+  seeds one immutable local sccache blob, with a checked 512 MiB ceiling.
+  Cargo target directories, registry archives and per-object GHA stores are not
+  retained. Candidates restore the default-branch seed but never save a copy.
+  A default-branch job without an existing seed attempts to save after success
+  or failure, but not cancellation; an empty or oversized store is not saved.
+  This is a compiler-only seed, separate from the nextest test archive. There
+  is no `rust-cache` target-directory cache or `cache-on-failure` option in this
+  layout. Missing compiler seeds rebuild normally and do not skip any check.
+- The six CI slots and eight package/daemon slots total at most 7.52 decimal GB
+  per compiler generation. Other workflows and old generations must be included
+  in the hosted repository-usage measurement.
+- See [Progressive successful-job reuse](ci.md#progressive-successful-job-reuse)
+  for input manifests, the comparison override and artifact propagation, and
+  [Candidate cache reuse and budget](ci.md#candidate-cache-reuse-and-budget)
+  for the default-branch warming procedure.
+- Warm hit rate and per-job wall times remain open evidence for the next 2.1.6
+  candidate. This is not a claim that the fixed seed size already achieves the
+  greater-than-70-percent target.
 
 ## Release candidates run a platform selection
 

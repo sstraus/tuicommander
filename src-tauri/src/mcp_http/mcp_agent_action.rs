@@ -11,50 +11,55 @@ use serde::Deserialize;
 pub(super) enum AgentAction {
     #[schemars(extend("oneOf" = [{"properties":{"action":{},"launch_id":{}},"required":["launch_id"],"additionalProperties":false},{"properties":{"action":{},"idempotency_key":{"pattern":"\\S"},"parent_session_id":{},"name":{"pattern":"^\\S(?:[\\s\\S]*\\S)?$"},"keep_open":{},"workspace":{},"spawn":{}},"required":["idempotency_key","parent_session_id","name","keep_open","workspace","spawn"],"additionalProperties":false}]))]
     Launch {
-        /// launch: read only a durable receipt by handle; omit all creation fields.
+        /// launch: read receipt; omit creation fields.
         launch_id: Option<String>,
-        /// launch: stable retry key scoped to parent; do not change after a lost reply.
+        /// launch: parent-scoped retry key; reuse after lost reply.
         #[schemars(extend("minLength" = 1, "maxLength" = 256))]
         idempotency_key: Option<String>,
         /// launch: registered parent peer identity.
         parent_session_id: Option<String>,
-        /// Non-empty peer/session display name (optional for spawn/register; default 'agent')
+        /// Non-empty display name; spawn/register default 'agent'.
         name: Option<String>,
-        /// launch: required explicit child lifetime; spawn: keep this child open; send: set or clear the recipient child's keep-open flag.
+        /// launch: required lifetime. spawn: keep child open. send: set recipient keep-open.
         keep_open: Option<bool>,
         /// launch: exactly {existing_path} or {repo_path,branch,base_ref?}. Never falls back to another checkout.
         #[schemars(extend("oneOf" = [{"type":"object","properties":{"existing_path":{"type":"string"}},"required":["existing_path"],"additionalProperties":false},{"type":"object","properties":{"repo_path":{"type":"string"},"branch":{"type":"string"},"base_ref":{"type":["string","null"]}},"required":["repo_path","branch"],"additionalProperties":false}]))]
         workspace: Option<serde_json::Map<String, serde_json::Value>>,
-        /// launch: spawn options (prompt, agent_type, binary_path, args, model, env). cwd/name/keep_open belong to the transaction and are rejected here.
-        #[schemars(extend("properties" = {"prompt":{"type":"string","description":"Task prompt for the agent (action=spawn)"},"pty_description":{"type":["string","null"],"description":"Short task description shown above the terminal (action=spawn)"},"model":{"type":"string","description":"Structured model flag; preserved when args is also set (action=spawn)"},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected (action=spawn)"},"print_mode":{"type":"boolean","description":"false (default): visible tab, observable via inbox; true: headless, no tab (action=spawn)"},"output_format":{"type":"string","description":"Output format, e.g. 'json' (action=spawn)"},"agent_type":{"type":"string","description":"Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive (action=spawn)"},"binary_path":{"type":"string","description":"Override agent binary path (action=spawn)"},"args":{"type":"array","items":{"type":"string"},"description":"Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen (action=spawn)."},"rows":{"type":"integer","description":"Terminal rows (action=spawn)","minimum":1,"maximum":500},"cols":{"type":"integer","description":"Terminal cols (action=spawn)","minimum":1,"maximum":500}}, "required" = ["prompt"], "not" = {"anyOf":[{"required":["action"]},{"required":["name"]},{"required":["keep_open"]},{"required":["cwd"]},{"required":["parent_session_id"]},{"required":["idempotency_key"]}]}))]
+        /// launch: spawn options; cwd/name/keep_open belong to the transaction, not here.
+        #[schemars(extend("properties" = {"work_item":{"type":"object","properties":{"source":{"type":"string","enum":["story","plan","issue","pr","request"]},"id":{"type":"string"}},"required":["source","id"],"additionalProperties":false},"engagement_note":{"type":"string","maxLength":4000},"prompt":{"type":"string","description":"Task prompt for the agent"},"pty_description":{"type":["string","null"],"description":"Short task description shown above the terminal"},"model":{"type":"string","description":"Structured model flag; preserved when args is also set"},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected"},"print_mode":{"type":"boolean","description":"false (default): visible tab, observable via inbox; true: headless, no tab"},"output_format":{"type":"string","description":"Output format, e.g. 'json'"},"agent_type":{"type":"string","description":"Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"},"binary_path":{"type":"string","description":"Override agent binary path"},"args":{"type":"array","items":{"type":"string"},"description":"Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen."},"rows":{"type":"integer","description":"Terminal rows","minimum":1,"maximum":500},"cols":{"type":"integer","description":"Terminal cols","minimum":1,"maximum":500}}, "anyOf" = [{"required":["prompt"]},{"required":["work_item"]}], "not" = {"anyOf":[{"required":["action"]},{"required":["name"]},{"required":["keep_open"]},{"required":["cwd"]},{"required":["parent_session_id"]},{"required":["idempotency_key"]}]}))]
         spawn: Option<serde_json::Map<String, serde_json::Value>>,
     },
     Spawn {
-        /// Task prompt for the agent (action=spawn)
+        /// Source identifier; the worker reads the current item at startup.
+        work_item: Option<crate::bots::work::WorkItemRef>,
+        /// Separate engagement note, at most 4000 Unicode characters.
+        #[schemars(length(max = 4000))]
+        engagement_note: Option<String>,
+        /// Task prompt for the agent
         prompt: Option<String>,
-        /// Short task description shown above the terminal (action=spawn)
+        /// Short task description shown above the terminal
         #[schemars(extend("type" = ["string", "null"]))]
         pty_description: Option<String>,
-        /// Working directory (action=spawn)
+        /// Working directory
         cwd: Option<String>,
-        /// Structured model flag; preserved when args is also set (action=spawn)
+        /// Structured model flag; preserved when args is also set
         model: Option<String>,
-        /// Task-secret scope from secret put. Fails if missing/expired; values enter child env only (action=spawn).
+        /// Task-secret scope from secret put. Fails if missing/expired; values enter child env only.
         scope: Option<String>,
-        /// Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected (action=spawn)
+        /// Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected
         #[schemars(extend("additionalProperties" = {"type":"string"}))]
         env: Option<serde_json::Map<String, serde_json::Value>>,
-        /// false (default): visible tab, observable via inbox; true: headless, no tab (action=spawn)
+        /// false (default): visible tab, observable via inbox; true: headless, no tab
         print_mode: Option<bool>,
-        /// Output format, e.g. 'json' (action=spawn)
+        /// Output format, e.g. 'json'
         output_format: Option<String>,
-        /// Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive (action=spawn)
+        /// Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive
         agent_type: Option<String>,
-        /// Override agent binary path (action=spawn)
+        /// Override agent binary path
         binary_path: Option<String>,
-        /// Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen (action=spawn).
+        /// Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen.
         args: Option<Vec<String>>,
-        /// Terminal rows (action=spawn)
+        /// Terminal rows
         #[schemars(range(min = 1, max = 500))]
         #[schemars(with = "Option<u64>")]
         #[serde(
@@ -62,7 +67,7 @@ pub(super) enum AgentAction {
             deserialize_with = "super::mcp_input_contract::legacy_optional_u64"
         )]
         rows: Option<u64>,
-        /// Terminal cols (action=spawn)
+        /// Terminal cols
         #[schemars(range(min = 1, max = 500))]
         #[schemars(with = "Option<u64>")]
         #[serde(
@@ -70,9 +75,9 @@ pub(super) enum AgentAction {
             deserialize_with = "super::mcp_input_contract::legacy_optional_u64"
         )]
         cols: Option<u64>,
-        /// Non-empty peer/session display name (optional for spawn/register; default 'agent')
+        /// Non-empty display name; spawn/register default 'agent'.
         name: Option<String>,
-        /// launch: required explicit child lifetime; spawn: keep this child open; send: set or clear the recipient child's keep-open flag.
+        /// launch: required lifetime. spawn: keep child open. send: set recipient keep-open.
         keep_open: Option<bool>,
         /// action=spawn (launch: spawn.capabilities): omit it. operator=automation cutover/rollback and workflow approval answers; a child gets it only when named, and a capped spawner grants only its own.
         #[schemars(extend("uniqueItems" = true, "items" = {"type":"string","enum":["operator"]}))]
@@ -80,11 +85,11 @@ pub(super) enum AgentAction {
     },
     ListRunConfigs {},
     Register {
-        /// Optional stable UUID (action=register). Managed PTYs auto-bind; a headerless caller omits it for an MCP-scoped UUID.
+        /// register: stable UUID; managed PTYs auto-bind. Headerless: omit for MCP-scoped UUID.
         tuic_session: Option<String>,
-        /// Prior tuic_session this registration supersedes (action=register). Required to inherit the old inbox under a new UUID; identity is never guessed. Ignored while that identity owns a live PTY (reports mail_stranded).
+        /// Prior tuic_session to supersede: required to inherit inbox under a new UUID, never guessed. Ignored for a live PTY (mail_stranded).
         replaces: Option<String>,
-        /// Non-empty peer/session display name (optional for spawn/register; default 'agent')
+        /// Non-empty display name; spawn/register default 'agent'.
         name: Option<String>,
         /// Git repo root path (action=register optional, action=list_peers filter)
         path: Option<String>,
@@ -92,27 +97,27 @@ pub(super) enum AgentAction {
         orchestrator: Option<bool>,
     },
     ListPeers {
-        /// Recipient (action=send, required): tuic_session UUID, PTY id, alias, unique short PTY-id prefix, unique display name, or the workflow-worker address from the launch brief
+        /// send recipient: parent, UUID, PTY id, alias, unique PTY prefix/name, or brief's worker address.
         to: Option<String>,
         /// Git repo root path (action=register optional, action=list_peers filter)
         path: Option<String>,
-        /// Remote connection qualifier (session list/output/submit; agent list_peers/send). Addresses also accept connection/id; local/id is the desktop hub.
+        /// Remote qualifier; addresses accept connection/id or local/id (desktop hub).
         connection_id: Option<String>,
         /// Inventory only: identity, state, activity_age_ms and explicit omitted_fields.
         compact: Option<bool>,
     },
     Send {
-        /// Optional typed report on send. message remains required. waiting requires wait_for. A question is allowed only when waiting on boss. ready means waiting_on_review; progress alone never changes stage.
-        #[schemars(extend("properties" = {"state":{"type":"string","enum":["ready","waiting","blocked","failed","dropped","progress"]},"artifacts":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":4096}},"wait_for":{"type":"string","enum":["boss","review","dependency"]},"question":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},"options":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["id","label"],"properties":{"id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1}}}},"recommended_option_id":{"type":"string"}}}}, "required" = ["state"], "additionalProperties" = false))]
+        /// Optional report; message required. waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress never overrides stage. work_item={source:story|plan|issue|pr|request,id} identifies crew work.
+        #[schemars(extend("properties" = {"work_item":{"type":"object","additionalProperties":false,"required":["source","id"],"properties":{"source":{"type":"string","enum":["story","plan","issue","pr","request"]},"id":{"type":"string"}}},"state":{"type":"string","enum":["ready","waiting","blocked","failed","dropped","progress"]},"artifacts":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":4096}},"wait_for":{"type":"string","enum":["boss","review","dependency"]},"question":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},"options":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["id","label"],"properties":{"id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1}}}},"recommended_option_id":{"type":"string"}}}}, "required" = ["state"], "additionalProperties" = false))]
         report: Option<serde_json::Map<String, serde_json::Value>>,
         /// action=send: normal (default), urgent or interrupt. The send description holds delivery behavior and receipt fields.
         #[schemars(extend("enum" = ["normal","urgent","interrupt"]))]
         urgency: Option<String>,
-        /// launch: required explicit child lifetime; spawn: keep this child open; send: set or clear the recipient child's keep-open flag.
+        /// launch: required lifetime. spawn: keep child open. send: set recipient keep-open.
         keep_open: Option<bool>,
-        /// Remote connection qualifier (session list/output/submit; agent list_peers/send). Addresses also accept connection/id; local/id is the desktop hub.
+        /// Remote qualifier; addresses accept connection/id or local/id (desktop hub).
         connection_id: Option<String>,
-        /// Recipient (action=send, required): tuic_session UUID, PTY id, alias, unique short PTY-id prefix, unique display name, or the workflow-worker address from the launch brief
+        /// send recipient: parent, UUID, PTY id, alias, unique PTY prefix/name, or brief's worker address.
         to: String,
         /// Message content, max 64KB (action=send, required even with report)
         message: String,
@@ -136,14 +141,14 @@ pub(super) enum AgentAction {
             deserialize_with = "super::mcp_input_contract::legacy_optional_u64"
         )]
         limit: Option<u64>,
-        /// Logical unix-millis cursor (action=inbox|wait). OMIT IT to resume from your last read; since=0 replays the whole inbox. Every wait/inbox reply carries next_since, even on timeout
+        /// Unix-millis cursor: omit to resume, since=0 replays all. inbox/wait return next_since even on timeout.
         #[schemars(with = "Option<i64>")]
         #[serde(
             default,
             deserialize_with = "super::mcp_input_contract::legacy_optional_u64"
         )]
         since: Option<u64>,
-        /// Independent durable reader (subscribe, inbox, wait, ack, unsubscribe). Reuse the same peer identity and id on reconnect.
+        /// Durable reader id for subscribe/inbox/wait/ack/unsubscribe; reuse peer identity and id on reconnect.
         #[schemars(extend("minLength" = 1, "maxLength" = 64, "pattern" = "^[A-Za-z0-9_-]+$"))]
         subscription_id: Option<String>,
     },
@@ -156,14 +161,14 @@ pub(super) enum AgentAction {
             deserialize_with = "super::mcp_input_contract::legacy_optional_u64"
         )]
         timeout_ms: Option<u64>,
-        /// Logical unix-millis cursor (action=inbox|wait). OMIT IT to resume from your last read; since=0 replays the whole inbox. Every wait/inbox reply carries next_since, even on timeout
+        /// Unix-millis cursor: omit to resume, since=0 replays all. inbox/wait return next_since even on timeout.
         #[schemars(with = "Option<i64>")]
         #[serde(
             default,
             deserialize_with = "super::mcp_input_contract::legacy_optional_u64"
         )]
         since: Option<u64>,
-        /// Independent durable reader (subscribe, inbox, wait, ack, unsubscribe). Reuse the same peer identity and id on reconnect.
+        /// Durable reader id for subscribe/inbox/wait/ack/unsubscribe; reuse peer identity and id on reconnect.
         #[schemars(extend("minLength" = 1, "maxLength" = 64, "pattern" = "^[A-Za-z0-9_-]+$"))]
         subscription_id: Option<String>,
         /// Max inbox entries (action=inbox; default and maximum 100). Read again while has_more.
@@ -187,12 +192,12 @@ pub(super) enum AgentAction {
             deserialize_with = "super::mcp_input_contract::legacy_optional_u64"
         )]
         limit: Option<u64>,
-        /// Independent durable reader (subscribe, inbox, wait, ack, unsubscribe). Reuse the same peer identity and id on reconnect.
+        /// Durable reader id for subscribe/inbox/wait/ack/unsubscribe; reuse peer identity and id on reconnect.
         #[schemars(extend("minLength" = 1, "maxLength" = 64, "pattern" = "^[A-Za-z0-9_-]+$"))]
         subscription_id: String,
     },
     Ack {
-        /// Independent durable reader (subscribe, inbox, wait, ack, unsubscribe). Reuse the same peer identity and id on reconnect.
+        /// Durable reader id for subscribe/inbox/wait/ack/unsubscribe; reuse peer identity and id on reconnect.
         #[schemars(extend("minLength" = 1, "maxLength" = 64, "pattern" = "^[A-Za-z0-9_-]+$"))]
         subscription_id: String,
         /// Returned subscription batch cursor to acknowledge (ack only); not a legacy since timestamp.
@@ -201,7 +206,7 @@ pub(super) enum AgentAction {
         cursor: serde_json::Number,
     },
     Unsubscribe {
-        /// Independent durable reader (subscribe, inbox, wait, ack, unsubscribe). Reuse the same peer identity and id on reconnect.
+        /// Durable reader id for subscribe/inbox/wait/ack/unsubscribe; reuse peer identity and id on reconnect.
         #[schemars(extend("minLength" = 1, "maxLength" = 64, "pattern" = "^[A-Za-z0-9_-]+$"))]
         subscription_id: String,
     },
@@ -212,6 +217,10 @@ pub(super) enum AgentAction {
     TaskCancel {
         /// Task handle returned by agent spawn (required for task_get/task_cancel).
         task_id: String,
+    },
+    /// Post a plain non-blocking question from the bound bot. Returns immediately; the answer arrives by normal mail. No action authorization is created.
+    Question {
+        question: String,
     },
     Help {},
 }

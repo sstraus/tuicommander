@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use tuic_ipc::paths::CanonicalPath as _;
 
 #[cfg(unix)]
 #[derive(Debug)]
@@ -129,7 +130,7 @@ fn command_owners(output: &str, roots: &[PathBuf]) -> HashMap<u32, PathBuf> {
     owners
 }
 async fn command(binary: &str, args: &[&str]) -> Result<String, String> {
-    let mut command = tokio::process::Command::new(crate::cli::resolve_cli(binary));
+    let mut command = tuic_ipc::process::background_tokio_command(crate::cli::resolve_cli(binary));
     command.args(args).kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
         .await
@@ -177,17 +178,51 @@ fn attributed_candidates(
 #[cfg(unix)]
 async fn live_candidates(roots: &[PathBuf]) -> Result<Vec<Value>, String> {
     let listing = command("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]).await?;
-    let ids = listeners(&listing)
+    let pids = listeners(&listing)
         .iter()
-        .map(|listener| listener.pid.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    if !ids.is_empty() {
+        .map(|listener| listener.pid)
+        .collect::<Vec<_>>();
+    if !pids.is_empty() {
+        let ids = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let mut cwds = command("lsof", &["-a", "-p", &ids, "-d", "cwd", "-Fn"]).await?;
-        let commands = command("ps", &["-p", &ids, "-o", "pid=,command="]).await?;
+        // Native process list, never `ps`: sandboxed hosts refuse to exec it, which used to
+        // fail the whole discovery (and drop the configured dev-server URL with it).
+        let commands = tokio::task::spawn_blocking(move || process_commands(&pids))
+            .await
+            .map_err(|e| e.to_string())??;
         return Ok(attributed_candidates(&listing, &mut cwds, &commands, roots));
     }
     Ok(Vec::new())
+}
+
+/// `pid argv...` lines, the shape `ps -o pid=,command=` printed, for the given processes.
+/// A process whose arguments cannot be read (another user's) contributes its short name only.
+#[cfg(unix)]
+fn process_commands(pids: &[u32]) -> Result<String, String> {
+    // One read per listener, not a snapshot of every process on the machine with its argv.
+    let mut out = String::new();
+    for process in pids
+        .iter()
+        .filter_map(|&pid| tuic_core::process_info::info(pid))
+    {
+        let argv = process.argv.as_deref().ok().filter(|argv| !argv.is_empty());
+        out.push_str(&command_line(process.pid, argv, &process.comm));
+    }
+    Ok(out)
+}
+
+/// One `pid command` line. An argument may itself contain a newline, which would start a
+/// second apparent row (`"\n200 /repo/app/server.js"` forges a command for pid 200 that
+/// `command_owners` would accept), so line breaks inside the command become spaces.
+#[cfg(unix)]
+fn command_line(pid: u32, argv: Option<&[String]>, comm: &str) -> String {
+    let command = argv.map_or_else(|| comm.to_string(), |argv| argv.join(" "));
+    let command = command.replace(['\n', '\r'], " ");
+    format!("{pid} {command}\n")
 }
 
 /// Only trusted TUIC settings supply scripts; .tuic.json cannot silently execute code.
@@ -239,7 +274,7 @@ where
     F: FnOnce(&[PathBuf]) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<Value>, String>>,
 {
-    let repo = repo.canonicalize().map_err(|e| e.to_string())?;
+    let repo = repo.canonicalize_verbatim().map_err(|e| e.to_string())?;
     let path = repo.to_str().ok_or("Repository path is not UTF-8")?;
     let worktrees = command("git", &["-C", path, "worktree", "list", "--porcelain"]).await?;
     let roots: Vec<_> = worktrees

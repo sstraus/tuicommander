@@ -189,6 +189,25 @@ impl NeutralHost for NativeHost {
         ) {
             return super::super::native_worker::prepare(invocation);
         }
+        if super::super::native_fanout::handles(&invocation.descriptor.handler.name) {
+            super::super::native_fanout::validate(
+                &invocation.descriptor.handler.name,
+                &invocation.inputs,
+            )?;
+            let workspace = self
+                .bindings
+                .lock()
+                .get(&invocation.fence.run)
+                .and_then(|b| b.context.workspace.as_ref().map(|w| w.git_dir.clone()))
+                .unwrap_or_else(|| invocation.publication.project.clone());
+            return Ok(EffectPreparation {
+                mutation: true,
+                resources: BTreeSet::from([format!("native:workspace:{}", workspace)]),
+                approval: None,
+                model_tools: None,
+                hold_resources_for_run: false,
+            });
+        }
         let mutation = matches!(
             invocation.descriptor.handler.name.as_str(),
             "native.issue.effect"
@@ -299,6 +318,12 @@ impl NeutralHost for NativeHost {
         })
     }
     fn invoke_effect(&self, effect: NeutralEffect) -> ObservationFuture {
+        if super::super::native_fanout::handles(&effect.invocation.descriptor.handler.name) {
+            let binding = self.binding(&effect.invocation);
+            return Box::pin(async move {
+                super::super::native_fanout::invoke(&binding?, &effect).await
+            });
+        }
         if effect.invocation.descriptor.handler.name == super::super::native_worker::STOP_HANDLER {
             return self.worker_stop(effect);
         }
@@ -381,6 +406,12 @@ impl NeutralHost for NativeHost {
     }
 
     fn reconcile(&self, effect: NeutralEffect) -> ObservationFuture {
+        if super::super::native_fanout::handles(&effect.invocation.descriptor.handler.name) {
+            let binding = self.binding(&effect.invocation);
+            return Box::pin(
+                async move { super::super::native_fanout::reconcile(&binding?, &effect) },
+            );
+        }
         if matches!(
             effect.invocation.descriptor.handler.name.as_str(),
             "native.review.change" | "native.review.bounded"

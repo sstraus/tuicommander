@@ -8,6 +8,7 @@ export type AgentRowState = "waiting" | "blocked" | "stalled" | "working" | "idl
 
 export interface AgentInput {
 	id: string;
+	botId?: string;
 	name: string;
 	repoPath: string | null;
 	repoName: string | null;
@@ -37,7 +38,16 @@ export interface PrInput {
 
 export interface WaitingInput {
 	id: string;
-	kind: "manual-check" | "workflow" | "fabbrica" | "outside-request";
+	kind:
+		| "manual-check"
+		| "workflow"
+		| "fabbrica"
+		| "outside-request"
+		| "native"
+		| "trigger"
+		| "question"
+		| "bot"
+		| "lost-worker";
 	title: string;
 	detail: string;
 	since: number | null;
@@ -218,6 +228,7 @@ export function buildAgentsOverview(
 			}
 			continue;
 		}
+		if (row.agent.botId) continue;
 		const parent = parentOf(row);
 		if (parent && !parentOf(parent)) parent.children.push(row);
 		else roots.push(row);

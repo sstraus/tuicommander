@@ -274,11 +274,12 @@ fn main() {
                 reply(&id, json!({"tools": [tool("hang", "H")]}));
             }
             ("mute-with-descendant", "tools/call") => {
-                let descendant = std::process::Command::new(std::env::current_exe().unwrap())
-                    .arg("hold-pipes")
-                    .stdin(std::process::Stdio::null())
-                    .spawn()
-                    .expect("spawn the descendant");
+                let descendant =
+                    tuic_ipc::process::background_command(std::env::current_exe().unwrap())
+                        .arg("hold-pipes")
+                        .stdin(std::process::Stdio::null())
+                        .spawn()
+                        .expect("spawn the descendant");
                 let pid_file = std::path::PathBuf::from(
                     request["params"]["arguments"]["pid_file"].as_str().unwrap(),
                 );

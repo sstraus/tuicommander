@@ -8,9 +8,30 @@ import { repositoriesStore } from "./repositories";
 
 /** A manual check, or a Fabbrica help request, approval or outside request;
  *  see `boss_attention.rs` and `fabbrica_attention.rs`. */
+export interface QuestionTicket {
+	id: string;
+	botId: string;
+	sessionId: string;
+	question: string;
+	answer: string | null;
+	delivered: boolean;
+	createdMs: number;
+	answeredMs: number | null;
+}
 export interface WaitingItem {
 	id: string;
-	kind: "manual_check" | "help" | "approval" | "outside_request";
+	kind:
+		| "manual_check"
+		| "help"
+		| "approval"
+		| "outside_request"
+		| "bot"
+		| "acp_permission"
+		| "acp_question"
+		| "workflow"
+		| "trigger_error"
+		| "lost_worker"
+		| "question_ticket";
 	title: string;
 	detail: string;
 	options: { id: string; label: string }[];
@@ -18,6 +39,12 @@ export interface WaitingItem {
 	connectionId?: string | null;
 	planId: string | null;
 	story: { id: string; title: string; status: string } | null;
+	bot?: { id: string; name: string };
+	target?:
+		| { type: "question"; ticket: QuestionTicket }
+		| { type: "acp"; connectionId: string; sessionId: string; requestId: string }
+		| { type: "workflow"; runId: string }
+		| { type: "automation"; automationId: string; runId: string; lastSuccessMs: number | null };
 }
 export interface AgentHealth {
 	sessionId: string;
@@ -34,7 +61,23 @@ export interface FabbricaStatus {
 	/** The Fabbrica console, where its items are answered. */
 	console: string | null;
 }
+export interface BotSidebarRow {
+	id: string;
+	name: string;
+	shortcutIndex: 1 | 2;
+	status: "idle" | "paused" | "working" | "waiting" | "error";
+	detail: string | null;
+	needsYou: number;
+	children: {
+		id: string;
+		name: string;
+		reference: { source: "story" | "plan" | "issue" | "pr" | "request"; id: string } | null;
+		status: "working" | "waiting" | "error" | "idle";
+	}[];
+}
 export interface WaitingSnapshot {
+	bots?: BotSidebarRow[];
+	resolved?: WaitingItem[];
 	items: WaitingItem[];
 	health: AgentHealth[];
 	/** Sources that could not be read. Their items are absent, not resolved. */
@@ -87,20 +130,24 @@ let stop: (() => void) | undefined;
 
 /** Keep every unchanged row object, and the whole snapshot when nothing changed. */
 function reconcile(prev: WaitingSnapshot | undefined, next: WaitingSnapshot): WaitingSnapshot {
+	const bots = reconcileById(next.bots ?? [], prev?.bots, (bot) => bot.id);
 	const items = reconcileById(next.items, prev?.items, (item) => item.id);
+	const resolved = reconcileById(next.resolved ?? [], prev?.resolved, (item) => item.id);
 	const health = reconcileById(next.health, prev?.health, (row) => `${row.connectionId ?? ""}:${row.sessionId}`);
 	const warnings = reconcileById(next.warnings, prev?.warnings, (warning) => warning);
 	const fabbrica = prev && sameData(prev.fabbrica, next.fabbrica) ? prev.fabbrica : next.fabbrica;
 	if (
 		prev &&
+		bots === prev.bots &&
 		items === prev.items &&
+		resolved === prev.resolved &&
 		health === prev.health &&
 		warnings === prev.warnings &&
 		fabbrica === prev.fabbrica
 	) {
 		return prev;
 	}
-	return { items, health, warnings, fabbrica };
+	return { bots, items, resolved, health, warnings, fabbrica };
 }
 
 function schedule(): void {
@@ -165,6 +212,8 @@ function start(): () => void {
 	void subscribeEvents(
 		{
 			"boss-attention-changed": schedule,
+			"workflow-run-changed": schedule,
+			"automation-run-changed": schedule,
 			// Repository sets are not covered by boss-attention-changed.
 			"repositories-changed": schedule,
 			"remote-connection-status": schedule,

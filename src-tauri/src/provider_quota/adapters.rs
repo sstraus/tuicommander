@@ -483,7 +483,7 @@ mod tests {
         const CHILD: &str = "TUIC_QUOTA_NO_CLI_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
                 .args(["--exact", "provider_quota::adapters::tests::absent_cli_still_reads_recorded_quota_and_missing_login_is_unavailable", "--nocapture"])
                 .env("PATH", dir.path()).env(CHILD, "1").output().unwrap();
             assert!(
@@ -493,7 +493,9 @@ mod tests {
             );
             return;
         }
-        let error = std::process::Command::new("codex").output().unwrap_err();
+        let error = tuic_ipc::process::background_command("codex")
+            .output()
+            .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         let home = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
         std::fs::create_dir_all(home.path().join("sessions/2026/11/03")).unwrap();

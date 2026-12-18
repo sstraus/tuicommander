@@ -25,7 +25,7 @@ impl Fixture {
         let workspace = temp
             .path()
             .join("checkout")
-            .canonicalize()
+            .canonical_path()
             .unwrap()
             .to_string_lossy()
             .into_owned();

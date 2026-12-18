@@ -288,7 +288,7 @@ async fn claude_permission_owner_and_chunk_boundaries_preserve_ordered_state() {
 #[cfg(unix)]
 fn run_claude_hook(event: &serde_json::Value) -> String {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let output = scratch.path().join("tty");
     let command = crate::agent_hook::claude_hook_map()
@@ -300,7 +300,7 @@ fn run_claude_hook(event: &serde_json::Value) -> String {
             crate::agent_hook::tty_resolve(),
             &format!("__t='{}'", output.display()),
         );
-    let mut child = Command::new("sh")
+    let mut child = tuic_ipc::process::background_command("sh")
         .args(["-c", &command])
         .env("TUIC_SESSION", "claude-test-owner")
         // The tty fallback: never post to the TUIC that runs this test.

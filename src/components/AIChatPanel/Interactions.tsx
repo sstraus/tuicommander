@@ -161,7 +161,9 @@ const PermissionCard: Component<{
 						class={cx(s.approvalBtn, PERMISSION_CLASS[option.kind])}
 						onClick={() => props.onAnswer(props.requestId, option.optionId)}
 					>
-						{option.name}
+						<span class={s.approvalOptionLabel} title={option.name}>
+							{option.name}
+						</span>
 					</Button>
 				)}
 			</For>

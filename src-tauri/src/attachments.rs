@@ -23,8 +23,8 @@ type UploadError = (StatusCode, Json<serde_json::Value>);
 
 #[derive(Deserialize)]
 pub(crate) struct UploadQuery {
-    kind: String,
-    id: String,
+    pub(crate) kind: String,
+    pub(crate) id: String,
     session: Option<String>,
     name: String,
 }

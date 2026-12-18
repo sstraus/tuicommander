@@ -208,30 +208,6 @@ mod dictation_config {
         0.67
     }
 
-    #[cfg(feature = "dictation")]
-    impl DictationConfig {
-        /// The speech gates this configuration asks for.
-        pub fn gates(&self) -> crate::dictation::transcribe::VoiceGates {
-            crate::dictation::transcribe::VoiceGates {
-                rms_threshold: self.rms_threshold,
-                no_speech_threshold: self.no_speech_threshold,
-            }
-        }
-
-        /// The level replies are brought to.
-        pub fn loudness(&self) -> crate::dictation::loudness::Loudness {
-            crate::dictation::loudness::Loudness {
-                // A hand-edited config may hold anything: keep the documented range.
-                volume_db: if self.speech_volume_db.is_finite() {
-                    self.speech_volume_db.clamp(-30.0, -12.0)
-                } else {
-                    default_speech_volume_db()
-                },
-                levelling: self.speech_levelling,
-            }
-        }
-    }
-
     fn default_speech_engine() -> String {
         "edge".to_string()
     }
@@ -280,7 +256,7 @@ mod dictation_config {
 
 pub use dictation_config::DictationConfig;
 #[cfg(feature = "dictation")]
-pub(crate) use dictation_config::default_hold_back_ms;
+pub(crate) use dictation_config::{default_hold_back_ms, default_speech_volume_db};
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -1146,6 +1122,10 @@ pub(crate) struct AppConfig {
     #[serde(default)]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates disabled plugin ids for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     pub(crate) disabled_plugin_ids: Vec<String>,
+    /// Local custom mods the user has disabled.
+    #[serde(default)]
+    #[schemars(extend("x-not-setting" = "Changed through the custom mods switch"))]
+    pub(crate) disabled_custom_mods: Vec<String>,
     /// Update channel: "stable", "beta" or "nightly"
     #[serde(default = "default_update_channel")]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates update channel for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
@@ -1478,6 +1458,7 @@ impl Default for AppConfig {
             eager_resume_after_update: true,
             language: default_language(),
             disabled_plugin_ids: Vec::new(),
+            disabled_custom_mods: Vec::new(),
             update_channel: default_update_channel(),
             beta_channel_migrated: true,
             disabled_agents: Vec::new(),
@@ -1552,6 +1533,31 @@ impl Default for NotificationSounds {
     }
 }
 
+/// Local WAV or Ogg Vorbis file per notification type, played instead of the
+/// built-in tone on desktop. `None` keeps the built-in tone, which is also the
+/// fallback when the file cannot be read.
+#[derive(Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub(crate) struct NotificationSoundFiles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"live","effect":"Sets the question sound file for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"live","effect":"Sets the error sound file for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"live","effect":"Sets the completion sound file for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) completion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"live","effect":"Sets the warning sound file for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"live","effect":"Sets the info sound file for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"live","effect":"Sets the attention sound file for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) attention: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct NotificationConfig {
     #[serde(default = "default_true")]
@@ -1564,6 +1570,10 @@ pub(crate) struct NotificationConfig {
     #[serde(default)]
     #[schemars(extend("x-setting" = {"sensitivity":"public","apply":"live","effect":"Updates sounds for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     pub(crate) sounds: NotificationSounds,
+    /// Desktop only: browser and mobile clients keep the built-in tones.
+    #[serde(default)]
+    #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"live","effect":"Sets the sound files for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
+    pub(crate) sound_files: NotificationSoundFiles,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"live","effect":"Updates audio device for the current owner.","operations":["get","set"],"confirmationClass":"ordinary"}))]
     #[schemars(extend("x-choice-resolver" = "audio_outputs"))]
@@ -1601,6 +1611,7 @@ impl Default for NotificationConfig {
             enabled: true,
             volume: 0.5,
             sounds: NotificationSounds::default(),
+            sound_files: NotificationSoundFiles::default(),
             audio_device: None,
             silence_remote_completions: true,
             toasts_in_bell: true,
@@ -3408,7 +3419,7 @@ fn commit_config_change_locked(
     // exactly what that costs.
     crate::relay_client::notify_config_changed(state);
     if settings_changed {
-        crate::settings::api::publish_change(state, "app", !effects.server_changed);
+        crate::settings_changes::publish_change(state, "app", !effects.server_changed);
     }
     #[cfg(feature = "desktop")]
     if let Some(app) = state.app_handle.read().as_ref() {
@@ -4159,7 +4170,8 @@ where
     T: Serialize + DeserializeOwned + Default,
 {
     use sha2::{Digest, Sha256};
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical =
+        tuic_ipc::paths::canonicalize_verbatim(root).unwrap_or_else(|_| root.to_path_buf());
     let key = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
     ConfigFile::at_path_locked_at(
         root.join(REPO_LOCAL_CONFIG_FILE),
@@ -4849,6 +4861,7 @@ fn is_under_recognized_temp_root(path: &str) -> bool {
     recognized_temp_roots()
         .iter()
         .any(|root| !root.as_os_str().is_empty() && candidate.starts_with(root))
+        && !tuic_core::temp_paths::is_persistent_test_fixture(&candidate)
 }
 
 /// One candidate the classifier found — enough for the frontend to preview
@@ -6584,6 +6597,7 @@ mod tests {
             auto_update_enabled: false,
             language: "it".to_string(),
             disabled_plugin_ids: vec!["test-disabled".to_string()],
+            disabled_custom_mods: vec!["custom:test.css".into()],
             update_channel: "nightly".to_string(),
             beta_channel_migrated: true,
             disabled_agents: vec!["codex".to_string()],
@@ -7213,6 +7227,10 @@ mod tests {
                 info: true,
                 attention: false,
             },
+            sound_files: NotificationSoundFiles {
+                question: Some("/sounds/question.ogg".to_string()),
+                ..NotificationSoundFiles::default()
+            },
             audio_device: Some("Test Speaker".to_string()),
             silence_remote_completions: true,
             toasts_in_bell: false,
@@ -7224,10 +7242,29 @@ mod tests {
         assert!(loaded.sounds.question);
         assert!(!loaded.sounds.error);
         assert!(!loaded.sounds.attention);
+        assert_eq!(
+            loaded.sound_files.question.as_deref(),
+            Some("/sounds/question.ogg")
+        );
+        assert!(loaded.sound_files.completion.is_none());
         assert_eq!(loaded.audio_device.as_deref(), Some("Test Speaker"));
         assert!(loaded.silence_remote_completions);
         assert!(!loaded.toasts_in_bell);
         assert!(!loaded.pr_native_notifications);
+    }
+
+    /// A config written before custom sound files existed keeps every built-in
+    /// tone, and an unset file is not written back as `null`.
+    #[test]
+    fn sound_files_default_to_built_in_tones() {
+        let legacy: NotificationConfig =
+            serde_json::from_str(r#"{"enabled":true,"volume":0.5}"#).unwrap();
+        let files = &legacy.sound_files;
+        assert!(files.question.is_none() && files.error.is_none());
+        assert!(files.completion.is_none() && files.warning.is_none());
+        assert!(files.info.is_none() && files.attention.is_none());
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(json["sound_files"], serde_json::json!({}));
     }
 
     /// A config written before the setting existed keeps PR notifications on.
@@ -10217,7 +10254,7 @@ mod tests {
         .unwrap();
 
         let exe = std::env::current_exe().expect("current_exe");
-        let mut child = std::process::Command::new(&exe)
+        let mut child = tuic_ipc::process::background_command(&exe)
             .arg("two_process_child")
             .env("TUIC_CONFIG_TEST_ROLE", "reader")
             .env("TUIC_CONFIG_TEST_DIR", dir.path())
@@ -10272,7 +10309,7 @@ mod tests {
 
         let exe = std::env::current_exe().expect("current_exe");
         let mut children = ["delta-font", "delta-collapse"].map(|role| {
-            std::process::Command::new(&exe)
+            tuic_ipc::process::background_command(&exe)
                 .arg("two_process_child")
                 .env("TUIC_CONFIG_TEST_ROLE", role)
                 .env("TUIC_CONFIG_TEST_DIR", dir.path())
@@ -10429,7 +10466,7 @@ mod tests {
 
         let exe = std::env::current_exe().expect("current_exe");
         let mut children = ["patch-font", "whole-save-collapse"].map(|role| {
-            std::process::Command::new(&exe)
+            tuic_ipc::process::background_command(&exe)
                 .arg("two_process_child")
                 .env("TUIC_CONFIG_TEST_ROLE", role)
                 .env("TUIC_CONFIG_TEST_DIR", dir.path())
@@ -10480,7 +10517,7 @@ mod tests {
 
         let exe = std::env::current_exe().expect("current_exe");
         let mut children = ["repo-delta-a", "repo-delta-b"].map(|role| {
-            std::process::Command::new(&exe)
+            tuic_ipc::process::background_command(&exe)
                 .arg("two_process_child")
                 .env("TUIC_CONFIG_TEST_ROLE", role)
                 .env("TUIC_CONFIG_TEST_DIR", dir.path())

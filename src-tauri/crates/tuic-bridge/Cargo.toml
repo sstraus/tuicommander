@@ -17,6 +17,7 @@ dirs = "7"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["process"] }
+tuic-ipc = { path = "../tuic-ipc", features = ["tokio"] }
 tempfile = "3"
 tuic-test-support = { path = "../tuic-test-support" }
 

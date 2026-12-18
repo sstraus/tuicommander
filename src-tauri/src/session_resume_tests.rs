@@ -180,3 +180,24 @@ fn named_claude_launch_leaves_hook_injection_to_shell_shim() {
         [] as [String; 0]
     );
 }
+
+#[test]
+fn quoted_resume_program_needs_invocation_only_in_powershell() {
+    let quoted = r#""C:\Program Files\agent.exe" --resume abc"#;
+    for shell in [
+        r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#,
+        "PowerShell.EXE",
+    ] {
+        assert_eq!(
+            for_shell(shell, quoted.into()),
+            r#"& "C:\Program Files\agent.exe" --resume abc"#
+        );
+        assert_eq!(
+            for_shell(shell, "agent --resume abc".into()),
+            "agent --resume abc"
+        );
+    }
+    for shell in ["cmd.exe", "bash", "wsl.exe -d pwsh"] {
+        assert_eq!(for_shell(shell, quoted.into()), quoted);
+    }
+}

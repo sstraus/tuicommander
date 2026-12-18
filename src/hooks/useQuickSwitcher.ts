@@ -1,17 +1,29 @@
+import { botsUi } from "../stores/botsUi";
+import { mdTabsStore } from "../stores/mdTabs";
 import { repositoriesStore } from "../stores/repositories";
+import { waitingItemsStore } from "../stores/waitingItems";
+import { FIRST_BRANCH_SHORTCUT } from "../utils/quickSwitcherHints";
 
 /** Dependencies injected into useQuickSwitcher */
 export interface QuickSwitcherDeps {
 	handleBranchSelect: (repoPath: string, branchName: string) => void;
 }
 
-/** Quick switcher: resolve shortcut index to repo+branch.
+/** Quick switcher: reserved bot slots, then visible repo+branch positions.
  * Must use the same repo ordering as Sidebar.repoShortcutStarts:
  * grouped repos (in groupOrder) first, then ungrouped repos.
  * Only counts branches that are actually visible (skips collapsed repos/groups). */
 export function useQuickSwitcher(deps: QuickSwitcherDeps) {
 	const switchToBranchByIndex = (index: number) => {
-		let counter = 1;
+		if (index < FIRST_BRANCH_SHORTCUT) {
+			const bot = waitingItemsStore.snapshot()?.bots?.find((row) => row.shortcutIndex === index);
+			if (bot) {
+				botsUi.select(bot.id);
+				mdTabsStore.addBot(bot.id, bot.name);
+			}
+			return;
+		}
+		let counter = FIRST_BRANCH_SHORTCUT;
 		const layout = repositoriesStore.getGroupedLayout();
 
 		// Collect visible repos: skip collapsed groups, skip collapsed/non-expanded repos

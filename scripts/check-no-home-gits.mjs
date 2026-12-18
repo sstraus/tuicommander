@@ -42,7 +42,6 @@ const ALLOWED = new Map([
 	// The orchestrator checkout is the maintainer's own tool location, not test scratch.
 	["scripts/publish-snapshot.py", "--tool defaults to the orchestrator's release snapshot tool; overridable"],
 	["scripts/test_release_targets.py", "locates the orchestrator's release snapshot tool, as publish-snapshot.py does"],
-	["scripts/workflow-e2e/live-sandbox-trial.sh", "sources the orchestrator's .env (credentials live there); the output dir is temp-dir based"],
 ]);
 
 const HOME_PATTERNS = [

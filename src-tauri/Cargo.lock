@@ -2510,6 +2510,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "extended"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365"
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8284,7 +8290,11 @@ checksum = "5773a4c030a19d9bfaa090f49746ff35c75dfddfa700df7a5939d5e076a57039"
 dependencies = [
  "lazy_static",
  "symphonia-bundle-mp3",
+ "symphonia-codec-pcm",
+ "symphonia-codec-vorbis",
  "symphonia-core",
+ "symphonia-format-ogg",
+ "symphonia-format-riff",
  "symphonia-metadata",
 ]
 
@@ -8301,6 +8311,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-codec-pcm"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e89d716c01541ad3ebe7c91ce4c8d38a7cf266a3f7b2f090b108fb0cb031d95"
+dependencies = [
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-vorbis"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f025837c309cd69ffef572750b4a2257b59552c5399a5e49707cc5b1b85d1c73"
+dependencies = [
+ "log",
+ "symphonia-core",
+ "symphonia-utils-xiph",
+]
+
+[[package]]
 name = "symphonia-core"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8314,6 +8345,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-format-ogg"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b4955c67c1ed3aa8ae8428d04ca8397fbef6a19b2b051e73b5da8b1435639cb"
+dependencies = [
+ "log",
+ "symphonia-core",
+ "symphonia-metadata",
+ "symphonia-utils-xiph",
+]
+
+[[package]]
+name = "symphonia-format-riff"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2d7c3df0e7d94efb68401d81906eae73c02b40d5ec1a141962c592d0f11a96f"
+dependencies = [
+ "extended",
+ "log",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
 name = "symphonia-metadata"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8323,6 +8378,16 @@ dependencies = [
  "lazy_static",
  "log",
  "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-utils-xiph"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee27c85ab799a338446b68eec77abf42e1a6f1bb490656e121c6e27bfbab9f16"
+dependencies = [
+ "symphonia-core",
+ "symphonia-metadata",
 ]
 
 [[package]]
@@ -9496,14 +9561,14 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tuic-ansi"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "vte",
 ]
 
 [[package]]
 name = "tuic-bridge"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "dirs",
  "serde_json",
@@ -9515,7 +9580,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-cli"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -9529,7 +9594,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-core"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "bm25",
  "dirs",
@@ -9552,7 +9617,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-dictation"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "block2",
  "cpal",
@@ -9575,6 +9640,7 @@ dependencies = [
  "tokenizers",
  "tracing",
  "tuic-core",
+ "tuic-ipc",
  "tuic-test-support",
  "tungstenite",
  "webrtc-audio-processing",
@@ -9584,7 +9650,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-gateway"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "bytes",
  "futures",
@@ -9599,7 +9665,7 @@ dependencies = [
 
 [[package]]
 name = "tuic-git"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "dashmap",
  "gix",
@@ -9616,6 +9682,7 @@ dependencies = [
  "tracing-subscriber",
  "tuic-ansi",
  "tuic-core",
+ "tuic-ipc",
  "tuic-test-support",
  "url",
  "uuid",
@@ -9623,18 +9690,20 @@ dependencies = [
 
 [[package]]
 name = "tuic-ipc"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
+ "dunce",
  "libc",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "tuic-terminal"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "alacritty_terminal",
  "bytes",
@@ -9653,17 +9722,18 @@ dependencies = [
 
 [[package]]
 name = "tuic-test-support"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "ctor 0.8.0",
  "portable-pty",
  "tempfile",
+ "tuic-core",
  "tuic-ipc",
 ]
 
 [[package]]
 name = "tuicommander"
-version = "2.1.5"
+version = "2.1.6"
 dependencies = [
  "agent-client-protocol",
  "alacritty_terminal",
@@ -9739,6 +9809,7 @@ dependencies = [
  "serde_yaml",
  "serial_test",
  "sha2 0.11.0",
+ "similar",
  "snow",
  "sourcemap",
  "ssh2-config",

@@ -382,12 +382,12 @@ input-listener cleanup. These controllers do not use reactive state.
 
 Session rows use the shared ContextMenu and writeClipboard utility to copy their PTY session ID, child PID, or alias. PID and alias come from the owning row of an on-demand `list_active_sessions` snapshot, shared with `GET /sessions`; they are checked again before copying. Unknown PID and absent alias entries are hidden, including exited or suspended sessions. Both desktop and mobile copy confirmation uses the toast store.
 
-Repository tree with branch management. Touch branch rows reveal their existing
-actions in a full-height tray after a horizontal left swipe. A Sidebar-owned
-row identity permits one open tray across repositories; vertical scrolling and
-mouse interactions keep their existing behavior.
+Repository tree with branch management. On touch, a long press on a branch row
+(`AGENT_LAUNCH_LONG_PRESS_MS`) opens the row context menu at the press point;
+movement beyond 10px cancels it, so vertical scrolling and short taps keep their
+behavior. Mouse interactions keep their existing behavior.
 
-Branch rows keep the status icon separate from the always-visible agents disclosure button. Clicking status selects the workspace; the chevron toggles its agents. The rich Merged pill shares the row’s Remove worktree eligibility and opens the same removal workflow without selecting the workspace.
+Branch rows keep the status icon separate from the always-visible agents disclosure button. Clicking status selects the workspace; the chevron toggles its agents. The rich Merged badge is status-only. One row-hover/focus action bar orders options, add terminal, then removal: Clean for merged rows, × otherwise. Held merged rows keep the locked badge to the left of the non-destructive controls. Removal uses the existing workflow without selecting the workspace.
 
 The pinned `AgentsSection` shares an `AgentBlock` across Needs you, Active, and Delivered so each disclosure heading and its rows use the same indentation. The section owns its document resize listeners and removes them on mouse release or component unmount.
 
@@ -406,7 +406,7 @@ The Command Palette uses `revealRepoInSidebar` to expand and scroll to the selec
   consequence in a WebView-compatible hover/focus tooltip. Branch-name tooltips include each
   diagnostic once and omit removal warnings for main checkouts
 - Context menu (right-click) for repo/branch operations
-- Resizable width via drag handle (300-500px); branch hover/focus actions overlay the row end, and the list clips horizontal overflow without allowing focus to shift row starts
+- Resizable width via drag handle (300-500px); ordinary branch hover/focus actions overlay the row end; rich merged rows keep the status/action group in flow so neither can cover the other. The list clips horizontal overflow without allowing focus to shift row starts
 - Keyboard redirect to active terminal
 
 Shared PR presentation (`PrStateBadge`) and merge eligibility are leaf modules
@@ -841,7 +841,7 @@ In rich mode, ungrouped repositories with open terminals appear first, followed 
 
 Rich active/idle sections also apply independently inside each existing repository group. Group membership and group ordering remain intact; active-only filtering hides idle-only groups and empty Idle headings.
 
-Rich merged linked worktrees with no sessions and verified lifecycle facts use a one-line summary: Merged, N uncommitted, Clean up. Live, unmerged, or unknown worktrees retain full rows. Clean up enters the existing lifecycle preflight and confirmation workflow; cancellation preserves the worktree.
+Rich merged linked worktrees with no sessions and verified lifecycle facts use a one-line summary with the dirty count and idle Merged status. They use the same options, add-terminal and Clean action bar as full merged rows. Live, unmerged, or unknown worktrees retain full rows. Clean enters the existing lifecycle preflight and confirmation workflow; cancellation preserves the worktree.
 
 Rich parent terminal rows show N agents in each other repository containing live children. Clicking reveals the child group, repository and workspace, then selects a child through existing terminal navigation. Session placement and same-branch nesting stay intact; closed children disappear from summaries.
 
@@ -939,6 +939,8 @@ GitHub Tasks boards (#1846-55d7): the optional provider `listBoards(signal)` por
 
 TasksDetail provides Follow task / Unfollow task in its toolbar. Settings → Notifications has a Tasks section with an independent default-off OS notice preference.
 
+`PanelOrchestrator` mounts `InboxPanel` when `AgentsSection` opens the Inbox. The panel and mobile `NeedsYou` retain the same `inboxStore`. It uses `waitingItemsStore` for requests, the progress journal for results and live agent and bot state for activity. The Inbox read state is separate from the Progress dialog divider.
+
 `PanelOrchestrator` wraps the inline File Browser and Git views in `RetainedPanel`. To opt in another panel, pass its effective `visible` flag to both the wrapper and the child, plus `retain` while eviction would lose unfinished work. The wrapper cancels pending eviction on reopen or disposal and never mounts a panel before first use. Keep small restorable values in the parent, outside the retained subtree, and scope repository state by filesystem root. Keep DOM, live requests, listings and caches inside the child. Detached window owners do not use the retention wrapper. File Browser restores the viewport by row identity and offset after expanded listings settle, even when a quick reopen reuses the mounted instance.
 
 FileBrowserPanel subscribes to successful folder-drop completion and routes it through its existing mutation refresh. The subscription is scoped to the filesystem root and owning connection, and is removed when the panel unmounts.
@@ -1024,7 +1026,7 @@ use `ui/Button`; field CSS owns their width and row layout only.
 
 `Button geometry="stretch"` fills a flex/grid cross-axis container with square
 edges and at least 36px desktop or 44px touch targets. Use it for edge actions
-such as swipe actions and tab scroll arrows; the container owns placement.
+such as tab scroll arrows; the container owns placement.
 
 `ButtonGroup` joins direct `Button` children with connected edges and one
 divider. Each action retains its native events, disabled state and size. Label

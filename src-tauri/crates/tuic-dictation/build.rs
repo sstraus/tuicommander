@@ -1,3 +1,5 @@
+// A build script runs at compile time, never inside the app.
+#[allow(clippy::disallowed_methods)]
 fn main() {
     // ggml-metal uses @available(), which needs this compiler runtime when
     // rustc links with -nodefaultlibs. The directive belongs to the crate

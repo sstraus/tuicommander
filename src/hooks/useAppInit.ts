@@ -470,8 +470,7 @@ export async function initApp(deps: AppInitDeps) {
 	}
 
 	// Only the live event presents a toast, so a reconnect can never replay
-	// historical notifications. Boot reads nothing: the journal is queried when
-	// the dialog opens, for the one project it shows.
+	// historical notifications. Inbox history does not present toasts.
 	await subscribeEvents(
 		{
 			"progress-recorded": (payload) => progressStore.presentLive(payload as ProgressRecordedPayload),
@@ -659,21 +658,28 @@ export async function initApp(deps: AppInitDeps) {
 		// Backend notifications stay in the bell. Urgent notices always add a card;
 		// automatic cards surface normal notices only on their active origin terminal.
 		// Only a registered repo may scope a bell item.
-		const terminalId = origin_session_id ? terminalsStore.findBySessionId(origin_session_id) : undefined;
+		// MCP callers bind with TUIC_SESSION; PTY events use the live session id.
+		const originatingTerminal = () =>
+			Object.values(terminalsStore.state.terminals).find(
+				(terminal) =>
+					origin_session_id &&
+					terminal.sessionId &&
+					(terminal.sessionId === origin_session_id || terminal.tuicSession === origin_session_id) &&
+					(!origin || getSessionConnection(terminal.sessionId) === origin.connection),
+			);
+		const terminalId = originatingTerminal()?.id;
 		const repoPath = origin
-			? ((terminalId && getSessionConnection(origin_session_id) === origin.connection
-					? repositoriesStore.getRepoPathForTerminal(terminalId)
-					: undefined) ?? undefined)
+			? ((terminalId ? repositoriesStore.getRepoPathForTerminal(terminalId) : undefined) ?? undefined)
 			: (resolveRepoForCwd(origin_repo_path) ?? undefined);
 		const visibleTitle = origin ? `[${origin.name ?? origin.connection}] ${title}` : title;
 		const visibleMessage = message ?? "";
 		const action = origin_session_id
 			? {
 					label: "Open terminal",
+					available: () => originatingTerminal() !== undefined,
 					onClick: () => {
-						const id = terminalsStore.findBySessionId(origin_session_id);
-						if (id && (!origin || getSessionConnection(origin_session_id) === origin.connection))
-							navigateToTerminal(id);
+						const terminal = originatingTerminal();
+						if (terminal) navigateToTerminal(terminal.id);
 					},
 				}
 			: undefined;
@@ -686,10 +692,7 @@ export async function initApp(deps: AppInitDeps) {
 			origin_session_id,
 			origin?.connection,
 		);
-		const viewingOrigin =
-			terminalId !== undefined &&
-			terminalId === terminalsStore.state.activeId &&
-			(!origin || getSessionConnection(origin_session_id) === origin.connection);
+		const viewingOrigin = terminalId !== undefined && terminalId === terminalsStore.state.activeId;
 		const automaticCard = notificationsStore.state.autoToastCards && viewingOrigin;
 		if (noticeId !== -1 && (urgency === "urgent" || automaticCard))
 			toastsStore.add(

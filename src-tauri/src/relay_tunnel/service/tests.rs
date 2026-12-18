@@ -228,7 +228,7 @@ async fn pairing_is_refused_when_the_credentials_are_process_local() {
     let Some(root) = std::env::var_os(CHILD) else {
         let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let selected = crate::credentials::credential_file_selected();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "relay_tunnel::service::tests::pairing_is_refused_when_the_credentials_are_process_local",

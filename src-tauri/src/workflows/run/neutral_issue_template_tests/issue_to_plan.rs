@@ -100,6 +100,7 @@ async fn launch(
     .unwrap();
     let git = |args: &[&str]| super::super::check::git_output(root, args).unwrap();
     let request = NeutralStartRequest {
+        handoff: Default::default(),
         publication: PublicationRef {
             project: project.clone(),
             id: publication.id,

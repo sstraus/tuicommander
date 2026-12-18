@@ -19,6 +19,7 @@ import { Button } from "../../ui/Button";
 import { SegmentedControl } from "../../ui/SegmentedControl";
 import { Switch } from "../../ui/Switch";
 import { ContextualHelp } from "../ContextualHelp";
+import { CustomModsSection } from "../CustomModsSection";
 import { SettingToggle } from "../SettingFields";
 import s from "../Settings.module.css";
 import { ListRow, SectionCard, SettingPageHeader } from "../SettingsPrimitives";
@@ -566,6 +567,9 @@ export const PluginsTab: Component<{
 						</div>
 					</Show>
 				</SectionCard>
+			</Show>
+			<Show when={isTauri()}>
+				<CustomModsSection />
 			</Show>
 		</div>
 	);

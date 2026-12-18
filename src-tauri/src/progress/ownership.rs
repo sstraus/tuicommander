@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// Resolve a registered project/workspace path to the project that owns its
 /// Progress database. The caller must already have an authoritative registered
@@ -179,7 +181,7 @@ pub(crate) fn registered_workspace_for_path_in(
 }
 
 fn canonical_existing_dir(path: &Path) -> Result<PathBuf, String> {
-    let canonical = std::fs::canonicalize(path).map_err(|error| {
+    let canonical = tuic_ipc::paths::canonicalize_verbatim(path).map_err(|error| {
         format!(
             "project_unavailable: cannot access project root '{}': {error}",
             path.display()
@@ -195,7 +197,7 @@ fn canonical_existing_dir(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn canonical_if_present(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    tuic_ipc::paths::canonicalize_verbatim(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]
@@ -220,7 +222,7 @@ mod tests {
                 }
             }
         });
-        let canonical = std::fs::canonicalize(worktree.path()).unwrap();
+        let canonical = tuic_ipc::paths::canonical_path(worktree.path()).unwrap();
         assert_eq!(
             registered_workspace_for_path_in(&worktree.path().join("src"), &doc),
             Some(canonical.clone())
@@ -265,7 +267,7 @@ mod tests {
         let main = root.path().join("ego");
         assert_eq!(
             resolve_owning_project_in(main.to_str().unwrap(), &document).unwrap(),
-            main.canonicalize().unwrap()
+            main.canonical_path().unwrap()
         );
     }
 
@@ -276,7 +278,7 @@ mod tests {
         let linked = root.path().join("ego__wt/feat-history-anchors");
         assert_eq!(
             resolve_owning_project_in(linked.to_str().unwrap(), &document).unwrap(),
-            root.path().join("ego").canonicalize().unwrap()
+            root.path().join("ego").canonical_path().unwrap()
         );
     }
 
@@ -287,7 +289,7 @@ mod tests {
         let sibling = root.path().join("ego__wt/fix-public-candidate-737");
         assert_eq!(
             resolve_owning_project_in(sibling.to_str().unwrap(), &document).unwrap(),
-            root.path().join("ego").canonicalize().unwrap()
+            root.path().join("ego").canonical_path().unwrap()
         );
     }
 
@@ -359,7 +361,7 @@ mod tests {
         });
         assert_eq!(
             resolve_owning_project_in(submodule.to_str().unwrap(), &document).unwrap(),
-            submodule.canonicalize().unwrap(),
+            submodule.canonical_path().unwrap(),
             "an absorbed submodule gitdir is not its journal's owning checkout"
         );
     }
@@ -401,7 +403,7 @@ mod tests {
 
         // Ownership canonicalizes, so the owner is the resolved path — on macOS
         // `/var/…` is a symlink to `/private/var/…`.
-        let canonical_root = root.path().canonicalize().unwrap();
+        let canonical_root = root.path().canonical_path().unwrap();
         let owner = resolve_owning_project_in(&leaf.path().to_string_lossy(), &doc).unwrap();
         assert_eq!(owner, canonical_root);
     }
@@ -424,7 +426,7 @@ mod tests {
 
         assert_eq!(
             resolve_owning_project_in(&root.path().to_string_lossy(), &doc).unwrap(),
-            root.path().canonicalize().unwrap()
+            root.path().canonical_path().unwrap()
         );
     }
 
@@ -459,7 +461,7 @@ mod tests {
         });
 
         let owner = resolve_owning_project_in(&workspace.path().to_string_lossy(), &doc).unwrap();
-        assert_eq!(owner, root.path().canonicalize().unwrap());
+        assert_eq!(owner, root.path().canonical_path().unwrap());
 
         let store = ProgressStore::open().unwrap();
         let recorded = store
@@ -489,7 +491,7 @@ mod tests {
         assert_eq!(
             resolve_owning_project_in(&project.path().to_string_lossy(), &serde_json::json!({}))
                 .unwrap(),
-            project.path().canonicalize().unwrap()
+            project.path().canonical_path().unwrap()
         );
     }
 
@@ -532,7 +534,7 @@ mod tests {
         });
         assert_eq!(
             resolve_owning_project_in(&workspace.path().to_string_lossy(), &doc).unwrap(),
-            workspace.path().canonicalize().unwrap()
+            workspace.path().canonical_path().unwrap()
         );
     }
 
@@ -550,7 +552,7 @@ mod tests {
         std::fs::write(&registry, json!({ "repos": {} }).to_string()).unwrap();
         assert_eq!(
             resolve_owning_project(Some(&workspace_path)).unwrap(),
-            workspace.path().canonicalize().unwrap()
+            workspace.path().canonical_path().unwrap()
         );
 
         let doc = json!({
@@ -565,7 +567,7 @@ mod tests {
         std::fs::write(&registry, doc.to_string()).unwrap();
         assert_eq!(
             resolve_owning_project(Some(&workspace_path)).unwrap(),
-            root.path().canonicalize().unwrap()
+            root.path().canonical_path().unwrap()
         );
     }
 }

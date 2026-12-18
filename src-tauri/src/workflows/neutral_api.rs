@@ -1,5 +1,6 @@
 //! One neutral workflow wire contract; transports do not own service authority.
 pub(crate) mod agent_view;
+pub(crate) mod author;
 pub(crate) mod drafts;
 pub(crate) mod model;
 pub(crate) mod refusal;
@@ -64,7 +65,7 @@ pub(crate) fn neutral_action(
     }
     // Workflow publications and native policy belong to the selected checkout,
     // not the shared Progress journal owner inferred from workspace inventory.
-    let project_path = std::fs::canonicalize(project).map_err(|error| {
+    let project_path = tuic_ipc::paths::canonicalize_verbatim(project).map_err(|error| {
         format!("project_unavailable: cannot access project root '{project}': {error}")
     })?;
     if !project_path.is_dir() {
@@ -179,6 +180,23 @@ pub(crate) fn neutral_action(
             triggers::action(state, &store, &project, action, &catalog, &handlers)
         }
         NeutralAction::Catalog {} => catalog_reply(&store, &project, &catalog, host.as_ref()),
+        NeutralAction::Author {
+            base,
+            edits,
+            target_operations,
+            save_digest,
+        } => author::author(
+            &store,
+            &project,
+            &catalog,
+            &handlers,
+            author::Request {
+                base,
+                edits,
+                target_operations,
+                save_digest,
+            },
+        ),
         NeutralAction::Validate { definition } => Ok(NeutralReply::Validation(
             validation::validate(&definition, &catalog, &handlers),
         )),

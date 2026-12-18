@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn assert_checkout_socket(socket: &std::path::Path) {
     let socket_root = tuic_test_support::short_socket_test_temp_root();
@@ -54,7 +54,7 @@ fn run_against_stub(
         (request_line, String::from_utf8(body).expect("request JSON"))
     });
 
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args([
             "story",
             r#"{"action":"list_plans"}"#,

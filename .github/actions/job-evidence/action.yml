@@ -1,0 +1,52 @@
+name: Successful job evidence
+description: Restore or prepare a content-addressed successful-job artifact
+inputs:
+  operation:
+    description: restore or save
+    default: restore
+  job:
+    description: Input manifest name
+    required: true
+  workflow:
+    description: Workflow whose bytes affect this job
+    required: true
+  dimension:
+    description: Platform, lane and partition identity
+    default: ''
+  selection:
+    description: Full, release or nightly version identity
+    default: full
+  payloads:
+    description: JSON array of output directories needed by consumers
+    default: '[]'
+  force:
+    description: Bypass prior success for an explicit comparison control
+    default: 'false'
+outputs:
+  key:
+    description: Hash of this job's inputs
+    value: ${{ steps.evidence.outputs.key }}
+  restored:
+    description: Whether the job outputs were restored
+    value: ${{ steps.evidence.outputs.restored }}
+  artifact:
+    description: Successful evidence artifact name
+    value: ${{ steps.evidence.outputs.artifact }}
+  path:
+    description: Directory to upload after a successful job
+    value: ${{ steps.evidence.outputs.path }}
+runs:
+  using: composite
+  steps:
+    - id: evidence
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        OPERATION: ${{ inputs.operation }}
+        JOB: ${{ inputs.job }}
+        WORKFLOW: ${{ inputs.workflow }}
+        DIMENSION: ${{ inputs.dimension }}
+        SELECTION: ${{ inputs.selection }}
+        PAYLOADS: ${{ inputs.payloads }}
+        FORCE: ${{ inputs.force }}
+      run: python3 scripts/ci/job_evidence.py "$OPERATION" --job "$JOB" --workflow "$WORKFLOW" --dimension "$DIMENSION" --selection "$SELECTION" --payloads "$PAYLOADS" --force "$FORCE"

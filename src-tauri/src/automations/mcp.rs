@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub fn tool_definition() -> Value {
     json!({
         "name": "automations",
-        "description": "One-shot: {\"action\":\"create\",\"definition\":{\"name\":\"Recheck\",\"prompt\":\"Check again\",\"in_secs\":3600,\"run_config\":\"Your saved profile\"}}. The host clock resolves in_secs, exclusive with cron/once_local. run_config must name the actual caller profile: its agent-type default is never substituted. Create/update/re-enable validate saved profile names; unresolved names return valid-profile repair choices. list marks unresolved saved profiles with run_config_error and no next_run_ms. Failed agent-created runs notify the creator inbox once, including pre-spawn failures. Bound agents may omit id, repository, workspace, cron, enabled, grace_secs, overlap and max_duration_secs; unbound HTTP/IPC callers must supply all normal definition fields (cron may be omitted for Once). Missing context names the required field. Repeating an identical generated create for the same caller returns the first saved occurrence; use an explicit new id for a separate identical reminder. Create returns the saved definition with local fire time and next_run_ms; no date/list/get needed. update accepts definition or id+enabled; list/get/pause/resume/delete manage definitions (history retained). profiles lists saved profile names; run_now/run/list_runs/summary manage runs; preview/preview_definition/preset resolve schedules; templates/template supply disabled drafts; worktree_preview/cleanup_worktree inspect/remove safe run workspaces.",
+        "description": "One-shot: {\"action\":\"create\",\"definition\":{\"name\":\"Recheck\",\"prompt\":\"Check again\",\"in_secs\":3600,\"run_config\":\"Your saved profile\"}}. The host clock resolves in_secs, exclusive with cron/once_local. run_config must name the actual caller profile: its agent-type default is never substituted. Create/update/re-enable validate saved profile names; unresolved names return valid-profile repair choices. list marks unresolved saved profiles with run_config_error and no next_run_ms. Failed agent-created runs notify the creator inbox once, including pre-spawn failures. Bound agents may omit id, repository, workspace, cron, enabled, grace_secs, overlap and max_duration_secs; unbound HTTP/IPC callers must supply all normal definition fields (cron may be omitted for Once). Missing context names the required field. Repeating an identical generated create for the same caller returns the first saved occurrence; use an explicit new id for a separate identical reminder. Create returns the saved definition with local fire time and next_run_ms; no date/list/get needed. webhook with id inspects remote ingress; enabled:true enables/rotates its secret, enabled:false disables it. Remote ingress requires HTTPS and signed increasing sequences. update accepts definition or id+enabled; list/get/pause/resume/delete manage definitions (history retained). profiles lists saved profile names; run_now/run/list_runs/summary manage runs; dismiss_failure with run_id hides that run's current Needs you notice without deleting history or disabling the automation; status changes clear the dismissal and other clients refresh. preview/preview_definition/preset resolve schedules; templates/template supply disabled drafts; worktree_preview/cleanup_worktree inspect/remove safe run workspaces.",
         "inputSchema": input_schema()
     })
 }
@@ -27,10 +27,15 @@ fn input_schema() -> Value {
                 ]},
                 "definition": {
                     "type":"object", "additionalProperties":false,
-                    "required":["name","prompt","run_config"],
+                    "required":["name"],
                     "properties": {
                         "id":{"type":"string"}, "name":{"type":"string"}, "prompt":{"type":"string"},
-                        "run_config":{"type":"string"}, "repository":{"type":"string"},
+                        "run_config":{"type":"string","description":"Required only for an Agent target"}, "repository":{"type":"string"},
+                        "target":{"oneOf":[
+                            {"type":"object","required":["type"],"additionalProperties":false,"properties":{"type":{"const":"agent"}}},
+                            {"type":"object","required":["type","id"],"additionalProperties":false,"properties":{"type":{"const":"bot"},"id":{"type":"string"}}},
+                            {"type":"object","required":["type","publication"],"additionalProperties":false,"properties":{"type":{"const":"workflow"},"publication":{"type":"object","required":["project","id","revision"],"additionalProperties":false,"properties":{"project":{"type":"string"},"id":{"type":"string"},"revision":{"type":"integer","minimum":1}}},"inputs":{"type":"object"},"subject":{"type":["object","null"]}}}
+                        ]},
                         "workspace":{"oneOf":[
                             {"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"const":"existing"}}},
                             {"type":"object","additionalProperties":false,"required":["mode","base_branch"],"properties":{"mode":{"const":"new_per_run"},"base_branch":{"type":"string"}}}

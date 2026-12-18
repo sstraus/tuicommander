@@ -1,8 +1,9 @@
-import { type Component, createEffect, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
+import { type Component, createEffect, createSignal, type JSX, onCleanup, Show } from "solid-js";
 import { registerModal } from "../../stores/modalStack";
 import { isOnActivatableControl } from "../../utils/enterKey";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
+import { ArchiveReview } from "./ArchiveReview";
 
 export interface ConfirmDialogProps {
 	visible: boolean;
@@ -114,46 +115,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 					<div class={d.body}>
 						<Show when={props.archiveChecklist}>
 							{(checklist) => (
-								<>
-									<p class={d.workspaceName}>{props.workspaceName}</p>
-									<ul class={d.checklist}>
-										<For each={checklist().checks}>
-											{(check) => (
-												<li data-passed={check.passed}>
-													<svg
-														viewBox="0 0 16 16"
-														aria-label={check.passed ? "Pass" : "Fail"}
-														role="img"
-														fill="currentColor"
-													>
-														<path
-															d={
-																check.passed
-																	? "M6 12 2 8l1.5-1.5L6 9l6.5-6.5L14 4z"
-																	: "m4 2 4 4 4-4 2 2-4 4 4 4-2 2-4-4-4 4-2-2 4-4-4-4z"
-															}
-														/>
-													</svg>
-													<span>{check.label}</span>
-												</li>
-											)}
-										</For>
-									</ul>
-									<div class={d.checklistExplanation}>
-										<div>
-											<strong>Archive</strong>: {checklist().archive_explanation}
-										</div>
-										<div classList={{ [d.checklistFailure]: !checklist().can_delete }}>
-											<strong>{checklist().can_delete ? "Delete" : "Delete is off"}</strong>:{" "}
-											{checklist().delete_explanation}
-										</div>
-										<Show when={checklist().can_remove_keeping_branch}>
-											<div>
-												<strong>Remove, keep branch</strong>: {checklist().remove_explanation}
-											</div>
-										</Show>
-									</div>
-								</>
+								<ArchiveReview checklist={checklist()} workspaceName={props.workspaceName} onClose={close} />
 							)}
 						</Show>
 						<Show when={!props.archiveChecklist}>
@@ -171,7 +133,10 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 						</Show>
 						{props.children}
 					</div>
-					<div class={d.actions}>
+					<div class={d.actions} classList={{ [d.archiveActions]: !!props.archiveChecklist }}>
+						<Show when={props.archiveChecklist}>
+							<span class={d.archiveHint}>Enter archives · Esc cancels</span>
+						</Show>
 						<Button class={d.cancelBtn} onClick={close}>
 							{props.cancelLabel ?? "Cancel"}
 							{props.autoCancelMs && remaining() !== null ? ` (${remaining()})` : ""}
@@ -180,6 +145,7 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 							<Button
 								variant={props.discardDanger ? "danger" : "secondary"}
 								disabled={props.discardDisabled}
+								title={props.discardDisabled ? props.archiveChecklist?.delete_explanation : undefined}
 								onClick={() => {
 									if (!props.discardDisabled) props.onDiscard?.();
 								}}

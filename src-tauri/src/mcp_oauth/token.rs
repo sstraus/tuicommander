@@ -37,7 +37,7 @@ pub(crate) struct TokenManager {
     resource: Option<String>,
     /// Guards concurrent refresh — only one refresh executes at a time.
     refresh_lock: Arc<Mutex<()>>,
-    settings_publisher: crate::settings::changes::Publisher,
+    settings_publisher: crate::settings_changes::Publisher,
 }
 
 /// Result of generating a PKCE challenge for the authorization request.
@@ -88,7 +88,7 @@ impl TokenManager {
 
     pub(crate) fn with_settings_publisher(
         mut self,
-        publisher: crate::settings::changes::Publisher,
+        publisher: crate::settings_changes::Publisher,
     ) -> Self {
         self.settings_publisher = publisher;
         self
@@ -426,7 +426,7 @@ mod tests {
             format!("{}/token", server.url()),
             None,
         )
-        .with_settings_publisher(crate::settings::changes::Publisher::new(&state));
+        .with_settings_publisher(crate::settings_changes::Publisher::new(&state));
         let err = mgr
             .exchange_code("bad-code", "verifier", "http://localhost/callback")
             .await
@@ -474,7 +474,7 @@ mod tests {
             format!("{}/token", server.url()),
             None,
         )
-        .with_settings_publisher(crate::settings::changes::Publisher::new(&state));
+        .with_settings_publisher(crate::settings_changes::Publisher::new(&state));
         let set = mgr
             .exchange_code(
                 "auth-code-123",

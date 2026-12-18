@@ -348,7 +348,7 @@ async fn execute<T>(
     args: Vec<String>,
     parse: impl FnOnce(&str) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut command = tokio::process::Command::new(&target.program);
+    let mut command = tuic_ipc::process::background_tokio_command(&target.program);
     command
         .args(args)
         .current_dir(&target.cwd)
@@ -357,8 +357,6 @@ async fn execute<T>(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let output = command
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", target.program.display()))?

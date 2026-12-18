@@ -3,7 +3,7 @@
 
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -134,7 +134,7 @@ fn run(
         seen
     });
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tuic"));
+    let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"));
     command
         .args(args)
         .env("TUIC_SOCKET", &path)

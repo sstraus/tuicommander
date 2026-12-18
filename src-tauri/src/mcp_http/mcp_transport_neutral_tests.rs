@@ -8,7 +8,7 @@ async fn neutral_transport_mcp_drafts_share_the_desktop_contract_without_result_
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let path = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();

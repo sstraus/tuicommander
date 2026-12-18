@@ -6,6 +6,7 @@ import { globalWorkspaceStore } from "../../stores/globalWorkspace";
 import { registerModal } from "../../stores/modalStack";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
+import { waitingItemsStore } from "../../stores/waitingItems";
 import { getSessionConnection } from "../../transportRuntime";
 import { reconcileActivityOrder, terminalProjectName, terminalStatusLabel } from "../../utils/activitySnapshot";
 import { displayTask } from "../../utils/displayTask";
@@ -18,9 +19,8 @@ import { GlobeIcon } from "../GlobeIcon";
 import { Button } from "../ui/Button";
 import { PanelWindowControls } from "../ui/PanelWindowControls";
 import { SubAgentIcon } from "../ui/SubAgentIcon";
+import { ActivityAlerts } from "./ActivityAlerts";
 import s from "./ActivityDashboard.module.css";
-import { AgentHealthView } from "./AgentHealthView";
-import { AutomationActivity } from "./AutomationActivity";
 
 export const statusClasses = {
 	rateLimited: s.statusRateLimited,
@@ -102,6 +102,7 @@ interface ActivityDashboardProps {
 	onOpenSession?: (sessionId: string, connectionId: string | null) => void;
 	onSelect?: (id: string) => void;
 	onOpenRun?: (id: string) => void;
+	onOpenRuns?: () => void;
 	onPromote?: (id: string) => void;
 	/** When true, renders without overlay — used in detached panel windows. */
 	embedded?: boolean;
@@ -110,12 +111,12 @@ interface ActivityDashboardProps {
 }
 
 export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
-	const [, setTick] = createSignal(0);
+	const [tick, setTick] = createSignal(0);
 	const isOpen = () => activityDashboardStore.state.isOpen;
 
 	// Tick every second to refresh relative timestamps
 	createEffect(() => {
-		if (!isOpen()) return;
+		if (!props.embedded && !isOpen()) return;
 		const interval = setInterval(() => setTick((n) => n + 1), 1000);
 		onCleanup(() => clearInterval(interval));
 	});
@@ -126,6 +127,15 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 		if (!isOpen()) return;
 		registerModal(() => activityDashboardStore.close());
 	});
+
+	createEffect(() => {
+		if (!props.embedded && !isOpen()) return;
+		onCleanup(waitingItemsStore.retain({ health: true }));
+	});
+	const health = () => waitingItemsStore.snapshot()?.health ?? [];
+	const terminalHealth = (term: TerminalRow) =>
+		health().find((agent) => agent.sessionId === term.sessionId && agent.connectionId === (term.connectionId ?? null));
+	const workingCount = () => terminals().filter((term) => term.isWorking).length;
 
 	const handleRowClick = (termId: string) => {
 		if (props.onSelect) {
@@ -190,7 +200,7 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 	const dashboardContent = () => (
 		<>
 			<div class={s.header}>
-				<h3>Activity Dashboard</h3>
+				<h3>{t("activity.title", "Activity Dashboard")}</h3>
 				<div class={s.headerActions}>
 					<PanelWindowControls
 						panelId="activity"
@@ -201,10 +211,14 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 			</div>
 
 			<div class={s.list}>
-				<AgentHealthView
+				<ActivityAlerts
+					active={Boolean(props.embedded) || isOpen()}
+					revision={Math.floor(tick() / 60)}
+					agents={health()}
 					canOpenSession={(sessionId, connectionId) =>
 						terminals().some(
-							(term) => term.sessionId === sessionId && term.connectionId === connectionId && term.canContinue,
+							(term) =>
+								term.sessionId === sessionId && (term.connectionId ?? null) === connectionId && term.canContinue,
 						)
 					}
 					onOpenSession={(sessionId, connectionId) => {
@@ -216,127 +230,164 @@ export const ActivityDashboard: Component<ActivityDashboardProps> = (props) => {
 						const id = terminalsStore.findBySessionId(sessionId);
 						if (id) handleRowClick(id);
 					}}
-				/>
-				<AutomationActivity
-					active={Boolean(props.embedded) || isOpen()}
 					onOpenRun={(id) => {
 						if (props.onOpenRun) props.onOpenRun(id);
 						else automationsUi.openRun(id, { connectionId: undefined });
 						if (!props.embedded) activityDashboardStore.close();
 					}}
 				/>
+				<Show when={waitingItemsStore.failed() || waitingItemsStore.liveFailed()}>
+					<div class={s.healthUnavailable} role="status">
+						<span>{t("activity.healthUnavailable", "Agent health is unavailable")}</span>
+						<Button size="compact" onClick={() => void waitingItemsStore.refresh()}>
+							{t("activity.refreshHealth", "Refresh health")}
+						</Button>
+					</div>
+				</Show>
 				<Show when={terminals().length === 0}>
-					<div class={s.empty}>No active terminals</div>
+					<div class={s.empty}>{t("activity.noTerminals", "No active terminals")}</div>
 				</Show>
 
-				<For each={terminals()}>
-					{(term) => (
-						<div
-							class={`${s.row} ${term.isActive ? s.activeRow : ""} ${!term.isWorking ? s.idleRow : ""}`}
-							onClick={() => handleRowClick(term.id)}
-						>
-							<div class={s.rowMain}>
-								<div class={s.nameCell}>
-									<span class={s.termName}>{term.name}</span>
-									<Show when={term.subAgentTag}>
-										{(parent) => <SubAgentIcon parent={parent()} class={s.subAgentTag} />}
-									</Show>
-									<Show when={term.project}>
-										<span
-											class={s.project}
-											title={term.project ?? undefined}
-											style={term.projectColor ? { color: term.projectColor } : undefined}
-										>
-											{term.project}
-										</span>
-									</Show>
-								</div>
-								<span class={s.agent}>{term.agent}</span>
-								<span class={`${s.status} ${term.status.className}`}>{term.status.label}</span>
-								<span class={s.lastActivity}>{term.isWorking ? "" : formatRelativeTime(term.idleSince)}</span>
-								<Button
-									variant="ghost"
-									shape="icon"
-									aria-label={term.isPromoted ? "Remove from Global Workspace" : "Promote to Global Workspace"}
-									class={`${s.promoteBtn} ${term.isPromoted ? s.promoted : ""}`}
-									title={term.isPromoted ? "Remove from Global Workspace" : "Promote to Global Workspace"}
-									onClick={(e) => {
-										e.stopPropagation();
-										if (props.onPromote) {
-											props.onPromote(term.id);
-										} else {
-											globalWorkspaceStore.togglePromote(term.id);
-										}
-									}}
-								>
-									<GlobeIcon />
-								</Button>
-							</div>
-							<Show when={term.subAgentTag || term.isBackground}>
-								<div class={s.continueRow}>
-									<span>
-										{term.subAgentTag
-											? t("activity.childOf", "Child of {name}", { name: term.subAgentTag })
-											: t("activity.originUnknown", "Origin unavailable")}
-									</span>
-									<Show
-										when={term.canContinue}
-										fallback={<span>{t("activity.sessionUnavailable", "Session unavailable")}</span>}
+				<For each={[true, false]}>
+					{(working) => (
+						<Show when={terminals().some((term) => term.isWorking === working)}>
+							<h4 class={s.groupHeading}>
+								{working
+									? t("activity.workingGroup", "WORKING ({count})", { count: String(workingCount()) })
+									: t("activity.idleGroup", "IDLE ({count})", { count: String(terminals().length - workingCount()) })}
+							</h4>
+							<For each={terminals().filter((term) => term.isWorking === working)}>
+								{(term) => (
+									<div
+										class={`${s.row} ${term.isActive ? s.activeRow : ""} ${!term.isWorking ? s.idleRow : ""}`}
+										onClick={() => handleRowClick(term.id)}
 									>
-										<Button
-											size="compact"
-											onClick={(event) => {
-												event.stopPropagation();
-												handleRowClick(term.id);
-											}}
-										>
-											{t("activity.continueHere", "Continue here")}
-										</Button>
-									</Show>
-								</div>
-							</Show>
-							<Show when={term.lastError}>
-								<div class={s.continueRow}>{term.lastError}</div>
-							</Show>
-							<Show when={term.currentTask}>
-								{(task) => (
-									<div class={s.subRow} title={task()}>
-										<TaskIcon />
-										<span class={s.subText}>{truncate(task())}</span>
+										<div class={s.rowMain}>
+											<div class={s.nameCell}>
+												<span class={s.termName}>{term.name}</span>
+												<Show when={term.subAgentTag}>
+													{(parent) => <SubAgentIcon parent={parent()} class={s.subAgentTag} />}
+												</Show>
+												<Show when={term.project}>
+													<span
+														class={s.project}
+														title={term.project ?? undefined}
+														style={term.projectColor ? { color: term.projectColor } : undefined}
+													>
+														{term.project}
+													</span>
+												</Show>
+											</div>
+											<span class={s.agent}>{term.agent}</span>
+											<span
+												class={`${s.status} ${terminalHealth(term) ? s.statusWaiting : term.status.className}`}
+												title={terminalHealth(term)?.reason}
+											>
+												{terminalHealth(term)?.kind ?? term.status.label}
+											</span>
+											<span class={s.lastActivity}>{term.isWorking ? "" : formatRelativeTime(term.idleSince)}</span>
+											<Button
+												variant="ghost"
+												shape="icon"
+												aria-label={term.isPromoted ? "Remove from Global Workspace" : "Promote to Global Workspace"}
+												class={`${s.promoteBtn} ${term.isPromoted ? s.promoted : ""}`}
+												title={term.isPromoted ? "Remove from Global Workspace" : "Promote to Global Workspace"}
+												onClick={(e) => {
+													e.stopPropagation();
+													if (props.onPromote) {
+														props.onPromote(term.id);
+													} else {
+														globalWorkspaceStore.togglePromote(term.id);
+													}
+												}}
+											>
+												<GlobeIcon />
+											</Button>
+										</div>
+										<Show when={term.subAgentTag || term.isBackground}>
+											<div class={s.continueRow}>
+												<span>
+													{term.subAgentTag
+														? t("activity.childOf", "Child of {name}", { name: term.subAgentTag })
+														: t("activity.originUnknown", "Origin unavailable")}
+												</span>
+												<Show
+													when={term.canContinue}
+													fallback={<span>{t("activity.sessionUnavailable", "Session unavailable")}</span>}
+												>
+													<Button
+														size="compact"
+														onClick={(event) => {
+															event.stopPropagation();
+															handleRowClick(term.id);
+														}}
+													>
+														{t("activity.continueHere", "Continue here")}
+													</Button>
+												</Show>
+											</div>
+										</Show>
+										<Show when={term.lastError}>
+											<div class={s.continueRow}>{term.lastError}</div>
+										</Show>
+										<Show when={term.currentTask}>
+											{(task) => (
+												<div class={s.subRow} title={task()}>
+													<TaskIcon />
+													<span class={s.subText}>{truncate(task())}</span>
+												</div>
+											)}
+										</Show>
+										<Show when={term.activeSubTasks > 0}>
+											<div class={s.subRow} title={`${term.activeSubTasks} sub-tasks running`}>
+												<SubTaskIcon />
+												<span class={s.subText}>{term.activeSubTasks} sub-tasks running</span>
+											</div>
+										</Show>
+										<Show when={term.agentIntent} keyed>
+											{(intent) => (
+												<div class={s.subRow} title={intent}>
+													<IntentIcon />
+													<span class={s.subText}>{truncate(intent)}</span>
+												</div>
+											)}
+										</Show>
+										{(() => {
+											const prompt = term.lastPrompt;
+											if (!prompt || term.agentIntent) return null;
+											return (
+												<div class={s.subRow} title={prompt}>
+													<PromptIcon />
+													<span class={s.subText}>{truncate(prompt)}</span>
+												</div>
+											);
+										})()}
 									</div>
 								)}
-							</Show>
-							<Show when={term.activeSubTasks > 0}>
-								<div class={s.subRow} title={`${term.activeSubTasks} sub-tasks running`}>
-									<SubTaskIcon />
-									<span class={s.subText}>{term.activeSubTasks} sub-tasks running</span>
-								</div>
-							</Show>
-							<Show when={term.agentIntent} keyed>
-								{(intent) => (
-									<div class={s.subRow} title={intent}>
-										<IntentIcon />
-										<span class={s.subText}>{truncate(intent)}</span>
-									</div>
-								)}
-							</Show>
-							{(() => {
-								const prompt = term.lastPrompt;
-								if (!prompt || term.agentIntent) return null;
-								return (
-									<div class={s.subRow} title={prompt}>
-										<PromptIcon />
-										<span class={s.subText}>{truncate(prompt)}</span>
-									</div>
-								);
-							})()}
-						</div>
+							</For>
+						</Show>
 					)}
 				</For>
 			</div>
 
 			<div class={s.footer}>
-				<span>{terminals().length} terminal(s)</span>
+				<span>
+					{t("activity.terminalSummary", "{total} terminals · {working} working", {
+						total: String(terminals().length),
+						working: String(workingCount()),
+					})}
+				</span>
+				<Button
+					variant="ghost"
+					size="compact"
+					onClick={() => {
+						if (props.onOpenRuns) props.onOpenRuns();
+						else automationsUi.openRuns({ connectionId: undefined });
+						if (!props.embedded) activityDashboardStore.close();
+					}}
+				>
+					{t("activity.recentRuns", "Recent runs")}
+				</Button>
 			</div>
 		</>
 	);

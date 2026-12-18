@@ -508,14 +508,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_end_to_end_with_real_repo() {
-        use std::process::Command;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_path_buf();
 
         // Helper to run git commands in the temp repo
         let git = |args: &[&str]| {
-            let output = Command::new("git")
+            let output = tuic_ipc::process::background_command("git")
                 .current_dir(&path)
                 .args(args)
                 .env("GIT_AUTHOR_NAME", "Test")

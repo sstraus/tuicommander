@@ -30,7 +30,7 @@ impl ExportSource {
             .map_err(|_| io::Error::other("ego transcript export requires the runtime"))?;
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), async {
-                let mut child = tokio::process::Command::new(&self.program)
+                let mut child = tuic_ipc::process::background_tokio_command(&self.program)
                     .args(["export", &self.session, "--format", "transcript", "--after", &after.to_string()])
                     .env("EGO_HOME", &self.home)
                     .env_remove("EGO_PROFILE")

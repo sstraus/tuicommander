@@ -264,14 +264,24 @@ another query that every terminal answers (DA1 `CSI c`; grok sends XTVERSION
   the three kinds. The reply holds nothing taken from a report.
 - **One path.** The report parser (`tuic-terminal/src/program_status.rs`)
   turns a valid root report into the OSC 7770 `state=` payload and the event
-  collector emits it as that event. From there it takes the same `state` arm in
-  `pty.rs` as a TUIC hook marker, with every guard of that arm: a Claude hook
-  wait ignores busy, active grok hooks own the turn, the Codex child, open
-  dialog and Stop holds apply. There is no second state machine.
+  collector emits it as a `program-status` event with that payload. From there
+  it takes the same `state` arm in `pty.rs` as a TUIC hook marker, with every
+  guard of that arm: a Claude hook wait ignores busy, active grok hooks own the
+  turn, the Codex child, open dialog and Stop holds apply. There is no second
+  state machine.
+- **Hooks own the turn start (#3582-533d).** After an OSC 7770 `state=busy` or
+  `state=prompt` marker, a report `working` is ignored until the agent identity
+  changes. Reports still close a turn, raise a wait and report an error.
+  Claude Code 2.1.339 writes a root `working` with `msg` "1 shell still
+  running" just after its Stop hook when a background shell runs, at an idle
+  composer (`claude-2.1.339-background-shell-after-stop-3582.tcap`). Taken as
+  busy it reopened the turn, and the Protocol rank kept the session busy, so
+  mail and submit were refused. Background work is left to the process probe
+  that the explicit idle arms (`background_work`), not to the shell state.
 
 | OSC 7501 `state` | OSC 7770 `state` | Effect |
 |---|---|---|
-| `working` | `busy` | busy |
+| `working` | `busy` | busy, unless a hook marker opened a turn |
 | `blocked` | `awaiting` | confident wait, empty title; the screen adds the dialog |
 | `idle`, `done` | `idle` | idle; TUIC has no unseen-result state |
 | `clear` without `id` | `idle` | every record is gone, so nothing works; grok quits mid-turn with only `clear` |

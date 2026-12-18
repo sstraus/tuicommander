@@ -1,19 +1,36 @@
-import { type Component, createEffect, createUniqueId, For, type JSX, on, onCleanup, Show } from "solid-js";
+import {
+	type Component,
+	createEffect,
+	createSignal,
+	createUniqueId,
+	For,
+	type JSX,
+	on,
+	onCleanup,
+	onMount,
+	Show,
+} from "solid-js";
 import { revealWaitingItem } from "../../hooks/useWaitingItems";
 import { t } from "../../i18n";
-import { acpStore } from "../../stores/acp";
 import { agentsSection } from "../../stores/agentsSection";
 import { aiChatRequestNavigation } from "../../stores/aiChatRequestNavigation";
+import { botsUi } from "../../stores/botsUi";
 import { githubPanelOpeners } from "../../stores/githubPanelOpeners";
+import { inboxStore } from "../../stores/inbox";
+import { mdTabsStore } from "../../stores/mdTabs";
 import { terminalsStore } from "../../stores/terminals";
-import { isFabbricaId, openFabbricaConsole, waitingItemsStore } from "../../stores/waitingItems";
-import { workflowApprovals } from "../../stores/workflowApprovals";
+import { uiStore } from "../../stores/ui";
+import { type BotSidebarRow, isFabbricaId, openFabbricaConsole, waitingItemsStore } from "../../stores/waitingItems";
 import { workflowsUi } from "../../stores/workflowsUi";
 import { cx } from "../../utils";
+import { keyFor } from "../../utils/hotkey";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { getRepoTextColor } from "../../utils/repoColor";
 import { waitingAge } from "../../utils/waitingAge";
+import { NativeAttentionActions } from "../shared/NativeAttentionActions";
 import { OutsideRequestActions } from "../shared/OutsideRequestActions";
+import { QuestionTicketActions, ResolvedBotQuestions } from "../shared/QuestionTicketActions";
+import { TriggerAttentionActions } from "../shared/TriggerAttentionActions";
 import s from "./AgentsSection.module.css";
 import {
 	type AgentRow,
@@ -24,6 +41,7 @@ import {
 	type PrReason,
 	type WaitingInput,
 } from "./agentsOverview";
+import sidebarStyles from "./Sidebar.module.css";
 
 const STATE_LABEL: Record<AgentRowState, () => string> = {
 	waiting: () => t("agentsSection.state.waiting", "waiting on you"),
@@ -53,23 +71,38 @@ const PR_REASON_LABEL: Record<PrReason, () => string> = {
 };
 
 const WAITING_LABEL: Record<WaitingInput["kind"], () => string> = {
+	bot: () => t("agentsSection.waiting.bot", "needs attention"),
 	"manual-check": () => t("agentsSection.waiting.manualCheck", "manual check"),
 	workflow: () => t("agentsSection.waiting.workflow", "workflow question"),
 	fabbrica: () => t("agentsSection.waiting.fabbrica", "approval"),
+	native: () => t("agentsSection.waiting.native", "native request"),
+	trigger: () => t("agentsSection.waiting.trigger", "trigger failed"),
+	"lost-worker": () => t("agentsSection.waiting.lostWorker", "worker lost"),
+	question: () => t("agentsSection.waiting.question", "question"),
 	"outside-request": () => t("agentsSection.waiting.outside", "outside request"),
 };
 
 /** Monochrome glyphs, one per Needs-you kind. */
-const ICON: Record<"agent" | "report" | "pr" | WaitingInput["kind"], string> = {
-	agent: "M2 2h12v9H7l-3 3v-3H2zm1 1v7h2v1.6L6.6 10H13V3zm4.3 1.2h1.4v3.3H7.3zm0 4h1.4v1.3H7.3z",
-	report: "M1 3h14v10H1zm1.2 1L8 8.2 13.8 4zM2 5.2V12h12V5.2L8 9.5z",
-	pr: "M5 3a2 2 0 1 1-2.5 1.94V11a2 2 0 1 1-1 0V5A2 2 0 0 1 5 3zm6 0h1.5A1.5 1.5 0 0 1 14 4.5V11a2 2 0 1 1-1 0V4.5a.5.5 0 0 0-.5-.5H11v1.5L8.5 3.5 11 1.5z",
-	"manual-check": "M3 2h10v12H3zm2 4 2 2 4-4-.7-.7L7 6.6 5.7 5.3z",
-	workflow: "M2 2h4v4H2zm8 8h4v4h-4zM4 6h1v3h6v1H4z",
-	fabbrica:
-		"M8 1l6 2v4.5c0 3.4-2.5 6.3-6 7.5-3.5-1.2-6-4.1-6-7.5V3zm0 1.1L3 3.8v3.7c0 2.8 2 5.3 5 6.4 3-1.1 5-3.6 5-6.4V3.8zm2.6 3.5.7.7L7.5 10 5.2 7.7l.7-.7 1.6 1.6z",
-	"outside-request": "M2 3h12v8H6l-3 3v-3H2z",
-};
+const ICON: Record<"agent" | "report" | "pr" | "story" | "plan" | "issue" | "request" | WaitingInput["kind"], string> =
+	{
+		plan: "M3 1h10v14H3zm1 1v12h8V2zm1 2h6v1H5zm0 3h6v1H5zm0 3h6v1H5z",
+		story: "M3 1h7l3 3v11H3zm1 1v12h8V5H9V2zm1 5h6v1H5zm0 3h6v1H5z",
+		issue: "M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1zm0 1a6 6 0 1 0 0 12A6 6 0 0 0 8 2zm-1 2h2v5H7zm0 6h2v2H7z",
+		request: "M2 3h12v8H6l-3 3v-3H2z",
+		bot: "M3 4h10v9H3zM7 1h2v3H7zM5 6h2v2H5zm4 0h2v2H9zM5 10h6v1H5z",
+		agent: "M2 2h12v9H7l-3 3v-3H2zm1 1v7h2v1.6L6.6 10H13V3zm4.3 1.2h1.4v3.3H7.3zm0 4h1.4v1.3H7.3z",
+		report: "M1 3h14v10H1zm1.2 1L8 8.2 13.8 4zM2 5.2V12h12V5.2L8 9.5z",
+		pr: "M5 3a2 2 0 1 1-2.5 1.94V11a2 2 0 1 1-1 0V5A2 2 0 0 1 5 3zm6 0h1.5A1.5 1.5 0 0 1 14 4.5V11a2 2 0 1 1-1 0V4.5a.5.5 0 0 0-.5-.5H11v1.5L8.5 3.5 11 1.5z",
+		"manual-check": "M3 2h10v12H3zm2 4 2 2 4-4-.7-.7L7 6.6 5.7 5.3z",
+		workflow: "M2 2h4v4H2zm8 8h4v4h-4zM4 6h1v3h6v1H4z",
+		fabbrica:
+			"M8 1l6 2v4.5c0 3.4-2.5 6.3-6 7.5-3.5-1.2-6-4.1-6-7.5V3zm0 1.1L3 3.8v3.7c0 2.8 2 5.3 5 6.4 3-1.1 5-3.6 5-6.4V3.8zm2.6 3.5.7.7L7.5 10 5.2 7.7l.7-.7 1.6 1.6z",
+		native: "M2 3h12v8H6l-3 3v-3H2z",
+		trigger: "M7 2h2v7H7zm0 9h2v2H7z",
+		"lost-worker": "M7 2h2v7H7zm0 9h2v2H7z",
+		question: "M2 3h12v8H6l-3 3v-3H2z",
+		"outside-request": "M2 3h12v8H6l-3 3v-3H2z",
+	};
 
 const Glyph: Component<{ kind: keyof typeof ICON }> = (props) => (
 	<svg class={s.glyph} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -265,21 +298,121 @@ const AgentRowView: Component<{ row: AgentRow; onOpenPr: (pr: PrInput) => void; 
 	);
 };
 
+const BOT_STATUS: Record<BotSidebarRow["status"], () => string> = {
+	idle: STATE_LABEL.idle,
+	working: STATE_LABEL.working,
+	waiting: STATE_LABEL.waiting,
+	paused: () => t("agentsSection.bot.paused", "paused"),
+	error: () => t("agentsSection.bot.error", "error"),
+};
+
+/** The empty Bots block offers setup instead of disappearing. */
+const BotSetupRow: Component = () => (
+	<div class={s.agent}>
+		<button
+			type="button"
+			data-control-layout="row"
+			class={cx(s.row, s.flat)}
+			data-testid="agents-bot-setup"
+			onClick={() => botsUi.create()}
+		>
+			<span class={s.line1}>
+				<Glyph kind="bot" />
+				<span class={s.name}>{t("bots.setUp", "Set up a bot")}</span>
+			</span>
+			<span class={s.line2}>
+				<span class={s.where}>{t("bots.setUpDetail", "Orchestrator or Architect conversation")}</span>
+			</span>
+		</button>
+	</div>
+);
+
+const BotRowView: Component<{ bot: BotSidebarRow; quickSwitcherActive?: boolean }> = (props) => {
+	const selected = () => botsUi.selectedId() === props.bot.id;
+	return (
+		<div class={s.bot} data-testid="agents-bot" data-bot-id={props.bot.id}>
+			<button
+				type="button"
+				data-control-layout="row"
+				class={cx(s.botMain, selected() && s.selected)}
+				data-testid="agents-bot-row"
+				onClick={() => {
+					botsUi.select(props.bot.id);
+					mdTabsStore.addBot(props.bot.id, props.bot.name);
+				}}
+			>
+				<Glyph kind="bot" />
+				<span class={s.botName} title={props.bot.name}>
+					{props.bot.name}
+				</span>
+				<Show when={!selected() && props.bot.children.length > 0}>
+					<span class={s.workers}>
+						{props.bot.children.length === 1
+							? t("agentsSection.worker", "1 worker")
+							: t("agentsSection.workers", "{count} workers", { count: String(props.bot.children.length) })}
+					</span>
+				</Show>
+				<span class={cx(s.pill, props.bot.status === "error" ? s.blocked : s[props.bot.status])}>
+					{BOT_STATUS[props.bot.status]()}
+				</span>
+				<Show when={props.quickSwitcherActive}>
+					<span class={cx(sidebarStyles.branchShortcut, s.botShortcut)} data-hint="" data-testid="bot-shortcut-badge">
+						{keyFor(`switch-branch-${props.bot.shortcutIndex}`)}
+					</span>
+				</Show>
+				<Show when={props.bot.needsYou > 0}>
+					<span class={s.needsHint} title={t("agentsSection.needsYou", "Needs you")}>
+						{props.bot.needsYou} ↑
+					</span>
+				</Show>
+			</button>
+			<Show when={(props.bot.status === "working" || props.bot.status === "error") && props.bot.detail}>
+				<div class={s.botDetail}>{props.bot.detail}</div>
+			</Show>
+			<Show when={selected() && props.bot.children.length > 0}>
+				<div class={s.botChildren} data-testid="agents-bot-children">
+					<For each={props.bot.children}>
+						{(child) => (
+							<div class={s.botChild} data-testid="agents-bot-child">
+								<Glyph kind={child.reference?.source ?? "agent"} />
+								<span class={s.workItem}>
+									{child.reference?.id ?? t("agentsSection.bot.unassigned", "No work item")}
+								</span>
+								<span class={s.botName} title={child.name}>
+									{child.name}
+								</span>
+								<span
+									class={cx(s.dot, child.status === "error" ? s.blocked : s[child.status])}
+									title={BOT_STATUS[child.status]()}
+								/>
+							</div>
+						)}
+					</For>
+				</div>
+			</Show>
+		</div>
+	);
+};
+
 function openWaiting(item: WaitingInput): void {
-	if (item.kind === "workflow") {
-		const question = workflowApprovals.pending().find((q) => q.id === item.id);
-		if (question) workflowsUi.openRun(question.project, question.run);
+	const source = waitingItemsStore.snapshot()?.items.find((entry) => entry.id === item.id);
+	if (source?.target?.type === "workflow") {
+		workflowsUi.openRun(source.project, source.target.runId);
+		return;
+	}
+	if (source?.target?.type === "acp") {
+		aiChatRequestNavigation.open(source.target.sessionId, source.target.requestId);
 		return;
 	}
 	if (isFabbricaId(item.id)) {
 		openFabbricaConsole();
 		return;
 	}
-	const source = waitingItemsStore.snapshot()?.items.find((entry) => entry.id === item.id);
 	if (source) revealWaitingItem(source);
 }
 
 const WaitingRow: Component<{ item: WaitingInput }> = (props) => {
+	const source = () => waitingItemsStore.snapshot()?.items.find((entry) => entry.id === props.item.id);
 	return (
 		<div class={s.agent}>
 			<button
@@ -298,13 +431,17 @@ const WaitingRow: Component<{ item: WaitingInput }> = (props) => {
 					<span class={s.where}>{props.item.detail}</span>
 				</span>
 			</button>
-			<Show
-				when={
-					props.item.kind === "outside-request" &&
-					waitingItemsStore.snapshot()?.items.find((entry) => entry.id === props.item.id)
-				}
-			>
-				{(source) => <OutsideRequestActions item={source()} class={s.answer} />}
+			<Show when={source()}>
+				{(item) => (
+					<>
+						<NativeAttentionActions item={item()} class={s.nativeAnswer} />
+						<TriggerAttentionActions item={item()} class={s.questionAnswer} />
+						<QuestionTicketActions item={item()} class={s.questionAnswer} />
+						<Show when={item().kind === "outside_request"}>
+							<OutsideRequestActions item={item()} class={s.answer} />
+						</Show>
+					</>
+				)}
 			</Show>
 		</div>
 	);
@@ -335,7 +472,7 @@ const Count: Component<{ cls: string; value: number; label: string }> = (props) 
  * urgent is hidden silently. The fold lives in sessionStorage with the coordinator groups.
  */
 const AgentBlock: Component<{
-	block: "needs-you" | "active" | "delivered";
+	block: "bots" | "active" | "delivered";
 	children: JSX.Element;
 	label: string;
 	count: number;
@@ -355,7 +492,7 @@ const AgentBlock: Component<{
 				data-testid={`agents-block-${props.block}`}
 				title={
 					{
-						"needs-you": "An agent needs your answer or attention.",
+						bots: "Long-lived bots and their current workers.",
 						active: "Agents that are working or idle and ready for another prompt.",
 						delivered:
 							"Finished while not viewed. Read results stay here briefly, then leave this list; the terminal stays open.",
@@ -404,11 +541,15 @@ const SummaryChip: Component<{
 
 /**
  * Pinned AGENTS section above the repositories (story 3352-3232): every repository's
- * agents in three blocks. Needs you never scrolls; Active and Delivered scroll under
+ * agents in Needs you, Bots, Agents and Delivered blocks. Needs you never scrolls; the other blocks scroll under
  * the height cap. State is the backend `activity` value, rendered only.
  */
-export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branch: string) => void }> = (props) => {
-	onCleanup(waitingItemsStore.retain());
+export const AgentsSection: Component<{
+	quickSwitcherActive?: boolean;
+	onShowPrDetail: (repoPath: string, branch: string) => void;
+}> = (props) => {
+	onCleanup(waitingItemsStore.retain({ health: true }));
+	onMount(() => onCleanup(inboxStore.retain()));
 	let root: HTMLElement | undefined;
 	let scroller: HTMLDivElement | undefined;
 	createEffect(
@@ -416,37 +557,54 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 			defer: true,
 		}),
 	);
+	const bots = () => waitingItemsStore.snapshot()?.bots ?? [];
 	const overview = () => agentsSection.overview();
 	const counts = () => overview().counts;
-	const acpRequests = () => Object.values(acpStore.state.connections).flatMap((connection) => connection.interactions);
-	const waitingCount = () => counts().needsYou + acpRequests().length;
+	const waitingCount = () => counts().needsYou;
 	// The repository's GitHub panel, next to the sidebar; the popover only when the panel cannot list it.
 	const openPr = (pr: PrInput) => {
 		if (!githubPanelOpeners.open(pr.repoPath, pr.branch)) props.onShowPrDetail(pr.repoPath, pr.branch);
 	};
 
+	let needsList: HTMLDivElement | undefined;
 	let stopResize: (() => void) | undefined;
 	onCleanup(() => stopResize?.());
+	const [dragging, setDragging] = createSignal<"needs" | "agents" | null>(null);
 
-	const startResize = (event: MouseEvent) => {
+	// Both lines are handles: each sets the height of the list right above it.
+	const startResize = (
+		handle: "needs" | "agents",
+		target: HTMLElement | undefined,
+		setHeight: (value: number) => void,
+		event: MouseEvent,
+	) => {
 		event.preventDefault();
 		const sidebar = root?.parentElement;
-		if (!scroller || !sidebar) return;
+		if (!target || !sidebar) return;
 		stopResize?.();
 		const startY = event.clientY;
-		const startHeight = scroller.getBoundingClientRect().height;
+		const startHeight = target.getBoundingClientRect().height;
 		const max = sidebar.clientHeight * 0.7;
-		const move = (e: MouseEvent) =>
-			agentsSection.setHeight(Math.min(max, Math.max(60, startHeight + e.clientY - startY)));
+		const move = (e: MouseEvent) => setHeight(Math.min(max, Math.max(60, startHeight + e.clientY - startY)));
 		const up = () => {
 			document.removeEventListener("mousemove", move);
 			document.removeEventListener("mouseup", up);
+			setDragging(null);
 			stopResize = undefined;
 		};
 		stopResize = up;
+		setDragging(handle);
 		document.addEventListener("mousemove", move);
 		document.addEventListener("mouseup", up);
 	};
+	const divider = (handle: "needs" | "agents", testId: string, onDown: (e: MouseEvent) => void, reset: () => void) => (
+		<div
+			class={cx(s.divider, dragging() === handle && s.dragging)}
+			data-testid={testId}
+			onMouseDown={onDown}
+			onDblClick={reset}
+		/>
+	);
 
 	const summary = () => (
 		<span class={s.summary}>
@@ -468,8 +626,9 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 		</span>
 	);
 
+	// Always shown: the Bots block is the persistent entry for setting up a bot.
 	return (
-		<Show when={counts().total > 0 || waitingCount() > 0 || notices().length > 0}>
+		<>
 			<section
 				ref={root}
 				class={s.section}
@@ -500,96 +659,94 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 							<Count cls={s.waiting} value={waitingCount()} label={t("agentsSection.needsYou", "Needs you")} />
 							<Count cls={s.blocked} value={counts().blocked} label={t("agentsSection.state.blocked", "blocked")} />
 							<Count cls={s.working} value={counts().working} label={t("agentsSection.state.working", "working")} />
-							<span class={s.total}>{`· ${counts().total}`}</span>
+							<span class={s.total}>{`· ${counts().total + bots().length}`}</span>
 						</span>
 						<svg class={s.pin} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
 							<path d="M10 1l5 5-1 1-1-1-3 3 .5 3.5-1 1L6 10l-4 4-.7-.7 4-4L2 6l1-1 3.5.5 3-3-1-1z" />
 						</svg>
 					</Show>
 				</button>
+				<button
+					type="button"
+					data-control-layout="row"
+					class={cx(s.inboxEntry, uiStore.state.inboxPanelVisible && s.inboxEntryOpen)}
+					data-testid="agents-inbox-entry"
+					aria-expanded={uiStore.state.inboxPanelVisible}
+					title={t("inbox.open", "Open the Inbox")}
+					onClick={() => uiStore.setInboxPanelVisible(!uiStore.state.inboxPanelVisible)}
+				>
+					<Glyph kind="request" />
+					<span class={s.inboxLabel}>{t("agentsSection.needsYou", "Needs you")}</span>
+					<Show when={inboxStore.unreadCount() > 0}>
+						<span class={s.inboxUnread}>
+							<span class={s.inboxUnreadDot} aria-hidden="true" />
+							{t("inbox.unreadCount", "{count} unread", { count: String(inboxStore.unreadCount()) })}
+						</span>
+					</Show>
+					<span class={s.inboxCount}>{inboxStore.answerCount()}</span>
+				</button>
 				<Show when={!agentsSection.collapsed()}>
-					<div class={s.needsYou} data-testid="agents-needs-you">
+					<div
+						ref={needsList}
+						class={s.needsYou}
+						data-testid="agents-needs-you"
+						style={
+							agentsSection.needsHeight() !== null ? { "max-height": `${agentsSection.needsHeight()}px` } : undefined
+						}
+					>
 						<Show when={waitingCount() > 0}>
-							<AgentBlock
-								block="needs-you"
-								count={waitingCount()}
-								class={s.needsLabel}
-								label={t("agentsSection.needsYou", "Needs you")}
-								summary={
-									<>
-										<SummaryChip
-											value={counts().needsYouKinds.questions + acpRequests().length}
-											glyph="agent"
-											label={t("agentsSection.summary.questions", "agents waiting on you")}
-										/>
-										<SummaryChip
-											value={counts().needsYouKinds.reports}
-											glyph="report"
-											label={t("agentsSection.summary.reports", "unread reports")}
-										/>
-										<SummaryChip
-											value={counts().needsYouKinds.checks}
-											glyph="manual-check"
-											label={t("agentsSection.summary.checks", "checks and requests")}
-										/>
-										<SummaryChip
-											value={counts().needsYouKinds.prs}
-											glyph="pr"
-											label={t("agentsSection.summary.prs", "pull requests")}
-										/>
-									</>
-								}
-							>
-								<For each={acpRequests()}>
-									{(request) => (
-										<button
-											type="button"
-											data-control-layout="row"
-											class={cx(s.row, s.flat)}
-											onClick={() => aiChatRequestNavigation.open(request.sessionId, request.requestId)}
-										>
-											<span class={s.line1}>
-												<span class={s.name}>
-													{request.kind === "permission" ? request.request.title : request.request.message}
-												</span>
-											</span>
-											<span class={s.line2}>
-												<span class={s.where}>AI Chat</span>
-											</span>
-										</button>
-									)}
-								</For>
-								<For each={overview().needsYou}>
-									{(item: NeedsYouItem) => {
-										switch (item.type) {
-											case "agent":
-												return <AgentRowView row={item.row} onOpenPr={openPr} icon="agent" />;
-											case "report":
-												return <AgentRowView row={item.row} onOpenPr={openPr} icon="report" />;
-											case "waiting":
-												return <WaitingRow item={item.item} />;
-											case "pr":
-												return <PrLine pr={item.pr} onOpen={openPr} />;
-											case "pr-repo":
-												return <PrRepoLine item={item} onOpen={openPr} />;
-										}
-									}}
-								</For>
-							</AgentBlock>
+							<For each={overview().needsYou}>
+								{(item: NeedsYouItem) => {
+									switch (item.type) {
+										case "agent":
+											return <AgentRowView row={item.row} onOpenPr={openPr} icon="agent" />;
+										case "report":
+											return <AgentRowView row={item.row} onOpenPr={openPr} icon="report" />;
+										case "waiting":
+											return <WaitingRow item={item.item} />;
+										case "pr":
+											return <PrLine pr={item.pr} onOpen={openPr} />;
+										case "pr-repo":
+											return <PrRepoLine item={item} onOpen={openPr} />;
+									}
+								}}
+							</For>
 						</Show>
 						<For each={notices()}>{(notice) => <p class={s.notice}>{notice}</p>}</For>
 					</div>
+					<Show when={waitingCount() > 0 || notices().length > 0}>
+						{divider(
+							"needs",
+							"agents-needs-you-divider",
+							(e) => startResize("needs", needsList, agentsSection.setNeedsHeight, e),
+							() => agentsSection.setNeedsHeight(null),
+						)}
+					</Show>
 					<div
 						ref={scroller}
 						class={s.scroll}
 						data-testid="agents-active"
 						style={agentsSection.height() !== null ? { "max-height": `${agentsSection.height()}px` } : undefined}
 					>
+						<Show when={(waitingItemsStore.snapshot()?.resolved?.length ?? 0) > 0}>
+							<details>
+								<summary class={s.blockHeading}>
+									{t("bots.answeredQuestions", "Answered questions")}
+									<span class={s.blockCount}>{waitingItemsStore.snapshot()?.resolved?.length ?? 0}</span>
+								</summary>
+								<ResolvedBotQuestions items={waitingItemsStore.snapshot()?.resolved ?? []} class={s.questionAnswer} />
+							</details>
+						</Show>
+						<AgentBlock block="bots" count={bots().length} label={t("agentsSection.bots", "Bots")} summary={null}>
+							<For each={bots()} fallback={<BotSetupRow />}>
+								{(bot) => <BotRowView bot={bot} quickSwitcherActive={props.quickSwitcherActive} />}
+							</For>
+						</AgentBlock>
 						<Show when={overview().active.length > 0}>
 							<AgentBlock
 								block="active"
 								count={counts().active}
-								label={t("agentsSection.active", "Active")}
+								label={t("agentsSection.agents", "Agents")}
 								summary={
 									<>
 										<SummaryChip
@@ -628,13 +785,13 @@ export const AgentsSection: Component<{ onShowPrDetail: (repoPath: string, branc
 				</Show>
 			</section>
 			<Show when={!agentsSection.collapsed()}>
-				<div
-					class={s.divider}
-					data-testid="agents-section-divider"
-					onMouseDown={startResize}
-					onDblClick={() => agentsSection.setHeight(null)}
-				/>
+				{divider(
+					"agents",
+					"agents-section-divider",
+					(e) => startResize("agents", scroller, agentsSection.setHeight, e),
+					() => agentsSection.setHeight(null),
+				)}
 			</Show>
-		</Show>
+		</>
 	);
 };

@@ -2,6 +2,8 @@ use super::*;
 use crate::mcp_http::launch_transaction::http;
 use axum::{Json, extract::State};
 use std::net::SocketAddr;
+#[cfg(unix)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 const PARENT: &str = "550e8400-e29b-41d4-a716-446655440b01";
 fn state() -> Arc<AppState> {
@@ -479,7 +481,7 @@ async fn automation_and_mcp_launch_share_name_hold_and_retry_policy() {
     use crate::automations::dispatcher::{DispatchEffects, LaunchRequest, native::NativeEffects};
     let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _config = crate::config::set_config_dir_override(root.path().join("config"));
-    let repo = repo(root.path()).canonicalize().unwrap();
+    let repo = repo(root.path()).canonical_path().unwrap();
     let config = serde_json::from_value(json!({"launch_instructions":"", "agents":{"agy":{
         "run_configs":[{"name":"fixture-profile", "command":"/bin/sh", "args":["-c", "exec cat", "{prompt}"]}]
     }}})).unwrap();
@@ -487,6 +489,8 @@ async fn automation_and_mcp_launch_share_name_hold_and_retry_policy() {
     let state = state();
     let effects = NativeEffects(state.clone());
     let automation = LaunchRequest {
+        target: Default::default(),
+        max_duration_secs: 3600,
         run_id: "same-run".into(),
         name: "fixture".into(),
         run_config: "fixture-profile".into(),
@@ -659,7 +663,7 @@ async fn gated_launch_allows_unrelated_receipts_and_excludes_duplicate_child() {
     let started = root.path().join("setup.started");
     let release = root.path().join("setup.release");
     assert!(
-        std::process::Command::new("mkfifo")
+        tuic_ipc::process::background_command("mkfifo")
             .arg(&release)
             .status()
             .unwrap()
@@ -796,6 +800,30 @@ async fn launch_checkpoint_preserves_a_concurrent_worker_receipt() {
     assert!(
         stored.worker.unwrap().closed,
         "checkpoint lost the receipt's close evidence"
+    );
+}
+
+// Catches: the launch schema advertises spawn={work_item} without prompt, but
+// the launch parser still demands spawn.prompt and refuses the reference-only launch.
+#[test]
+fn launch_accepts_reference_only_spawn_advertised_by_schema() {
+    let mut request = request();
+    request["spawn"] = json!({"binary_path":"/bin/sh",
+        "work_item":{"source":"story","id":"3488-b7a6"},
+        "engagement_note":"Focus on the launch boundary"});
+    let parsed = crate::mcp_http::launch_transaction::parse(request).map(|parsed| {
+        (
+            parsed.spawn_request.prompt,
+            serde_json::to_value(parsed.spawn_request.handoff).unwrap(),
+        )
+    });
+    assert_eq!(
+        parsed,
+        Ok((
+            "Work on the referenced item.".to_owned(),
+            json!({"work_item":{"source":"story","id":"3488-b7a6"},
+                "engagement_note":"Focus on the launch boundary"}),
+        ))
     );
 }
 

@@ -1,0 +1,21 @@
+/* One compact row: secondary metadata on the left, actions on the right. */
+.row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--font-xs);
+  color: var(--fg-muted);
+}
+
+.buttons {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}

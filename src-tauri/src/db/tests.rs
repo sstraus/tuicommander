@@ -308,6 +308,8 @@ fn workflow_runs_migrations_own_every_table_and_adopt_lazily_created_ones() {
         "native_batch_verdicts",
         "native_story_proposal_caps",
         "native_story_proposal_reservations",
+        "native_worker_allocations",
+        "native_worker_merges",
     ]
     .into_iter()
     .map(String::from)

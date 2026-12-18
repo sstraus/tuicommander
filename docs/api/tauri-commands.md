@@ -1,5 +1,14 @@
 # Tauri Commands Reference
 
+## Bot records (2.1.6 foundation)
+
+Async `create_bot(input: BotInput)`, `get_bot(id: String)`,
+`list_bots(includeDeleted?: bool)`, `update_bot(id: String, input: BotInput)`,
+and `delete_bot(id: String)` share the HTTP command functions. All return a Bot
+except list (Bot[]); failures serialize the same typed BotError object on both transports.
+See [the shared bot contract](http-api.md#bot-records-216-foundation) for fields,
+HTTP routes, duplicate-type errors, binding history and 30-day deleted-history retention.
+
 Story actions, neutral workflow actions, and GitHub merge report command errors as `{error, code?}`, matching the HTTP error body. `error` is for display; use `code` for control flow.
 
 App config reads (`GET /config` and `load_config`) can include the transient `config_recovery: { fields: string[], backup_path: string }` diagnostic after startup recovery. It names reset fields and the preserved original; it is never persisted.
@@ -111,7 +120,7 @@ grid-cell coordinates. Both match the stored sequence without normalization.
 | `discussion_follow_up` | `entry_id, question` | `ProgressEntry` | Continue the thread that entry belongs to: Claude and ego resume their fork; Codex forks the main session again and replays the thread's earlier exchanges in the prompt. HTTP: `POST /discussion/:entry_id/follow-up` |
 | `discussion_get` | `entry_id` | `ThreadDetail` | The thread of a question or answer entry, with every turn's full text. HTTP: `GET /discussion/:entry_id` |
 | `discussion_cancel` | `entry_id` | `()` | Kill the thread's running fork; it answers `cancelled`. HTTP: `POST /discussion/:entry_id/cancel` |
-| `progress_recent` | `input: ProgressRecentInput { kind?, unreadOnly?, limit? }` | `Vec<ProgressRecentEntry>` | Newest default-kind entries of every project, each with `unread` against its project's last view. HTTP: `POST /progress/recent` |
+| `progress_recent` | `input: ProgressRecentInput { kind?, unreadOnly?, limit?, cursor?, inbox? }` | `Vec<ProgressRecentEntry>` | Entries before the optional cursor ID, newest first across projects. `inbox` selects results for the user instead of the kind filter. `unread` reflects the project's last Progress view, not local Inbox read marks. HTTP: `POST /progress/recent` |
 | `chat_view_full_text` | `session_id, message_id` | `{ text }` | Whole prompt or reply of one message the Chat stream capped at 20 000 characters, read back from the bound Claude transcript through the same adapter (redaction kept, no cut). Errors `not_bound: …`, `not_supported` (other agents), `message not found in the transcript`. Browser parity: `GET /sessions/:id/chat-view/messages/:message_id/full-text` |
 | `terminal_styled_rows` | `session_id, start, count` | `Result<Response, String>` (packed bytes) | A range of styled rows by absolute index, filling the client-side scroll cache. Raw bytes for the same reason as grid frames. Browser parity: `GET /sessions/:id/terminal/styled-rows` (`application/octet-stream`) |
 
@@ -281,7 +290,7 @@ reached is an error carrying ego's own sentence, never an empty result.
 | `switch_branch` | `repo_path, branch_name` | `()` | Switch main worktree to a different branch (with dirty-state and process checks) |
 | `merge_and_archive_worktree` | `repo_path, branch_name, workspace_id, target_branch, after_merge, force?, expected_fingerprint?` | `MergeArchiveResult` | Merge worktree branch into base and archive or delete. A pre-flight counts commits and checks the exact checkout. For `archive` or `delete`, an unverified or dirty checkout or one with a live session returns `action: "needs_confirmation"` **before merging**. Re-call with `force: true` and the confirmed lifecycle `expected_fingerprint` to proceed; a changed fingerprint aborts. A locked checkout is not archived. If conflict cleanup abort fails, the error includes the manual abort command. |
 | `finalize_merged_worktree` | `repo_path, workspace_id, action, force?, expected_fingerprint?` | `MergeArchiveResult` | Clean up after a completed merge, or explicitly archive a reviewed workspace without merging (`action: "archive"`, `force: true`, confirmed fingerprint). Uses the same lifecycle review as one-click cleanup and also requires merged commit status before automatic cleanup. Without `force`, a dirty, unverified, or live checkout returns `action: "needs_confirmation"` (`merged: true` — only cleanup stopped). Force requires the confirmed lifecycle `expected_fingerprint` and rejects changed state. A lock stops archiving. Delete may include `branch_delete_warning` if safe branch deletion kept the branch. |
-| `get_workspace_lifecycle` | `repo_path, workspace_id` | `{ archive_checklist, dirty_files, untracked_files, copied_files, live_sessions, warnings, missing_checkout, dirty_fingerprint?, submodule_unpushed_commits, commit_status, removal_safety, error? }` | Fresh workspace-id-addressed removal preflight. `copied_files` lists paths and copy classifications; legacy untracked files are explicitly uncertain. `archive_checklist` supplies `checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, and `delete_explanation`; Delete recomputes this verdict before mutation. `missing_checkout: true` identifies a registered checkout whose directory is gone; it has no dirty fingerprint and requires force confirmation. `dirty_files` counts files a removal discards (`null` when unavailable — not `0`); `commit_status` is `unmerged`, `in_sync`, `merged`, or `unknown`; `removal_safety` is `safe`, `requires_force`, or `unknown`. Unknown never authorizes removal. `cleanup_decision` can include a temporary `archive-refused` reason and detail from the scheduler; it is not a saved Keep. HTTP twin: `GET /worktrees/lifecycle`. |
+| `get_workspace_lifecycle` | `repo_path, workspace_id` | `{ archive_checklist, dirty_files, untracked_files, copied_files, live_sessions, warnings, missing_checkout, dirty_fingerprint?, submodule_unpushed_commits, commit_status, removal_safety, error? }` | Fresh workspace-id-addressed removal preflight. `copied_files` lists paths and copy classifications; legacy untracked files are explicitly uncertain. `archive_checklist` supplies `checks: [{ kind, passed, label }]`, `can_delete`, `archive_explanation`, and `delete_explanation`; Delete recomputes this verdict before mutation. `missing_checkout: true` identifies a registered checkout whose directory is gone; it has no dirty fingerprint and requires force confirmation. `dirty_files` counts files a removal discards (`null` when unavailable — not `0`); `commit_status` is `unmerged`, `in_sync`, `merged`, or `unknown`; `removal_safety` is `safe`, `requires_force`, or `unknown`. Unknown never authorizes removal. `cleanup_decision` can include a temporary `archive-refused` reason and detail from the scheduler; it is not a saved Keep. HTTP twin: `GET /worktrees/lifecycle`. |
 | `list_base_ref_options` | `repo_path` | `Vec<String>` | List valid base refs for worktree creation |
 | `run_setup_script` | `script, cwd` | `JSON` | Run a setup script through `sh -c` / `cmd /C` in `cwd`; returns exit code and captured output |
 | `generate_clone_branch_name_cmd` | `base_name, existing_names` | `String` | Generate hybrid branch name for clone worktree |
@@ -758,7 +767,7 @@ empty result.
 
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
-| `play_notification_sound` | `sound, volume, device?` | `()` | Play a Rust rodio notification sound (`question`, `completion`, `error`, `warning`, `info`, or `attention`) on `device`, or the system default; every tone releases to zero and drains a short silent tail before the output stream closes |
+| `play_notification_sound` | `sound, volume, device?, file?` | `()` | Desktop only: `file` selects a local WAV or Ogg Vorbis file for up to four seconds. HTTP, omitted files and playback fallback use the built-in tone (`question`, `completion`, `error`, `warning`, `info`, or `attention`) on `device`, or the system default; every tone releases to zero and drains a short silent tail before the output stream closes |
 | `block_sleep` | -- | `()` | Refresh backend-owned sleep prevention; cannot override the user setting |
 | `unblock_sleep` | -- | `()` | Refresh backend-owned sleep prevention; cannot release live-work protection |
 
@@ -926,10 +935,19 @@ machine; HTTP clients cannot read or write the host pasteboard.
 
 ### Automations
 
+The shared `webhook` action accepts `id` and optional `enabled`: omit it to inspect,
+set true to enable/rotate and receive a generated secret, or false to disable.
+The external HTTPS delivery endpoint is not a separate IPC command; it reaches
+the same Automation runner with an authenticated `remote_webhook` trigger.
+See [the webhook protocol](http-api.md#automations).
+
 The `profiles` action lists saved profile names on the addressed machine. The
 `list_runs` action accepts `group_failures: true` to page grouped identical
 failures, with `failure_count` on the newest representative snapshot. Without
-that flag, individual history remains unchanged.
+that flag, individual history remains unchanged. `activity_alerts` returns compact
+`{id,name,status,at_ms}` records for failed or timed-out runs finished in the last
+24 hours. The addressed backend owns the time window and outcome selection; the
+projection includes all matching runs, independent of history pagination.
 
 `automation_action(input: serde_json::Value) -> Result<serde_json::Value, String>`
 is an async command that shares parsing, definition edits, history, schedule
@@ -1254,6 +1272,8 @@ Native verification receipts returned by `workflow_neutral_action` include optio
 redacted output comes from the original check and stays bound to its commit/tree.
 HTTP returns the same receipt. See [check diagnostics and retention](../backend/workflows.md#native-correction-observations).
 
+`workflow_neutral_action` supports the same [draft proposals](http-api.md#neutral-workflow-actions) as HTTP. Use `author` first without `save_digest` to preview edits.
+
 `workflow_neutral_action` also accepts `save_script` to capture an immutable script activity from text or a repository file; see the [shared action contract](../backend/workflows.md#register-a-script-source).
 
 `workflow_neutral_action` accepts `list_runs {}` for project run discovery and
@@ -1267,3 +1287,76 @@ graph, node states and pending approvals. The HTTP equivalent remains
 - `post_merge_cleanup(request) -> StepReport[]`: `request` has `repoPath`, `workspaceId`, `branchName`, `baseBranch`, `steps` (`worktree`, `switch`, `pull`, `delete-local`, `delete-remote`), `keepWorktree`, `isCrossRepository`, `worktreeAction?`, `worktreeDirty`, `worktreeFingerprint?`, and `unstash`. Dirty worktree confirmation requires the inspected fingerprint. Reports contain `{ id, error: string | null, note: string | null }`; execution stops after the first error. HTTP: `POST /worktrees/post-merge-cleanup` uses the request object directly as its body.
 
 Repository structure includes `cleanup_keeps` and, when present, temporary `archive_refusals`, keyed by workspace id. Lifecycle preflight includes `cleanup_decision: { eligible, reason, detail }`; clients display this verdict rather than deriving cleanup eligibility. `delete_local_branch` accepts `automatic?: boolean`; automatic calls recheck the backend Keep immediately before deletion. Manual removal remains a separate explicit action.
+
+
+## Bot lifecycle (2.1.6 foundation)
+
+The bot main session is backend-owned and survives view closure. The same command
+functions serve both transports; IDs in paths must be URL encoded.
+
+| Tauri command | HTTP | Body / arguments beyond `id` |
+|---|---|---|
+| `bot_session` | `POST /bots/{id}/session` | none |
+| `bot_submit` | `POST /bots/{id}/work` | `{text}` |
+| `bot_rotate` | `POST /bots/{id}/rotate` | none; waits for an idle turn |
+| `bot_pause` | `POST /bots/{id}/pause` | `{paused}` |
+| `bot_stop_children` | `POST /bots/{id}/stop-children` | none |
+| `bot_history` | `GET /bots/{id}/history` | none |
+| `bot_mark_read` | `POST /bots/{id}/read` | `{through}`: greatest displayed retained sequence |
+| `delete_bot` | `DELETE /bots/{id}` | `{confirmed:true}`; false or absent does not delete |
+
+Session/work/rotation/pause/stop routes use the existing ACP owner policy (local
+loopback or authenticated owner). The record/delete route retains its existing
+transport admission. Deletion now requires explicit confirmation and stops the
+main bot and its child sessions before soft deletion.
+
+History returns ordered `entries` with `seq`, original `sessionId`, `createdMs`
+and `kind` (`event`, `rotation`, `needsYou`), plus `firstUnread`, `nextSeq`, and
+backend-projected `sections` for the shared ACP renderer. Section event session IDs
+are display namespaces; the retained entries keep the original binding provenance.
+Rotation carries an explicit excerpt and previous-session link atomically with
+binding replacement. Read cursors are monotonic and cannot exceed retained history.
+Paused work returns the shared typed bot error and stores its
+reason in the backend attention snapshot. See [Bots](../user-guide/bots.md).
+
+## Bot request receipts (2.1.6)
+
+`bot_request(input)` creates, reads or updates a request receipt through the same
+backend command as `POST /bots/requests`. The returned work reference is only
+`{source,id}`. See the [request contract](http-api.md#work-references-and-request-receipts-216).
+
+The cross-platform CLI command `tuic request R-n` sends the same read command over the local HTTP/IPC transport and reports non-success responses as errors.
+
+## Optional bot questions and Automation targets (2.1.6)
+
+`bot_question({ input })` mirrors `POST /bots/questions`. The input is
+`{ action: "get", id }` or `{ action: "answer", id, answer }`. Both return the
+same camelCase ticket: `id`, `botId`, `sessionId`, `question`, nullable `answer`,
+`createdMs`, nullable `answeredMs`, and `delivered`. The native MCP `agent`
+`question` action creates tickets from the bound bot identity.
+
+The existing `automation` envelope accepts `action: "targets"` and an optional
+`bot_id` on `list`. Definitions add `target`: `{ type: "agent" }` (the default),
+`{ type: "bot", id }`, or `{ type: "workflow", publication, inputs, subject }`.
+A publication is `{ project, id, revision }`. Run history adds nullable
+`target_binding` with the exact native Bot turn or Workflow run identity.
+
+`spawn_agent` accepts `agent_config.work_item` and `agent_config.engagement_note`; see [Reference handoffs](http-api.md#reference-handoffs-216) for the shared launch contract.
+
+### Bot workspace
+
+`bot_workspace({ id })` returns the shared read-only bot conversation projection
+served by `GET /bots/{id}/workspace`: definition, crew, trigger health, reported
+context, attributed workflow runs and native verification receipts. See the
+[HTTP workspace shape](http-api.md#bot-workspace-projection). Bot create/update
+also persist optional `boundary` text (empty by default), applied to engagement
+instructions on the next launch.
+
+`bot_cutover({id,repositories})` matches `POST /bots/{id}/cutover`; an empty set releases ownership. See [Orchestrator cutover](http-api.md#orchestrator-repository-set-cutover-216).
+
+- `bot_hand(input)` — same tagged operation and action-specific result (targets with `disabledReason`, a request or branch receipts)
+  as `POST /bots/hand`; see [Hand requests](http-api.md#hand-requests-216).
+
+### Archive review fields
+
+Archive review fields in `archive_checklist` (shared by `get_workspace_lifecycle` and `GET /worktrees/lifecycle`): `checkout_path`, `repo_path`, `repo_name`, `workspace_id`; optional `dirty_entries: [{path,status,additions,deletions}]`, `outside_commits: [{hash,subject,author_date,pushed}]`, and `sessions: [{session_id,name}]`; and `files_more`/`commits_more` remainder text. Omitted arrays indicate unavailable review data. `pushed: null` means remote reachability could not be inspected. Checks use `files`, `commits`, `sessions`, or `submodule` kinds. Inline file and commit review reuses the existing file-diff and changed-files routes, including remote connection routing.

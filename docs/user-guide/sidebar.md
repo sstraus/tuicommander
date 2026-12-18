@@ -16,11 +16,21 @@ Right-click a session row under any main or linked branch to open its menu. **Co
 
 A pinned **Needs you & agents** section sits above the repositories. It lists the agents of every repository and does not change when you select another repository. Each agent's state is the backend activity value, the same value as the tree badges.
 
+Click **Needs you** to open the **Inbox** on the right. The counter shows requests in **To answer**. The purple count shows unread results separately.
+
+- **To answer** lists open requests, lost workers, failed triggers and connections to restore. Select an item to open its source.
+- **To read** lists results across projects. Open a row to mark it as read. Select the dot to change its read state, or use **Mark all read** to include results hidden by the current filters. An agent can finish without clearing an unread result. Read marks stay on this device.
+- **Activity** shows work in progress, queued work and agents that wait for another agent.
+
+If the source does not give a time, the Inbox shows when it first saw the item. Search by name, project or preview. Use the agent and status filters to narrow all three sections. The phone uses the same Inbox for **Needs you**.
+
+The sidebar also shows these groups:
+
 - **Needs you** (never scrolls): question and error agents, manual checks, workflow questions, Fabbrica items (an outside request has **Accept** and **Decline**), pull requests that need you (review requested, changes requested, CI failed, conflict, ready to merge, external PR needs triage) and unread reports. Each kind has its own icon and reason pill. A repository with several pull requests takes one row: its most urgent pull request, then `+N` others, a coloured count per reason and the oldest age. Pull requests and repositories are ordered by who must act — a review you owe, then your own pull request to fix, then yours to merge, then the ones that wait on others — and then by age. Clicking the row opens the repository's GitHub panel next to the sidebar with that pull request expanded; the detail popover opens only when the panel does not list it. A question or error worker moves here from its coordinator's group and shows the coordinator name (`orc-1 ›`); the coordinator row in Active shows `1 in Needs you ↑`. Remote manual checks appear without opening a terminal; clicking one opens the story on its owning host. The last known checks stay visible with a warning while that host is unavailable.
 - **Active**: working, stalled and idle agents. A coordinator shows its workers indented under it; its chevron hides them and shows a worker count. A group takes the place of its most urgent member; a tie goes to the longest wait.
 - **Delivered**: agents that finished in the last 3 minutes, faded, with the time left. A coordinator does not fade or show a countdown while its group still has active workers or workers in Needs you.
 
-The three group headings sit one level in from the section heading, and each group's rows sit one level farther in. Each block heading (**Needs you**, **Active**, **Delivered**) folds its block when clicked. A folded heading keeps a one-line summary — Needs you shows a count per kind (waiting agents, unread reports, checks and requests, pull requests), Active shows stalled agents in bold red, then working and idle — so a folded block never hides work silently. A new item does not unfold the block; its count goes up. The fold lasts for the app session.
+Click **Active** or **Delivered** to fold that group. A folded heading keeps a one-line summary. A new item increases the count without opening the group. The fold lasts for the app session.
 
 **Cmd+U** cycles through agent entries in the same section order. Repository counts use this list too, counting every pull request represented by a repository summary row. Backend `sessionActivity` is authoritative; legacy awaiting-input flags do not add items. The pinned section replaces the duplicate waiting-session banner. There is no separate toolbar Needs-you pill.
 
@@ -190,12 +200,17 @@ Click the **filter icon** in the toolbar (next to the sidebar collapse button) t
 
 ## Quick Branch Switcher
 
-Switch branches by number without the mouse:
+Open bots and switch branches by number without the mouse:
 
-1. **Hold** `Cmd+Ctrl` (macOS) or `Ctrl+Alt` (Windows/Linux)
-2. All branches show **numbered badges** (1, 2, 3...)
-3. **Press a number** (`1–9`) to switch to that branch instantly
-4. **Release** the modifier to dismiss the overlay
+1. **Hold** `Cmd+Ctrl` (macOS) or `Ctrl+Alt` (Windows/Linux).
+2. Bot rows and visible branches show **numbered badges**.
+3. **Press `1`** to open the Orchestrator conversation tab, or **`2`** to open the Architect conversation tab. Visible branches follow from **`3`** (up to `9`).
+4. **Release** the modifiers to dismiss the overlay.
+
+The two bot positions are fixed even if their display names change. If a bot has
+not been created, its shortcut does nothing; branches still start at `3`. Clicking
+a bot row opens the same conversation tab as its numbered shortcut. In the Global Workspace, the existing chord
+continues to select numbered tabs instead of sidebar positions.
 
 ## Git Quick Actions
 
@@ -211,13 +226,13 @@ For more git operations (staging, commit, push, pull, stash, blame, history), us
 
 ### Touch Branch Actions
 
-Swipe a branch row left to reveal **More**, **+**, and, for removable linked
-worktrees, a red remove button. **More** opens the branch menu. Tap **+** to
-add a terminal, or hold it to choose an agent. Removal uses the existing
-confirmation dialog and is disabled while removal is in progress.
+Touch and hold a branch row for half a second to open its menu at your finger.
+The menu holds **Add Terminal**, the agents you can launch, and the other branch
+actions. For removable linked worktrees, **Branch › Delete Worktree** removes
+the worktree through the usual confirmation dialog.
 
-Swipe right, tap the row, or tap elsewhere to close the actions. Opening another
-row closes the previous one. Vertical swipes continue to scroll the sidebar.
+A short tap still opens the branch. If your finger moves, the press is a scroll
+and no menu opens. With a mouse or trackpad, right click opens the same menu.
 Mouse and trackpad actions appear over the right edge of the row on hover or keyboard focus. Crowded facts do not push the actions outside the sidebar or scroll row names left.
 
 Sessions are never folded by idle age: every session row stays visible in its own order.
@@ -230,7 +245,7 @@ In rich mode, ungrouped repositories with open terminals appear first, followed 
 
 Rich active/idle sections also apply independently inside each existing repository group. Group membership and group ordering remain intact; active-only filtering hides idle-only groups and empty Idle headings.
 
-Rich merged linked worktrees with no sessions and verified lifecycle facts use a one-line summary: the name, the dirty badge and a **Merged** pill. Live, unmerged, or unknown worktrees retain full rows. When the worktree has a **Remove worktree** action, the **Merged** pill turns into **Clean** on hover or keyboard focus, even when the facts wrap to a second line. Clean enters the existing lifecycle preflight and confirmation workflow; cancellation preserves the worktree. Branches show **⎇**; merged branches show a purple **⌥**; the main checkout shows **✳**. A lock in the Merged pill marks a worktree that cleanup must keep (dirty files, unsafe removal or a sweep refusal); the tooltip gives the reason. Done subagents fold into **› N done**. Repository header counts (working, needs you) are small chips.
+Rich merged linked worktrees with no sessions and verified lifecycle facts use a one-line summary: the name, the dirty badge and a **Merged** pill. Live, unmerged, or unknown worktrees retain full rows. Hovering or focusing any row reveals one action bar, ordered **⋯**, **+**, then removal. The idle **Merged** badge is status-only: merged rows show a red **Clean** removal button in the bar instead of a separate **×**. The add-terminal (+) action remains available on summaries without sessions. A held merged worktree has no removal button; its locked Merged badge stays to the left of ⋯ and +. Clean enters the existing lifecycle preflight and confirmation workflow; cancellation preserves the worktree. Branches show **⎇**; merged branches show a purple **⌥**; the main checkout shows **✳**. A lock in the Merged pill marks a worktree that cleanup must keep (dirty files, unsafe removal or a sweep refusal); the tooltip gives the reason. Done subagents fold into **› N done**. Repository header counts (working, needs you) are small chips.
 
 Rich parent terminal rows show N agents in each other repository containing live children. Clicking reveals the child group, repository and workspace, then selects a child through existing terminal navigation. Session placement and same-branch nesting stay intact; closed children disappear from summaries.
 

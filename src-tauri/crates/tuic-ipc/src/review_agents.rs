@@ -23,7 +23,7 @@ fn git_executable() -> PathBuf {
 
 /// Resolve linked worktrees to the same repository, without trusting path prefixes.
 pub fn repository_key(path: &Path) -> Option<PathBuf> {
-    let output = std::process::Command::new(git_executable())
+    let output = crate::process::background_command(git_executable())
         .args(["-C"])
         .arg(path)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -32,7 +32,7 @@ pub fn repository_key(path: &Path) -> Option<PathBuf> {
     if !output.status.success() {
         return None;
     }
-    std::fs::canonicalize(String::from_utf8(output.stdout).ok()?.trim()).ok()
+    crate::paths::canonicalize_verbatim(String::from_utf8(output.stdout).ok()?.trim()).ok()
 }
 
 /// Live local agents only; a shell or another repository can never receive feedback.
@@ -80,7 +80,7 @@ pub fn review_agents(rows: &Value, repo: &Path) -> Result<Vec<Value>, String> {
 mod tests {
     use super::*;
     fn git(root: &Path, args: &[&str]) {
-        let output = std::process::Command::new("git")
+        let output = crate::process::background_command("git")
             .arg("-C")
             .arg(root)
             .args(args)

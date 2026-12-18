@@ -96,6 +96,7 @@
 	.control { font-size: 16px; min-height: 44px; }
 	/* iOS Safari ignores min-height on a native single-line select, which left it
 	   at 36px beside 44px buttons. A fixed height applies there. */
+/* DEFERRED (2026-12-17) — PurgeCSS strips pseudo-class arguments here in production; rewriting this selector needs an isolated visual check for select height. */
 	.select:not([multiple]):where(:not([size]), [size="1"]) { height: 44px; }
     /* Keep the whole 44px as a hit region, not 42px inside a 1px border. */
     .segmented { min-height: 44px; border: 0; box-shadow: inset 0 0 0 1px var(--border); }
@@ -151,6 +152,7 @@
 .danger { background: var(--error); border-color: var(--error); color: var(--text-on-error); }
 .secondary:hover:enabled, .ghost:hover:enabled, .circleButton:hover:enabled > :is(.secondary, .ghost) { background: var(--bg-highlight); }
 .primary:hover:enabled, .danger:hover:enabled, .circleButton:hover:enabled > :is(.primary, .danger) { filter: brightness(1.1); }
+/* DEFERRED (2026-12-17) — PurgeCSS strips pseudo-class arguments here in production; rewriting this selector needs an isolated visual check for pressed borders. */
 .button:where(:not(.noPressedIndicator))[aria-pressed="true"], .circleButton:where(:not(.noPressedIndicator))[aria-pressed="true"] > .circleSurface { border-color: var(--accent); }
 
 /* Promoted from Settings: Expert's 36x20 track is the shared switch look. */

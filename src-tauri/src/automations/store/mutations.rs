@@ -52,10 +52,17 @@ impl RunStore {
         {
             return Err("invalid backwards automation transition".into());
         }
+        // A dismissal covers one displayed state; a new state is a new notice.
+        if run.status != next {
+            run.attention_dismissed_ms = None;
+        }
         run.status = next;
         run.updated_ms = now_ms;
         if !next.is_open() {
             run.finished_ms = Some(now_ms);
+        }
+        if let Some(value) = details.target_binding {
+            run.target_binding = Some(value);
         }
         if let Some(value) = details.task_id {
             run.task_id = Some(value);

@@ -5,9 +5,10 @@ use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{Arc, OnceLock},
 };
+use tuic_ipc::paths::CanonicalPath as _;
 
 fn replay_python() -> &'static str {
     static PYTHON: OnceLock<String> = OnceLock::new();
@@ -25,9 +26,9 @@ fn replay_python() -> &'static str {
         ]);
         candidates
             .into_iter()
-            .filter_map(|path: PathBuf| path.canonicalize().ok())
+            .filter_map(|path: PathBuf| path.canonical_path().ok())
             .find(|path| {
-                Command::new(path)
+                tuic_ipc::process::background_command(path)
                     .args(["-c", "import tomllib"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())

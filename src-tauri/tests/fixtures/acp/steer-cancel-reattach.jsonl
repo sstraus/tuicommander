@@ -1,0 +1,14 @@
+// Hand-written, not recorded: a fresh agent process after the previous one was
+// disconnected while it never settled a cancel. It replays the same durable
+// session and idles. Any session/prompt here is a protocol failure: the
+// reattach must dispatch nothing.
+{"step":"expect","method":"initialize","capture":"c1","params":{"protocolVersion":2}}
+{"step":"respond","to":"c1","result_file":"ego-0.4.23-v2-initialize.json"}
+{"step":"expect","method":"session/resume","capture":"c2","params":{"sessionId":"steer-session"}}
+{"step":"notify","method":"session/update","params":{"sessionId":"steer-session","update":{"sessionUpdate":"user_message","messageId":"01a22646-3ddc-777b-b523-365e827a3760","content":[{"type":"text","text":"owner turn"}]}}}
+{"step":"notify","method":"session/update","params":{"sessionId":"steer-session","update":{"sessionUpdate":"replay_complete"}}}
+{"step":"notify","method":"session/update","params":{"sessionId":"steer-session","update":{"sessionUpdate":"state_update","state":"idle","background":[]}}}
+{"step":"respond","to":"c2","result":{}}
+{"step":"expect","method":"session/prompt","capture":"c3","params":{"sessionId":"steer-session","prompt":[{"type":"text","text":"Resend"}]}}
+{"step":"respond","to":"c3","result":{"messageId":"01a22646-48f4-70ef-a5e9-2aa9c3dd4624"}}
+{"step":"await_stdin_eof"}

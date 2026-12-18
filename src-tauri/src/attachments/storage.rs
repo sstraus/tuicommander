@@ -46,7 +46,7 @@ fn checked_directory(path: &Path, create: bool) -> Result<(), String> {
 }
 
 fn root(data_dir: &Path, create: bool) -> Result<PathBuf, String> {
-    let data = std::fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
+    let data = tuic_ipc::paths::canonicalize_verbatim(data_dir).map_err(|e| e.to_string())?;
     let root = data.join("attachments");
     checked_directory(&root, create)?;
     Ok(root)

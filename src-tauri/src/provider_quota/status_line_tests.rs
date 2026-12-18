@@ -18,7 +18,7 @@ fn stdin_for(project: &Path) -> String {
 #[tokio::test]
 async fn relayed_status_line_output_matches_user_command() {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let dir = crate::test_support::short_socket_tempdir();
     let config = dir.path().join("claude config");
@@ -69,7 +69,7 @@ async fn relayed_status_line_output_matches_user_command() {
             stdin.clone(),
         );
         tokio::task::spawn_blocking(move || {
-            let mut child = Command::new("/bin/sh");
+            let mut child = tuic_ipc::process::background_command("/bin/sh");
             child
                 .args(["-c", &command])
                 .current_dir(&project)

@@ -2,6 +2,8 @@
 use axum::http::{HeaderMap, StatusCode, header};
 #[cfg(feature = "desktop")]
 use axum::response::{IntoResponse, Redirect, Response};
+#[cfg(debug_assertions)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 #[cfg(feature = "desktop")]
 use include_dir::{Dir, include_dir};
@@ -84,12 +86,12 @@ fn spa_fallback_file(path: &str) -> &str {
 fn serve_file(path: &str) -> Response {
     #[cfg(debug_assertions)]
     {
-        let base = match std::path::Path::new(DEV_DIST_PATH).canonicalize() {
+        let base = match std::path::Path::new(DEV_DIST_PATH).canonicalize_verbatim() {
             Ok(p) => p,
             Err(_) => std::path::PathBuf::from(DEV_DIST_PATH),
         };
         let candidate = base.join(path);
-        if let Ok(canonical) = candidate.canonicalize()
+        if let Ok(canonical) = candidate.canonicalize_verbatim()
             && canonical.starts_with(&base)
             && let Ok(bytes) = std::fs::read(&canonical)
         {

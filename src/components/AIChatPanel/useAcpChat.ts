@@ -133,8 +133,32 @@ export type AcpChatClient = Pick<
 	| "forkSession"
 >;
 
+/**
+ * The host's structured refusal behind a failure, whichever transport carried
+ * it: IPC rejects with the object, HTTP with an Error whose message holds the
+ * JSON body. Null for anything the host did not answer (a lost reply, a network error).
+ */
+function hostRefusal(failure: unknown): AcpClientError | null {
+	let error = failure;
+	if (error instanceof Error || typeof error === "string") {
+		const message = error instanceof Error ? error.message : error;
+		const start = message.indexOf("{");
+		if (start < 0) return null;
+		try {
+			error = JSON.parse(message.slice(start));
+		} catch {
+			return null;
+		}
+	}
+	if (!error || typeof error !== "object") return null;
+	const refusal = error as Partial<AcpClientError>;
+	return typeof refusal.code === "string" && typeof refusal.message === "string" ? (refusal as AcpClientError) : null;
+}
+
 /** A refusal, as a person reads it. Rust answers with an `AcpClientError`. */
 function describe(error: unknown): string {
+	const refusal = hostRefusal(error);
+	if (refusal) return refusal.message;
 	if (typeof error === "string") return error;
 	if (error && typeof error === "object" && "message" in error) {
 		return String((error as Partial<AcpClientError>).message);
@@ -150,20 +174,8 @@ const RESOURCE_NOT_FOUND = -32002;
  * agent_error, not not_found; the agent's code and `data.sessionId` say which, never the text.
  */
 function missingSavedSession(failure: unknown, session: AcpSessionId): boolean {
-	let error = failure;
-	if (error instanceof Error || typeof error === "string") {
-		const message = error instanceof Error ? error.message : error;
-		const start = message.indexOf("{");
-		if (start < 0) return false;
-		try {
-			error = JSON.parse(message.slice(start));
-		} catch {
-			return false;
-		}
-	}
-	if (!error || typeof error !== "object") return false;
-	const refusal = error as Partial<AcpClientError>;
-	if (refusal.code !== "agent_error" || refusal.operation !== "load" || refusal.agentCode !== RESOURCE_NOT_FOUND)
+	const refusal = hostRefusal(failure);
+	if (refusal?.code !== "agent_error" || refusal.operation !== "load" || refusal.agentCode !== RESOURCE_NOT_FOUND)
 		return false;
 	// A deleted session carries no id; a named one must be this session.
 	const named = (refusal.agentData as { sessionId?: unknown } | null | undefined)?.sessionId;
@@ -290,15 +302,23 @@ export function createAcpChat(
 	);
 
 	async function openCustom(request: ChatOpenRequest, isCurrent = () => true, publish = true): Promise<boolean> {
-		const opened = await guard("opening configured conversation", () => client.openConversation(request), isCurrent);
-		if (!opened || !isCurrent()) return false;
+		const attempt = client.openConversation(request);
+		// A superseded open still resolves: ego has already created and persisted its conversation.
+		const opened =
+			(await guard("opening configured conversation", () => attempt, isCurrent)) ?? (await attempt.catch(() => null));
+		if (!opened) return false;
+		setLaunches((current) => ({ ...current, [opened.sessionId]: opened.launch }));
+		if (!isCurrent()) {
+			// A superseded new conversation still owns a tab; it must not take the focus.
+			if (!request.sessionId) aiChatTabs.append(TABS, opened.sessionId);
+			return false;
+		}
 		binding = {
 			connectionId: opened.connection.connectionId,
 			sessionId: opened.sessionId,
 			root: opened.launch.workspace,
 			launch: opened.launch,
 		};
-		setLaunches((current) => ({ ...current, [opened.sessionId]: opened.launch }));
 		addSessionTab(opened.sessionId, !request.sessionId && !aiChatTabs.active(TABS) ? null : undefined);
 		setRoot(opened.launch.workspace);
 		setConnectionId(binding.connectionId);
@@ -1139,7 +1159,9 @@ export function createAcpChat(
 				}
 				appLogger.error("ai-chat", "sending the turn failed", failure);
 				if (connectionId() === current.id && sessionId() === current.session) setError(describe(failure));
-				if (owner.correction) {
+				// A refusal the host answered was issued before anything was sent. Only
+				// a lost reply may leave a sent correction in flight.
+				if (owner.correction && !hostRefusal(failure)) {
 					// Losing the invoke reply may leave a sent prompt in flight.
 					update({ unconfirmed: true });
 					dispatched = true;
@@ -1216,6 +1238,8 @@ export function createAcpChat(
 		canRetryProvider,
 		retryProviderDisabled,
 		busy,
+		/** Stop was asked and the agent has not confirmed it: only the agent's own idle settles the turn. */
+		stopping: () => attachment()?.state === "cancelling",
 		activity,
 		working,
 		workingLabel: () => {

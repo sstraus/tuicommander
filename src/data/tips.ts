@@ -43,6 +43,42 @@ export const CONTEXTUAL_TIPS = {
 
 export const TIPS: Tip[] = [
 	{
+		feature: "Custom mods",
+		description:
+			"Add a single JavaScript or CSS file from Manage plugins → Custom → Open folder, then review and approve it on the desktop.",
+		shortcut: null,
+	},
+	{
+		feature: "Workflow delegation in Crew",
+		description:
+			"Ask the Orchestrator to delegate a story or plan to a workflow. Open Crew to see the run and its implementers by state, without a mail digest.",
+		shortcut: null,
+	},
+	{
+		feature: "Hand work by reference",
+		description:
+			"Right-click a branch, PR, failing CI chip, story or issue and choose Hand to. Open its receipt from the toast or branch chip.",
+		shortcut: null,
+	},
+	{
+		feature: "Project design with the Architect",
+		description:
+			"Open Architect from the Command Palette for project design in a bot tab. AI Chat stays separate for unrelated questions, with its existing models, settings and history.",
+		shortcut: null,
+	},
+	{
+		feature: "Bot sidebar shortcuts",
+		description:
+			"Hold Cmd+Ctrl on macOS or Ctrl+Alt on Windows/Linux to reveal sidebar shortcuts: 1 opens the Orchestrator, 2 the Architect, and visible branches start at 3.",
+		shortcut: null,
+	},
+	{
+		feature: "Bot conversation history",
+		description:
+			"Open Bots from the Command Palette to read retained conversations across session rotations. The Bot menu pauses triggers, stops child sessions, rotates the session or confirms deletion.",
+		shortcut: null,
+	},
+	{
 		feature: "Follow a mid-turn correction",
 		description:
 			"AI Chat shows whether a correction is queued, delivered in the active turn, or not delivered. Use Resend on an explicitly rejected correction. Stop leaves your unsent draft alone.",
@@ -88,6 +124,12 @@ export const TIPS: Tip[] = [
 		feature: "Live workflow runs and approvals",
 		description:
 			"Open Preview & runs to select an active or recent workflow and follow its pinned graph. Approval requests open a real dialog; Later keeps their pending count until a client answers or the run ends.",
+		shortcut: null,
+	},
+	{
+		feature: "Workflow drafts from conversation",
+		description:
+			"Ask a project agent to propose a workflow from a template or change a draft. Review the routes and warnings before saving. Saving a draft does not publish or start it.",
 		shortcut: null,
 	},
 	{
@@ -505,7 +547,7 @@ export const TIPS: Tip[] = [
 	},
 	{
 		feature: "Touch Branch Actions",
-		description: "Swipe a sidebar branch left for More, Add Terminal, and worktree removal. Hold + to choose an agent.",
+		description: "Touch and hold a sidebar branch to open its menu: Add Terminal, agents, and worktree removal.",
 		shortcut: null,
 	},
 	{

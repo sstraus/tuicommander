@@ -32,7 +32,7 @@ async fn live_copilot_is_bot_and_outdated_thread_keeps_original_line() {
             vec!["init", "--quiet"],
             vec!["remote", "add", "origin", remote],
         ] {
-            let output = std::process::Command::new("git")
+            let output = tuic_ipc::process::background_command("git")
                 .current_dir(&path)
                 .env_remove("GH_TOKEN")
                 .args(args)
@@ -140,7 +140,7 @@ async fn live_open_prompt_has_an_eligible_finding() {
         vec!["init", "--quiet"],
         vec!["remote", "add", "origin", remote.as_str()],
     ] {
-        let output = std::process::Command::new("git")
+        let output = tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .env_remove("GH_TOKEN")
             .args(args)

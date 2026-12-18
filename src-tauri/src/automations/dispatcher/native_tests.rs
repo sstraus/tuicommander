@@ -44,7 +44,11 @@ async fn native_worktree_uses_configured_base_and_existing_workspace_uses_reposi
     let effects = NativeEffects(state);
     let mut definition = definition(&repo);
     let existing = effects.workspace(&definition, "existing").await.unwrap();
-    assert_eq!(Path::new(&existing.path), repo.canonicalize().unwrap());
+    // Production keeps the verbatim Windows spelling here (story 3581-da01).
+    assert_eq!(
+        Path::new(&existing.path),
+        repo.canonicalize_verbatim().unwrap()
+    );
     assert!(existing.id.is_none());
     definition.workspace = Workspace::NewPerRun {
         base_branch: "configured-base".into(),

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -230,7 +230,7 @@ struct Connection {
 
 impl Connection {
     fn spawn(command: &AdapterCommand, project_root: &Path) -> Result<Self, String> {
-        let mut child = Command::new(&command.program)
+        let mut child = tuic_ipc::process::background_command(&command.program)
             .args(&command.args)
             .current_dir(project_root)
             .stdin(Stdio::piped())

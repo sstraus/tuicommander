@@ -8,6 +8,7 @@
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tuic_ipc::paths::CanonicalPath as _;
 
 use dashmap::DashMap;
 use tokio::sync::Semaphore;
@@ -197,7 +198,7 @@ fn validate_cwd(cwd: &str) -> Result<std::path::PathBuf, String> {
         return Err("Working directory must be an absolute path".into());
     }
     let canonical = path
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve working directory: {e}"))?;
     Ok(canonical)
 }
@@ -311,8 +312,8 @@ async fn run_cli(
         None
     };
 
-    // Build std Command first for apply_no_window, then convert to async
-    let mut std_cmd = Command::new(binary_path);
+    // Build a std Command, then convert to async
+    let mut std_cmd = tuic_ipc::process::background_command(binary_path);
     std_cmd.args(args);
     // The PATH the program was resolved from, so a `#!/usr/bin/env node`
     // script in a user install folder finds its interpreter.
@@ -324,7 +325,6 @@ async fn run_cli(
     }
     std_cmd.stdout(std::process::Stdio::piped());
     std_cmd.stderr(std::process::Stdio::piped());
-    crate::cli::apply_no_window(&mut std_cmd);
 
     // Audit log: record invocation before execution
     let start = Instant::now();
@@ -461,7 +461,7 @@ mod tests {
 
     fn output_child(script: &str) -> tokio::process::Child {
         let (shell, flag) = crate::test_support::host_shell();
-        tokio::process::Command::new(shell)
+        tuic_ipc::process::background_tokio_command(shell)
             .args([flag, script])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -750,9 +750,9 @@ mod tests {
             .await
             .expect("an existing absolute folder outside home is accepted");
         let child_cwd = std::path::PathBuf::from(stdout.trim())
-            .canonicalize()
+            .canonical_path()
             .expect("child cwd exists");
-        assert_eq!(child_cwd, outside.canonicalize().expect("outside dir"));
+        assert_eq!(child_cwd, outside.canonical_path().expect("outside dir"));
     }
 
     // Catches: malformed external input selects an unintended fallback working directory.
@@ -1106,7 +1106,7 @@ mod tests {
 
     fn budget_command(script: &str) -> Command {
         let (shell, flag) = crate::test_support::host_shell();
-        let mut cmd = Command::new(shell);
+        let mut cmd = tuic_ipc::process::background_command(shell);
         cmd.args([flag, script])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1258,21 +1258,23 @@ mod tests {
         assert!(status.success());
         #[cfg(unix)]
         {
-            let pid = std::fs::read_to_string(&markers[0]).expect("pid");
-            let pid = pid.trim();
+            let pid_text = std::fs::read_to_string(&markers[0]).expect("pid");
+            let pid_text = pid_text.trim();
+            let pid: u32 = pid_text.parse().expect("numeric pid");
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let stat = std::process::Command::new("ps")
-                    .args(["-o", "stat=", "-p", pid])
-                    .output()
-                    .expect("ps");
-                let stat = String::from_utf8_lossy(&stat.stdout);
-                if stat.trim().is_empty() || stat.trim_start().starts_with('Z') {
+                // Gone, or an unreaped zombie of this process: either way it no longer runs.
+                // Natively, not via `ps`, which sandboxed hosts cannot exec.
+                // A failed listing must not read as "no zombies": an unreaped zombie counts
+                // as alive, so the loop would spin to the deadline and blame the child.
+                let zombies = tuic_core::process_info::zombie_children(std::process::id())
+                    .expect("list this process's zombie children");
+                if !tuic_core::process_info::is_alive(pid) || zombies.contains(&pid) {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "cancelled child {pid} still runs"
+                    "cancelled child {pid_text} still runs"
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

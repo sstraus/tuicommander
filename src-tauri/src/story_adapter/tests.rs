@@ -5,6 +5,7 @@
 use super::*;
 use std::time::Instant;
 use tempfile::TempDir;
+use tuic_ipc::paths::CanonicalPath as _;
 
 fn scratch() -> TempDir {
     TempDir::new_in(crate::test_support::test_temp_root()).unwrap()
@@ -60,8 +61,8 @@ fn reference_adapter_round_trip_conforms_to_protocol() {
     assert_eq!(created.status, "pending");
     assert_eq!(backend.get_story(&created.id).unwrap(), created);
     assert_eq!(
-        info.watch_paths[0].canonicalize().unwrap(),
-        store.canonicalize().unwrap()
+        info.watch_paths[0].canonical_path().unwrap(),
+        store.canonical_path().unwrap()
     );
 
     let checked = backend

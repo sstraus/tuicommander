@@ -75,10 +75,10 @@ mod tests {
         native_github_git::{Transfer, transfer_args},
         neutral_trigger_fixture::fixture,
     };
-    use std::{path::Path, process::Command};
+    use std::path::Path;
 
     fn git(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = tuic_ipc::process::background_command("git")
             .current_dir(path)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", path.join("absent-global-gitconfig"))
@@ -111,7 +111,7 @@ mod tests {
         let first = git(&local, &["rev-parse", "HEAD"]);
         let remote = root.join("remote.git").to_string_lossy().into_owned();
         let push = |action| {
-            Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .current_dir(&local)
                 .args(transfer_args(&remote, action))
                 .output()

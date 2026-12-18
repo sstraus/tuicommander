@@ -3,11 +3,35 @@ use super::neutral::NeutralStartRequest;
 use serde::Deserialize;
 #[cfg(not(feature = "desktop"))]
 use std::path::PathBuf;
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
 
 type TokenFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+#[derive(Clone, Copy)]
+pub(crate) enum CredentialKind {
+    GitHub,
+    OpenaiCodex,
+}
+impl CredentialKind {
+    #[cfg(not(feature = "desktop"))]
+    fn wire(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::OpenaiCodex => "openai-codex",
+        }
+    }
+}
 pub(crate) trait LeaseResolver: Send + Sync {
-    fn resolve<'a>(&'a self, repository: &'a str, bearer: &'a str) -> TokenFuture<'a>;
+    fn resolve<'a>(
+        &'a self,
+        kind: CredentialKind,
+        repository: &'a str,
+        bearer: &'a str,
+    ) -> TokenFuture<'a>;
 }
 
 // Deliberately neither Debug nor Serialize: bearer values must not enter logs or receipts.
@@ -143,6 +167,30 @@ impl FactoryCredentials {
         run: &str,
         repository: &str,
     ) -> Result<Option<String>, String> {
+        self.resolve(run, Some(repository), CredentialKind::GitHub)
+            .await
+    }
+
+    /// Launch-only: never cache or copy this environment into run state.
+    pub(crate) async fn connection_env(
+        &self,
+        run: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, String> {
+        self.resolve(run, None, CredentialKind::OpenaiCodex)
+            .await
+            .map(|token| {
+                token.map(|token| BTreeMap::from([("OPENAI_CODEX_ACCESS_TOKEN".into(), token)]))
+            })
+            // Resolver errors are untrusted and may contain response/credential bytes.
+            .map_err(|_| "workflow subscription credential is unavailable".into())
+    }
+
+    async fn resolve(
+        &self,
+        run: &str,
+        repository: Option<&str>,
+        kind: CredentialKind,
+    ) -> Result<Option<String>, String> {
         let Some(resolver) = self.resolver.read().clone() else {
             return Ok(None);
         };
@@ -155,10 +203,21 @@ impl FactoryCredentials {
                 .cloned()
                 .ok_or("factory run credential binding is unavailable")?
         };
-        if entry.repository != repository {
+        if repository.is_some_and(|repository| entry.repository != repository) {
             return Err("factory credential repository differs".into());
         }
-        let token = resolver.resolve(repository, &entry.bearer).await?;
+        let token = resolver
+            .resolve(kind, &entry.repository, &entry.bearer)
+            .await?;
+        let bindings = self.bindings.lock();
+        if !bindings
+            .runs
+            .get(run)
+            .and_then(|reference| bindings.references.get(reference))
+            .is_some_and(|current| Arc::ptr_eq(current, &entry))
+        {
+            return Err("factory run credential binding is unavailable".into());
+        }
         if token.is_empty() || token.len() > 8192 || token.chars().any(char::is_whitespace) {
             return Err("node credential response is invalid".into());
         }
@@ -170,7 +229,12 @@ impl FactoryCredentials {
 struct NodeResolver(PathBuf);
 #[cfg(not(feature = "desktop"))]
 impl LeaseResolver for NodeResolver {
-    fn resolve<'a>(&'a self, repository: &'a str, bearer: &'a str) -> TokenFuture<'a> {
+    fn resolve<'a>(
+        &'a self,
+        kind: CredentialKind,
+        repository: &'a str,
+        bearer: &'a str,
+    ) -> TokenFuture<'a> {
         Box::pin(async move {
             #[cfg(unix)]
             {
@@ -179,7 +243,7 @@ impl LeaseResolver for NodeResolver {
                 let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     let mut stream = tokio::net::UnixStream::connect(&self.0).await
                         .map_err(|_| "node credential socket is unavailable")?;
-                    let body = serde_json::to_vec(&serde_json::json!({"kind":"github", "repository":repository,"bearer":bearer}))
+                    let body = serde_json::to_vec(&serde_json::json!({"kind":kind.wire(), "repository":repository,"bearer":bearer}))
                         .map_err(|_| "node credential request is invalid")?;
                     let header = format!("POST /credential HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
                     stream.write_all(header.as_bytes()).await.map_err(|_| "node credential request failed")?;
@@ -204,7 +268,7 @@ impl LeaseResolver for NodeResolver {
             }
             #[cfg(not(unix))]
             {
-                let _ = (repository, bearer);
+                let _ = (kind, repository, bearer);
                 Err("factory node credential sockets require Unix".into())
             }
         })
@@ -225,7 +289,7 @@ mod tests {
         revoked: AtomicBool,
     }
     impl LeaseResolver for Resolver {
-        fn resolve<'a>(&'a self, _: &'a str, _: &'a str) -> TokenFuture<'a> {
+        fn resolve<'a>(&'a self, _: CredentialKind, _: &'a str, _: &'a str) -> TokenFuture<'a> {
             Box::pin(async move {
                 if self.revoked.load(Ordering::Acquire) {
                     Err("lease revoked".into())
@@ -237,7 +301,7 @@ mod tests {
     }
 
     /// A factory run bound to a live lease on a worker that has no account token.
-    fn live_factory_run(
+    pub(super) fn live_factory_run(
         f: &Fixture,
         letter: char,
     ) -> super::super::neutral_execution::NeutralExecution {
@@ -605,3 +669,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix, not(feature = "desktop")))]
+#[path = "factory_connection_env_tests.rs"]
+mod connection_env_tests;

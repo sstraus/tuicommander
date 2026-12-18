@@ -412,6 +412,7 @@ fn agent_action_requires_blocking_pool(action: &str) -> bool {
         action,
         "spawn"
             | "list_run_configs"
+            | "question"
             | "send"
             | "inbox"
             | "subscribe"
@@ -841,6 +842,8 @@ async fn dispatch_mcp_tool_call_with_context(
 
         "progress" => handle_progress(state, args, mcp_session_id).await,
         "ui" => handle_ui_unified(state, addr, args, mcp_session_id).await,
+        "custom" if caller.is_owner() => crate::custom_mods::mcp(state, args).await,
+        "custom" => serde_json::json!({"error": "Custom mods require owner access"}),
         "plugin_dev_guide" => {
             serde_json::json!({"content": super::plugin_docs::PLUGIN_DOCS})
         }
@@ -1912,7 +1915,7 @@ mod session_placement_tests {
             );
         }
         fn git(dir: &std::path::Path, args: &[&str]) {
-            let output = std::process::Command::new("git")
+            let output = tuic_ipc::process::background_command("git")
                 .args([
                     "-c",
                     "user.name=Placement Test",

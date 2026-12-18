@@ -272,6 +272,12 @@ pub struct ProgressRecentInput {
     /// Clamped to 1..=MAX_PAGE_LIMIT.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Select results for the user, excluding host hand-offs and outgoing questions.
+    #[serde(default)]
+    pub inbox: bool,
+    /// Return entries older than this id; pagination has no history window.
+    #[serde(default)]
+    pub cursor: Option<i64>,
 }
 
 /// One cross-project row: the entry, and whether its project saw it.

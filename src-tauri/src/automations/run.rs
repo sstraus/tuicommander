@@ -11,6 +11,17 @@ pub const OUTPUT_LIMIT: usize = 256 * 1024;
 pub enum RunTrigger {
     Scheduled { occurrence_ms: i64 },
     Manual,
+    Webhook,
+    RemoteWebhook { data: String },
+}
+
+impl RunTrigger {
+    pub(crate) fn prompt(&self, saved: &str) -> String {
+        match self {
+            Self::RemoteWebhook { data } => format!("{saved}\n\n{data}"),
+            _ => saved.to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
@@ -89,8 +100,26 @@ pub struct PrecheckContext {
     pub bytes: u64,
 }
 
+/// Native ownership returned by the existing target service, never a UI-selected session.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum TargetBinding {
+    Bot {
+        bot_id: String,
+        connection_id: crate::acp::AcpConnectionId,
+        session_id: String,
+        turn_id: crate::acp::AcpTurnId,
+    },
+    Workflow {
+        project: String,
+        run_id: String,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct AutomationRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_binding: Option<TargetBinding>,
     pub id: String,
     pub definition: AutomationDefinition,
     pub trigger: RunTrigger,
@@ -117,11 +146,15 @@ pub struct AutomationRun {
     #[serde(default)]
     pub precheck_context: Option<PrecheckContext>,
     pub reason: Option<String>,
+    /// Set when the user dismissed this failed occurrence from Needs You.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_dismissed_ms: Option<i64>,
 }
 
 /// Fields learned after reservation; terminal records reject later mutations.
 #[derive(Clone, Debug, Default)]
 pub struct RunDetails {
+    pub(crate) target_binding: Option<TargetBinding>,
     pub task_id: Option<String>,
     pub session_id: Option<String>,
     pub workspace: Option<String>,
@@ -174,4 +207,13 @@ impl SummaryWindow {
 pub struct RunSummary {
     pub total: u64,
     pub by_status: BTreeMap<RunStatus, u64>,
+}
+
+/// Compact actionable run projection for the Activity Dashboard.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AutomationActivityAlert {
+    pub id: String,
+    pub name: String,
+    pub status: RunStatus,
+    pub at_ms: i64,
 }

@@ -124,6 +124,7 @@ fn tool_capability(tool: &str) -> Option<&'static str> {
         "workflow" => Some("workflow"),
         "automations" => Some("automations"),
         "ui" => Some("ui"),
+        "custom" => Some("custom"),
         "browser" => Some("browser"),
         "secret" => Some("secret"),
         "progress" => Some("progress"),
@@ -162,6 +163,7 @@ pub(crate) fn catalog() -> Vec<serde_json::Value> {
         ("progress", "Progress tracking", "Record outcomes; global Progress tracking must also be enabled.", "progress", "always"),
         ("diagnostics", "Diagnostics / JS inspection", "Inspect diagnostics and execute frontend inspection scripts.", "debug", "rare"),
         ("plugin_reference", "Plugin authoring reference", "Read the plugin development guide.", "plugin_dev_guide", "rare"),
+        ("custom", "Custom mods", "Manage custom mods and their settings.", "custom", "rare"),
         ("voice", "Spoken replies", "Caller-bound speech; voice configuration remains required.", "voice", "conditional"),
         ("telegram", "Telegram", "Send external messages; requires Telegram configuration.", "telegram", "conditional"),
         ("remote_deployment", "Remote daemon deployment", "Preview and update connected remote daemons with deployment consent.", "remote", "conditional"),
@@ -192,7 +194,9 @@ mod tests {
                     "progress",
                 ],
             ),
-            ("rare", vec!["debug", "plugin_dev_guide"]),
+            // TEST-CHANGE: custom is an independent tool, not a member of the
+            // plugin guide domain; its denial must not alter legacy guide policy.
+            ("rare", vec!["debug", "plugin_dev_guide", "custom"]),
             ("conditional", vec!["voice", "telegram", "remote"]),
         ];
         let catalog = catalog();

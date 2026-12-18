@@ -46,7 +46,7 @@ pub use activity::{
 };
 pub use events::{AcpEventJournal, AcpEventStream};
 pub use manager::StdioBridgeSource;
-pub use manager::{AcpClientManager, INITIALIZE_TIMEOUT};
+pub use manager::{AcpClientManager, AcpWakeTicket, INITIALIZE_TIMEOUT};
 pub use mcp_bridge::{
     McpBridgeError, McpBridgeHost, McpGrant, McpNotify, McpReply, McpServerFrame,
 };
@@ -224,6 +224,13 @@ pub(crate) const AI_CHAT_DEFAULT_INSTRUCTIONS: &str =
 pub struct LaunchSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
+}
+
+/// Resolve off the runtime thread and use the same path spelling for `-C`,
+/// the child cwd and reconnect. An old verbatim workspace is a valid input.
+pub(crate) async fn program_path(path: &Path) -> std::io::Result<PathBuf> {
+    let resolved = tokio::fs::canonicalize(path).await?;
+    Ok(tuic_ipc::paths::program_path(&resolved).to_owned())
 }
 
 pub fn launch_spec(config: &EgoAcpConfig, root: &Path) -> Result<LaunchSpec, AcpClientError> {
@@ -1121,6 +1128,9 @@ impl AcpAttachmentSnapshot {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpConnectionSnapshot {
+    /// Content-addressed engagement version pinned when this process was launched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_version: Option<String>,
     pub connection_id: AcpConnectionId,
     pub generation: u64,
     pub state: AcpConnectionState,

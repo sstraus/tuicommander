@@ -60,9 +60,6 @@ pub(crate) fn parse(body: Value) -> Result<Request, String> {
             ));
         }
     }
-    if request.spawn["prompt"].as_str().is_none() {
-        return Err("spawn.prompt is required".into());
-    }
     let mut args = request.spawn.clone();
     args["action"] = serde_json::json!("spawn");
     let spawn_request = super::spawn_adapter::parse(&args).map_err(|error| {

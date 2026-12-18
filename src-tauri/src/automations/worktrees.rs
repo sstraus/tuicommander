@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 use tuic_git::worktree::{WorkspaceCommitStatus, WorkspaceRemovalSafety};
+use tuic_ipc::paths::CanonicalPath as _;
 
 #[derive(Serialize)]
 pub(crate) struct CleanupPreview {
@@ -93,10 +94,10 @@ fn inspect(state: &Arc<AppState>, run: &AutomationRun) -> CleanupPreview {
         let repo = Path::new(&run.definition.repository);
         let resolved = tuic_git::worktree::resolve_any_workspace(repo, id)?;
         let current = Path::new(&resolved.path)
-            .canonicalize()
+            .canonicalize_verbatim()
             .map_err(|e| e.to_string())?;
-        if current != saved.canonicalize().map_err(|e| e.to_string())?
-            || current == repo.canonicalize().map_err(|e| e.to_string())?
+        if current != saved.canonicalize_verbatim().map_err(|e| e.to_string())?
+            || current == repo.canonicalize_verbatim().map_err(|e| e.to_string())?
             || resolved.branch != format!("automation/{}", run.id)
         {
             return Err("Recorded automation workspace identity changed".into());

@@ -448,6 +448,10 @@ serving a configuration the disk disagrees with. See
 
 ### Agents
 
+The native MCP `agent` tool accepts `work_item: {source, id}` on `spawn` and
+inside a `send` report. The source values are `story`, `plan`, `issue`, `pr` and
+`request`; both advertised and validating schemas include plan references.
+
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/agents/detect` | Detect installed agents and IDEs |
@@ -1247,7 +1251,7 @@ the usual configuration gates.
 
 ### Capability cutover and client migration
 
-`mcp_capabilities` is the persisted policy object. `denied` defaults to `["diagnostics"]`. Settings access has one switch, the host-only `settings_mcp_enabled` opt-in; `settings` is not a capability, and a legacy `settings` denial migrates to that switch turned off. Parent capabilities deny every action in their domain; member capabilities deny only their actions. Listing, search, exact schema lookup and direct/meta dispatch apply the same live policy, including before the search index refreshes.
+`mcp_capabilities` is the persisted policy object. `denied` defaults to `["diagnostics"]`. Settings access has one switch, the host-only `settings_mcp_enabled` opt-in; `settings` is not a capability, and a legacy `settings` denial migrates to that switch turned off. Parent capabilities deny every action in their domain; member capabilities deny only their actions. Custom mods have an independent switch in the rarely needed section: a plugin guide denial does not deny custom operations, or vice versa. Listing, search, exact schema lookup and direct/meta dispatch apply the same live policy, including before the search index refreshes.
 
 On the first load, `disabled_native_tools` migrates to this object and is removed on save. Mappings: `task` → `agent_tasks`; `story` → `story`; `workflow_run` → `workflow.run`; `workflow_story_create` → `workflow.proposals`; `workflow_report` → `workflow.reports`; `workflow_launch` → `workflow.launch`; `design_mode` → `design`; `debug` → `diagnostics`; `remote` → `remote_deployment`; `plugin_dev_guide` → `plugin_reference`. Other current tool names map to the same-named capability. An old parent denial still denies all grouped actions. Unknown names are logged and retained in `migration_unknown_tools`; Settings displays them for review. They are not silently dropped.
 
@@ -1384,6 +1388,11 @@ arguments for a separately named tool, which validates its own input.
 #### Send to the coordinator without discovery
 
 Use `agent action=send to=orchestrator message=<text>` without `list_peers`.
+A managed child reports with `agent action=send to=parent message=<report>`: `parent`
+is reserved and resolves to the caller's spawning parent; a caller with no parent gets an
+error instead of reaching a peer named `parent`. Managed child launch instructions
+include native and collapsed MCP calls, plus a shell fallback:
+`tuic mcp agent '{"action":"send","to":"parent","message":"<report>"}'`.
 The reserved address selects registered `orchestrator=true` peers in the caller's
 managed parent chain. If that chain has no role, it selects a unique registered
 orchestrator with the caller's registered `path`; an unset caller path considers
@@ -1451,7 +1460,9 @@ bell history to the repository that raised it. Callers do not provide this field
 Alongside it the toast carries `origin_session_id`, the caller's TUIC session,
 taken from the same lookup. A repo holds many tabs, so the path alone cannot
 navigate: this is what lets a client focus the terminal that actually raised the
-toast when the user clicks it. It is absent for a caller that is not bound to a
+toast through its stable TUIC identity or live PTY identity. The Open terminal
+action is hidden when no live terminal matches, including when its session
+closes while the card is visible. It is absent for a caller that is not bound to a
 PTY — an unbound caller gets no id rather than a guessed one, because a wrong id
 would send the click to somebody else's terminal.
 
@@ -3570,3 +3581,13 @@ The parent does not need to scrape the terminal to distinguish these dialogs.
 A textless native blocked marker can precede this typed enrichment. No new
 automatic answers are implied by this notification. Selection and wrapping
 changes do not send another typed notice for the same open dialog kind.
+
+### Optional Bot questions
+
+The ordinary registered agent role advertises and admits `agent question` with
+its `question` field. The handler derives identity from the registered MCP
+connection and requires a Bot with a current session. It returns a non-blocking
+ticket; answers use normal mail, not ACP permission or action authorization.
+
+Compact agent discovery retains the worker result-reporting and bounded, non-polling wait directives in every action slice.
+Automation discovery includes webhook inspection and enable/rotate/disable guidance; `help` retains the full reference.

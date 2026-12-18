@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use tuic_ipc::paths::CanonicalPath as _;
 /// A fresh reader state with explicit geometry and ring capacity. Keep these
 /// parameters visible at each test's boundary rather than hiding width changes.
 fn chunk_state_with_geometry(
@@ -7707,7 +7709,7 @@ fn replay_captured_codex_narrow_intent(name: &str, text: &str, title: &str) {
         .list(
             &project
                 .path()
-                .canonicalize()
+                .canonical_path()
                 .expect("canonical project")
                 .to_string_lossy(),
             &crate::progress::ProgressListInput::default(),
@@ -7860,7 +7862,7 @@ fn run_progress_intent_case_grid(
             .list(
                 &project
                     .path()
-                    .canonicalize()
+                    .canonical_path()
                     .expect("canonical project")
                     .to_string_lossy(),
                 &crate::progress::ProgressListInput::default(),
@@ -8982,6 +8984,9 @@ mod grid_delivery_tests {
         }
     }
     fn carries_echo(bytes: &[u8]) -> bool {
+        frame_carries(bytes, '⑤')
+    }
+    fn frame_carries(bytes: &[u8], wanted: char) -> bool {
         if bytes.len() < 26 {
             return false;
         }
@@ -8995,13 +9000,131 @@ mod grid_delivery_tests {
             }
             for _ in 0..(flagged & 0x3fff) {
                 let codepoint = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-                if codepoint == '⑤' as u32 {
+                if codepoint == wanted as u32 {
                     return true;
                 }
                 at += 11;
             }
         }
         false
+    }
+
+    /// Wait until a frame published to the browser watch carries `wanted`.
+    async fn watch_frame_carries(
+        rx: &mut tokio::sync::watch::Receiver<crate::grid_watch::GridWatchFrame>,
+        wanted: char,
+    ) -> bool {
+        tokio::time::timeout(TICKER_LIVENESS_BOUND, async {
+            while !frame_carries(&rx.borrow_and_update().frame, wanted) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Catches: the ticker publishing "no synchronized update" after it
+    /// released the vt lock, over the reader's report of an update it opened in
+    /// between. Nothing probes the deadline again, so with no further PTY bytes
+    /// the second update's rows never reach a frame.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_sync_update_opened_during_a_timeout_flush_still_times_out() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let sid = "sync-reopened-during-timeout-flush";
+        let mut rx = grid_session(&state, sid);
+        let (tx, reader) = std::sync::mpsc::channel();
+        let reopen = tx.clone();
+        let seam_state = state.clone();
+        super::ordering_seams::arm(
+            super::ordering_seams::Point::SyncTimeoutFlushed,
+            sid,
+            move || {
+                reopen.send("\x1b[?2026h⑦".as_bytes().to_vec()).unwrap();
+                // The reader publishes its flag under the vt lock, so seeing the
+                // update open through that lock means the flag store is done.
+                let deadline = std::time::Instant::now() + TICKER_LIVENESS_BOUND;
+                while !seam_state
+                    .grid
+                    .vt_log_buffers
+                    .get(sid)
+                    .is_some_and(|vt| vt.lock().is_sync_update_active())
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            },
+        );
+        spawn_reader_thread(
+            Box::new(ChunkReader(reader)),
+            Arc::new(AtomicBool::new(false)),
+            sid.into(),
+            state.clone(),
+            None,
+        );
+        // An update whose ESU never comes: only the ticker's deadline ends it.
+        tx.send("\x1b[?2026h⑤".as_bytes().to_vec()).unwrap();
+
+        assert!(
+            watch_frame_carries(&mut rx, '⑦').await,
+            "the update opened during the timeout flush never reached a frame"
+        );
+        drop(tx);
+    }
+
+    /// Catches: the ticker cutting its final frame before the reader applied
+    /// the bytes `flush_eof` still held. A process that exits mid-character
+    /// leaves a U+FFFD that no frame ever carries.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_final_frame_carries_the_bytes_held_at_eof() {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let sid = "final-frame-after-eof-tail";
+        let mut rx = grid_session(&state, sid);
+        let seam_state = state.clone();
+        super::ordering_seams::arm(
+            super::ordering_seams::Point::ReaderStopped,
+            sid,
+            move || {
+                // Let the ticker finish its teardown before the reader goes on.
+                let deadline = std::time::Instant::now() + TICKER_LIVENESS_BOUND;
+                while seam_state.grid.frame_dirty.contains_key(sid)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            },
+        );
+        let (tx, reader) = std::sync::mpsc::channel();
+        spawn_reader_thread(
+            Box::new(ChunkReader(reader)),
+            Arc::new(AtomicBool::new(false)),
+            sid.into(),
+            state.clone(),
+            None,
+        );
+        // The first two bytes of '⑤': the UTF-8 buffer holds them until EOF.
+        tx.send(b"x\xe2\x91".to_vec()).unwrap();
+        drop(tx);
+
+        let torn_down = tokio::time::timeout(TICKER_LIVENESS_BOUND, async {
+            loop {
+                let tail_applied = state.grid.vt_log_buffers.get(sid).is_some_and(|vt| {
+                    vt.lock()
+                        .read_rows_in_range(0, 24)
+                        .join("\n")
+                        .contains('\u{FFFD}')
+                });
+                if tail_applied && !state.grid.frame_dirty.contains_key(sid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(torn_down.is_ok(), "reader and ticker did not finish");
+        assert!(
+            frame_carries(&rx.borrow_and_update().frame, '\u{FFFD}'),
+            "the last frame lacks the character flushed at EOF"
+        );
     }
 
     /// Catches: an ordinary desktop receipt manufacturing cursor damage and
@@ -10594,26 +10717,19 @@ mod discovery_offsets {
     #[cfg(unix)]
     #[test]
     fn versioned_claude_layout_is_classified_and_lookalikes_are_not() {
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         let scratch = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
         let run = |rel: &str| -> Option<&'static str> {
-            let exe = scratch.path().join(rel);
-            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            std::fs::copy("/bin/cat", &exe).unwrap();
-            #[cfg(target_os = "macos")]
-            assert!(
-                Command::new("/usr/bin/codesign")
-                    .args(["--force", "--sign", "-"])
-                    .arg(&exe)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-            let mut child = Command::new(&exe).stdin(Stdio::piped()).spawn().unwrap();
+            // install_identity_probe creates the nested directories.
+            let exe = tuic_test_support::install_identity_probe(scratch.path(), rel);
+            let mut child = tuic_ipc::process::background_command(&exe)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
             let mut name = None;
             for _ in 0..200 {
                 name = process_name_from_pid(child.id());
-                if name.as_deref().is_some_and(|n| n != "cat") {
+                if name.is_some() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));

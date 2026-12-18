@@ -1,3 +1,4 @@
+use tuic_ipc::paths::CanonicalPath as _;
 #[path = "fs_range.rs"]
 pub(crate) mod range;
 
@@ -48,7 +49,7 @@ pub(crate) use tuic_core::path_spelling::{is_absolute_on_any_platform, portable_
 /// the long way.
 #[cfg(test)]
 pub(crate) fn long_form(path: &std::path::Path) -> std::path::PathBuf {
-    let Ok(canonical) = std::fs::canonicalize(path) else {
+    let Ok(canonical) = tuic_ipc::paths::canonical_path(path) else {
         return path.to_path_buf();
     };
     if cfg!(windows) {
@@ -223,7 +224,7 @@ pub(crate) fn normalize_repo_relative(relative: &str) -> Result<PathBuf, String>
 fn join_repo_relative(repo_path: &str, relative: &str) -> Result<(PathBuf, PathBuf), String> {
     let normalized = normalize_repo_relative(relative)?;
     let canonical_repo = Path::new(repo_path)
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve repo path: {e}"))?;
     let target = canonical_repo.join(normalized);
     Ok((canonical_repo, target))
@@ -234,7 +235,7 @@ fn join_repo_relative(repo_path: &str, relative: &str) -> Result<(PathBuf, PathB
 pub(crate) fn validate_path(repo_path: &str, relative: &str) -> Result<(PathBuf, PathBuf), String> {
     let (canonical_repo, target) = join_repo_relative(repo_path, relative)?;
     let canonical_target = target
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve path: {e}"))?;
     Ok((canonical_repo, canonical_target))
 }
@@ -256,7 +257,7 @@ fn validate_path_for_creation(
     let canonical_parent = target
         .parent()
         .ok_or_else(|| "Invalid path: no parent directory".to_string())?
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve parent directory: {e}"))?;
     let canonical_target = canonical_parent.join(file_name);
 
@@ -497,7 +498,7 @@ pub(crate) fn list_directory_impl(
 
     // Canonicalize repo root ONCE — all relative paths derived via join + strip_prefix
     let canonical_repo = repo
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve repo path: {e}"))?;
 
     // Keep the repo-relative spelling: a linked directory is listed through its
@@ -1234,7 +1235,7 @@ static FILENAME_INVENTORIES: std::sync::LazyLock<
 });
 
 pub(crate) fn invalidate_filename_inventory(repo_path: &str) {
-    if let Ok(repo) = std::fs::canonicalize(repo_path)
+    if let Ok(repo) = tuic_ipc::paths::canonicalize_verbatim(repo_path)
         && let Some(slot) = FILENAME_INVENTORIES.get(&repo)
     {
         slot.generation.fetch_add(1, Ordering::AcqRel);
@@ -1299,7 +1300,7 @@ pub(crate) fn search_files_impl(
 ) -> Result<Vec<DirEntry>, String> {
     let repo = PathBuf::from(&repo_path);
     let canonical_repo = repo
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve repo path: {e}"))?;
 
     let max_results = limit.unwrap_or(200);
@@ -1397,7 +1398,7 @@ fn search_content_impl_with_cancel(
 
     let repo = PathBuf::from(&repo_path);
     let canonical_repo = repo
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve repo path: {e}"))?;
 
     let max_matches = limit.unwrap_or(1000);
@@ -1800,7 +1801,7 @@ fn copy_path_impl(repo_path: String, from: String, to: String) -> Result<(), Str
     // file: copying it onto itself opens the source for truncation and destroys
     // the content. Compare resolved paths, not the literal ones.
     if canonical_to
-        .canonicalize()
+        .canonicalize_verbatim()
         .is_ok_and(|resolved| resolved == canonical_from)
     {
         return Err("Source and destination are the same file".to_string());
@@ -1832,7 +1833,7 @@ fn copy_path_abs_impl(from: String, to: String) -> Result<(), String> {
         return Ok(());
     }
     let canonical_from = from_path
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve source: {e}"))?;
     if canonical_from.is_dir() {
         return Err("Cannot copy directories. Only files can be copied.".to_string());
@@ -1867,7 +1868,7 @@ fn move_path_abs_impl(from: String, to: String) -> Result<(), String> {
     let resolved_parent = from_path
         .parent()
         .ok_or_else(|| "Invalid path: no parent directory".to_string())?
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve source: {e}"))?;
     let file_name = from_path
         .file_name()
@@ -1881,7 +1882,10 @@ fn move_path_abs_impl(from: String, to: String) -> Result<(), String> {
     // Renaming a link onto the file it points to would replace that file with
     // the link, leaving a link to itself and losing the content.
     if metadata.file_type().is_symlink()
-        && let (Ok(target), Ok(dest)) = (source.canonicalize(), to_path.canonicalize())
+        && let (Ok(target), Ok(dest)) = (
+            source.canonicalize_verbatim(),
+            to_path.canonicalize_verbatim(),
+        )
         && target == dest
     {
         return Err("Cannot move a link onto its own target.".to_string());
@@ -2007,7 +2011,7 @@ pub fn fs_transfer_paths(
 ) -> Result<TransferResult, String> {
     let dest = PathBuf::from(&dest_dir);
     let canonical_dest = dest
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Invalid destination '{dest_dir}': {e}"))?;
     if !canonical_dest.is_dir() {
         return Err(format!("Destination '{dest_dir}' is not a directory"));
@@ -2048,7 +2052,7 @@ pub fn fs_transfer_paths(
         }
 
         // Prevent moving into self/subdir (e.g., drop /a/b onto /a/b/c).
-        if let Ok(src_canon) = src.canonicalize()
+        if let Ok(src_canon) = src.canonicalize_verbatim()
             && canonical_dest.starts_with(&src_canon)
         {
             errors.push(format!(
@@ -2236,7 +2240,7 @@ pub fn resolve_terminal_path(cwd: String, candidate: String) -> Option<ResolvedF
     }
 
     // Canonicalize to resolve symlinks and verify existence
-    match absolute.canonicalize() {
+    match absolute.canonicalize_verbatim() {
         Ok(canonical) => Some(ResolvedFilePath {
             absolute_path: canonical.to_string_lossy().to_string(),
             is_directory: canonical.is_dir(),
@@ -2409,7 +2413,9 @@ fn resolve_markdown_link_with_home(
     };
     // Relative links use the opened file's location, even when that file is a
     // symlink. Canonicalize separately for same-document comparison only.
-    let canonical_current = current.canonicalize().unwrap_or_else(|_| current.clone());
+    let canonical_current = current
+        .canonicalize_verbatim()
+        .unwrap_or_else(|_| current.clone());
     let target = if path.is_empty() {
         current.clone()
     } else if PathBuf::from(&path).is_absolute() {
@@ -2422,7 +2428,7 @@ fn resolve_markdown_link_with_home(
             reason: "Protected path".into(),
         };
     }
-    let Ok(target) = target.canonicalize() else {
+    let Ok(target) = target.canonicalize_verbatim() else {
         return MarkdownLinkTarget::Missing {
             path: if path.is_empty() {
                 current_file.into()
@@ -2432,7 +2438,7 @@ fn resolve_markdown_link_with_home(
         };
     };
     let absolute_path = portable_spelling(&target.to_string_lossy());
-    let canonical_root = root_path.canonicalize().unwrap_or(root_path);
+    let canonical_root = root_path.canonicalize_verbatim().unwrap_or(root_path);
     let open_path = target
         .strip_prefix(&canonical_root)
         .map(|relative| portable_spelling(&relative.to_string_lossy()))
@@ -2492,7 +2498,7 @@ pub async fn add_to_gitignore(repo_path: String, pattern: String) -> Result<(), 
 fn add_to_gitignore_impl(repo_path: String, pattern: String) -> Result<(), String> {
     let repo = PathBuf::from(&repo_path);
     let canonical_repo = repo
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve repo path: {e}"))?;
 
     let gitignore = canonical_repo.join(".gitignore");
@@ -2556,7 +2562,7 @@ pub(crate) fn validate_external_write_path(
         .parent()
         .ok_or_else(|| "Access denied: path has no parent directory".to_string())?;
     parent
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve parent directory: {e}"))?;
     Ok(())
 }
@@ -3588,7 +3594,7 @@ mod tests {
     fn test_search_files_zero_limit_and_inventory_expiry() {
         let dir = setup_test_repo();
         let repo = dir.path().to_string_lossy().to_string();
-        let canonical = dir.path().canonicalize().unwrap();
+        let canonical = dir.path().canonical_path().unwrap();
         FILENAME_WALKS.with(|walks| walks.set(0));
         assert!(
             search_files_impl(repo.clone(), "needle".into(), Some(0))
@@ -3616,7 +3622,7 @@ mod tests {
         let repo = PathBuf::from(
             std::env::var("TUIC_FILENAME_INVENTORY_REPO").expect("authorized corpus path"),
         )
-        .canonicalize()
+        .canonical_path()
         .unwrap();
         FILENAME_INVENTORIES.invalidate(&repo);
         FILENAME_WALKS.with(|walks| walks.set(0));
@@ -4369,7 +4375,7 @@ mod tests {
         #[cfg(unix)]
         let expected = format!(
             "{}/notes/design.md",
-            home.path().canonicalize().unwrap().display()
+            home.path().canonical_path().unwrap().display()
         );
         #[cfg(windows)]
         let expected = format!(
@@ -4398,8 +4404,11 @@ mod tests {
                 unreachable!()
             };
             assert_eq!(
-                Path::new(&absolute_path).canonicalize().unwrap(),
-                home.path().join("notes/design.md").canonicalize().unwrap()
+                Path::new(&absolute_path).canonical_path().unwrap(),
+                home.path()
+                    .join("notes/design.md")
+                    .canonical_path()
+                    .unwrap()
             );
         }
         assert!(matches!(
@@ -4423,7 +4432,7 @@ mod tests {
         #[cfg(unix)]
         let expected = format!(
             "{}/notes/design.md",
-            home.path().canonicalize().unwrap().display()
+            home.path().canonical_path().unwrap().display()
         );
         #[cfg(windows)]
         let expected = format!(
@@ -4447,8 +4456,11 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            Path::new(&absolute_path).canonicalize().unwrap(),
-            home.path().join("notes/design.md").canonicalize().unwrap()
+            Path::new(&absolute_path).canonical_path().unwrap(),
+            home.path()
+                .join("notes/design.md")
+                .canonical_path()
+                .unwrap()
         );
     }
 
@@ -4457,7 +4469,7 @@ mod tests {
         // Catches: a bare `~/` treated as a relative path next to the file.
         let home = TempDir::new().unwrap();
         #[cfg(unix)]
-        let canonical = home.path().canonicalize().unwrap().display().to_string();
+        let canonical = home.path().canonical_path().unwrap().display().to_string();
         #[cfg(windows)]
         let canonical = home.path().display().to_string().replace('\\', "/");
         let target =
@@ -4470,8 +4482,8 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            Path::new(&absolute_path).canonicalize().unwrap(),
-            home.path().canonicalize().unwrap()
+            Path::new(&absolute_path).canonical_path().unwrap(),
+            home.path().canonical_path().unwrap()
         );
     }
 
@@ -4586,8 +4598,8 @@ mod tests {
                 panic!("{href}: {target:?}")
             };
             assert_eq!(
-                Path::new(&absolute_path).canonicalize().unwrap(),
-                fixture.path().join(relative).canonicalize().unwrap()
+                Path::new(&absolute_path).canonical_path().unwrap(),
+                fixture.path().join(relative).canonical_path().unwrap()
             );
         }
         for href in ["~/C:\\x.md", "~/c:/x.md", "notes/a.md"] {
@@ -4674,8 +4686,8 @@ mod tests {
                     panic!("{href}: {target:?}")
                 };
                 assert_eq!(
-                    Path::new(&absolute_path).canonicalize().unwrap(),
-                    fixture.path().join(name).canonicalize().unwrap()
+                    Path::new(&absolute_path).canonical_path().unwrap(),
+                    fixture.path().join(name).canonical_path().unwrap()
                 );
             }
             #[cfg(windows)]
@@ -4696,8 +4708,8 @@ mod tests {
         };
         assert!(is_directory);
         assert_eq!(
-            Path::new(&absolute_path).canonicalize().unwrap(),
-            fixture.path().canonicalize().unwrap()
+            Path::new(&absolute_path).canonical_path().unwrap(),
+            fixture.path().canonical_path().unwrap()
         );
     }
 

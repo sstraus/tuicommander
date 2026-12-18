@@ -357,6 +357,7 @@ async fn native_tool_definitions_are_the_one_surviving_family() {
             "workflow",
             "progress",
             "ui",
+            "custom",
             "plugin_dev_guide",
             "settings",
             "debug",
@@ -568,6 +569,7 @@ fn merged_tools_collapse_false_returns_all_native_tools() {
             "story",
             "progress",
             "ui",
+            "custom",
             "plugin_dev_guide",
             "settings",
             "debug",
@@ -675,6 +677,34 @@ fn merged_tools_collapse_true_hides_disabled_progress() {
         tool_names(&merged),
         vec!["search_tools", "get_tool_schema", "call_tool", "batch"]
     );
+}
+
+/// Catches: a child told to report with a call its client cannot invoke (bare
+/// `agent action=send` behind collapsed discovery) or with an address it must
+/// look up, and mail guidance that sends agents to list_peers before send.
+#[test]
+fn instructions_give_callable_lookup_free_mail_paths() {
+    let ctx = InstructionContext {
+        spawned_child: true,
+        parent_session: Some("parent-uuid".into()),
+        native_tools: vec!["agent".into()],
+        ..Default::default()
+    };
+    let collapsed = render_mcp_instructions(None, true, (true, true), true, &ctx);
+    let classic = render_mcp_instructions(None, false, (true, true), true, &ctx);
+    assert!(
+        collapsed.contains("`call_tool tool_name=agent_send arguments={to:\"parent\","),
+        "{collapsed}"
+    );
+    assert!(
+        classic.contains("`agent action=send to=parent message=<report>`"),
+        "{classic}"
+    );
+    for text in [&collapsed, &classic] {
+        assert!(!text.contains("- `agent action=list_peers`; `session action=list`."));
+        assert!(text.contains("`agent send to=<name>` directly; no list_peers first"));
+    }
+    assert!(collapsed.contains("slices such as `agent_send`"));
 }
 
 /// The obligation and the tool are one switch, not two. A listed tool with
@@ -1448,6 +1478,7 @@ fn rebuild_tool_search_index_populates_all_native_tools() {
             "workflow",
             "progress",
             "ui",
+            "custom",
             "plugin_dev_guide",
             "settings",
             "debug",
@@ -1966,6 +1997,7 @@ fn capability_map_names_exactly_the_registered_tools_and_upstreams() {
         "session",
         "agent",
         "repo",
+        "custom",
         "plugin_dev_guide",
         "telegram",
     ]);
@@ -2761,7 +2793,8 @@ fn managed_child_progress_instructions_route_to_parent_for_every_client() {
                 Some("child-progress"),
             );
             assert!(
-                text.contains("agent action=send to=parent-peer"),
+                (text.contains("to=parent message=") || text.contains("to:\"parent\""))
+                    && text.contains("(parent-peer)"),
                 "missing child route for {client:?}: {text}"
             );
             assert!(
@@ -2937,4 +2970,41 @@ fn workflow_compact_advertisement_and_story_search_2849() {
             .unwrap()
             .starts_with("For stories, plans and Ideas use the story tool.")
     );
+}
+
+/// Catches: a new native tool with no capability mapping is allowed under every
+/// saved denial, so its Settings switch denies nothing (3dfb778db3, the custom tool).
+#[test]
+fn every_native_tool_is_disabled_by_its_settings_permission() {
+    let state = test_state();
+    let catalog = crate::mcp_capabilities::catalog();
+    let mut failures = Vec::new();
+    for tool in native_tool_definitions().as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        {
+            let mut config = state.config.write();
+            config.mcp_capabilities.denied.clear();
+            config.settings_mcp_enabled = true;
+            if name == "settings" {
+                // Settings has one switch, the host-only opt-in, not a capability denial.
+                config.settings_mcp_enabled = false;
+            } else if let Some(row) = catalog
+                .iter()
+                .find(|row| row["domain"] == name && row["parent"].is_null())
+            {
+                config.mcp_capabilities.denied = vec![row["name"].as_str().unwrap().into()];
+            } else {
+                failures.push(format!("{name}: no Settings permission row"));
+                continue;
+            }
+        }
+        let unavailable =
+            crate::mcp_http::mcp_transport_catalogue::native_tool_unavailability(&state, name);
+        if unavailable.as_deref() != Some(&format!("Tool '{name}' is disabled by configuration")) {
+            failures.push(format!(
+                "{name}: still available when denied ({unavailable:?})"
+            ));
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new());
 }

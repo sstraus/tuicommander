@@ -1,0 +1,17 @@
+.history {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+  padding: 16px;
+}
+
+.carried {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.resume { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-top: 1px solid var(--border); }
+.resume p { flex: 1; margin: 0; color: var(--fg-secondary); }
+
+.embedded { display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; }

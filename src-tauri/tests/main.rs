@@ -2,6 +2,8 @@ mod acp_support;
 
 #[path = "cases/acp_mcp_over_acp.rs"]
 mod acp_mcp_over_acp;
+#[path = "cases/acp_steer_refusal.rs"]
+mod acp_steer_refusal;
 #[path = "cases/acp_tool_call_cancel.rs"]
 mod acp_tool_call_cancel;
 #[path = "cases/acp_v2_resume.rs"]

@@ -330,7 +330,6 @@ pub(crate) async fn start_conflict_assist(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
 
     /// The third of the three unconditionally-mounted repo routes, held to the
     /// same rule: the window emit belongs to the desktop, the bus send belongs
@@ -369,7 +368,7 @@ mod tests {
     const TEST_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
     fn git(repo: &Path, args: &[&str]) -> std::process::Output {
-        Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(repo)
             .args(args)
             .output()
@@ -525,7 +524,7 @@ mod tests {
         let (_origin_dir, origin) = fixture();
         let clone_dir = tempfile::tempdir().expect("tempdir");
         let clone = clone_dir.path().join("clone");
-        let out = Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .args(["clone", origin.to_str().unwrap(), clone.to_str().unwrap()])
             .output()
             .expect("git clone");

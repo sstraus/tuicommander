@@ -52,9 +52,9 @@ fn recording_socket(path: &std::path::Path) -> Received {
 #[cfg(unix)]
 fn run_hook(command: &str, stdin: &str, socket: Option<&std::path::Path>, tty: &std::path::Path) {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let command = command.replace(tty_resolve(), &format!("__t='{}'", tty.display()));
-    let mut child = Command::new("sh");
+    let mut child = tuic_ipc::process::background_command("sh");
     child
         .args(["-c", &command])
         .env("TUIC_SESSION", "own-tab")

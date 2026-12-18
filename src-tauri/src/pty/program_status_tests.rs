@@ -163,3 +163,47 @@ async fn a_working_report_cannot_retract_a_hook_permission_wait() {
             .awaiting_input
     );
 }
+
+/// Catches: the root `working` report Claude writes after its Stop hook while
+/// a background shell runs ("1 shell still running") reopening the turn. With
+/// hooks owning the turn, screen and silence cannot close it again, so the
+/// idle composer stays busy and refuses mail and submit (#3582-533d).
+#[tokio::test]
+async fn a_background_shell_report_after_stop_keeps_the_hooked_turn_closed() {
+    let sid = "claude-background-shell";
+    let (state, _) = claude_permission_state(sid);
+    let mut processor =
+        ChunkProcessor::new(None, Some("460f873c-5ee1-4c81-9f2e-90724df5c733".into()));
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "claude-2.1.339-background-shell-after-stop-3582.tcap",
+    ))
+    .unwrap();
+    let silence = state.session_maps.silence_states.get(sid).unwrap().clone();
+    let shell = || {
+        state
+            .session_maps
+            .shell_states
+            .get(sid)
+            .unwrap()
+            .load(Ordering::Relaxed)
+    };
+    let (mut changes, mut after_background_report) = (Vec::<u8>::new(), None);
+    for record in capture
+        .records
+        .iter()
+        .filter(|record| record.direction == crate::pty_capture::CaptureDirection::Output)
+    {
+        let text = String::from_utf8_lossy(&record.data);
+        processor.process_chunk(&text, &silence, sid, &state);
+        if text.contains("msg=MSBzaGVsbCBzdGlsbCBydW5uaW5n") {
+            after_background_report = Some(shell());
+        }
+        if changes.last() != Some(&shell()) {
+            changes.push(shell());
+        }
+    }
+    let (b, i) = (SHELL_BUSY, SHELL_IDLE);
+    assert_eq!(after_background_report, Some(i), "Stop closed the turn");
+    // Idle, the probe turn, Stop, the task-notification turn.
+    assert_eq!(changes, [i, b, i, b]);
+}

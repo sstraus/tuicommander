@@ -317,7 +317,7 @@ pub(crate) fn set_connection_password_with_refresh(
     password: &str,
 ) -> Result<(), String> {
     set_connection_password(id, password)?;
-    crate::settings::api::publish_change(state, "connections", true);
+    crate::settings_changes::publish_change(state, "connections", true);
     Ok(())
 }
 
@@ -329,7 +329,7 @@ pub(crate) fn ensure_pairing_token(state: &crate::AppState, id: &str) -> Result<
         None => {
             let token = uuid::Uuid::new_v4().to_string();
             set_pairing_token(id, &token)?;
-            crate::settings::api::publish_change(state, "connections", true);
+            crate::settings_changes::publish_change(state, "connections", true);
             Ok(token)
         }
     }
@@ -398,7 +398,7 @@ pub(crate) fn set_relay_pairing_with_refresh(
     text: &str,
 ) -> Result<(), String> {
     set_relay_pairing(id, text)?;
-    crate::settings::api::publish_change(state, "connections", true);
+    crate::settings_changes::publish_change(state, "connections", true);
     Ok(())
 }
 
@@ -483,7 +483,7 @@ pub(crate) fn save_connection_record(
     connection: RemoteConnection,
 ) -> Result<(), String> {
     upsert_remote_connection(&state.data_dir, base, connection)?;
-    crate::settings::api::publish_change(state, "connections", true);
+    crate::settings_changes::publish_change(state, "connections", true);
     Ok(())
 }
 
@@ -496,7 +496,7 @@ pub(crate) fn delete_connection_record(
     let removed = remove_remote_connection(&state.data_dir, id)?;
     if removed {
         let cleanup_result = cleanup(id);
-        crate::settings::api::publish_change(state, "connections", cleanup_result.is_ok());
+        crate::settings_changes::publish_change(state, "connections", cleanup_result.is_ok());
         cleanup_result?;
     }
     Ok(removed)

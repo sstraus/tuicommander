@@ -113,6 +113,7 @@ pub(super) fn role_run_custom(
     .unwrap();
     let (commit, tree) = super::check::clean_artifact(f.context.workspace_path()).unwrap();
     let run = f.owner.start_neutral(&workflows, &NeutralStartRequest {
+            handoff: Default::default(),
         publication: PublicationRef { project: project.clone(), id: publication.id, revision: publication.revision },
         request_id: uuid::Uuid::new_v4().to_string(),
         inputs: BTreeMap::from([("source".into(), json!({"origin":"fixture-plan","generation":"generation-7","commit":commit,"tree":tree}))]),

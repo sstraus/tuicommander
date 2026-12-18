@@ -1,11 +1,13 @@
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { createEffect, createMemo, For, Show } from "solid-js";
+import { handTo } from "../../../stores/handTo";
 import type { WorkItem, WorkItemGroup, WorkItemRef, WorkItemTone } from "../../../types/work-items.gen";
 import { formatElapsedShort } from "../../../utils/time";
 import s from "./tasksList.module.css";
 
 interface TaskRowsProps {
 	items: WorkItem[];
+	repoPath?: string;
 	groups: WorkItemGroup[];
 	loading: boolean;
 	resetKey: unknown;
@@ -77,6 +79,17 @@ export function TaskRows(props: TaskRowsProps) {
 													type="button"
 													class={s.item}
 													aria-current={sameRef(current.item.reference, props.selected) ? "true" : undefined}
+													onContextMenu={(event) => {
+														if (props.repoPath)
+															handTo.showMenu(
+																{
+																	path: props.repoPath,
+																	branch: props.linkedBranch?.(current.item.reference),
+																	work_item: { source: "issue", id: current.item.reference.id },
+																},
+																event,
+															);
+													}}
 													onClick={() => props.onOpen(current.item.reference)}
 												>
 													<span class={s.key}>{current.item.key}</span>

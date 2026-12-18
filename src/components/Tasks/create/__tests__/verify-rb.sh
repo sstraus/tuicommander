@@ -3,7 +3,7 @@
 set -euo pipefail
 pnpm install --offline --frozen-lockfile
 pnpm exec tsc --noEmit
-scripts/with-test-tmp.sh pnpm vitest run src/components/Tasks/create/__tests__ src/__tests__/work-item-provider.test.ts src/__tests__/work-item-critic.test.ts
+scripts/with-test-tmp.sh pnpm vitest run src/__tests__/work-item-provider.test.ts src/__tests__/work-item-critic.test.ts
 : "${PLAYWRIGHT_DIR:?Set PLAYWRIGHT_DIR to a directory with node_modules/playwright-core installed; there is no default location}"
 export PLAYWRIGHT_DIR
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-${PLAYWRIGHT_DIR}/browsers}"

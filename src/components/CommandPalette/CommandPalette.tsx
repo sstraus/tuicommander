@@ -98,6 +98,8 @@ const BROWSER_ACTION_IDS = new Set([
 	"toggle-hands-free",
 	"progress",
 	"automations",
+	"bots",
+	"architect",
 	"plans-stories",
 	"workflows",
 	"reset-panel-sizes",
@@ -107,6 +109,7 @@ const BROWSER_ACTION_IDS = new Set([
 ]);
 
 const BROWSER_ACTION_PREFIXES = [
+	"hand-to:",
 	"switch-repo:",
 	"unpark-repo:",
 	"park-group:",

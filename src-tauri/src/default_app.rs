@@ -175,7 +175,6 @@ mod handler_tests {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
     use std::time::{Duration, Instant};
 
     // Catches: the default-app boundary abandoning its direct launcher child.
@@ -192,25 +191,20 @@ mod tests {
             }
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let output = Command::new("/bin/ps")
-                    .args(["-o", "stat=", "--ppid", &std::process::id().to_string()])
-                    .output()
-                    .unwrap();
-                let states = String::from_utf8(output.stdout).unwrap();
-                if !states
-                    .lines()
-                    .any(|state| state.trim_start().starts_with('Z'))
-                {
-                    // Allow the launcher to finish before accepting a clean table.
-                    if !states.lines().any(|state| {
-                        !state.trim().is_empty() && !state.trim_start().starts_with('R')
-                    }) {
-                        break;
-                    }
+                let me = std::process::id();
+                // Zombies are listed by `children` too; a clean table has neither zombies nor a
+                // launcher still running.
+                // A failed inspection must not satisfy the reaping assertion.
+                let zombies = tuic_core::process_info::zombie_children(me)
+                    .expect("zombie children of this process are enumerable");
+                let children = tuic_core::process_info::children(me)
+                    .expect("children of this process are enumerable");
+                if zombies.is_empty() && children.is_empty() {
+                    break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "default-app open left an unreaped launcher: {states}"
+                    "default-app open left an unreaped launcher: zombies={zombies:?} children={children:?}"
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -225,7 +219,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
+        let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "default_app::tests::default_app_open_reaps_launcher_child",
@@ -274,7 +268,6 @@ mod validation_tests {
 mod lifetime_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
     use std::time::{Duration, Instant};
 
     // Catches: synchronously waiting for, or killing, the target application.
@@ -326,7 +319,7 @@ mod lifetime_tests {
         let launcher = root.path().join("xdg-open");
         std::fs::write(&launcher, "#!/bin/sh\nprintf '%s' $$ > \"$TUIC_DEFAULT_APP_LIFETIME_CHILD/pid\"\nkill -STOP $$\nexit 0\n").unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
+        let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
             .args(["--exact", "default_app::lifetime_tests::default_app_returns_before_launcher_exit_without_killing_it", "--nocapture"])
             .env(CHILD, root.path())
             .env("PATH", root.path())

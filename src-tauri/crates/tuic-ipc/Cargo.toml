@@ -4,8 +4,14 @@ version.workspace = true
 edition = "2024"
 
 [dependencies]
+dunce = "1"
 sha2 = "0.11"
 serde_json = "1"
+tokio = { version = "1", features = ["process"], optional = true }
+
+[features]
+# `process::background_tokio_command`.
+tokio = ["dep:tokio"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -189,7 +189,8 @@ fn chain_notify(chain: &[String]) -> i32 {
     let Some((program, args)) = chain.split_first().filter(|_| chain.len() > 1) else {
         return 0;
     };
-    std::process::Command::new(program)
+    // The chained hook shares this hook's console and stdio, as before.
+    tuic_ipc::process::console_command(program)
         .args(args)
         .status()
         .ok()

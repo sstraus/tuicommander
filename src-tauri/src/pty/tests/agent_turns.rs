@@ -1,6 +1,8 @@
 //! Recorded agent turns, progress, completion, and lifecycle replay.
 
 use super::*;
+#[cfg(unix)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 // Catches: a real busy transition leaves the mail-wake path eligible to write
 // into the active composer, which an AtomicU8-only setup cannot detect.
@@ -122,7 +124,7 @@ fn captured_codex_streaming_intent_emits_one_complete_marker() {
         .list(
             &project
                 .path()
-                .canonicalize()
+                .canonical_path()
                 .expect("canonical project")
                 .to_string_lossy(),
             &crate::progress::ProgressListInput::default(),
@@ -228,7 +230,7 @@ async fn codex_cursor_away_repaint_journals_only_the_closed_intent_and_title() {
         .list(
             &project
                 .path()
-                .canonicalize()
+                .canonical_path()
                 .expect("canonical project")
                 .to_string_lossy(),
             &crate::progress::ProgressListInput::default(),
@@ -316,7 +318,7 @@ async fn codex_cursor_away_titleless_intent_is_journaled_once() {
         .list(
             &project
                 .path()
-                .canonicalize()
+                .canonical_path()
                 .expect("canonical project")
                 .to_string_lossy(),
             &crate::progress::ProgressListInput::default(),
@@ -404,7 +406,7 @@ async fn codex_narrow_cursor_away_intent_journals_full_text_and_title_once() {
         .list(
             &project
                 .path()
-                .canonicalize()
+                .canonical_path()
                 .expect("canonical project")
                 .to_string_lossy(),
             &crate::progress::ProgressListInput::default(),
@@ -507,7 +509,7 @@ async fn codex_narrow_repaint_journals_only_the_closed_intent_and_title() {
         .list(
             &project
                 .path()
-                .canonicalize()
+                .canonical_path()
                 .expect("canonical project")
                 .to_string_lossy(),
             &crate::progress::ProgressListInput::default(),

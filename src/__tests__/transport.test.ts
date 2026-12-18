@@ -4,7 +4,73 @@ import * as ts from "@typescript/typescript6";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { desktopHttpBindings, ROUTE_ARG, tauriCommandNames } from "./helpers/commandParity";
 
-// Catches: the decision view works over desktop IPC but has no browser route.
+// Catches: browser bot CRUD loses definition fields, history filtering, or URL-safe bot identity.
+it("maps bot CRUD to identical HTTP inputs", () => {
+	const hand = { action: "hand", path: "/repo", target: "bot:b1", branch: "main" };
+	expect(mapCommandToHttp("bot_hand", { input: hand })).toEqual({ method: "POST", path: "/bots/hand", body: hand });
+	const input = { name: "Architect", botType: "architect", currentSessionBinding: "s-2" };
+	expect(mapCommandToHttp("create_bot", { input })).toEqual({ method: "POST", path: "/bots", body: input });
+	expect(mapCommandToHttp("bot_cutover", { id: "b/1", repositories: ["/repo"] })).toEqual({
+		method: "POST",
+		path: "/bots/b%2F1/cutover",
+		body: { repositories: ["/repo"] },
+	});
+	expect(mapCommandToHttp("bot_workspace", { id: "b/1" })).toEqual({ method: "GET", path: "/bots/b%2F1/workspace" });
+	expect(mapCommandToHttp("get_bot", { id: "b/1" })).toEqual({ method: "GET", path: "/bots/b%2F1" });
+	expect(mapCommandToHttp("suggest_bot_notes_folder", { botType: "architect" })).toEqual({
+		method: "GET",
+		path: "/bots/notes-folder?botType=architect",
+	});
+	expect(mapCommandToHttp("list_bots", {})).toEqual({ method: "GET", path: "/bots?includeDeleted=false" });
+	expect(mapCommandToHttp("list_bots", { includeDeleted: true })).toEqual({
+		method: "GET",
+		path: "/bots?includeDeleted=true",
+	});
+	expect(mapCommandToHttp("update_bot", { id: "b/1", input })).toEqual({
+		method: "PUT",
+		path: "/bots/b%2F1",
+		body: input,
+	});
+	expect(mapCommandToHttp("delete_bot", { id: "b/1", confirmed: true })).toEqual({
+		method: "DELETE",
+		path: "/bots/b%2F1",
+		body: { confirmed: true },
+	});
+});
+
+// Catches: lifecycle controls silently dropping confirmation, pause state, unread cursor or work on HTTP.
+it("maps bot lifecycle commands without losing mutation inputs", () => {
+	for (const [command, suffix] of [
+		["bot_session", "session"],
+		["bot_rotate", "rotate"],
+		["bot_stop_children", "stop-children"],
+	]) {
+		expect(mapCommandToHttp(command, { id: "b/1" })).toEqual({ method: "POST", path: `/bots/b%2F1/${suffix}` });
+	}
+	expect(mapCommandToHttp("bot_history", { id: "b/1" })).toEqual({ method: "GET", path: "/bots/b%2F1/history" });
+	expect(mapCommandToHttp("bot_pause", { id: "b/1", paused: true })).toEqual({
+		method: "POST",
+		path: "/bots/b%2F1/pause",
+		body: { paused: true },
+	});
+	expect(mapCommandToHttp("bot_submit", { id: "b/1", text: "work" })).toEqual({
+		method: "POST",
+		path: "/bots/b%2F1/work",
+		body: { text: "work" },
+	});
+	expect(mapCommandToHttp("bot_mark_read", { id: "b/1", through: 4 })).toEqual({
+		method: "POST",
+		path: "/bots/b%2F1/read",
+		body: { through: 4 },
+	});
+});
+
+// Catches: the phone answer losing its ticket or payload at the HTTP boundary.
+it("maps plain bot question answers without changing their envelope", () => {
+	const input = { action: "answer", id: "ticket-1", answer: "Use the existing branch" };
+	expect(mapCommandToHttp("bot_question", { input })).toEqual({ method: "POST", path: "/bots/questions", body: input });
+});
+
 it("maps the Boss attention projection to its HTTP twin", () => {
 	expect(mapCommandToHttp("boss_attention", {})).toEqual({ method: "GET", path: "/agents/attention" });
 });
@@ -925,6 +991,18 @@ describe("transport", () => {
 					volume: 0.5,
 					device: "Studio Display Speakers",
 				});
+			});
+
+			// Sound files are desktop-only. Browser and mobile keep the built-in tone,
+			// and an HTTP client must never name a host path for the host to play.
+			it("keeps the sound file out of the HTTP body", () => {
+				const mapped = mapCommandToHttp("play_notification_sound", {
+					sound: "question",
+					volume: 0.5,
+					device: null,
+					file: "/home/user/question.ogg",
+				});
+				expect(mapped.body).toEqual({ sound: "question", volume: 0.5, device: null });
 			});
 
 			it("sends a null device when the user picked none", () => {
@@ -2996,6 +3074,22 @@ describe("transport", () => {
 			expect(leaked).toEqual([]);
 		});
 
+		it("maps custom mod reads and toggles but leaves approval native-only", () => {
+			const args = { id: "custom:demo.js", sha256: "abc", enabled: false };
+			expect(mapCommandToHttp("list_custom_mods", args)).toEqual({ method: "GET", path: "/custom-mods" });
+			expect(mapCommandToHttp("read_custom_mod", args).path).toBe("/custom-mods/source?id=custom%3Ademo.js&sha256=abc");
+			expect(mapCommandToHttp("review_custom_mod", args).path).toBe(
+				"/custom-mods/review?id=custom%3Ademo.js&sha256=abc",
+			);
+			expect(mapCommandToHttp("set_custom_mod_enabled", args)).toEqual({
+				method: "PUT",
+				path: "/custom-mods/enabled",
+				body: { id: "custom:demo.js", enabled: false },
+			});
+			expect(INTENTIONALLY_UNMAPPED.has("request_custom_mod_approval")).toBe(true);
+			expect(extractCommandTableCommands().has("request_custom_mod_approval")).toBe(false);
+		});
+
 		it("snapshots the path set the Rust router probe reads", async () => {
 			const { paths } = commandHttpPaths();
 			// Guard against a scanner that quietly stopped matching: an empty or
@@ -4695,4 +4789,10 @@ describe("typed limit error parity", () => {
 		expect(parseLimitError(new Error("GitHub request failed"))).toBeNull();
 		expect(parseLimitError(null)).toBeNull();
 	});
+});
+
+// Catches: the request receipt API losing its action or identifier in browser mode.
+it("maps bot request actions unchanged", () => {
+	const input = { action: "get", id: "R-1" };
+	expect(mapCommandToHttp("bot_request", { input })).toEqual({ method: "POST", path: "/bots/requests", body: input });
 });

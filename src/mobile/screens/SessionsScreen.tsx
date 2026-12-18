@@ -3,6 +3,7 @@ import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
 import { appLogger } from "../../stores/appLogger";
 import { rpc } from "../../transport";
+import { BotsGroup } from "../components/BotsGroup";
 import { HeroMetrics } from "../components/HeroMetrics";
 import { NewSessionSheet } from "../components/NewSessionSheet";
 import { SessionCard } from "../components/SessionCard";
@@ -289,6 +290,7 @@ export function SessionsScreen(props: SessionsScreenProps) {
 				/>
 			</Show>
 
+			<BotsGroup />
 			<Show when={props.loading && props.sessions.length === 0}>
 				<Index each={[0, 1, 2]}>
 					{() => (

@@ -8,7 +8,7 @@ fn repository(root: &Path, name: &str, remote: &str) -> String {
         vec!["init", "--quiet"],
         vec!["remote", "add", "origin", remote],
     ] {
-        let result = std::process::Command::new("git")
+        let result = tuic_ipc::process::background_command("git")
             .arg("-C")
             .arg(&path)
             .args(args)

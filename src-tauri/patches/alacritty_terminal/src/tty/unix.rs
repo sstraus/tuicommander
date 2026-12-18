@@ -158,11 +158,15 @@ impl ShellUser {
 }
 
 #[cfg(not(target_os = "macos"))]
+// The PTY shell itself: unix only, where no console window exists.
+#[allow(clippy::disallowed_methods)]
 fn default_shell_command(shell: &str, _user: &str, _home: &str) -> Command {
     Command::new(shell)
 }
 
 #[cfg(target_os = "macos")]
+// The PTY shell itself: unix only, where no console window exists.
+#[allow(clippy::disallowed_methods)]
 fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
     let shell_name = shell.rsplit('/').next().unwrap();
 
@@ -198,6 +202,8 @@ pub fn new(config: &Options, window_size: WindowSize, window_id: u64) -> Result<
 }
 
 /// Create a new TTY from a PTY's file descriptors.
+// The PTY shell itself: unix only, where no console window exists.
+#[allow(clippy::disallowed_methods)]
 pub fn from_fd(config: &Options, window_id: u64, master: OwnedFd, slave: OwnedFd) -> Result<Pty> {
     let master_fd = master.as_raw_fd();
     let slave_fd = slave.as_raw_fd();

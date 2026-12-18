@@ -13,6 +13,8 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 use crate::acp::schema as acp;
 #[cfg(feature = "desktop")]
@@ -78,7 +80,7 @@ pub(crate) async fn workspace_root(state: &AppState) -> Result<PathBuf, AcpClien
     tokio::fs::create_dir_all(&path)
         .await
         .map_err(|error| unusable(format!("cannot create {}: {error}", path.display())))?;
-    tokio::fs::canonicalize(&path)
+    crate::acp::program_path(&path)
         .await
         .map_err(|error| unusable(format!("cannot open {}: {error}", path.display())))
 }
@@ -143,6 +145,7 @@ async fn peer_id_for_root(
     state: &Arc<AppState>,
     root: &std::path::Path,
 ) -> Result<String, AcpClientError> {
+    // Resolve once: the previous verbatim spelling may still own this peer ID.
     let root = tokio::fs::canonicalize(root)
         .await
         .map_err(|error| AcpClientError::invalid_input(format!("invalid ACP root: {error}")))?;
@@ -155,18 +158,22 @@ async fn peer_id_for_root(
             "ACP root must be a directory",
         ));
     }
-    let root = root
+    let legacy = root
         .to_str()
         .ok_or_else(|| AcpClientError::invalid_input("ACP root must be valid UTF-8"))?
-        .to_string();
-    if let Some(id) = state
-        .config
-        .read()
-        .ai_chat_peer_ids
-        .get(&root)
-        .filter(|id| crate::acp::valid_peer_id(id))
-        .cloned()
-    {
+        .to_owned();
+    let root = tuic_ipc::paths::program_path(&root)
+        .to_string_lossy()
+        .into_owned();
+    fn existing(config: &crate::config::AppConfig, root: &str, legacy: &str) -> Option<String> {
+        config
+            .ai_chat_peer_ids
+            .get(root)
+            .or_else(|| config.ai_chat_peer_ids.get(legacy))
+            .filter(|id| crate::acp::valid_peer_id(id))
+            .cloned()
+    }
+    if let Some(id) = existing(&state.config.read(), &root, &legacy) {
         return Ok(id);
     }
     let state = Arc::clone(state);
@@ -174,12 +181,8 @@ async fn peer_id_for_root(
         let mut selected = String::new();
         crate::config::commit_config_change(&state, |current| {
             let mut next = current.clone();
-            selected = next
-                .ai_chat_peer_ids
-                .get(&root)
-                .filter(|id| crate::acp::valid_peer_id(id))
-                .cloned()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            selected =
+                existing(&next, &root, &legacy).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             next.ai_chat_peer_ids.insert(root, selected.clone());
             Ok(next)
         })
@@ -659,7 +662,7 @@ mod tests {
     #[tokio::test]
     async fn an_unset_workspace_is_the_home_directory_never_a_fixed_folder() {
         let state = state_with_workspace("");
-        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let home = tuic_ipc::paths::canonical_path(dirs::home_dir().unwrap()).unwrap();
         assert_eq!(workspace_root(&state).await.unwrap(), home);
     }
 
@@ -670,7 +673,7 @@ mod tests {
         let state = state_with_workspace(dir.path().to_str().unwrap());
         assert_eq!(
             workspace_root(&state).await.unwrap(),
-            std::fs::canonicalize(dir.path()).unwrap()
+            tuic_ipc::paths::canonical_path(dir.path()).unwrap()
         );
     }
 
@@ -683,7 +686,7 @@ mod tests {
         let state = state_with_workspace(wanted.to_str().unwrap());
         let root = workspace_root(&state).await.unwrap();
         assert!(wanted.is_dir());
-        assert_eq!(root, std::fs::canonicalize(&wanted).unwrap());
+        assert_eq!(root, tuic_ipc::paths::canonical_path(&wanted).unwrap());
     }
 
     /// Catches: a bad setting is reported without naming it, leaving the user
@@ -734,7 +737,7 @@ mod tests {
         );
         restarted.config.write().ai_chat_peer_ids.insert(
             root.path()
-                .canonicalize()
+                .canonical_path()
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),

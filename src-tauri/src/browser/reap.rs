@@ -1,6 +1,8 @@
 //! Reaps a headless browser that a crashed TUIC run left holding the shared
 //! profile. A dead owner's stale lock is left to Chromium, as Design Mode does.
 use std::path::Path;
+#[cfg(any(unix, test))]
+use tuic_ipc::paths::CanonicalPath as _;
 
 #[cfg(any(unix, test))]
 #[derive(Debug, PartialEq, Eq)]
@@ -51,7 +53,8 @@ pub(crate) fn plan(
 
 #[cfg(any(unix, test))]
 fn same_path(left: &Path, right: &Path) -> bool {
-    left == right || matches!((left.canonicalize(), right.canonicalize()), (Ok(l), Ok(r)) if l == r)
+    left == right
+        || matches!((left.canonicalize_verbatim(), right.canonicalize_verbatim()), (Ok(l), Ok(r)) if l == r)
 }
 
 /// Terminates the orphan owning `profile`; true when one was ended.

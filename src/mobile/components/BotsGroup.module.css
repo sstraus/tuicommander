@@ -1,0 +1,7 @@
+.group { padding: 8px 16px; border-bottom: 1px solid var(--border); }
+.group h2 { margin: 4px 0 8px; color: var(--fg-secondary); font-size: var(--mobile-body-size); font-weight: 600; }
+button[data-control-layout="row"].row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px 0; border: 0; background: transparent; color: var(--fg-primary); text-align: left; cursor: pointer; }
+button[data-control-layout="row"].row:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.content { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.content span { color: var(--fg-secondary); overflow-wrap: anywhere; }
+.count { color: var(--fg-secondary); font-size: var(--mobile-caption-size); white-space: nowrap; }

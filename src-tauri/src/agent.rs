@@ -43,7 +43,7 @@ fn goto_editor_cmd(
 ) -> Command {
     let resolved = resolve_cli(cli_name);
     if resolved != cli_name || has_cli(cli_name) {
-        let mut c = Command::new(&resolved);
+        let mut c = tuic_ipc::process::background_command(&resolved);
         if line.is_some() {
             c.arg("--goto");
         }
@@ -52,13 +52,13 @@ fn goto_editor_cmd(
     }
     #[cfg(target_os = "macos")]
     {
-        let mut c = Command::new("open");
+        let mut c = tuic_ipc::process::background_command("open");
         c.arg("-a").arg(app_name).arg(path);
         c
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut c = Command::new(cli_name);
+        let mut c = tuic_ipc::process::background_command(cli_name);
         c.arg(format_goto_arg(path, line, col));
         c
     }
@@ -77,7 +77,7 @@ fn jetbrains_cmd(
 ) -> Command {
     let resolved = resolve_cli(cli_name);
     if resolved != cli_name || has_cli(cli_name) {
-        let mut c = Command::new(&resolved);
+        let mut c = tuic_ipc::process::background_command(&resolved);
         if let Some(l) = line {
             c.arg("--line").arg(l.to_string());
             if let Some(col) = col {
@@ -89,13 +89,13 @@ fn jetbrains_cmd(
     }
     #[cfg(target_os = "macos")]
     {
-        let mut c = Command::new("open");
+        let mut c = tuic_ipc::process::background_command("open");
         c.arg("-a").arg(app_name).arg(path);
         c
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut c = Command::new(cli_name);
+        let mut c = tuic_ipc::process::background_command(cli_name);
         c.arg(path);
         c
     }
@@ -134,13 +134,13 @@ fn build_open_in_app_command(
         "windsurf" => goto_editor_cmd("windsurf", "Windsurf", path, line, col),
         // Zed uses path:line natively
         "zed" => {
-            let mut c = Command::new(resolve_cli("zed"));
+            let mut c = tuic_ipc::process::background_command(resolve_cli("zed"));
             c.arg(format_goto_arg(path, line, col));
             c
         }
         // Neovim uses +line
         "neovim" => {
-            let mut c = Command::new(resolve_cli("nvim"));
+            let mut c = tuic_ipc::process::background_command(resolve_cli("nvim"));
             if let Some(l) = line {
                 c.arg(format!("+{l}"));
             }
@@ -148,7 +148,7 @@ fn build_open_in_app_command(
             c
         }
         "smerge" => {
-            let mut c = Command::new(resolve_cli("smerge"));
+            let mut c = tuic_ipc::process::background_command(resolve_cli("smerge"));
             c.arg(path);
             c
         }
@@ -169,17 +169,17 @@ fn build_open_in_app_command(
 
         // Terminal emulators with CLI (cross-platform)
         "kitty" => {
-            let mut c = Command::new(resolve_cli("kitty"));
+            let mut c = tuic_ipc::process::background_command(resolve_cli("kitty"));
             c.arg("--directory").arg(path);
             c
         }
         "wezterm" if has_cli("wezterm") => {
-            let mut c = Command::new(resolve_cli("wezterm"));
+            let mut c = tuic_ipc::process::background_command(resolve_cli("wezterm"));
             c.arg("start").arg("--cwd").arg(path);
             c
         }
         "alacritty" if has_cli("alacritty") => {
-            let mut c = Command::new(resolve_cli("alacritty"));
+            let mut c = tuic_ipc::process::background_command(resolve_cli("alacritty"));
             c.arg("--working-directory").arg(path);
             c
         }
@@ -187,73 +187,73 @@ fn build_open_in_app_command(
         // macOS .app bundles (use 'open -a')
         app_name if cfg!(target_os = "macos") => match app_name {
             "xcode" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("Xcode").arg(path);
                 c
             }
             "sourcetree" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("Sourcetree").arg(path);
                 c
             }
             "github-desktop" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("GitHub Desktop").arg(path);
                 c
             }
             "fork" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("Fork").arg(path);
                 c
             }
             "gitkraken" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("GitKraken").arg(path);
                 c
             }
             "ghostty" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("Ghostty").arg(path);
                 c
             }
             "wezterm" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("WezTerm").arg(path);
                 c
             }
             "alacritty" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("Alacritty").arg(path);
                 c
             }
             "warp" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("Warp").arg(path);
                 c
             }
             "iterm2" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("iTerm").arg(path);
                 c
             }
             "tower" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("Tower").arg(path);
                 c
             }
             "terminal" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg("-a").arg("Terminal").arg(path);
                 c
             }
             "finder" => {
-                let mut c = Command::new("open");
+                let mut c = tuic_ipc::process::background_command("open");
                 c.arg(path);
                 c
             }
             "editor" => {
                 if let Ok(editor) = std::env::var("EDITOR") {
-                    let mut c = Command::new(&editor);
+                    let mut c = tuic_ipc::process::background_command(&editor);
                     if let Some(l) = line {
                         c.arg(format!("+{l}"));
                     }
@@ -280,7 +280,7 @@ fn build_open_in_app_command(
                 "xterm",
             ];
             if let Some(term) = terminals.iter().find(|t| has_cli(t)) {
-                let mut c = Command::new(term);
+                let mut c = tuic_ipc::process::background_command(term);
                 c.arg(path);
                 c
             } else {
@@ -289,7 +289,7 @@ fn build_open_in_app_command(
         }
         #[cfg(target_os = "linux")]
         "finder" => {
-            let mut c = Command::new("xdg-open");
+            let mut c = tuic_ipc::process::background_command("xdg-open");
             c.arg(path);
             c
         }
@@ -298,19 +298,20 @@ fn build_open_in_app_command(
         #[cfg(target_os = "windows")]
         "terminal" => {
             // Prefer Windows Terminal (wt.exe) over cmd.exe
+            // The user opens a terminal: it must get its own console window.
             if has_cli("wt") {
-                let mut c = Command::new("wt");
+                let mut c = tuic_ipc::process::console_command("wt");
                 c.args(["-d", path]);
                 c
             } else {
-                let mut c = Command::new("cmd");
+                let mut c = tuic_ipc::process::console_command("cmd");
                 c.args(["/c", "start", "cmd", "/k", "cd", "/d", path]);
                 c
             }
         }
         #[cfg(target_os = "windows")]
         "finder" => {
-            let mut c = Command::new("explorer");
+            let mut c = tuic_ipc::process::background_command("explorer");
             c.arg(path);
             c
         }
@@ -332,7 +333,7 @@ fn build_open_in_app_command(
                 _ => unreachable!(),
             };
             if std::path::Path::new(&exe).exists() {
-                let mut c = Command::new(&exe);
+                let mut c = tuic_ipc::process::background_command(&exe);
                 c.arg(path);
                 c
             } else {
@@ -416,7 +417,9 @@ pub(crate) fn open_in_custom(
     // Drop blank lines from the args editor (textarea is one-arg-per-line).
     let args: Vec<String> = args.into_iter().filter(|a| !a.trim().is_empty()).collect();
     let expanded = expand_placeholders(&args, &ctx);
-    let mut command = Command::new(resolve_cli(&executable));
+    // A user-defined launcher may be a console program (a terminal editor) that
+    // must show its window.
+    let mut command = tuic_ipc::process::console_command(resolve_cli(&executable));
     command.args(&expanded);
     tuic_core::child_reaping::spawn_reaped(command)
         .map_err(|e| format!("Failed to launch {executable}: {e}"))?;
@@ -611,11 +614,11 @@ fn agent_probe_command(path: &str) -> Command {
         .extension()
         .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("cmd"))
     {
-        let mut cmd = Command::new(crate::fs::system32_exe("cmd.exe"));
+        let mut cmd = tuic_ipc::process::background_command(crate::fs::system32_exe("cmd.exe"));
         cmd.arg("/D").arg("/C").arg(path);
         return cmd;
     }
-    Command::new(path)
+    tuic_ipc::process::background_command(path)
 }
 
 #[derive(Debug)]
@@ -640,7 +643,6 @@ pub(crate) fn cli_help(path: &str) -> Option<String> {
     let executable = resolve_probe_executable(path);
     let mut cmd = agent_probe_command(executable.to_str().unwrap_or(path));
     cmd.arg("--help");
-    crate::cli::apply_no_window(&mut cmd);
     let output = screen_probe_output(&mut cmd, std::time::Duration::from_secs(2)).ok()?;
     output
         .status
@@ -813,7 +815,8 @@ pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
     static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let executable = resolve_probe_executable(path);
-    let target = std::fs::canonicalize(&executable).unwrap_or_else(|_| executable.clone());
+    let target =
+        tuic_ipc::paths::canonicalize_verbatim(&executable).unwrap_or_else(|_| executable.clone());
     let metadata = std::fs::metadata(&target).ok();
     let key = format!(
         "{binary_name}:{}:{:?}:{:?}",
@@ -851,7 +854,6 @@ pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
         "PATH",
         std::env::join_paths(dirs).unwrap_or_else(|_| std::ffi::OsString::from(enriched)),
     );
-    crate::cli::apply_no_window(&mut cmd);
     let mut timed_out = false;
     let result = match screen_probe_output(&mut cmd, std::time::Duration::from_secs(2)) {
         Ok(output) => {
@@ -991,9 +993,8 @@ pub(crate) fn detect_agent_binary_sync(binary: String) -> AgentBinaryDetection {
     } else {
         "which"
     };
-    let mut checker_cmd = Command::new(checker);
+    let mut checker_cmd = tuic_ipc::process::background_command(checker);
     checker_cmd.arg(&binary);
-    crate::cli::apply_no_window(&mut checker_cmd);
     if let Ok(output) = checker_cmd.output()
         && output.status.success()
     {
@@ -1119,9 +1120,8 @@ fn detect_binary_path_only(binary: &str) -> AgentBinaryDetection {
     } else {
         "which"
     };
-    let mut checker_cmd = Command::new(checker);
+    let mut checker_cmd = tuic_ipc::process::background_command(checker);
     checker_cmd.arg(binary);
-    crate::cli::apply_no_window(&mut checker_cmd);
     if let Ok(output) = checker_cmd.output()
         && output.status.success()
     {
@@ -1158,7 +1158,6 @@ fn get_binary_version(path: &str) -> Option<String> {
     for flag in ["--version", "-v"] {
         let mut cmd = agent_probe_command(path);
         cmd.arg(flag).env("PATH", crate::cli::enriched_path());
-        crate::cli::apply_no_window(&mut cmd);
         if let Ok(output) =
             crate::git_cli::output_with_deadline(&mut cmd, std::time::Duration::from_secs(2))
             && output.status.success()
@@ -1243,8 +1242,9 @@ pub(crate) async fn spawn_agent(
     _app: AppHandle,
     state: State<'_, Arc<AppState>>,
     pty_config: PtyConfig,
-    agent_config: AgentConfig,
+    mut agent_config: AgentConfig,
 ) -> Result<String, String> {
+    agent_config.prompt = agent_config.handoff.prompt(&agent_config.prompt, None)?;
     // Determine binary path - use provided path, detect by type, or fall back to claude
     let binary_path = if let Some(ref path) = agent_config.binary_path {
         let expanded = crate::cli::expand_tilde(path);

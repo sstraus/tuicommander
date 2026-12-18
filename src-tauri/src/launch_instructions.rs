@@ -120,7 +120,7 @@ const PROGRESS_DUTY: &str = "Record finished work with `progress type=done`; use
 pub(crate) const MODULES: [(&str, &str); 5] = [
     (
         "working_with_user",
-        "## Working with the user\nOpen decisions and long material as Markdown in a tab with `ui action=tab`; keep simple answers in chat. Use one `- [ ]` checkbox per option. Give the current state, consequences and recommendation with each question. Reread the file, apply checked choices and `<!--tweak:...-->` comments, answer in the file and remove resolved comments. Avoid blocking interactive prompts when the user can be away: put the question in the document and continue independent work. Use `telegram` to reach an away user; use `secret` for secrets, never chat.\n",
+        "## Working with the user\nPut decisions/long material in Markdown via `ui action=tab`; keep simple answers in chat. Use one `- [ ]` checkbox per option. Include state, consequences and recommendation. Reread, apply choices and `<!--tweak:...-->` comments, answer there; remove resolved comments. For an away user, put questions in the document and continue independent work. Use `telegram` to reach an away user; use `secret` for secrets, never chat.\n",
     ),
     (
         "waiting",
@@ -136,7 +136,7 @@ pub(crate) const MODULES: [(&str, &str); 5] = [
     ),
     (
         "children",
-        "## Child agents\nStay within the assigned scope; do not delegate. Report out-of-scope defects rather than fixing them. Send exactly one final `RESULT` or `BLOCKED` to the parent with `agent action=send to=<parent> message=<report>`: changes, commands, evidence and remaining gaps. Do not send heartbeats. Do not call `progress`: child reports belong to the parent, not the user.\n",
+        "## Child agents\nStay within the assigned scope; do not delegate. Report outside defects. Send one final `RESULT` or `BLOCKED` via your client:\n- Native: `agent action=send to=parent message=<report>`\n- Collapsed: `call_tool tool_name=agent_send arguments={\"to\":\"parent\",\"message\":\"<report>\"}`\n- Shell: `tuic mcp agent '{\"action\":\"send\",\"to\":\"parent\",\"message\":\"<report>\"}'`\n`<report>` includes changes, commands, evidence and gaps. No heartbeats or `progress` (user-facing).\n",
     ),
 ];
 
@@ -435,10 +435,20 @@ pub(crate) fn args_for(
     let Some((path, content)) = current_file(agent, config_dir, child) else {
         return args;
     };
+    inject_file(agent, args, at, &path, &content)
+}
+
+fn inject_file(
+    agent: &str,
+    args: Vec<String>,
+    at: usize,
+    path: &Path,
+    content: &str,
+) -> Vec<String> {
     let path = path.to_string_lossy().into_owned();
     let flag: Vec<String> = match agent {
         "claude" => vec!["--append-system-prompt-file".into(), path],
-        "codex" => vec!["-c".into(), content],
+        "codex" => vec!["-c".into(), content.into()],
         // Glued with `=`: a text that starts with `-` is not read as a flag.
         "grok" => vec![format!("--rules={content}")],
         "goose" => vec![format!("--system={content}")],
@@ -449,6 +459,65 @@ pub(crate) fn args_for(
     let mut result = args;
     result.splice(at..at, flag);
     result
+}
+
+/// A session-local file is never refreshed with the shared marker files. Its lifetime
+/// is the existing attachment launch directory's lifetime (including failure cleanup).
+pub(crate) struct ContractInstructions {
+    path: PathBuf,
+    content: String,
+}
+impl ContractInstructions {
+    pub(crate) fn args(&self, agent: &str, args: Vec<String>) -> Result<Vec<String>, String> {
+        if agent == "opencode" && !first_is(&args, &["run"]) {
+            return Ok(args);
+        }
+        let at = insertion(agent, &args).ok_or_else(|| format!(
+            "Cannot inject engagement contract for {agent}: unsupported launch or conflicting instruction flag"
+        ))?;
+        Ok(inject_file(agent, args, at, &self.path, &self.content))
+    }
+
+    pub(crate) fn apply_env(
+        &self,
+        cmd: &mut portable_pty::CommandBuilder,
+        agent: &str,
+    ) -> Result<(), String> {
+        if agent == "opencode" {
+            if cmd.get_env("OPENCODE_CONFIG_CONTENT").is_some() {
+                return Err("Engagement contract conflicts with OPENCODE_CONFIG_CONTENT".into());
+            }
+            cmd.env("OPENCODE_CONFIG_CONTENT", opencode_config(&self.path));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare_contract(
+    launch_dir: &Path,
+    agent: &str,
+    child: bool,
+    contract: &str,
+    app: &AppConfig,
+    agents: &AgentsConfig,
+) -> Result<ContractInstructions, String> {
+    let mut text = effective_text_for(app, agents, agent, child);
+    text.push_str("\n\n");
+    text.push_str(contract);
+    let content = file_content(agent, &text);
+    std::fs::create_dir_all(launch_dir).map_err(|error| error.to_string())?;
+    let extension = if agent == "codex" { "toml" } else { "md" };
+    let path = launch_dir.join(format!("engagement-instructions.{extension}"));
+    // create_new makes accidental reuse of a running session's directory an error.
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("Cannot snapshot engagement instructions: {error}"))?;
+    file.write_all(content.as_bytes())
+        .map_err(|error| error.to_string())?;
+    Ok(ContractInstructions { path, content })
 }
 
 /// OpenCode has no flag; it merges `OPENCODE_CONFIG_CONTENT` into its config.

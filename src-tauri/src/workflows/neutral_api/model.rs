@@ -63,6 +63,14 @@ pub(crate) enum NeutralAction {
         #[serde(deserialize_with = "definition_json")]
         definition: NeutralDefinition,
     },
+    /// Omit save_digest to propose; repeat with the returned digest to save an inactive draft.
+    Author {
+        base: super::author::Base,
+        #[serde(default)]
+        edits: Vec<super::author::Edit>,
+        target_operations: Option<Vec<super::super::catalog::DescriptorId>>,
+        save_digest: Option<String>,
+    },
     Validate {
         #[serde(deserialize_with = "definition_json")]
         definition: NeutralDefinition,
@@ -207,7 +215,9 @@ pub(crate) enum NeutralAction {
 
 // Internally tagged enums buffer maps through serde Content. JSON object keys
 // must be decoded as JSON again for activity ordinals in input_bindings.
-fn definition_json<'de, D: serde::Deserializer<'de>>(d: D) -> Result<NeutralDefinition, D::Error> {
+pub(super) fn definition_json<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<T, D::Error> {
     serde_json::from_value(Value::deserialize(d)?).map_err(serde::de::Error::custom)
 }
 
@@ -256,6 +266,7 @@ pub(crate) enum NeutralReply {
     Draft(NeutralDraft),
     Drafts(Vec<NeutralDraft>),
     Validation(Validation),
+    Authored(Value),
     Preview(Value),
     Publication(PublicationView),
     Operation(ActivityDescriptor),

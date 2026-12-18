@@ -15,7 +15,7 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -266,7 +266,7 @@ async fn headless_credential_file_rotation_wins_after_automatic_update() {
     let binary = fs::read(&executable).unwrap();
     let digest = hex::encode(Sha256::digest(&binary));
     let port = isolated_port();
-    let mut child = Command::new(&executable)
+    let mut child = tuic_ipc::process::background_command(&executable)
         .args([
             "--instance",
             NAMED_ID,
@@ -396,7 +396,7 @@ async fn headless_update_without_credential_file_preserves_token_after_vault_los
     let binary = fs::read(&executable).unwrap();
     let digest = hex::encode(Sha256::digest(&binary));
     let port = isolated_port();
-    let mut child = Command::new(&executable)
+    let mut child = tuic_ipc::process::background_command(&executable)
         .args(["--instance", NAMED_ID, "--no-agent-configs"])
         .env("TUIC_TEST_USE_FILE_VAULT", "1")
         .env("HOME", &env.home)
@@ -714,7 +714,7 @@ fn run_cli_with_vars(
     vars: &[(&str, &str)],
 ) -> std::process::Output {
     let port = isolated_port();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tuic-remote"));
+    let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic-remote"));
     command
         .args(args)
         .env("HOME", &env.home)
@@ -801,7 +801,7 @@ fn run_cli_until_killed_with_vars(
 
     for attempt in 1..=PORT_COLLISION_RETRIES {
         let port = isolated_port();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tuic-remote"));
+        let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic-remote"));
         command
             .args(args)
             .env("TUIC_TEST_USE_FILE_VAULT", "1")
@@ -955,7 +955,7 @@ fn wait_for_ready_or_exit(
 /// binary and as a controllable "child" in the deterministic regression tests
 /// below.
 fn spawn_fast_failing_child(env: &IsolatedEnv) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_tuic-remote"))
+    tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic-remote"))
         .arg("--unknown-app-instance-flag")
         .env("HOME", &env.home)
         .env("XDG_CONFIG_HOME", &env.config)

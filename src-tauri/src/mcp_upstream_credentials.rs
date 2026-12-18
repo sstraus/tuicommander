@@ -321,7 +321,7 @@ pub(crate) fn save_with_refresh(
     } else {
         save_mcp_upstream_credential(name, token, header, url)
     }?;
-    crate::settings::api::publish_change(state, "upstreams", true);
+    crate::settings_changes::publish_change(state, "upstreams", true);
     Ok(())
 }
 
@@ -331,7 +331,7 @@ pub(crate) fn delete_with_refresh(
     header: Option<crate::mcp_upstream_config::UpstreamHeader>,
 ) -> Result<(), String> {
     delete_mcp_upstream_credential(name, header)?;
-    crate::settings::api::publish_change(state, "upstreams", true);
+    crate::settings_changes::publish_change(state, "upstreams", true);
     Ok(())
 }
 

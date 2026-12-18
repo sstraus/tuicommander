@@ -78,7 +78,7 @@ button[data-control-layout="row"].headerInfo {
 .stateDot[data-state="background"] { background: var(--activity); }
 .stateDot[data-state="idle"] { background: #4dbc80; }
 .stateDot[data-state="question"] { background: #eabf53; }
-.stateDot[data-state="error"],
+.stateDot[data-state="error"] { background: var(--accent-red, #f44747); }
 
 .headerAction { position: relative; color: var(--fg-primary); }
 

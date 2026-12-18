@@ -8,6 +8,7 @@
 import type { ShortcutHandlers } from "../hooks/useKeyboardShortcuts";
 import type { ActionName } from "../keybindingDefaults";
 import { automationsUi } from "../stores/automations";
+import { botsUi } from "../stores/botsUi";
 import { dictationStore } from "../stores/dictation";
 import { keybindingsStore } from "../stores/keybindings";
 import { progressStore } from "../stores/progress";
@@ -129,6 +130,22 @@ const ACTION_META: Partial<Record<ActionName, ActionMeta>> = {
  */
 export function getActionEntries(handlers: ShortcutHandlers): ActionEntry[] {
 	const entries: ActionEntry[] = [
+		{
+			id: "architect",
+			label: "Architect",
+			category: "Navigation",
+			keywords: "bot design project questions",
+			keybinding: "",
+			execute: () => void botsUi.openArchitect(),
+		},
+		{
+			id: "bots",
+			label: "Bots",
+			category: "Navigation",
+			keywords: "orchestrator architect sessions",
+			keybinding: "",
+			execute: botsUi.open,
+		},
 		{
 			id: "automations",
 			label: "Automations",

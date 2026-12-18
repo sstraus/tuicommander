@@ -19,7 +19,16 @@ use std::sync::Arc;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AutomationAction {
     Profiles {},
-    List {},
+    List {
+        bot_id: Option<String>,
+    },
+    Targets {},
+    /// Inspect, enable/rotate, or disable this definition's remote HTTPS webhook.
+    Webhook {
+        /// Definition id, or saved run id for run/worktree_preview/cleanup_worktree
+        id: String,
+        enabled: Option<bool>,
+    },
     Get {
         /// Definition id, or saved run id for run/worktree_preview/cleanup_worktree
         id: String,
@@ -47,6 +56,11 @@ pub(crate) enum AutomationAction {
     RunNow {
         id: String,
     },
+    /// Hide one failed run from Needs You; the automation and its history stay.
+    DismissFailure {
+        /// Saved run id shown in Needs You
+        run_id: String,
+    },
     Run {
         id: String,
     },
@@ -61,6 +75,7 @@ pub(crate) enum AutomationAction {
         /// Group identical failures before pagination; each representative includes failure_count
         group_failures: bool,
     },
+    ActivityAlerts {},
     Summary {
         window: SummaryWindow,
     },
@@ -179,7 +194,9 @@ async fn execute_action(
         .await
         .map_err(|error| format!("Automation cleanup task failed: {error}"))?;
     }
-    tokio::task::spawn_blocking(move || {
+    let dismissed = matches!(action, AutomationAction::DismissFailure { .. });
+    let notify = state.clone();
+    let reply = tokio::task::spawn_blocking(move || {
         let definitions = DefinitionStore::new();
         if let AutomationAction::Create {
             definition,
@@ -218,7 +235,12 @@ async fn execute_action(
         )
     })
     .await
-    .map_err(|error| format!("Automation task failed: {error}"))?
+    .map_err(|error| format!("Automation task failed: {error}"))?;
+    // Other open clients refresh Needs You only on a published change.
+    if dismissed && reply.is_ok() {
+        crate::boss_attention::changed(&notify);
+    }
+    reply
 }
 
 pub(crate) fn parse(mut input: Value) -> Result<AutomationAction, String> {
@@ -262,16 +284,24 @@ fn execute_stored_configured(
 ) -> Result<Value, String> {
     let creator = caller.creator(&action)?;
     let validate_profile = |definition: &AutomationDefinition| -> Result<(), String> {
-        if let Some(profiles) = profiles {
+        if definition.target.is_agent()
+            && let Some(profiles) = profiles
+        {
             profiles.require_named_run_config(&definition.run_config)?;
         }
         Ok(())
     };
     match action {
-        AutomationAction::List {} => {
+        AutomationAction::Webhook { id, enabled } => {
+            super::webhook::configure(definitions, &id, enabled)
+        }
+        AutomationAction::List { bot_id } => {
             let mut items = Vec::new();
             let config = definitions.load()?;
             for definition in &config.definitions {
+                if bot_id.as_ref().is_some_and(|id| !matches!(&definition.target, super::model::AutomationTarget::Bot { id: target } if target == id)) {
+                    continue;
+                }
                 let cursor = cursor(runs, &definition.id)?;
                 let profile_error = validate_profile(definition).err();
                 let upcoming = if definition.enabled && profile_error.is_none() {
@@ -322,6 +352,7 @@ fn execute_stored_configured(
             }
             Ok(Value::Array(items))
         }
+        AutomationAction::Targets {} => value(super::targets::list()?),
         AutomationAction::Profiles {} => {
             let names: Vec<&str> = profiles
                 .map(|config| {
@@ -394,6 +425,10 @@ fn execute_stored_configured(
         AutomationAction::Delete { id } => {
             actions::execute(definitions, DefinitionAction::Delete { id }, None)
         }
+        AutomationAction::DismissFailure { run_id } => {
+            runs.dismiss_attention(&run_id, now.timestamp_millis())?;
+            Ok(json!({"ok": true}))
+        }
         AutomationAction::Run { id } => value(runs.get(&id)?),
         AutomationAction::ListRuns {
             id,
@@ -414,6 +449,7 @@ fn execute_stored_configured(
             }
             Ok(listed)
         }
+        AutomationAction::ActivityAlerts {} => value(runs.activity_alerts(now.timestamp_millis())?),
         AutomationAction::Summary { window } => {
             value(runs.summary(window, now.timestamp_millis())?)
         }

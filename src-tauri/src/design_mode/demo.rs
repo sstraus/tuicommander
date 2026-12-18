@@ -83,7 +83,7 @@ except Exception as error:
     while !ready.exists() {
         tokio::task::yield_now().await;
     }
-    let result = tokio::process::Command::new(crate::cli::resolve_cli("node"))
+    let result = tuic_ipc::process::background_tokio_command(crate::cli::resolve_cli("node"))
         .arg(root.join("scripts/design-mode-demo.mjs"))
         .arg(&socket)
         .arg(root)

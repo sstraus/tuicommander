@@ -60,8 +60,8 @@
 .row {
   display: flex;
   flex-direction: column;
-  padding: 10px 16px;
-  gap: 6px;
+  padding: 8px 16px;
+  gap: 4px;
   cursor: pointer;
   border-bottom: 1px solid var(--border);
 }
@@ -252,6 +252,8 @@
 }
 
 .footer {
+ composes: toolbar from "../ui/FormControls.module.css";
+  justify-content: space-between;
   display: flex;
   align-items: center;
   gap: 16px;
@@ -262,3 +264,44 @@
 }
 
 .continueRow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
+
+.groupHeading {
+  margin: 0;
+  padding: 8px 16px 4px;
+  font-size: var(--font-xs);
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+.alertStrip {
+  margin: 4px 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warning) 7%, var(--bg-secondary));
+}
+
+.alertToggle {
+  width: 100%;
+  justify-content: flex-start;
+  color: var(--warning);
+  text-align: left;
+}
+
+.alertSummary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alertToggle > svg { flex-shrink: 0; }
+.alertChevron { margin-left: auto; flex-shrink: 0; }
+.alertDetails {
+  border-top: 1px solid var(--border);
+  max-height: 150px;
+  overflow-y: auto;
+}
+.alertLine, .healthUnavailable {
+ composes: toolbar from "../ui/FormControls.module.css";
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  font-size: var(--font-sm);
+}
+.alertText { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alertUnavailable { color: var(--fg-muted); font-size: var(--font-xs); }

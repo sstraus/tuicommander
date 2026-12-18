@@ -10,6 +10,8 @@ use crate::worktree::{DetachedWorktree, get_worktree_inventory_raw};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tuic_core::path_spelling::portable_spelling;
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,7 +124,7 @@ mod tests {
         // Git's own spelling: on Windows `canonicalize` is a `\\?\` path, which
         // `git worktree add` cannot create directories under.
         let outer_path = PathBuf::from(tuic_core::path_spelling::portable_spelling(
-            &outer.path().canonicalize().unwrap().to_string_lossy(),
+            &outer.path().canonical_path().unwrap().to_string_lossy(),
         ));
         let repo = setup_test_repo_at(TempDir::new_in(&outer_path).unwrap());
         Fixture {

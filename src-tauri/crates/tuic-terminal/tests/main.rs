@@ -34,8 +34,6 @@ mod copy_normalize_critic_1418;
 mod copy_origin_reset_1418;
 #[path = "cases/critic_resize_substring_1407.rs"]
 mod critic_resize_substring_1407;
-#[path = "cases/mobile_intent_2019.rs"]
-mod mobile_intent_2019;
 #[path = "cases/osc_rows_critic.rs"]
 mod osc_rows_critic;
 #[path = "cases/resize_content_1407.rs"]

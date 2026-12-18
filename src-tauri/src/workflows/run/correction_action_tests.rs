@@ -3,6 +3,7 @@ use crate::workflows::catalog::WorkflowCatalog;
 use crate::workflows::correction_region::CorrectionRegion;
 use crate::workflows::neutral_api::model::NeutralAction;
 use serde_json::json;
+use tuic_ipc::paths::CanonicalPath as _;
 
 // Catches: a wire action hiding the selected scope, losing its correction limit,
 // or offering success on exhaustion when a client saves the returned definition.
@@ -47,7 +48,7 @@ async fn correction_action_roundtrips_inspectable_pins_budget_and_operator_exit(
     state
         .workflow_runtime
         .install_neutral_catalog_host(std::sync::Arc::new(InspectHost(catalog)));
-    let project = config.path().canonicalize().unwrap();
+    let project = config.path().canonical_path().unwrap();
     let reply = serde_json::to_value(
         crate::workflows::neutral_api::neutral_action(
             &state,

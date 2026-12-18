@@ -143,7 +143,7 @@ async fn the_401_token_fallback_respects_the_gateway() {
     if std::env::var_os(CHILD).is_none() {
         let module = module_path!().split_once("::").unwrap().1;
         let home = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
+        let result = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 &format!("{module}::the_401_token_fallback_respects_the_gateway"),

@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// The shared handle `AppState::content_indices` stores per repo.
 pub(super) type SharedIndex = Arc<parking_lot::RwLock<ContentIndex>>;
@@ -267,12 +268,16 @@ pub(super) fn worktree_delta(worktree: &Path, main: &Path) -> Option<HashSet<Str
 /// directory, so a registered main checkout is not indexed a second time under
 /// git's spelling of its path, or git's spelling when there is none.
 pub(super) fn base_key(state: &crate::state::AppState, main: &Path) -> String {
-    let canonical = main.canonicalize().unwrap_or_else(|_| main.to_path_buf());
+    let canonical = main
+        .canonicalize_verbatim()
+        .unwrap_or_else(|_| main.to_path_buf());
     state
         .content_indices
         .iter()
         .map(|entry| entry.key().clone())
-        .find(|key| Path::new(key).canonicalize().ok().as_deref() == Some(canonical.as_path()))
+        .find(|key| {
+            Path::new(key).canonicalize_verbatim().ok().as_deref() == Some(canonical.as_path())
+        })
         .unwrap_or_else(|| main.to_string_lossy().into_owned())
 }
 
@@ -393,7 +398,7 @@ fn build(
     prior: Option<&ContentIndex>,
     throttle: Option<&IndexerThrottle>,
 ) -> ContentIndex {
-    let root = root.canonicalize().unwrap_or(root);
+    let root = root.canonicalize_verbatim().unwrap_or(root);
     let (ready, avgdl, base_built_at) = {
         let base = overlay.base.read();
         (base.ready, base.engine.embedder.avgdl(), base.built_at)

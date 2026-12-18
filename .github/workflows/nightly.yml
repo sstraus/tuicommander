@@ -108,6 +108,7 @@ jobs:
     needs: cleanup
     permissions:
       contents: write
+      actions: read
     uses: ./.github/workflows/remote-daemon.yml
     with:
       nightly: true
@@ -132,9 +133,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p .tmp/tuic-tests/updater
-          gh release download "nightly" --pattern latest.json --dir .tmp/tuic-tests/updater
-          python3 scripts/check-linux-updater.py .tmp/tuic-tests/updater/latest.json
+          updater="${RUNNER_TEMP:?}/tuic-tests/updater"
+          mkdir -p "${updater}"
+          gh release download "nightly" --pattern latest.json --dir "${updater}"
+          python3 scripts/check-linux-updater.py "${updater}/latest.json"
 
       - name: Generate changelog and update release notes
         env:
@@ -143,8 +145,8 @@ jobs:
           LAST_STABLE=$(git tag --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
           echo "Last stable tag: $LAST_STABLE"
 
-          mkdir -p .tmp/tuic-tests
-          NOTES=$(mktemp .tmp/tuic-tests/nightly-notes.XXXXXX)
+          mkdir -p "${RUNNER_TEMP:?}/tuic-tests"
+          NOTES=$(mktemp "${RUNNER_TEMP:?}/tuic-tests/nightly-notes.XXXXXX")
           trap 'rm -f "$NOTES"' EXIT
           {
             # Keep the Markdown code span literal.

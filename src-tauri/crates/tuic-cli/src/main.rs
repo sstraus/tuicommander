@@ -38,6 +38,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Read a bot request receipt by reference without changing its state.
+    Request { id: String },
+    /// Hand a source item to a bot or saved agent profile and print its request receipt.
+    Hand {
+        target: String,
+        #[arg(long, group = "hand_source")]
+        story: Option<String>,
+        #[arg(long, group = "hand_source")]
+        issue: Option<String>,
+        #[arg(long, group = "hand_source")]
+        pr: Option<String>,
+        #[arg(long, group = "hand_source")]
+        branch: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// Run a command detached and queue a completion wake to this TUIC session
     Bg {
         /// Append command output here; write the exit code to <log>.exit
@@ -440,6 +458,19 @@ fn select_instance(instance: Option<&str>) {
 
 fn dispatch(cmd: Command) -> Result<(), String> {
     match cmd {
+        Command::Request { id } => {
+            let body = serde_json::json!({"action":"get","id":id});
+            let response = ipc::request("POST", "/bots/requests", Some(&body.to_string()))
+                .map_err(|error| error.to_string())?;
+            if !response.is_success() {
+                return Err(format!(
+                    "Bot request failed (HTTP {}): {}",
+                    response.status, response.body
+                ));
+            }
+            println!("{}", response.body);
+            Ok(())
+        }
         Command::Open { path, wait, goto } => cmd_open(path, wait, goto),
         Command::Bg { log, command } => bg::launch(&log, &command),
         Command::BgRunner {
@@ -449,6 +480,40 @@ fn dispatch(cmd: Command) -> Result<(), String> {
         } => bg::run(&log, &caller, &command),
         Command::Automations { arguments } => cmd_mcp("automations", arguments.as_deref()),
         Command::Workflow { arguments } => cmd_mcp("workflow", arguments.as_deref()),
+        Command::Hand {
+            target,
+            story,
+            issue,
+            pr,
+            branch,
+            repo,
+            note,
+        } => {
+            let reference = story
+                .map(|id| serde_json::json!({"source":"story","id":id}))
+                .or_else(|| issue.map(|id| serde_json::json!({"source":"issue","id":id})))
+                .or_else(|| pr.map(|id| serde_json::json!({"source":"pr","id":id})));
+            if reference.is_none() && branch.is_none() {
+                return Err("hand requires --story, --issue, --pr or --branch".into());
+            }
+            let path = repo.map(|path| resolve_path(&path)).unwrap_or(
+                std::env::current_dir()
+                    .map_err(|error| error.to_string())?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            let body = serde_json::json!({"action":"hand","path":path,"target":target,"work_item":reference,"branch":branch,"engagement_note":note});
+            let response = ipc::request("POST", "/bots/hand", Some(&body.to_string()))
+                .map_err(|error| error.to_string())?;
+            if !response.is_success() {
+                return Err(format!(
+                    "Hand request failed (HTTP {}): {}",
+                    response.status, response.body
+                ));
+            }
+            println!("{}", response.body);
+            Ok(())
+        }
         Command::Mcp { tool, arguments } => cmd_mcp(&tool, arguments.as_deref()),
         Command::Ls { json } => cmd_ls(json),
         Command::New { name, repo } => cmd_new(name.as_deref(), repo.as_deref()).map(|_| ()),
@@ -1298,7 +1363,8 @@ fn cmd_install_cli(target: Option<&str>) -> Result<(), String> {
                 self_exe.display(),
                 target_path
             );
-            let status = std::process::Command::new("osascript")
+            // Interactive privilege prompt on the caller's terminal.
+            let status = tuic_ipc::process::console_command("osascript")
                 .arg("-e")
                 .arg(&script)
                 .status()
@@ -1310,7 +1376,8 @@ fn cmd_install_cli(target: Option<&str>) -> Result<(), String> {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let status = std::process::Command::new("sudo")
+            // Interactive privilege prompt on the caller's terminal.
+            let status = tuic_ipc::process::console_command("sudo")
                 .args(["ln", "-sf"])
                 .arg(self_exe.to_str().unwrap_or(""))
                 .arg(target_path)
@@ -1382,7 +1449,7 @@ fn cmd_alias(remove: bool) -> Result<(), String> {
     }
 
     // Check if real tmux exists
-    let has_real_tmux = std::process::Command::new("which")
+    let has_real_tmux = tuic_ipc::process::background_command("which")
         .arg("tmux")
         .output()
         .map(|o| o.status.success())
@@ -1417,7 +1484,8 @@ fn cmd_alias(remove: bool) -> Result<(), String> {
                 self_exe.display(),
                 tmux_path
             );
-            let status = std::process::Command::new("osascript")
+            // Interactive privilege prompt on the caller's terminal.
+            let status = tuic_ipc::process::console_command("osascript")
                 .arg("-e")
                 .arg(&script)
                 .status()
@@ -1429,7 +1497,8 @@ fn cmd_alias(remove: bool) -> Result<(), String> {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let status = std::process::Command::new("sudo")
+            // Interactive privilege prompt on the caller's terminal.
+            let status = tuic_ipc::process::console_command("sudo")
                 .args(["ln", "-sf"])
                 .arg(self_exe.to_str().unwrap_or(""))
                 .arg(&tmux_path)
@@ -1578,7 +1647,7 @@ fn resolve_path(path: &str) -> String {
     // `tuic .` must not register the repo as `/repo/.` — canonicalize when the
     // path exists. Non-existent paths (a file being created, `file.rs:42` before
     // the line suffix is split off) keep the plain absolute form.
-    std::fs::canonicalize(&absolute)
+    tuic_ipc::paths::canonicalize_verbatim(&absolute)
         .map(|p| strip_verbatim(&p.to_string_lossy()))
         .unwrap_or(absolute)
 }
@@ -1604,7 +1673,7 @@ fn disposable_roots() -> Vec<PathBuf> {
         .flat_map(|root| {
             // Keep both forms: on macOS `/var/folders/…` canonicalizes to
             // `/private/var/folders/…`, and a caller can hand us either.
-            std::fs::canonicalize(&root)
+            tuic_ipc::paths::canonicalize_verbatim(&root)
                 .ok()
                 .into_iter()
                 .chain(std::iter::once(root))
@@ -1615,7 +1684,7 @@ fn disposable_roots() -> Vec<PathBuf> {
 /// `true` when `path` is one of `roots` or lives below it. Compares components,
 /// never string prefixes — `/tmpfoo` is not inside `/tmp`.
 fn is_disposable_root(path: &Path, roots: &[PathBuf]) -> bool {
-    let canonical = std::fs::canonicalize(path);
+    let canonical = tuic_ipc::paths::canonicalize_verbatim(path);
     let candidate: &Path = canonical.as_deref().unwrap_or(path);
     roots.iter().any(|root| candidate.starts_with(root))
 }
@@ -1761,15 +1830,19 @@ fn urlencod(s: &str) -> String {
 fn open_deep_link(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(url).spawn()?;
+        tuic_ipc::process::background_command("open")
+            .arg(url)
+            .spawn()?;
     }
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open").arg(url).spawn()?;
+        tuic_ipc::process::background_command("xdg-open")
+            .arg(url)
+            .spawn()?;
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
+        tuic_ipc::process::background_command("cmd")
             .args(["/c", "start", "", url])
             .spawn()?;
     }
@@ -1785,7 +1858,8 @@ fn remove_with_elevation(path: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let script = format!("do shell script \"rm -f '{path}'\" with administrator privileges");
-        let status = std::process::Command::new("osascript")
+        // Interactive privilege prompt on the caller's terminal.
+        let status = tuic_ipc::process::console_command("osascript")
             .arg("-e")
             .arg(&script)
             .status()
@@ -1797,7 +1871,8 @@ fn remove_with_elevation(path: &str) -> Result<(), String> {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let status = std::process::Command::new("sudo")
+        // Interactive privilege prompt on the caller's terminal.
+        let status = tuic_ipc::process::console_command("sudo")
             .args(["rm", "-f", path])
             .status()
             .map_err(|e| format!("Failed to run sudo: {e}"))?;
@@ -1847,7 +1922,7 @@ mod tests {
             ("named", Some("hook-regression")),
             ("invalid", Some("../bad-instance")),
         ] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let mut child = tuic_ipc::process::background_command(std::env::current_exe().unwrap());
             child
                 .args([
                     "--exact",

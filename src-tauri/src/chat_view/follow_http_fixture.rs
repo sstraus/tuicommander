@@ -111,7 +111,7 @@ async fn disk_ticker_http_store_browser_follow_proof() {
     });
     let result = tokio::time::timeout(
         Duration::from_secs(100),
-        tokio::process::Command::new("node")
+        tuic_ipc::process::background_tokio_command("node")
             .arg(repo.join("scripts/chat-view-follow-proof.mjs"))
             .arg(format!("http://{address}"))
             .arg(&evidence)

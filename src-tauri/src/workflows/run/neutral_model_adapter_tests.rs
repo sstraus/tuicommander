@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-struct NoTools;
+pub(super) struct NoTools;
 /// A host whose ledger admits one tool, like the converted implementer's stage_files.
 struct StageTool;
 impl McpBridgeHost for StageTool {
@@ -164,6 +164,7 @@ async fn model_option_refuses_unoffered_value_without_waiting() {
         &request,
         &runtime,
         dir.path().into(),
+        None,
         Arc::new(NoTools),
         |_| panic!("unoffered settings must not bind"),
     )
@@ -185,6 +186,7 @@ async fn exact_model_request_uses_mediated_process_and_binds_before_result() {
         &request(),
         &runtime,
         dir.path().into(),
+        None,
         Arc::new(NoTools),
         |session| {
             assert_eq!(session.session, "01932d5e-0000-7000-8000-0000000000aa");
@@ -215,6 +217,7 @@ async fn mediated_launch_preapproves_each_host_tool_in_ego() {
         &request(),
         &runtime,
         dir.path().into(),
+        None,
         Arc::new(StageTool),
         |_| Ok(()),
     )
@@ -231,6 +234,7 @@ async fn mismatched_acknowledgment_never_binds_or_prompts() {
         &request(),
         &runtime,
         dir.path().into(),
+        None,
         Arc::new(NoTools),
         |_| panic!("substituted model must not bind"),
     )
@@ -253,6 +257,7 @@ async fn malformed_and_oversized_model_responses_fail_closed() {
             &request(),
             &runtime,
             dir.path().into(),
+            None,
             Arc::new(NoTools),
             |_| Ok(()),
         )
@@ -349,6 +354,7 @@ async fn failed_configuration_case(ego_error: Value, reason: &str) {
             &request(),
             &runtime,
             dir.path().into(),
+            None,
             Arc::new(NoTools),
             |_| panic!("a failed session must not bind"),
         ),
@@ -421,6 +427,7 @@ async fn effort_offered_only_by_requested_model_is_set_after_the_model() {
         &request,
         &runtime,
         dir.path().into(),
+        None,
         Arc::new(NoTools),
         |_| Ok(()),
     )

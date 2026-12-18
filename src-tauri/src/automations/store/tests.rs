@@ -231,6 +231,7 @@ fn saved_reports_bound_each_stream_and_keep_definition_snapshot_and_launch_point
             &run.id,
             RunStatus::Completed,
             RunDetails {
+                target_binding: None,
                 task_id: Some("task-1".into()),
                 session_id: Some("session-1".into()),
                 workspace: Some("/worktree".into()),
@@ -582,4 +583,151 @@ fn output_budget_keeps_pty_tail_without_reversing_reports_or_prechecks() {
         );
         assert!(precheck.stdout.truncated);
     }
+}
+
+// Catches: failure pagination hides a trigger, last success comes from another
+// definition, or a successful retry leaves the old failure in Needs you.
+#[test]
+fn attention_failures_follow_latest_run_and_keep_last_success() {
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let owner = RunOwner::acquire_at(&dir.path().join("runs.sqlite3"), 1).unwrap();
+    let store = owner.store();
+    let success = store
+        .reserve(&definition(), RunTrigger::Manual, 1)
+        .unwrap()
+        .unwrap();
+    store
+        .transition(&success.id, RunStatus::Completed, RunDetails::default(), 2)
+        .unwrap();
+    let mut other = definition();
+    other.id = "another-definition".into();
+    let unrelated = store
+        .reserve(&other, RunTrigger::Manual, 7)
+        .unwrap()
+        .unwrap();
+    store
+        .transition(
+            &unrelated.id,
+            RunStatus::Completed,
+            RunDetails::default(),
+            20,
+        )
+        .unwrap();
+    let failed = store
+        .reserve(&definition(), RunTrigger::Manual, 3)
+        .unwrap()
+        .unwrap();
+    store
+        .transition(
+            &failed.id,
+            RunStatus::Failed,
+            RunDetails {
+                reason: Some("fixture failure".into()),
+                ..Default::default()
+            },
+            4,
+        )
+        .unwrap();
+    let failures = store.attention_failures().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0.id, failed.id);
+    assert_eq!(failures[0].0.reason.as_deref(), Some("fixture failure"));
+    assert_eq!(failures[0].1, Some(2));
+    let retry = store
+        .reserve(&definition(), RunTrigger::Manual, 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.attention_failures().unwrap().len(), 0);
+    store
+        .transition(&retry.id, RunStatus::Completed, RunDetails::default(), 6)
+        .unwrap();
+    assert_eq!(store.attention_failures().unwrap().len(), 0);
+}
+
+// Catches: dismissing a failure notice hides later distinct failures, accepts a
+// run that is not a failure, or removes the run from history.
+#[test]
+fn dismissed_failure_hides_only_that_occurrence() {
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let owner = RunOwner::acquire_at(&dir.path().join("runs.sqlite3"), 1).unwrap();
+    let store = owner.store();
+    let fail = |at: i64, reason: &str| {
+        let run = store
+            .reserve(&definition(), RunTrigger::Manual, at)
+            .unwrap()
+            .unwrap();
+        let details = RunDetails {
+            reason: Some(reason.into()),
+            ..Default::default()
+        };
+        store
+            .transition(&run.id, RunStatus::Failed, details, at + 1)
+            .unwrap();
+        run
+    };
+    let not_failed = store
+        .reserve(&definition(), RunTrigger::Manual, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.dismiss_attention(&not_failed.id, 0).unwrap_err(),
+        format!(
+            "Run {} is not a failure that needs attention",
+            not_failed.id
+        )
+    );
+    store
+        .transition(
+            &not_failed.id,
+            RunStatus::Completed,
+            RunDetails::default(),
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        store.dismiss_attention(&not_failed.id, 1).unwrap_err(),
+        format!(
+            "Run {} is not a failure that needs attention",
+            not_failed.id
+        )
+    );
+    let first = fail(1, "first");
+    store.dismiss_attention(&first.id, 10).unwrap();
+    assert_eq!(store.attention_failures().unwrap().len(), 0);
+    assert_eq!(store.get(&first.id).unwrap().status, RunStatus::Failed);
+    let second = fail(20, "second");
+    let shown = store.attention_failures().unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].0.id, second.id);
+    assert!(store.dismiss_attention("missing", 30).is_err());
+}
+
+// Catches: dismissing a run's needs-you notice also hiding that run's later failure,
+// because the dismissal flag survives the transition to a terminal failure.
+#[test]
+fn dismissed_needs_you_notice_does_not_hide_the_same_runs_later_failure() {
+    let (_dir, owner) = owner();
+    let store = owner.store();
+    let run = manual(store, 1);
+    store
+        .transition(&run.id, RunStatus::Running, RunDetails::default(), 2)
+        .unwrap();
+    store
+        .transition(&run.id, RunStatus::NeedsYou, RunDetails::default(), 3)
+        .unwrap();
+    store.dismiss_attention(&run.id, 4).unwrap();
+    assert_eq!(
+        store.attention_failures().unwrap(),
+        Vec::<(AutomationRun, Option<i64>)>::new()
+    );
+    store
+        .transition(&run.id, RunStatus::Failed, RunDetails::default(), 5)
+        .unwrap();
+    let shown: Vec<String> = store
+        .attention_failures()
+        .unwrap()
+        .into_iter()
+        .map(|(failure, _)| failure.id)
+        .collect();
+    assert_eq!(shown, vec![run.id]);
 }

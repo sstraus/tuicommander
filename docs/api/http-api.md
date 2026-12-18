@@ -1,8 +1,61 @@
 # HTTP API Reference
 
+## Bot records (2.1.6 foundation)
+
+Bot CRUD persists one active Orchestrator and one active Architect in `tuic.sqlite3`.
+The record stores `id`, `name`, `botType` (`orchestrator` or `architect`), `harness`,
+`runConfig` (the existing AgentRunConfig shape), `repositoryScope`, `notesFolder`,
+`triggersPaused`, `contractVersion`,
+`currentSessionBinding`, backend-maintained `previousBindings`, and creation/update/deletion milliseconds.
+Scopes are `all_registered_read_write` for Orchestrator and `all_registered_read` for Architect;
+these are engagement metadata, not enforced tool grants. Updating a binding appends the old non-null
+binding to history. This API does not launch a bot. Create and update accept only the `ego`
+harness; unsupported values return `invalid_input`. Existing unsupported records remain readable,
+can be deleted, and can be repaired by updating the harness to `ego`.
+
+The existing Hand to target projection includes `disabledReason: string | null` alongside
+`disabled`. Agent profiles are disabled when the active Orchestrator is missing, paused, has a
+persisted runtime fault, or has an invalid saved definition. Bot targets also require repository
+coverage and their own readiness. An unstarted, valid bot is ready: opening the target menu does
+not launch a session or record a refusal. These reasons are advisory; dispatch retains its own
+repository coverage and runtime admission checks.
+
+The shared bot workspace adds `settingsState: {hasLaunchSnapshot: boolean,
+pendingSettings: string[], comparisonAvailable: boolean}`. Pending field names are limited to
+`workspaceRoot`, `executable`, `arguments`, `environment`, `model`, and `engagement`; active launch
+values are not returned. Engagement is compared as one snapshot, not parsed into notes or boundary
+fields. Without a launch snapshot, the result is `false`, `[]`, `true`: the first launch will use
+the saved definition. A malformed snapshot or unavailable comparison returns `true`, `[]`, `false`,
+not a claim that saved settings are active. Reading this projection does not create workspace
+folders, start sessions, save snapshots, or change bindings. It provides no apply/relaunch action.
+
+| IPC command | HTTP twin | Input | Result |
+|---|---|---|---|
+| `create_bot` | `POST /bots` | IPC `{input: BotInput}`; HTTP body `BotInput` | Bot |
+| `get_bot` | `GET /bots/{id}` | `id` | Bot, including deleted history |
+| `list_bots` | `GET /bots?includeDeleted=false` | optional `includeDeleted` | Bot[]; active only by default |
+| `update_bot` | `PUT /bots/{id}` | IPC `{id,input: BotInput}`; HTTP body `BotInput` | Bot; full replacement of editable fields |
+| `delete_bot` | `DELETE /bots/{id}` | `id` | Soft-deleted Bot; retry preserves original deletion time |
+
+Both transports return the same camel-case Bot fields and typed errors:
+`{code:"type_exists",error:string,botType:"architect"|"orchestrator"}` (HTTP 409),
+`{code:"not_found",error:string}` (404), `{code:"invalid_input",error:string}` (422), or
+`{code:"store",error:string}` (500). Duplicate types are refused atomically, including
+updates to an occupied type. Deleted bots cannot be updated; a replacement may use their type.
+Deleted history is retained for 30 days, then removed by the shared cleanup job.
+
+
 Coded story, neutral workflow, and GitHub merge RPC errors include a `code` field beside the display `error` string. The corresponding desktop IPC commands use the same fields. Use `code` for control flow and `error` for display; not every refusal has a code.
 
 App config reads (`GET /config` and `load_config`) can include the transient `config_recovery: { fields: string[], backup_path: string }` diagnostic after startup recovery. It names reset fields and the preserved original; it is never persisted.
+
+### Bot engagement versions (2.1.6 launch foundation)
+
+Existing session status responses expose the launch's pinned `engagement_contract`
+object (`botId`, `botType`, `version`, `worker`) for PTY sessions. Existing ACP
+connection snapshots expose optional `contractVersion`. These are transport-shared
+metadata, not new endpoints or tool grants. See
+[engagement contracts](../backend/engagement-contracts.md).
 
 ## Workflow executor health
 
@@ -95,9 +148,9 @@ The project path is resolved to its canonical owner, so a managed worktree share
 
 ## Project Progress
 
-Six `POST` routes and one `GET` route, all with normal route authentication.
+Eight `POST` routes and one `GET` route, all with normal route authentication.
 The mobile PWA uses `GET /progress/projects` to discover journal projects,
-newest activity first. The `POST` routes other than `/progress/flow/detail`
+newest activity first. The `POST` routes other than `/progress/recent` and `/progress/flow/detail`
 require an explicit `path` query naming a registered project.
 
 | Route | Body | Response |
@@ -106,10 +159,13 @@ require an explicit `path` query naming a registered project.
 | `/progress/reply` | `{ entryId, requestId, text? or answer? }` | `{ entryId, requestId, delivery: "queued" or "delivered" }` |
 | `/progress/list` | `{ progressOnly?, blockedOnly?, ptyId?, limit?, cursor? }` | `{ project, entries, total, nextCursor, ptyIds, lastViewedMs? }` |
 | `GET /progress/projects` | none | Array of project paths with journal entries, newest first |
+| `/progress/recent` | `{ kind?, unreadOnly?, limit?, cursor?, inbox? }` | Array of entries with `unread`, newest first across projects |
 | `/progress/delete` | `{ ids }` | `{ deleted }` |
 | `/progress/viewed?ptyId=<id>` | none | `{ lastViewedMs }` |
 | `/progress/flow` | `{ ptyId? }` | `ProgressFlow` |
 | `/progress/flow/detail` | `{ ptyId, agentId, part }`, `part` is `prompt` or `report` | `{ text }` |
+
+`POST /progress/recent` requires Owner access. Set `inbox: true` to replace the kind filter with completed work, answers, untargeted messages and answered yes/no requests. The latter return as `question` with the choice in the text when available. Page backwards with the oldest returned ID as `cursor`. The `unread` field and `unreadOnly` use the project Progress view, not the device-local Inbox dots.
 
 `POST /progress/reply?path=<project>` matches IPC `progress_reply(project,input)`.
 Exactly one nonempty text or boolean answer is required. Boolean answers require
@@ -343,7 +399,7 @@ there return a bare `404`.
 
 ## Route Parity Gate
 
-Every `COMMAND_TABLE` entry in `src/transport.ts` must resolve to a registered
+Every `COMMAND_TABLE` entry in `src/transport/commandTable.ts` must resolve to a registered
 route. Two tests enforce it, one per language:
 
 1. `src/__tests__/transport.test.ts` executes every mapper and snapshots the
@@ -666,7 +722,7 @@ POST /sessions/:id/discussion { question }   -> ProgressEntry (question)  (side 
 GET  /discussion/:entry_id                   -> ThreadDetail { threadId, project, ptyId, source, forkSessionId, running, turns[] }
 POST /discussion/:entry_id/follow-up { question } -> ProgressEntry (question)
 POST /discussion/:entry_id/cancel            -> null
-POST /progress/recent { kind?, unreadOnly?, limit? } -> [ProgressEntry & { unread }]   (every project)
+POST /progress/recent { kind?, unreadOnly?, limit?, cursor?, inbox? } -> [ProgressEntry & { unread }]   (every project; cursor excludes this ID and newer entries; inbox selects user results)
 (The answers arrive as `progress-recorded` events; list, read marks and delete use the Progress routes. All of these require loopback or an authenticated caller.)
 (Once a Discussion turn is stored, it runs even if the request has disconnected. Use `/discussion/:entry_id/cancel` to stop it.)
 GET  /sessions/:id/has-foreground                      -> { "process": string|null }
@@ -1157,6 +1213,8 @@ DELETE /mcp       → Ends MCP session (pass Mcp-Session-Id header)
 ```
 
 ## Git Endpoints
+
+Full commit IDs have 40 hexadecimal digits in SHA-1 repositories and 64 in SHA-256 repositories. Preserve the full ID for diffs, CI checks and pull request reviews.
 
 ### Repository Info
 
@@ -2031,6 +2089,10 @@ directory. Symlinked attachment roots/sessions are rejected.
 Legacy agents without a launch grant receive HTTP 409 with a new-session notice.
 Ego PTY and ACP receipts carry a notice because ego currently cannot accept extra
 read roots through invocation flags or ACP. Authentication matches the other shared HTTP routes.
+For a mirrored remote PTY, a same-origin upload is forwarded to its connected
+owner using that machine's existing credential and the configured attachment cap,
+not the smaller JSON request cap. A disconnected owner returns HTTP 503; files
+are never stored against a local substitute session.
 
 ```
 GET  /fs/list?repoPath=/path/to/repo&subdir=src
@@ -2327,7 +2389,7 @@ behind them. Nothing under `/ai/` is served.
 
 `build_router` is the authority, and the route parity gate holds the two halves
 together: `command_table_paths_all_hit_a_registered_route` `PATCH`-probes every
-path `src/transport.ts` can produce, so a `COMMAND_TABLE` entry pointing at a
+path `src/transport/commandTable.ts` can produce, so a `COMMAND_TABLE` entry pointing at a
 removed route fails the Rust suite rather than 404-ing at runtime.
 
 The ACP routes are the replacement surface — see **ACP endpoints** — and they
@@ -2701,7 +2763,7 @@ Content-Type: application/json
 
 `sound` is one of `question`, `completion`, `error`, `warning`, `info`,
 `attention`. `device` is the chosen audio output; `null` or omitted uses the
-system default. Returns `null`, matching the command.
+system default. Returns `null`, matching the command. HTTP always plays the built-in tone. Only desktop IPC can select a local file.
 
 ### Check Update Channel
 
@@ -2976,7 +3038,9 @@ for commits absent from its remote-tracking branches. `commit_status` is
 satisfies the same ancestry check as `merged` while having merged nothing.
 `removal_safety` is `safe`, `requires_force`, or `unknown`. An inspection
 failure is returned as an `unknown` verdict and must never be treated as zero or
-safe. A missing registered checkout returns `missing_checkout: true`, `dirty_files: null`, no fingerprint, and `requires_force`; unknown ids remain `unknown`. The response also includes `archive_checklist` (`checks: [{ passed, label }]`, `can_delete`, `archive_explanation`, `delete_explanation`), `untracked_files`, `copied_files` (path and classification; legacy untracked paths use `uncertain-no-copy-proof`), `live_sessions` with names, and `warnings` for removal review. The preview can offer Delete for active PTYs that must be closed before the removal request; the removal endpoint still rejects any remaining live session. `cleanup_decision` can report `reason: "archive-refused"` with the temporary backend refusal in `detail`; it is not a saved Keep. This is the HTTP twin of `get_workspace_lifecycle`.
+safe. A missing registered checkout returns `missing_checkout: true`, `dirty_files: null`, no fingerprint, and `requires_force`; unknown ids remain `unknown`. The response also includes `archive_checklist` (`checks: [{ kind, passed, label }]`, `can_delete`, `archive_explanation`, `delete_explanation`), `untracked_files`, `copied_files` (path and classification; legacy untracked paths use `uncertain-no-copy-proof`), `live_sessions` with names, and `warnings` for removal review. The preview can offer Delete for active PTYs that must be closed before the removal request; the removal endpoint still rejects any remaining live session. `cleanup_decision` can report `reason: "archive-refused"` with the temporary backend refusal in `detail`; it is not a saved Keep. This is the HTTP twin of `get_workspace_lifecycle`.
+
+Archive review fields in `archive_checklist` (shared by `get_workspace_lifecycle` and `GET /worktrees/lifecycle`): `checkout_path`, `repo_path`, `repo_name`, `workspace_id`; optional `dirty_entries: [{path,status,additions,deletions}]`, `outside_commits: [{hash,subject,author_date,pushed}]`, and `sessions: [{session_id,name}]`; and `files_more`/`commits_more` remainder text. Omitted arrays indicate unavailable review data. `pushed: null` means remote reachability could not be inspected. Checks use `files`, `commits`, `sessions`, or `submodule` kinds. Inline file and commit review reuses the existing file-diff and changed-files routes, including remote connection routing.
 
 ### Generate Worktree Name
 
@@ -3507,6 +3571,27 @@ consumers use the separate session event subscription.
 
 `POST /automations/action` accepts `{ "input": { "action": "list" } }`.
 
+`action:"webhook"` with `id` inspects remote webhook enablement and the persisted
+high-water sequence. `enabled:true` enables/rotates its generated secret (returned
+only by that call); `enabled:false` removes the credential. This shared action is
+available through IPC/MCP/CLI as well. Ingress is off by default per definition.
+
+`POST /automations/webhooks/{id}` is the external delivery endpoint, on the
+existing direct HTTPS listener only. It uses `X-TUIC-Sequence` and
+`X-TUIC-Signature` instead of the app password. The signature is standard Base64
+HMAC-SHA256 over `id + "\n" + sequence + "\n" + UTF-8 body`, keyed by the secret's
+UTF-8 bytes. Positive signed-64-bit sequences must strictly increase; the shared
+`tuic.sqlite3` high-water mark prevents replay across restarts. Valid signatures
+consume the sequence before ordinary Automation dispatch, even if dispatch fails.
+Success returns the run snapshot; refusals: 426 plaintext, 404 unknown/disabled,
+403 paused Automation, 401 invalid authentication/sequence, 409 replay, 503 dispatch
+unavailable. The ordinary body and response deadlines still apply. The body is
+escaped as untrusted data for Agent/Bot prompts (controls other than LF/TAB
+become U+FFFD) and retained in run history;
+Workflow saved inputs are not replaced. Configuration still uses normal app
+access, and local `/agent/webhook/automation:<id>` behavior is unchanged.
+See [sender protocol and retry semantics](../user-guide/automations.md#remote-https-webhooks-216).
+
 List rows include `upcoming_run_ms` (up to two UTC epoch-millisecond instants) and `last_run` (or `null`). `last_run` carries the saved run ID, status, creation timestamp `at_ms`, reason, and confirmed channels for the run’s current transition, not a promise of future delivery.
 
 Saved run configurations are validated against the same named-profile lookup used
@@ -3549,9 +3634,11 @@ extraction errors.
 | `delete` | `id` | `{ok:true}`; history retained |
 | `run_now` | `id` | Full persisted run, including status and reason |
 | `profiles` | None | Saved run profile names for the addressed backend, sorted by name |
+| `activity_alerts` | None | Compact `{id,name,status,at_ms}` records for every `failed` or `timed_out` run finished within the last elapsed 24 hours, newest finish first. Uses the addressed host clock, includes the window boundaries, excludes future timestamps, and does not depend on history pagination. No saved output is included. |
 | `list_runs` | Optional `id`, `limit` (default 50, 1–100), `offset` (default 0), `group_failures` (default false) | Newest-first run snapshots, including deleted definitions. Grouping collapses failures with the same definition, repository, profile and reason before pagination; returns the newest representative plus `failure_count`. Other states remain separate. Individual ledger records and summaries do not change. `stdout`/`stderr` text is cut to its last 2048 bytes (`truncated: true`); `run` returns it whole. |
 | `worktree_preview` | Saved run `id` | `{automation_id,run_id,repository,workspace,workspace_id,can_remove,reason,safety}` |
 | `cleanup_worktree` | Saved run `id` | `{removed:true,run_id,branch_delete_warning}`; unsafe workspaces return an error |
+| `dismiss_failure` | Saved run `run_id` | `{ok:true}`; hides that failed/timed-out/needs-you occurrence from Needs You. The run, history and automation stay; a status change on the same run clears the dismissal, and a later run supersedes it. Success publishes `boss-attention-changed` to refresh other open clients. Other statuses return an error |
 | `summary` | `window`: `24h` or `7d` | `{total,by_status}` over elapsed UTC windows |
 | `preview` | `cron`, optional/null `timezone`, `count` (default 4, 1–20) | `{cron,timezone,occurrences}` with UTC ISO timestamps |
 | `preview_definition` | `definition`, `count` (default 4, 1–20) | Preview plus `once_local,completed`; respects the durable cursor |
@@ -4193,7 +4280,18 @@ Agent reports: `POST /mcp` tool `agent` action `send` accepts structured `report
 
 ### Waiting items and agent health
 
-`GET /agents/attention` mirrors IPC `boss_attention()` and returns `{ items, health, warnings, fabbrica }`. Items contain `id`, `kind` (`manual_check`, `help`, `approval` or `outside_request`), `title`, `detail`, `options: [{ id, label }]`, `project`, nullable `connectionId`, nullable `planId` and nullable `story: { id, title, status }`. Remote manual checks have owner-qualified IDs and a `connectionId`. A failed or partial read keeps that owner's last complete snapshot and adds a warning; an authoritative empty read clears it. `?local_only=true` excludes mirrored manual checks and their warnings so connections never aggregate an item across multiple hops. Health entries contain `sessionId`, nullable `connectionId`, `name`, `kind` and `reason`. `boss-attention-changed` invalidates the projection after local changes and owner refreshes.
+The snapshot also contains `bots`: rows with `id`, `name`, `shortcutIndex` (Orchestrator `1`, Architect `2`), `status`
+(`idle`, `paused`, `working`, `waiting`, `error`), nullable `detail`, `needsYou`
+and `children`. Each live worker child has `id`, `name`, `status` and
+nullable `reference: { source: "story" | "plan" | "issue" | "pr" | "request", id }`.
+Story attribution reads current native/external claims; other sources come from
+explicit typed reports. Unknown references remain null. The count comes from
+the same attention items plus PTY worker rows already lifted into Needs you.
+These rows are display data, not a second attention queue.
+
+`GET /agents/attention` mirrors IPC `boss_attention()` and returns `{ items, health, warnings, fabbrica }`. Items contain `id`, `kind` (`manual_check`, `bot`, `help`, `approval`, `outside_request`, `acp_permission`, `acp_question`, `workflow`, `trigger_error` or `lost_worker`), `title`, `detail`, `options: [{ id, label }]`, `project`, nullable `connectionId`, nullable `planId` and nullable `story: { id, title, status }`. Remote manual checks have owner-qualified IDs and a `connectionId`. A failed or partial read keeps that owner's last complete snapshot and adds a warning; an authoritative empty read clears it. `?local_only=true` excludes mirrored manual checks and their warnings so connections never aggregate an item across multiple hops. Health entries contain `sessionId`, nullable `connectionId`, `name`, `kind` and `reason`. `boss-attention-changed` invalidates the projection after local changes and owner refreshes.
+
+Native ACP items are read from the live manager even when no conversation panel is mounted. A bot-owned item carries `bot: {id, name}` and its title starts with `Name ›`. Optional `target` routes to the source: `{type:"acp", connectionId, sessionId, requestId}`, `{type:"workflow", runId}`, or `{type:"automation", automationId, runId, lastSuccessMs}`. Native permission prompts remain blocking native requests; queue projection does not grant permission. Workflow facts come from replay of the existing escalation ledger. Failed triggers use the latest existing automation run, its reason and its last successful completion. Retry uses ordinary Automations Run Now. A typed worker `lost` outcome is shown without starting a replacement. No second queue store is created. Telegram `needs_you` returns this same snapshot through its existing registered-agent tool boundary.
 
 `POST /agents/attention/outside-request` mirrors IPC `answer_outside_request({ requestId, decision })`. The body is `{ "requestId": string, "decision": "accept" | "decline" }`; the reply is `{ "ok": true }`, or `502 { "error" }` when the Fabbrica control MCP refuses (for example a second answer). Items of kind `outside_request` (id `fabbrica:outside:<requestId>`) are Fabbrica outside requests in the ask state.
 
@@ -4246,6 +4344,8 @@ in memory only; after a restart nothing closes the session.
 `GET /diagnostics/heap` verifies profiler availability, process-start configuration and active sampling. `POST /diagnostics/heap` accepts `{"action":"activate"}`, `{"action":"deactivate"}` or `{"action":"dump","path":"/absolute/file.heap"}`. Dump responses contain `path`, `bytes`, `duration_ms`; unavailable profiling or dump errors return HTTP 400 with `error`. Shared by desktop and headless, using existing diagnostics authentication. See [the heap runbook](../backend/heap-profiling.md). `/diagnostics/memory` now qualifies `malloc_scope` and reports separate `allocator` allocated/active/resident/retained bytes when available.
 
 ## Neutral workflow actions
+
+Use `author` to preview edits to a definition, template or existing draft. Review the routes, changes, diagnostics and warnings in `authored`. Submit the same proposal with `save_digest` set to the returned `value.digest` to save a valid draft. This does not publish or start a run. See [Draft proposals](../backend/workflows.md#draft-proposals).
 
 Native `start` captures backend Owner provenance only for loopback/verified user
 credentials, before waking execution; transport admission alone cannot bind it.
@@ -4340,6 +4440,13 @@ Repository structure returns `cleanup_keeps` and, when present, temporary `archi
 
 ### Factory workflow credentials (private IPC only)
 
+Workflow-owned ACP connections resolve that same run binding for each launch
+through the node's `/credential` request `kind: openai-codex`, with the registered
+repository and bearer. Only a successful `{token}` response becomes the child's
+`OPENAI_CODEX_ACCESS_TOKEN` connection environment. No secret or environment map
+is accepted in the durable start request. Denied/missing leases refuse before
+connection creation; resolver refusal bodies are not returned to callers.
+
 The neutral action `start_factory` has `{request, credential_reference}`. Its
 `request` is the same durable start contract as `start`; the opaque reference
 is consumed only in memory and is not included in the persisted request or its
@@ -4356,3 +4463,178 @@ TUIC has no separate revoke route or expiry clock. Registration rejects
 replacement of a live handle and never journals bearer bytes. A terminal run
 releases its registration after all effects settle. See [Factory workers](../backend/workflows.md#ci-wait-and-factory-workers)
 for effect-time resolution and restart limits.
+
+## Bot lifecycle (2.1.6 foundation)
+
+The bot main session is backend-owned and survives view closure. The same command
+functions serve both transports; IDs in paths must be URL encoded.
+
+| Tauri command | HTTP | Body / arguments beyond `id` |
+|---|---|---|
+| `bot_session` | `POST /bots/{id}/session` | none |
+| `bot_submit` | `POST /bots/{id}/work` | `{text}` |
+| `bot_rotate` | `POST /bots/{id}/rotate` | none; waits for an idle turn |
+| `bot_pause` | `POST /bots/{id}/pause` | `{paused}` |
+| `bot_stop_children` | `POST /bots/{id}/stop-children` | none |
+| `bot_history` | `GET /bots/{id}/history` | none |
+| `bot_mark_read` | `POST /bots/{id}/read` | `{through}`: greatest displayed retained sequence |
+| `delete_bot` | `DELETE /bots/{id}` | `{confirmed:true}`; false or absent does not delete |
+
+Session/work/rotation/pause/stop routes use the existing ACP owner policy (local
+loopback or authenticated owner). The record/delete route retains its existing
+transport admission. Deletion now requires explicit confirmation and stops the
+main bot and its child sessions before soft deletion.
+
+History returns ordered `entries` with `seq`, original `sessionId`, `createdMs`
+and `kind` (`event`, `rotation`, `needsYou`), plus `firstUnread`, `nextSeq`, and
+backend-projected `sections` for the shared ACP renderer. Section event session IDs
+are display namespaces; the retained entries keep the original binding provenance.
+Rotation carries an explicit excerpt and previous-session link atomically with
+binding replacement. If recent conversation text cannot transfer after the switch, the new binding stays active and history records a `needsYou` reason. Read cursors are monotonic and cannot exceed retained history.
+Paused work returns the shared typed bot error and stores its
+reason in the backend attention snapshot. See [Bots](../user-guide/bots.md).
+
+Bot history `sections` contain one continuous projection per session binding. Each section has ordered `items`: `{kind:"event", frame:<ACP stream frame>}`, `{kind:"unread"}`, or `{kind:"needsYou", reason:<text>}`. Rotation provenance remains in the section divider; unread/refusal metadata does not change reducer identity. IPC and HTTP return the same shape.
+
+When unread events patch a tool or message already shown before the read cursor, the display marker precedes the earliest affected card; `firstUnread` still identifies the exact first unread retained event.
+
+## Work references and request receipts (2.1.6)
+
+A work reference contains only `{source, id}`, with source `story`, `plan`, `issue`, `pr`
+or `request`. It is not a copied document: the worker reads the current source
+through the existing story, issue or PR tools when it starts. There are no pinned
+revisions, hashes, outside-revision decisions or local addenda. See [Hand requests](#hand-requests-216) for dispatch.
+
+`bot_request(input)` and `POST /bots/requests` use the same backend command and
+response. IPC wraps the command in `{input}`; HTTP uses it as the body:
+
+- `{action:"create", botId, text, sourceObject}` returns an `R-n` receipt.
+- `{action:"get", id:"R-n"}` reads that request, without rewriting its text.
+- `{action:"state", id:"R-n", state}` updates `queued`, `working`, `needs_you`
+  or `done`.
+
+The cross-platform CLI command `tuic request R-n` sends the same read command over the local HTTP/IPC transport and reports non-success responses as errors.
+
+The response contains `reference:{source:"request",id:"R-n"}`, `botId`, `text`,
+`sourceObject` and `state`. Request rows live with their bot in `tuic.sqlite3`;
+existing bot cleanup removes them when the bot's retained history expires. No
+separate request retention clock or source refresh workflow is introduced.
+
+### Optional bot questions and Automation targets (2.1.6)
+
+`POST /bots/questions` accepts `{ "action": "get", "id": "..." }` or
+`{ "action": "answer", "id": "...", "answer": "..." }`. This mirrors IPC
+`bot_question({ input })`. The camelCase ticket contains `id`, `botId`,
+`sessionId`, `question`, nullable `answer`, `createdMs`, nullable `answeredMs`,
+and `delivered`. The first answer is immutable; an identical retry uses the
+same normal user-mail ID. Native MCP `agent` action `question` creates a
+non-blocking ticket from its registered bot connection, not a caller-supplied
+bot or session ID.
+
+`GET /agents/attention` adds `question_ticket` items with
+`target: { type: "question", ticket }` and a `resolved` list of recent delivered
+tickets. ACP questions and permissions remain native requests.
+
+The existing Automation API adds `targets` and a `bot_id` filter on `list`.
+Definitions add `target`: `{ type: "agent" }` (also the absent-field default),
+`{ type: "bot", id }`, or `{ type: "workflow", publication, inputs, subject }`.
+`publication` is `{ project, id, revision }`. Run history carries nullable
+`target_binding` for the exact native turn or run.
+
+`POST /agent/webhook/bot:<id>` submits the body to the saved Bot runtime.
+`POST /agent/webhook/automation:<id>` starts an enabled saved Automation target,
+including a Workflow target, with its saved prompt and structured inputs.
+Ordinary peer addresses retain the existing webhook-mail behavior.
+
+### Reference handoffs (2.1.6)
+
+Agent spawn (MCP `agent spawn`, IPC `spawn_agent`, HTTP `POST /sessions/agent`)
+and neutral workflow start accept optional `work_item: {source, id}` and
+`engagement_note`. Sources are `story`, `plan`, `issue`, `pr`, and `request`.
+The note requires a reference and is capped at 4,000 Unicode characters.
+
+The launch brief contains the reference, the engagement-contract content version,
+and a separately headed, JSON-quoted **Engagement note (not the source item)**.
+TUIC does not fetch, copy, summarize or pin the source document in that brief.
+The worker is instructed to read the current source item itself before starting
+and to re-read it when needed; there is no stale-worker or revision protocol.
+MCP spawn may omit `prompt` when a reference is supplied; free-text launches
+remain available. Workflow start retains these fields in its existing run request
+and adds the brief at PTY worker and mediated-model launch boundaries.
+
+### Bot notes folder suggestion
+
+`GET /bots/notes-folder?botType=<orchestrator|architect>` (`suggest_bot_notes_folder({botType})`
+over IPC) returns a JSON string: `<config_dir>/bots/<role>` on the serving host. It
+creates nothing; the bot form uses it only to prefill an empty new-bot field.
+
+### Bot workspace projection
+
+`GET /bots/{id}/workspace` (`bot_workspace` over IPC) returns the same object on
+both transports: `bot`, `crew`, `triggerHealth`, `context`, `workflowRuns`, `gates`.
+Crew rows contain `id`, `name`, `state`, nullable `intent` and `workItem`, and
+`lost`. Workflow rows contain `id`, `title`, `status`; they use the ledger's
+initiating session, not a title or prompt match. Gate rows contain `runId`,
+`checkId`, `script`, `exitCode`, `durationMs` and originate only from retained
+`native.verification.run` receipts. Reading the workspace never runs a check.
+Bot definitions also accept optional `boundary` (default empty) as engagement
+text, preserved by CRUD and injected into the main bot's next launch.
+
+### Orchestrator repository-set cutover (2.1.6)
+
+The unique Orchestrator covers all registered repositories. Its durable
+`coordinationRepositories` list records which repository sets have moved from a
+registered coordinator to the bot. `bot_cutover({id,repositories})` and
+`POST /bots/{id}/cutover` with `{repositories:[...]}` share the same operation.
+Paths must identify registered local repositories; workspace paths resolve to
+their owning project through the existing repository registry.
+
+Cutover refuses an overlapping registered coordinator (an unspecified coordinator
+scope overlaps every set); stop or unregister that coordinator role first.
+Coordinator registration refuses the reverse overlap after cutover. The two
+transitions share a runtime mutex so neither can pass a simultaneous stale check.
+An empty set releases cutover ownership. Coverage remains cross-repository, not
+limited to the cutover set. Claims live in the bot document and cease with its
+deleted record; there is no scheduler, capacity policy or additional store.
+
+Workers receive source references and the standing engagement contract, not
+rewritten story bodies. The existing conversation workspace projects native gate
+receipts and lost crew members; Needs-you history retains escalations. These are
+source-owned outcomes, not claims inferred from bot prose.
+
+### Hand requests (2.1.6)
+
+`POST /bots/hand` and IPC `bot_hand({input})` share a tagged `input` body:
+
+- `{action:"targets",path}` returns `{id,label,kind,disabled,disabledReason}[]`.
+  `disabledReason` is a string for an unavailable target and `null` otherwise. Target ids are
+  `bot:<id>` or `agent:<saved-profile>`. Bots precede profiles, sorted by name.
+- `{action:"hand",path,target,work_item?,branch?,engagement_note?}` returns the
+  existing Request shape, including on dispatch failure. At least one source is
+  required; with `work_item`, `branch` is only receipt-placement metadata.
+- `{action:"receipts",path}` returns the latest request per branch, keyed by branch.
+
+Paths resolve through the existing Git/workspace owning-project helpers. A branch
+handoff uses the new request as its work reference; other sources keep the original
+reference. The original source and optional note remain in `sourceObject`, with
+dispatch session/turn or task identity, or an `error`. Direct agent receipts use
+the existing Orchestrator owner. Dispatch state/source update atomically in the
+existing request table; failed dispatch adds the existing Needs-you history event.
+An unknown profile creates no receipt. A branch hand runs in the selected worktree. Completed receipts stay `done` across later turns. If TUIC restarts before it can confirm an agent worker finished, the receipt becomes `needs_you`, not `done`.
+
+### Referenced workflow delegation
+
+The existing neutral workflow `start` request accepts `work_item: {source, id}`
+with `source: "story" | "plan"` for Orchestrator delegation, alongside the normal
+publication, request id, inputs, subject and limits. It uses the same IPC/MCP/HTTP
+workflow action and durable run, with no separate delegation endpoint.
+Crew shows the 20 most recent workflow runs. An unreadable run does not hide attention items from other runs. TUIC logs the run ID for missing crew or gate details.
+
+Bot workspace `workflowRuns` entries include `workItem` (the reference or null)
+and `implementers: [{id, name, status}]` from native worker effect attempts; `id`
+is the attempt digest, not a live session id. See [criterion coverage](../backend/workflows.md#delegating-a-story-or-plan-from-the-orchestrator)
+for the integration request's required analyst partition on referenced runs.
+
+## Custom mods
+
+The local custom-mod inventory, approved source and review diff use `GET /custom-mods`, `GET /custom-mods/source`, and `GET /custom-mods/review`; enable state uses `PUT /custom-mods/enabled`. The `custom-mods-changed` SSE wake carries `{reload: string | null}`. Approval is native desktop IPC only.

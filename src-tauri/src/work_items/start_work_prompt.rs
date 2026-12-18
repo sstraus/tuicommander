@@ -1,5 +1,7 @@
 //! Repository-owned Tasks briefs. All substitutions happen before provider actions.
 use serde::Deserialize;
+#[cfg(all(test, unix))]
+use tuic_ipc::paths::CanonicalPath as _;
 
 const TEMPLATE_FILE: &str = ".tuic-start-work.md";
 
@@ -133,7 +135,7 @@ mod tests {
             error,
             format!(
                 "Cannot open symbolic link \"{TEMPLATE_FILE}\": target \"{}\" is outside the repository.",
-                file.canonicalize().unwrap().display()
+                file.canonical_path().unwrap().display()
             )
         );
         assert!(!error.contains(outside_content));

@@ -1,0 +1,1 @@
+{"conclusion":"failure","event":"push","head_branch":"release/2.1.5-candidate-6","head_repository":{"full_name":"sstraus/tuicommander"},"head_sha":"ec9822ebb0727cb8edf740699bbbdf7d44e749de","id":48700620087,"path":".github/workflows/ci.yml","repository":{"full_name":"sstraus/tuicommander"},"status":"completed"}

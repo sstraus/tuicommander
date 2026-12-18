@@ -2,7 +2,7 @@
 pub mod accounts;
 pub mod agents;
 pub mod catalogue;
-pub mod changes;
+pub use crate::settings_changes as changes;
 pub mod circleci;
 pub mod corrections;
 pub mod ego;

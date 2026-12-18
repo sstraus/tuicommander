@@ -16,3 +16,6 @@ mod named_instance;
 mod open_repository;
 #[path = "cases/story_command.rs"]
 mod story_command;
+
+#[path = "cases/bot_request.rs"]
+mod bot_request;

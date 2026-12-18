@@ -94,6 +94,7 @@ interface UIStoreState {
 
 	outlinePanelVisible: boolean;
 	referencesPanelVisible: boolean;
+	inboxPanelVisible: boolean;
 	aiChatPanelVisible: boolean;
 	/** Rendered width of the docked AI Chat panel; 0 when closed or detached. Not persisted. */
 	aiChatPanelMeasuredWidth: number;
@@ -170,6 +171,7 @@ function createUIStore() {
 		gitPanelVisible: false,
 		outlinePanelVisible: false,
 		referencesPanelVisible: false,
+		inboxPanelVisible: false,
 		aiChatPanelVisible: false,
 		aiChatPanelMeasuredWidth: 0,
 		detachedPanels: {} as Record<string, string>,
@@ -220,8 +222,9 @@ function createUIStore() {
 	] as const;
 
 	/** Keys of the mutually exclusive right-side panels */
-	type ExclusivePanel = (typeof exclusivePanelPrefs)[number]["stateKey"];
-	const exclusivePanels: ExclusivePanel[] = exclusivePanelPrefs.map((p) => p.stateKey);
+	type ExclusivePanel = (typeof exclusivePanelPrefs)[number]["stateKey"] | "inboxPanelVisible";
+	// The Inbox is a per-window view, not a saved startup preference.
+	const exclusivePanels: ExclusivePanel[] = [...exclusivePanelPrefs.map((p) => p.stateKey), "inboxPanelVisible"];
 
 	type UIPrefs = {
 		sidebar_visible?: boolean;
@@ -294,6 +297,7 @@ function createUIStore() {
 			for (const { stateKey, backendKey } of exclusivePanelPrefs) {
 				const value = loaded[backendKey];
 				if (value !== undefined) {
+					if (value) setState("inboxPanelVisible", false);
 					setState(stateKey, value);
 				}
 			}
@@ -492,6 +496,10 @@ function createUIStore() {
 
 		setOutlinePanelVisible(visible: boolean): void {
 			setExclusivePanel("outlinePanelVisible", visible);
+		},
+
+		setInboxPanelVisible(visible: boolean): void {
+			setExclusivePanel("inboxPanelVisible", visible);
 		},
 
 		toggleReferencesPanel(): void {

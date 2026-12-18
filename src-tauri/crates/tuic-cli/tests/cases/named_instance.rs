@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use std::io::Write;
-use std::process::Command;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -54,7 +53,7 @@ fn named_instance_cli_reaches_its_socket_and_override_wins() {
             }
             seen
         });
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tuic"));
+        let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"));
         command
             .env_remove("TUIC_SOCKET")
             .env_remove("TUIC_APP_INSTANCE")
@@ -93,7 +92,7 @@ fn named_instance_cli_reaches_its_socket_and_override_wins() {
 // Catches: invalid instance silently falling back to Boss's default namespace.
 #[test]
 fn named_instance_cli_rejects_invalid_selection_before_connecting() {
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args(["--instance", "../escape", "ls", "--json"])
         .env_remove("TUIC_APP_INSTANCE")
         .output()

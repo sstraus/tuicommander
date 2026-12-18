@@ -152,6 +152,8 @@ mod tests {
     use super::super::PTY_CHILD_EVENT_TOKEN;
     use super::*;
 
+    // Upstream test of the child-exit event; the child is never shown.
+    #[allow(clippy::disallowed_methods)]
     #[test]
     pub fn event_is_emitted_when_child_exits() {
         const WAIT_TIMEOUT: Duration = Duration::from_millis(200);

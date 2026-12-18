@@ -48,6 +48,7 @@ fn inspect(
     if view["snapshot"]["run"]["request"]["publication"]["project"] != project {
         return Err(crate::workflows::neutral_api::refusal::RUN_FOREIGN_PROJECT.into());
     }
+    view["progress"]["worker_workspaces"] = super::native_fanout::inventory(store, id)?;
     if let Ok(host) = state.workflow_runtime.neutral_catalog_host() {
         view["progress"]["binding"] =
             json!({"state": if host.bound(id) { "bound" } else { "unbound" }});
@@ -70,9 +71,12 @@ pub(crate) fn run_action(
             if run.run.request.publication.project != project {
                 return Err(crate::workflows::neutral_api::refusal::RUN_FOREIGN_PROJECT.into());
             }
-            tokio::runtime::Handle::current()
-                .block_on(super::native_worker::release_workspace(state, &run))
-                .map(NeutralReply::WorkspaceRelease)
+            let store = super::RunStore::open()?;
+            tokio::runtime::Handle::current().block_on(async {
+                let mut receipt = super::native_worker::release_workspace(state, &run).await?;
+                receipt["worktrees"] = super::native_fanout::release(state, &store, &run).await?;
+                Ok(NeutralReply::WorkspaceRelease(receipt))
+            })
         }
         NeutralAction::Inspect {
             run_id,
@@ -431,6 +435,7 @@ fn start_delivery(
         draft
     };
     let request = super::neutral::NeutralStartRequest {
+        handoff: Default::default(),
         publication: crate::workflows::neutral_publication::PublicationRef {
             project: project.into(),
             id: draft.id,

@@ -40,6 +40,9 @@ pub(super) fn validate_request(
     handler: &str,
     inputs: &BTreeMap<String, Value>,
 ) -> Result<(), String> {
+    if super::native_fanout::handles(handler) {
+        return super::native_fanout::validate(handler, inputs);
+    }
     if handler == super::native_worker::STOP_HANDLER {
         return super::native_worker::target_attempt(inputs).map(|_| ());
     }

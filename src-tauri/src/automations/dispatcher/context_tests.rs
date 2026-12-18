@@ -49,7 +49,7 @@ async fn precheck_controls_cannot_escape_paste_or_poison_argv() {
         #[cfg(unix)]
         {
             let (shell, flag) = tuic_test_support::host_shell();
-            let output = std::process::Command::new(shell)
+            let output = tuic_ipc::process::background_command(shell)
                 .args([flag, "exit 0", prompt])
                 .output()
                 .expect("sanitized context must be launchable as an argv argument");
