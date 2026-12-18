@@ -580,11 +580,9 @@ impl ForegroundIdentityProbe {
         use std::sync::{Arc, atomic::AtomicBool};
 
         let scratch = tempfile::tempdir_in(test_temp_root()).unwrap();
-        let executable = scratch.path().join(name);
-        std::fs::copy("/bin/cat", &executable).unwrap();
-        // Signing the scratch copy makes it a local identity probe.
-        #[cfg(target_os = "macos")]
-        sign_relocated_binary(&executable);
+        // A compiled probe, not a copy of /bin/cat: the sandbox SIGKILLs a
+        // relocated Apple platform binary. It blocks on its PTY stdin like cat.
+        let executable = tuic_test_support::install_identity_probe(scratch.path(), name);
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
