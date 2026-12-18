@@ -5,6 +5,7 @@
 //! home directory. Plugins declare `fs:read`, `fs:list`, or `fs:watch`
 //! capabilities in their manifest to use these commands.
 
+use tuic_ipc::paths::CanonicalPath as _;
 pub(crate) mod range;
 pub(crate) use range::{plugin_file_size_impl, plugin_read_file_range_impl};
 
@@ -69,7 +70,7 @@ fn effective_home_dir() -> Result<PathBuf, String> {
     #[cfg(test)]
     if let Some(dir) = HOME_DIR_OVERRIDE.read().unwrap().clone() {
         return dir
-            .canonicalize()
+            .canonicalize_verbatim()
             .map_err(|e| format!("Failed to resolve home override: {e}"));
     }
     // Canonicalized like the override above, and like the path it is compared
@@ -80,7 +81,7 @@ fn effective_home_dir() -> Result<PathBuf, String> {
     // Windows suite caught it.
     dirs::home_dir()
         .ok_or_else(|| "Cannot determine home directory".to_string())?
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve home directory: {e}"))
 }
 
@@ -98,7 +99,7 @@ fn resolve_absolute(raw: &str) -> Result<PathBuf, String> {
     }
 
     // Canonicalize resolves symlinks and .. components
-    path.canonicalize()
+    path.canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve path: {e}"))
 }
 
@@ -742,7 +743,7 @@ fn create_parents_within_home(
         .find(|a| a.exists())
         .ok_or("Cannot determine an existing ancestor directory")?;
     let canonical = ancestor
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve path: {e}"))?;
     if !canonical.starts_with(home) {
         return Err("Path must be within the user's home directory".into());
@@ -759,7 +760,7 @@ fn validate_write_target(path: &str) -> Result<PathBuf, String> {
     let home = effective_home_dir()?;
     if file_path.exists() {
         let canonical = file_path
-            .canonicalize()
+            .canonicalize_verbatim()
             .map_err(|e| format!("Failed to resolve path: {e}"))?;
         if !canonical.starts_with(&home) {
             return Err("Path must be within the user's home directory".into());
@@ -775,7 +776,7 @@ fn validate_write_target(path: &str) -> Result<PathBuf, String> {
         .ok_or("Cannot determine parent directory")?;
     create_parents_within_home(parent, &home)?;
     let canonical_parent = parent
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve parent path: {e}"))?;
     if !canonical_parent.starts_with(&home) {
         return Err("Path must be within the user's home directory".into());
@@ -824,7 +825,7 @@ async fn plugin_rename_path_inner(from: String, to: String) -> Result<(), String
             .ok_or("Cannot determine destination parent directory")?;
         create_parents_within_home(to_parent, &home)?;
         let canonical_parent = to_parent
-            .canonicalize()
+            .canonicalize_verbatim()
             .map_err(|e| format!("Failed to resolve destination parent: {e}"))?;
         if !canonical_parent.starts_with(&home) {
             return Err("Destination must be within the user's home directory".into());
@@ -1534,7 +1535,7 @@ fn walk_artifacts(dir: &std::path::Path, repo: &str, depth: u8, out: &mut Vec<Ar
 fn registered_repo_roots() -> Vec<PathBuf> {
     crate::config::registered_repo_paths()
         .into_iter()
-        .filter_map(|p| PathBuf::from(p).canonicalize().ok())
+        .filter_map(|p| PathBuf::from(p).canonicalize_verbatim().ok())
         .collect()
 }
 
@@ -1657,7 +1658,7 @@ fn assert_deletable(
     repo_roots: &[PathBuf],
 ) -> Result<&'static ArtifactRule, String> {
     let c = path
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve path: {e}"))?;
 
     let name = c.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -2070,8 +2071,8 @@ mod tests {
     fn home_and_external_dirs() -> (tempfile::TempDir, tempfile::TempDir) {
         let home = tempfile::tempdir().unwrap();
         let external = tempfile::tempdir().unwrap();
-        let home_canonical = home.path().canonicalize().unwrap();
-        let external_canonical = external.path().canonicalize().unwrap();
+        let home_canonical = home.path().canonical_path().unwrap();
+        let external_canonical = external.path().canonical_path().unwrap();
         assert!(!external_canonical.starts_with(&home_canonical));
         (home, external)
     }
@@ -3506,7 +3507,7 @@ mod tests {
         let target = repo.join("target");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(repo.join("Cargo.toml"), b"[package]").unwrap();
-        let roots = vec![repo.canonicalize().unwrap()];
+        let roots = vec![repo.canonicalize_verbatim().unwrap()];
 
         assert!(assert_deletable(&target, &roots).is_ok());
     }
@@ -3519,7 +3520,7 @@ mod tests {
         // A real `target` dir that lives OUTSIDE the registered repo root.
         let stray = tmp.path().join("elsewhere/target");
         std::fs::create_dir_all(&stray).unwrap();
-        let roots = vec![repo.canonicalize().unwrap()];
+        let roots = vec![repo.canonicalize_verbatim().unwrap()];
 
         let err = assert_deletable(&stray, &roots).unwrap_err();
         assert!(err.contains("outside"), "got: {err}");
@@ -3531,7 +3532,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         let src = repo.join("src"); // not a known artifact dir
         std::fs::create_dir_all(&src).unwrap();
-        let roots = vec![repo.canonicalize().unwrap()];
+        let roots = vec![repo.canonicalize_verbatim().unwrap()];
 
         let err = assert_deletable(&src, &roots).unwrap_err();
         assert!(err.contains("artifact"), "got: {err}");
@@ -3545,7 +3546,7 @@ mod tests {
         let bin = repo.join("src/bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("main.rs"), b"fn main() {}").unwrap();
-        let roots = vec![repo.canonicalize().unwrap()];
+        let roots = vec![repo.canonicalize_verbatim().unwrap()];
 
         let err = assert_deletable(&bin, &roots).unwrap_err();
         assert!(err.contains("project file"), "got: {err}");
@@ -3558,7 +3559,7 @@ mod tests {
         let bin = repo.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(repo.join("app.csproj"), b"<Project/>").unwrap();
-        let roots = vec![repo.canonicalize().unwrap()];
+        let roots = vec![repo.canonicalize_verbatim().unwrap()];
 
         assert!(assert_deletable(&bin, &roots).is_ok());
     }
@@ -3573,7 +3574,7 @@ mod tests {
         std::fs::write(marked.join("settings.gradle"), b"").unwrap();
         let bare = repo.join("web");
         std::fs::create_dir_all(bare.join("build")).unwrap();
-        let roots = vec![repo.canonicalize().unwrap()];
+        let roots = vec![repo.canonicalize_verbatim().unwrap()];
 
         assert!(assert_deletable(&marked.join("build"), &roots).is_ok());
         let err = assert_deletable(&bare.join("build"), &roots).unwrap_err();
@@ -3587,7 +3588,7 @@ mod tests {
         // guard must still refuse to delete the registered root (c == root).
         let repo = tmp.path().join("target");
         std::fs::create_dir_all(&repo).unwrap();
-        let root = repo.canonicalize().unwrap();
+        let root = repo.canonicalize_verbatim().unwrap();
 
         let err = assert_deletable(&root, std::slice::from_ref(&root)).unwrap_err();
         assert!(err.contains("outside"), "got: {err}");
@@ -3604,7 +3605,7 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let link = repo.join("target");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
-        let roots = vec![repo.canonicalize().unwrap()];
+        let roots = vec![repo.canonicalize_verbatim().unwrap()];
 
         // canonicalize() resolves the symlink to `outside`, which is not inside
         // the repo root → rejected despite the artifact-name basename matching.
@@ -3629,7 +3630,7 @@ mod tests {
         }))
         .unwrap();
 
-        let cache_key = vec![repo.canonicalize().unwrap()];
+        let cache_key = vec![repo.canonicalize_verbatim().unwrap()];
         artifact_scan_cache().get_or_scan(
             cache_key.clone(),
             Duration::from_secs(60),

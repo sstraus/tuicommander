@@ -11,6 +11,7 @@ use crate::workflows::{
 use run::{neutral_execution::NeutralStatus, neutral_runtime::NeutralHost};
 use serde_json::json;
 use std::sync::Arc;
+use tuic_ipc::paths::CanonicalPath as _;
 
 const DEFAULT_MODEL: &str = "openrouter/anthropic/claude-haiku-5.5";
 
@@ -41,7 +42,7 @@ async fn live_a_scheduled_text_reaches_a_real_model_condition_and_approval() {
     let project_dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let project = project_dir
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();

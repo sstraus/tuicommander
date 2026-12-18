@@ -429,7 +429,7 @@ pub(crate) mod tests {
         let plain = dir.path().join("plain.txt");
         fs::write(&plain, "compressible line\n".repeat(20_000)).unwrap();
         let compressed = dir.path().join("compressed.txt");
-        let status = std::process::Command::new("ditto")
+        let status = tuic_ipc::process::background_command("ditto")
             .args(["--noclone", "--hfsCompression"])
             .arg(&plain)
             .arg(&compressed)

@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
+use tuic_ipc::paths::CanonicalPath as _;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -85,9 +86,11 @@ fn validated(state: &AppState, sid: &str, binding: &CodexBinding) -> Option<Path
     let cwd = {
         let entry = state.session_maps.sessions.get(sid)?;
         let session = entry.lock();
-        PathBuf::from(session.cwd.as_ref()?).canonicalize().ok()?
+        PathBuf::from(session.cwd.as_ref()?)
+            .canonicalize_verbatim()
+            .ok()?
     };
-    if binding.cwd.canonicalize().ok()? != cwd || !binding.transcript_path.is_absolute() {
+    if binding.cwd.canonicalize_verbatim().ok()? != cwd || !binding.transcript_path.is_absolute() {
         return None;
     }
     // Bound the header read: a corrupt/unrelated file cannot allocate unbounded memory.
@@ -100,7 +103,7 @@ fn validated(state: &AppState, sid: &str, binding: &CodexBinding) -> Option<Path
         return None;
     }
     let recorded_cwd = PathBuf::from(header["payload"]["cwd"].as_str()?)
-        .canonicalize()
+        .canonicalize_verbatim()
         .ok()?;
     (recorded_cwd == cwd).then(|| binding.transcript_path.clone())
 }

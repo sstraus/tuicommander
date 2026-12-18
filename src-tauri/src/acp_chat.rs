@@ -103,7 +103,7 @@ async fn resolve(
                     "cannot create conversation workspace: {error}"
                 ))
             })?;
-            tokio::fs::canonicalize(path).await.map_err(|error| {
+            crate::acp::program_path(path).await.map_err(|error| {
                 AcpClientError::invalid_input(format!(
                     "cannot open conversation workspace: {error}"
                 ))

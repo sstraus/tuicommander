@@ -31,8 +31,8 @@ impl DispatchEffects for GatedEffects {
         self.inner.launch(request).await
     }
 
-    fn stop(&self, binding: &LaunchBinding) -> Result<(), String> {
-        self.inner.stop(binding)
+    async fn stop(&self, binding: &LaunchBinding) -> Result<(), String> {
+        self.inner.stop(binding).await
     }
 
     fn publish(&self, _: &AutomationRun) {

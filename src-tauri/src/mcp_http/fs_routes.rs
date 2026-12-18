@@ -159,6 +159,7 @@ pub(super) async fn markdown_image_http(Query(q): Query<FsFileQuery>) -> Respons
     let Ok(relative) = crate::fs::normalize_repo_relative(&q.file) else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    // Both resolutions stay in native filesystem APIs. Only image bytes leave this route.
     let root = match tokio::fs::canonicalize(&q.repo_path).await {
         Ok(root) => root,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),

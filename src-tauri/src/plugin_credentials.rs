@@ -122,7 +122,7 @@ fn read_credential_uncached(service_name: &str) -> Result<Option<String>, String
 /// This shells out to avoid adding a native Keychain crate dependency.
 #[cfg(target_os = "macos")]
 pub(crate) fn read_from_keychain(service_name: &str) -> Result<Option<String>, String> {
-    let output = std::process::Command::new("security")
+    let output = tuic_ipc::process::background_command("security")
         .args(["find-generic-password", "-s", service_name, "-w"])
         .output()
         .map_err(|e| format!("Failed to run security command: {e}"))?;

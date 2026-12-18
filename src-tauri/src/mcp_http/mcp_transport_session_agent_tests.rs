@@ -3953,7 +3953,7 @@ async fn managed_codex_spawn_trusts_its_new_cwd_without_writing_user_config() {
     std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nstty -echo\nprintf 'Starting Codex\\n'\nsleep 0.1\nprintf '› \\n'\nIFS= read -r text\nprintf '%s' \"$text\" > '{}'\nexec cat >/dev/null\n", argv.display(), submitted.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
-        std::process::Command::new(&script)
+        tuic_ipc::process::background_command(&script)
             .arg("--version")
             .status()
             .unwrap()
@@ -4052,7 +4052,7 @@ async fn managed_codex_trust_opt_out_preserves_normal_launch() {
     std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nexec cat >/dev/null\n", argv.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
-        std::process::Command::new(&script)
+        tuic_ipc::process::background_command(&script)
             .arg("--version")
             .status()
             .unwrap()
@@ -4287,7 +4287,7 @@ async fn managed_claude_spawn_accepts_only_its_startup_trust_dialog() {
     std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --add-dir=*|--settings=*) shift;;\n    --add-dir|--settings|--append-system-prompt-file|--model) shift 2;;\n    --) shift; break;;\n    -*) shift;;\n    *) break;;\n  esac\ndone\nstty -echo -icanon -icrnl min 1 time 0\ncat '{}'\nkeys=$(dd bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$keys\" > '{}'\nif [ \"$keys\" = 1b5b420d ]; then printf '%s' \"$1\" > '{}'; fi\nexec cat >/dev/null\n", dialog.display(), observed_keys.display(), accepted.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
-        std::process::Command::new(&script)
+        tuic_ipc::process::background_command(&script)
             .arg("--version")
             .status()
             .unwrap()
@@ -4352,7 +4352,7 @@ async fn managed_claude_trust_opt_out_leaves_dialog_waiting() {
     std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nif [ \"$1\" = --help ]; then cat '{}'; exit 0; fi\nstty -echo -icanon -icrnl min 0 time 10\ncat '{}'\nkeys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$keys\" > '{}'\nexec cat >/dev/null\n", help.display(), dialog.display(), observed_keys.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
-        std::process::Command::new(&script)
+        tuic_ipc::process::background_command(&script)
             .arg("--version")
             .status()
             .unwrap()

@@ -25,7 +25,7 @@ impl NativeContext {
         check_names: Vec<String>,
         require_git: bool,
     ) -> Result<Self, String> {
-        let project = project.canonicalize().map_err(|e| e.to_string())?;
+        let project = project.canonicalize_verbatim().map_err(|e| e.to_string())?;
         if !project.is_dir() {
             return Err("native project must be a directory".into());
         }

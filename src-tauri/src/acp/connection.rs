@@ -60,6 +60,29 @@ use super::{
 
 pub(super) type Reply<T> = oneshot::Sender<Result<T, AcpClientError>>;
 
+/// The turn of every attachment, compared without regard to order. Turn ids
+/// are unique, so two equal sets mean no turn started, settled or failed.
+#[derive(Debug, Clone)]
+pub(super) struct TurnMarks(Vec<(AcpTurnId, AcpTurnState)>);
+
+impl TurnMarks {
+    pub(super) fn of<'a>(attachments: impl IntoIterator<Item = &'a AcpAttachmentSnapshot>) -> Self {
+        Self(
+            attachments
+                .into_iter()
+                .filter_map(|attachment| attachment.active_turn.as_ref())
+                .map(|turn| (turn.turn_id, turn.state))
+                .collect(),
+        )
+    }
+}
+
+impl PartialEq for TurnMarks {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().all(|mark| other.0.contains(mark))
+    }
+}
+
 /// One request from the manager, with the channel its answer goes back on.
 ///
 /// A dropped receiver is not an error here: it means the caller went away, and
@@ -106,9 +129,13 @@ pub(super) enum Command {
     },
     /// Admit a mail wake only while the actor's entire connection is idle.
     /// Unlike an owner prompt, this never joins a running turn.
+    /// `observed` are the turns the caller saw before it found unread mail;
+    /// a turn that moved since may have read that mail, so the wake is refused
+    /// and the caller rechecks on that turn's lifecycle event.
     WakeIdle {
         session_id: acp::SessionId,
         prompt: Vec<acp::ContentBlock>,
+        observed: TurnMarks,
         reply: Reply<Option<AcpTurnId>>,
     },
     Cancel {
@@ -816,15 +843,18 @@ impl ConnectionActor {
             Command::WakeIdle {
                 session_id,
                 prompt,
+                observed,
                 reply,
             } => {
-                if self.attachments.values().any(|attachment| {
-                    attachment.state != AcpAttachmentState::Idle
-                        || attachment
-                            .active_turn
-                            .as_ref()
-                            .is_some_and(|turn| turn.state != AcpTurnState::Settled)
-                }) {
+                if TurnMarks::of(self.attachments.values()) != observed
+                    || self.attachments.values().any(|attachment| {
+                        attachment.state != AcpAttachmentState::Idle
+                            || attachment
+                                .active_turn
+                                .as_ref()
+                                .is_some_and(|turn| turn.state != AcpTurnState::Settled)
+                    })
+                {
                     let _ = reply.send(Ok(None));
                     return;
                 }

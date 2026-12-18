@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -185,7 +184,7 @@ const MAX_VARIABLE_LEN: usize = 50_000;
 /// Run a git command in the given repo and return trimmed stdout, or None on failure.
 fn git_output(repo_path: &str, args: &[&str]) -> Option<String> {
     let git_bin = crate::cli::resolve_cli("git");
-    let output = Command::new(&git_bin)
+    let output = tuic_ipc::process::background_command(&git_bin)
         .arg("-C")
         .arg(repo_path)
         .arg("--no-optional-locks")
@@ -528,7 +527,7 @@ mod tests {
                 "fixture",
             ],
         ] {
-            let output = Command::new(crate::cli::resolve_cli("git"))
+            let output = tuic_ipc::process::background_command(crate::cli::resolve_cli("git"))
                 .arg("-C")
                 .arg(repo.path())
                 .args(args)
@@ -794,7 +793,7 @@ mod tests {
             format!("main'; touch {}; echo '", marker.display()),
         );
         let script = process_content_shell_safe("echo {branch}", &vars);
-        let output = tokio::process::Command::new("sh")
+        let output = tuic_ipc::process::background_tokio_command("sh")
             .arg("-c")
             .arg(&script)
             .output()

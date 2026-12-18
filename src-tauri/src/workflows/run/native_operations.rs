@@ -1,4 +1,5 @@
 //! Backend-created native scope. Graph values select data, never caller identity.
+use tuic_ipc::paths::CanonicalPath as _;
 mod persistence;
 mod provenance;
 use super::check::{CheckReceipt, execute_run_check, git_output};
@@ -132,7 +133,11 @@ impl NativeContext {
             return workspace.verify_identity();
         }
         if self.project.is_dir()
-            && self.project.canonicalize().map_err(|e| e.to_string())? == self.project
+            && self
+                .project
+                .canonicalize_verbatim()
+                .map_err(|e| e.to_string())?
+                == self.project
         {
             Ok(())
         } else {

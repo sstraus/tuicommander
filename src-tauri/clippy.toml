@@ -1,0 +1,14 @@
+# On Windows these return a verbatim `\\?\C:\…` path that git and shells reject.
+# Use `tuic_ipc::paths::canonical_path` (no verbatim prefix). Existing production
+# code that depends on the verbatim spelling calls `canonicalize_verbatim`.
+#
+# On Windows a bare `Command::new` from the desktop app opens a console window
+# for every console child (a burst on every tab switch, issue #181). Use
+# `tuic_ipc::process::background_command`, or `console_command` for a child
+# that must show a window or share the `tuic` CLI's terminal.
+disallowed-methods = [
+    { path = "std::fs::canonicalize", reason = "returns a \\\\?\\ path on Windows; use tuic_ipc::paths::canonical_path" },
+    { path = "std::path::Path::canonicalize", reason = "returns a \\\\?\\ path on Windows; use tuic_ipc::paths::canonical_path" },
+    { path = "std::process::Command::new", reason = "opens a console window on Windows; use tuic_ipc::process::background_command (or console_command for a child that must show a window)" },
+    { path = "tokio::process::Command::new", reason = "opens a console window on Windows; use tuic_ipc::process::background_tokio_command" },
+]

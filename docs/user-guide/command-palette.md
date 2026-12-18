@@ -101,7 +101,20 @@ it keeps the same list in a separate window.
 
 ### What You See
 
-A compact list where each row shows:
+Terminals come first in **WORKING** and **IDLE** groups. Each group preserves its
+stable row order. The footer shows the terminal count and the working count.
+
+A collapsed alert strip appears only when there are actionable items: agent
+health reports and automation runs that failed or timed out in the last 24 hours.
+Expand it for one line per alert. Longer alert lists scroll inside the strip so
+terminal activity stays visible. **Go to session** opens the reported agent's
+available terminal. **Open run** opens the saved run record. Blocked agents also
+show their health state on their terminal row. Successful and skipped runs do not
+appear in the strip. **Recent runs** in the footer opens the Automations Runs view
+for older runs and other outcomes on the same host as the dashboard, even when
+a remote project is active. The detached dashboard has the same actions.
+
+Each terminal row shows:
 
 | Column | Description |
 |--------|-------------|

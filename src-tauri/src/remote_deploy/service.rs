@@ -286,7 +286,7 @@ async fn save_mode(
     })
     .map(|changed| {
         if changed {
-            crate::settings::api::publish_change(state, "connections", true);
+            crate::settings_changes::publish_change(state, "connections", true);
         }
     })
 }

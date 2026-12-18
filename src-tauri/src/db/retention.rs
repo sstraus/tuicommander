@@ -118,7 +118,7 @@ pub(crate) fn run(
     now_ms: i64,
     in_use: &InUse,
 ) -> Vec<(&'static str, usize)> {
-    let rules: [(&'static str, &'static str, u32, Rule); 8] = [
+    let rules: [(&'static str, &'static str, u32, Rule); 9] = [
         (
             "progress",
             super::PROGRESS_DB,
@@ -132,6 +132,7 @@ pub(crate) fn run(
             automation_runs,
         ),
         ("mail", super::MAIL_DB, config.mail_days, mail),
+        ("bots", super::TUIC_DB, 30, crate::bots::expire),
         (
             "tunnel_audit",
             super::TUNNEL_AUDIT_DB,

@@ -77,7 +77,7 @@ impl QuotaOwner for Ego {
 /// answers from its own fresh snapshot when it has one and owns the provider
 /// cadence across processes; TUIC only bounds the process.
 async fn auth_usage(program: &Path, key: &SubscriptionKey) -> Result<Value, QuotaError> {
-    let mut command = std::process::Command::new(program);
+    let mut command = tuic_ipc::process::background_command(program);
     command.arg("auth");
     if let Some(connection) = &key.connection {
         command.args(["--connection", connection, "usage", "--json"]);
@@ -101,7 +101,7 @@ impl Ego {
         let Ok(program) = self.program().await else {
             return Vec::new();
         };
-        let mut command = std::process::Command::new(program);
+        let mut command = tuic_ipc::process::background_command(program);
         command.args(["auth", "status", "--json"]);
         let home = home.to_string_lossy();
         let Ok(output) = read_auth_json(command, &home).await else {
@@ -139,7 +139,6 @@ async fn read_auth_json(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    crate::cli::apply_no_window(&mut command);
     let mut command: tokio::process::Command = command.into();
     command.kill_on_drop(true);
     let mut child = command.spawn().map_err(|_| unavailable())?;
@@ -277,7 +276,7 @@ fn rate_limit(entry: &Value) -> Option<(String, Option<String>, QuotaSnapshot)> 
         .into_iter()
         .flatten()
         .filter_map(|w| {
-            QuotaWindow::from_duration(
+            let mut window = QuotaWindow::from_duration(
                 w["used_percentage"].as_f64()?,
                 w["window_seconds"].as_i64(),
                 w["resets_at"]
@@ -285,7 +284,11 @@ fn rate_limit(entry: &Value) -> Option<(String, Option<String>, QuotaSnapshot)> 
                     .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
                     .map(|d| d.to_rfc3339()),
                 w["name"].as_str().and_then(window_model),
-            )
+            )?;
+            if provider == "anthropic" && w["name"] == "overage" {
+                window.label = "Usage credits (monthly cap)".into();
+            }
+            Some(window)
         })
         .collect();
     if windows.is_empty() {
@@ -496,6 +499,34 @@ exec /bin/cat "$EGO_HOME/auth-usage.json""#,
         );
     }
 
+    // Catches: ego's known overage cap becomes generic "usage", or relabeling changes its values.
+    #[test]
+    fn ego_overage_preserves_usage_credit_label_and_values() {
+        let output: Value =
+            serde_json::from_str(include_str!("fixtures/ego-overage.json")).unwrap();
+        let snapshot = parse_auth_usage(&output, "anthropic", Some("fixture_account"), 0).unwrap();
+        assert_eq!(
+            serde_json::to_value(&snapshot.windows).unwrap(),
+            serde_json::json!([
+                {"kind": "five_hour", "label": "5h", "used_percent": 16.0,
+                 "resets_at": "2026-12-12T00:54:41+00:00", "window_seconds": 18000, "model": null},
+                {"kind": "weekly", "label": "7d", "used_percent": 68.0,
+                 "resets_at": "2026-12-13T14:53:41+00:00", "window_seconds": 604800, "model": null},
+                {"kind": "other", "label": "Usage credits (monthly cap)", "used_percent": 0.0,
+                 "resets_at": "2026-12-31T23:53:41+00:00", "window_seconds": null, "model": null}
+            ])
+        );
+        let mut unknown = output.clone();
+        unknown["rate_limits"][0]["windows"][2]["name"] = "unknown".into();
+        assert_eq!(
+            parse_auth_usage(&unknown, "anthropic", Some("fixture_account"), 0)
+                .unwrap()
+                .windows[2]
+                .label,
+            "usage"
+        );
+    }
+
     // Catches: the actual producer's named/legacy identity schema diverges from our synthetic cases.
     #[test]
     fn ego_recorded_producer_contract_preserves_account_identity() {
@@ -617,7 +648,7 @@ exec /bin/cat "$EGO_HOME/auth-usage.json""#,
         const CHILD: &str = "TUIC_EGO_QUOTA_NO_CLI_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "provider_quota::ego::tests::ego_key_reads_quota_with_no_provider_cli_installed",
@@ -635,7 +666,9 @@ exec /bin/cat "$EGO_HOME/auth-usage.json""#,
             return;
         }
         for cli in ["claude", "codex", "grok"] {
-            let error = std::process::Command::new(cli).output().unwrap_err();
+            let error = tuic_ipc::process::background_command(cli)
+                .output()
+                .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{cli}");
         }
         // Absolute paths only: the child has no PATH.

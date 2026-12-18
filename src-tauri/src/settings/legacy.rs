@@ -17,7 +17,7 @@ fn save_notification_config_inner(
     config: config::NotificationConfig,
 ) -> Result<(), String> {
     config::save_notification_config(base, config)?;
-    super::api::publish_change(state, "notifications", true);
+    crate::settings_changes::publish_change(state, "notifications", true);
     Ok(())
 }
 
@@ -36,7 +36,7 @@ fn save_ui_prefs_inner(
     config: config::UIPrefsConfig,
 ) -> Result<(), String> {
     if config::save_ui_prefs(base, config)? {
-        super::api::publish_change(state, "preferences", true);
+        crate::settings_changes::publish_change(state, "preferences", true);
     }
     Ok(())
 }
@@ -56,7 +56,7 @@ fn save_repo_settings_inner(
     config: config::RepoSettingsMap,
 ) -> Result<(), String> {
     config::save_repo_settings(base, config)?;
-    super::api::publish_change(state, "repositories", true);
+    crate::settings_changes::publish_change(state, "repositories", true);
     Ok(())
 }
 
@@ -75,7 +75,7 @@ fn save_repo_defaults_inner(
     config: config::RepoDefaultsConfig,
 ) -> Result<(), String> {
     config::save_repo_defaults(base, config)?;
-    super::api::publish_change(state, "repo_defaults", true);
+    crate::settings_changes::publish_change(state, "repo_defaults", true);
     Ok(())
 }
 
@@ -94,7 +94,7 @@ fn save_prompt_library_inner(
     config: config::PromptLibraryConfig,
 ) -> Result<(), String> {
     config::save_prompt_library(base, config)?;
-    super::api::publish_change(state, "prompts", true);
+    crate::settings_changes::publish_change(state, "prompts", true);
     Ok(())
 }
 
@@ -113,7 +113,7 @@ fn save_agents_config_inner(
     config: config::AgentsConfig,
 ) -> Result<(), String> {
     config::save_agents_config(base, config)?;
-    super::api::publish_change(state, "agents", true);
+    crate::settings_changes::publish_change(state, "agents", true);
     Ok(())
 }
 
@@ -132,7 +132,7 @@ fn save_keybindings_inner(
     config: serde_json::Value,
 ) -> Result<(), String> {
     config::save_keybindings(base, config)?;
-    super::api::publish_change(state, "keybindings", true);
+    crate::settings_changes::publish_change(state, "keybindings", true);
     Ok(())
 }
 
@@ -151,7 +151,7 @@ fn save_pane_layout_inner(
     layout: serde_json::Value,
 ) -> Result<(), String> {
     config::save_pane_layout(base, layout)?;
-    super::api::publish_change(state, "pane_layout", true);
+    crate::settings_changes::publish_change(state, "pane_layout", true);
     Ok(())
 }
 

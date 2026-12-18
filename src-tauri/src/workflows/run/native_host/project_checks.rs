@@ -15,6 +15,7 @@
 use crate::workflows::CheckDefinition;
 use serde::Deserialize;
 use std::path::Path;
+use tuic_ipc::paths::CanonicalPath as _;
 
 const CHECKS_FILE: &str = ".tuic/checks.toml";
 
@@ -39,7 +40,7 @@ struct FileCheck {
 pub(super) fn load(project: &Path, registered: &[String]) -> Result<Vec<CheckDefinition>, String> {
     if !registered.iter().any(|path| {
         Path::new(path)
-            .canonicalize()
+            .canonicalize_verbatim()
             .is_ok_and(|path| path == project)
     }) {
         return Ok(Vec::new());
@@ -47,7 +48,7 @@ pub(super) fn load(project: &Path, registered: &[String]) -> Result<Vec<CheckDef
     let file = project.join(CHECKS_FILE);
     // A symlink must not lead outside the project: the file is trusted because
     // the user opened this repository, not because of where a link points.
-    let file = match file.canonicalize() {
+    let file = match file.canonicalize_verbatim() {
         Ok(file) if file.starts_with(project) => file,
         Ok(_) => return Err(format!("{CHECKS_FILE} must stay inside the project")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -74,7 +75,7 @@ mod tests {
 
     fn project_with(file: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let project = dir.path().canonicalize().unwrap();
+        let project = dir.path().canonical_path().unwrap();
         if let Some(text) = file {
             std::fs::create_dir(project.join(".tuic")).unwrap();
             std::fs::write(project.join(CHECKS_FILE), text).unwrap();

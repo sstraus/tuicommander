@@ -51,6 +51,55 @@ describe("answer gutter continuity (#1998-d826)", () => {
 		expect(gutterRows(snapshots("💬 First.\n\n💬 Second.\n\n"))).toEqual([0, 1, 2]);
 	});
 
+	// Catches: an ego reply's gutter breaking at every column-0 table, bullet list,
+	// heading or plain paragraph between its 💬 sentences.
+	it("keeps one gutter over a native ego reply with lists, tables and headings between answers", () => {
+		const reply = [
+			"💬 Quando un test fallisce davvero, lo correggiamo.",
+			"",
+			"1. Cosa fa l'agente",
+			"",
+			"┌──────┬───────┐",
+			"│ Passate │ 96% │",
+			"└──────┴───────┘",
+			"",
+			"• ha cambiato solo il codice: 34 volte;",
+			"  ◦ dettaglio annidato",
+			"",
+			"💬 Risultato: circa 70 errori veri su 11.700 esecuzioni.",
+			"",
+			"Conclusione",
+			"",
+			"💬 La tua impressione è confermata.",
+			"",
+			"Limiti",
+			"",
+			"εgo: Turn elapsed 22.0s · done 3:10 PM",
+		];
+		expect(gutterRows(snapshots(reply.join("\n")))).toEqual(Array.from({ length: 16 }, (_, i) => i));
+	});
+
+	// Catches: the live canvas frame returning no row for a blank line, which split
+	// the gutter at every blank row although the text-based tests stayed green.
+	it("bridges blank rows the live frame reports as missing", () => {
+		const rows = snapshots("💬 First.\n\nPlain paragraph.\n\n💬 Second.");
+		const sparse = (i: number) => (rows[i]?.text.trim() ? rows[i] : null);
+		const plan = planSuggestOverlay(rows.length, sparse);
+		expect(plan.blocks.filter((b) => b.kind === "answer").map((b) => b.row)).toEqual([0, 1, 2, 3, 4]);
+		const indented = snapshots("⏺ 💬 First.\n\n  💬 Second.");
+		const indentedPlan = planSuggestOverlay(indented.length, (i) => (indented[i]?.text.trim() ? indented[i] : null));
+		expect(indentedPlan.blocks.filter((b) => b.kind === "answer").map((b) => b.row)).toEqual([0, 1, 2]);
+	});
+
+	// Catches: a native ego gutter bridging the end of one turn into the next turn's answer.
+	it.each(["✓ $ cargo test", "✗ $ cargo test", "εgo: Turn elapsed 3s", "> next prompt", "◑ Working 2s", "⏺ Read file"])(
+		"does not bridge a native ego reply across %s",
+		(boundary) => {
+			const rows = snapshots(`💬 First.\n\n${boundary}\n\n💬 Second.`);
+			expect(gutterRows(rows)).toEqual([0, 4]);
+		},
+	);
+
 	// Catches: the gutter join adds the Codex footer or trailing blanks to the recorded answer.
 	it("preserves the recorded Codex paragraph extent", () => {
 		const rows = snapshots(codex.rows.join("\n"));

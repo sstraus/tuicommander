@@ -118,7 +118,7 @@ fn ingest_concurrent_notes_have_distinct_durable_owner_revisions() {
 #[ignore = "requires an installed mdkb with external ingest support; starts an isolated daemon"]
 async fn ingest_closed_story_is_findable_in_real_mdkb_without_a_story_file() {
     use crate::mdkb_client::MdkbClient;
-    use std::process::Command;
+
     use std::time::Duration;
 
     let mdkb = std::env::var_os("TUIC_TEST_MDKB").unwrap_or_else(|| "mdkb".into());
@@ -135,7 +135,7 @@ async fn ingest_closed_story_is_findable_in_real_mdkb_without_a_story_file() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(&mdkb)
+        tuic_ipc::process::background_command(&mdkb)
             .args(args)
             .env("HOME", home.path())
             .current_dir(dir.path())
@@ -154,7 +154,7 @@ async fn ingest_closed_story_is_findable_in_real_mdkb_without_a_story_file() {
     }
     impl Drop for StopDaemon<'_> {
         fn drop(&mut self) {
-            let _ = Command::new(self.binary)
+            let _ = tuic_ipc::process::background_command(self.binary)
                 .args(["daemon", "stop"])
                 .env("HOME", self.home)
                 .output();

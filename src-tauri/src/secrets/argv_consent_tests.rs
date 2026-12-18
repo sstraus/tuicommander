@@ -86,8 +86,8 @@ fn normal_short_options_reach_secret_consent() {
 async fn run_with_short_option_reaches_consent_not_a_lexical_refusal() {
     let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
     put_secret(&state.secrets, "PASS", "v");
-    let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-    let cwd = std::fs::canonicalize(crate::test_support::test_temp_root()).unwrap();
+    let exe = tuic_ipc::paths::canonical_path(std::env::current_exe().unwrap()).unwrap();
+    let cwd = tuic_ipc::paths::canonical_path(crate::test_support::test_temp_root()).unwrap();
     let result = run::handle_secret(
         &state,
         &serde_json::json!({"action": "run", "names": ["PASS"], "argv": [exe, "-c", "color.ui=false"], "cwd": cwd}),

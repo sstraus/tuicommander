@@ -466,7 +466,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         // Keep the detached outer shell alive as the hook's parent. Some
         // shells exec their last command instead of spawning a child.
-        let mut command = std::process::Command::new("sh");
+        let mut command = tuic_ipc::process::background_command("sh");
         command
             .args(["-c", r#"sh -c "$1"; status=$?; exit "$status""#, "agent"])
             .arg(hook_command("idle"))

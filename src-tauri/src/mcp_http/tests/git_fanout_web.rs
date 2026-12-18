@@ -8,6 +8,7 @@ use std::{
     },
     time::Duration,
 };
+use tuic_ipc::paths::CanonicalPath as _;
 
 use axum::{
     Json,
@@ -18,7 +19,7 @@ use axum::{
 };
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
-use tokio::{net::TcpListener, process::Command};
+use tokio::net::TcpListener;
 
 const REF_COUNT: usize = 1_024;
 
@@ -179,7 +180,7 @@ fn clone_branch_details_from_large_git_fixture() {
     use std::{hint::black_box, time::Instant};
 
     let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let path = repo.path().canonicalize().unwrap();
+    let path = repo.path().canonical_path().unwrap();
     seed_refs(&path);
     let branches = crate::git::get_branches_detail_impl(&path).unwrap();
     assert_eq!(branches.len(), REF_COUNT);
@@ -265,7 +266,7 @@ async fn await_watcher<'a>(path: &'a str, state: &'a Arc<crate::AppState>) -> Wa
 #[ignore = "Opt-in Git fan-out fixture: requires local Vitest and Node EventSource"]
 async fn repo_changed_refreshes_mounted_web_branches() {
     let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let repo_path = repo.path().canonicalize().unwrap();
+    let repo_path = repo.path().canonical_path().unwrap();
     let path = repo_path.to_str().unwrap();
     seed_refs(&repo_path);
 
@@ -300,7 +301,7 @@ async fn repo_changed_refreshes_mounted_web_branches() {
     let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let child = tokio::time::timeout(
         Duration::from_secs(55),
-        Command::new("node")
+        tuic_ipc::process::background_tokio_command("node")
             .args([
                 "node_modules/vitest/vitest.mjs",
                 "run",

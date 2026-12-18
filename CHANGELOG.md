@@ -6,13 +6,116 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.1.6] - 2026-12-18
+
+### Added
+
+- Open **Inbox** from **Needs you** to answer requests, read agent results and check live activity. On mobile, find the same entries in **Needs you**. Search or filter by agent and status. Unread results stay marked until you read them (#3587-ebc5).
+- Choose a local WAV or Ogg Vorbis file for each desktop event in **Settings → Notifications**. Preview it with the play button. Files play for up to four seconds. If a file cannot play, the built-in tone sounds instead. Closes #169; based on [#170](https://github.com/sstraus/tuicommander/pull/170) by @mliebischer.
+- When a terminal tab shortens a long name, its tooltip now starts with the full name, above the alias, shortcut and Background work line. Closes #174; based on [#176](https://github.com/sstraus/tuicommander/pull/176) by @mliebischer.
+- Show a copyable alias in the terminal tab context menu when one is available (#3502-7448).
+- Set up an Orchestrator or Architect from **Bots** on desktop or mobile. Each role has its own identity. The Architect palette entry opens a bot tab without changing AI Chat (#3493-c5a3).
+- Bot settings offer the supported `ego` harness and a folder picker for notes. New bots suggest `bots/<role>` under the TUIC config folder without replacing an entered path (#3573-e869).
+- Click a bot row to open its conversation and expand its workers. Sidebar shortcuts 1 and 2 open the Orchestrator and Architect respectively. Visible branches start at 3 (#3491-c593).
+- Split bot conversations into panes and use Crew, context, trigger and workflow gate details without changing projects (#3492-5f8b).
+- Open bots from **Sessions** on mobile to see their status and worker count and continue the conversation in Chat (#3500-4f37).
+- Pause bots, stop their workers or confirm deletion in the Bots menu or via IPC and HTTP. Follow unread messages across sessions and retain deleted history for 30 days (#3484-da93, #3486-4858).
+- Show **Resume bot** where a paused bot refuses messages, instead of a Send button that fails.
+- Customize versioned instructions for each bot role on this machine. Each session keeps the version it started with (#3485-648b).
+- Bots can ask a question without stopping work. Reply by normal mail and find answered questions in the collapsed sidebar history (#3490-2bf0, #3489-f141).
+- Answer requests and retry failed triggers in **Needs you** on desktop and mobile. Bot names identify who needs help, including in Telegram (#3489-f141, #3491-c593).
+- Use **Hand to** from context menus, the branch palette or `tuic hand`. Open the saved request from its notification or check its status on the branch. Receipts retain the original text, source and execution state over IPC and HTTP (#3487-c0f3).
+- Show why a Hand to target is unavailable next to its name.
+- Hand work to agent and workflow workers by source reference. Each handoff includes a versioned contract and a separate engagement note (#3488-b7a6).
+- Assign the Orchestrator a set of registered repositories. TUIC refuses assignments that overlap a registered coordinator (#3494-04f2).
+- Let the Orchestrator reference a story or plan in workflow delegation, show run implementers in Crew, and reject integration unless the analyst cites each criterion in the current source exactly once (#3495-7bca).
+- Run workflow workers in separate checkouts, execute parallel steps, integrate worker branches and inspect retained cleanup reports (#3472-b982).
+- Let project agents propose targeted workflow edits, inspect routing and candidate warnings, and save a validated draft without publishing or starting it.
+- Reuse Automations for Agent, Bot and published Workflow targets, with source-owned native run history (#3496-0bf7).
+- Add opt-in per-Automation HTTPS webhook delivery with per-hook signing secrets, replay protection across restarts and clearly marked external input (#3498-9f98).
+- Show automation failure notices in Needs you (desktop and phone) as one compact row with "Last success" as secondary metadata, Retry and a new Dismiss that hides only the displayed failed run; the automation, its history and later failures are untouched.
+- Offer **Reconnect** while a Stop is unconfirmed: it reopens the same conversation on a fresh agent process, keeps the draft and sends nothing.
+- Show a Steer that the agent never let replace the running turn as **Not delivered** with a readable reason and **Resend**, instead of an unconfirmed send with a raw error token.
+- Load single-file desktop JS and CSS custom mods after native approval, with hot reload, per-mod status, and MCP guidance (#3482-b323).
+- Allow multiple mobile library attachments, process them in order, keep successful files and draft edits after a partial failure, and prevent Send or duplicate uploads while a batch is pending. Camera capture remains single-photo (#3511-e903).
+- Route mobile file and photo attachments to the machine that owns a mirrored remote terminal, preserving the configured attachment size limit (#3512-101e).
+- Expand Archive workspace checks into files, commits and sessions, with inline diffs, separated old/new line numbers, human-readable local tab names, singular count and consequence copy and Git-panel navigation (#3504-ca94).
+
+### Changed
+
+- Drag the divider under **Needs you** to resize the list. Both sidebar grips light up on hover. Double-click to reset (#3572-d64c, #3578-cf6c).
+- Remove the decorative grip from sidebar group headers; the whole header still starts the drag.
+- On touch, a long press on a sidebar branch row opens its menu (Add Terminal, agents, worktree removal); it replaces the swipe-left action tray.
+- Keep the Progress dialog title and view switch in the header, with terminal and filters in a toolbar. All projects uses compact kind tabs, day groups, readable message previews and visible unread/question indicators.
+- Remove daily bot budgets and cost totals. Pauses and history faults still prevent work (#3486-4858).
+- Let managed agents mail their spawning parent with `agent action=send to=parent`, or another peer by name, without a discovery round trip.
+- Stop refreshing hidden bot tabs and keep receipt reads from blocking updates (#3538-ae45, #3539-fcb7).
+- Detect running agents and check tunnel ownership on hosts that restrict `ps` and `pgrep`. Based on [#163](https://github.com/sstraus/tuicommander/pull/163) by @jklap.
+
 ### Fixed
 
-- Read SHA-256 Git repositories and preserve full commit IDs in worktree history, diffs, GitHub CI checks and pull request reviews.
-- Refresh the sidebar when another tool removes a worktree or deletes its folder. Keep missing Git registrations visible in diagnostics and protect replacement sessions from stale refreshes.
-- The comment bar shows next to code blocks, Mermaid diagrams and Markdown tables, for the hover target and for a block comment. These blocks scroll in their own box, which cut off the bar drawn left of them; they now draw it as a shadow at their left edge, which does not move the block (thanks to @mliebischer).
+- On Windows, background Git and helper processes no longer flash empty console windows on a tab switch or a repository change ([#181](https://github.com/sstraus/tuicommander/issues/181); based on [#184](https://github.com/sstraus/tuicommander/pull/184) by @j-w-i) (#3584-3bbc).
+- Resume quoted agent programs in Windows PowerShell and pwsh with the call operator. Ignore console host processes when recording the agent command. Reported by @Kelley-Cadre ([#182](https://github.com/sstraus/tuicommander/issues/182)).
+- Use Windows paths that Git and chat agents can open on launch and reconnect, without losing saved workspace identities (#3581-da01).
+- Read SHA-256 Git repositories and preserve full commit IDs in worktree history, diffs, GitHub CI checks and pull request reviews ([#186](https://github.com/sstraus/tuicommander/pull/186), thanks to @fnicolelli-ls).
+- Refresh the sidebar when another tool removes a worktree or deletes its folder. Keep registrations for missing worktrees visible in diagnostics and protect replacement sessions from stale refreshes ([#186](https://github.com/sstraus/tuicommander/pull/186), thanks to @fnicolelli-ls).
+- A `suggest:` line cut off before its closing `]` no longer hides the output below it. Rows that the agent wrapped are hidden only when the list closes and the parser accepts it as a list; rows that the terminal wrapped stay hidden. Fixes #177; based on [#178](https://github.com/sstraus/tuicommander/pull/178) by @mliebischer.
+- Keep a terminal agent ready for mail and input when its turn ends but a background shell still reports work (#3582-533d).
+- Keep terminal output visible when a program opens a new synchronized update while the previous one times out. Show the final character before a program exits (#3510-ddd4).
+- Keep typing in the terminal after clicking it while an unpinned Compose is open in a narrow window or on mobile.
+- Draw one continuous green answer gutter over an ego reply, including tables, lists, headings and plain paragraphs between its first and last marked sentences. Tool rows, notices, the busy line and prompt echoes still end it.
+- The comment bar shows next to code blocks, Mermaid diagrams and Markdown tables, for the hover target and for a block comment ([#185](https://github.com/sstraus/tuicommander/pull/185), thanks to @mliebischer).
+- Reload PR threads when returning to a review whose cached session was evicted, without discarding its comment draft or last-seen timestamp (#3506-a1fb).
+- Resolve agent notification Open terminal actions through the caller's stable session identity and hide the action after its terminal closes (#3503-0c0f).
+- Show merged sidebar row actions (+, Clean) on hover in the production build and retain the Discard hover and focus highlight (#3480-eeac).
+- On phones, story filters and actions wrap, titles get a full row, and dialogs stay clear of screen edges. Close backend details without leaving the story (#3469-354a).
+- Restore the red error indicator and its anchored position in the mobile session header (#3507-5aee).
+- Stack the phone question reply form vertically so its text field and send action fit a narrow viewport (#3490-2bf0).
+- Treat browser resize notices as warnings without hiding actual errors on desktop or mobile (#3481-7968).
+- Give every AI Chat conversation that a master prompt opens its own tab, even when a later **New** supersedes the open, so no conversation is left without a tab and the next message no longer starts another one (#3580-9655).
+- Avoid waking an ego chat peer for mail it already read during the previous turn.
+- Show **Needs you** when a bot moves to a new session but its recent conversation could not be carried over, instead of continuing silently without it (#3516-340d).
+- Keep completed handoff receipts across later turns. If a restart interrupts tracking of an agent worker, the receipt explains why it needs your attention (#3518-ed22).
+- Show translated receipt controls and notifications, and explain refusals in plain language (#3564-b204, #3535-9e55).
+- Let workers read handed requests with `tuic request` on all platforms (#3524-07ed).
+- Load **Hand to** targets from Branch options, show receipts on the correct worktree and keep the bot name in the tab when opening a receipt (#3519-bffd, #3529-7b30, #3526-626d).
+- Reject unknown agent profiles before creating receipts or Needs-you entries (#3499-6a5c).
+- Show plan references in Crew and handoffs, and accept them in nested agent spawn and report actions (#3527-3bb4, #3495-7bca).
+- Open Automations from a mobile bot conversation and keep the bot filter when selecting a definition (#3525-8598, #3528-b013).
+- Keep bot drafts, focus and transcript cards in place during actions, history updates and failed refreshes. On mobile, return to AI Chat from a bot conversation (#3520-f155, #3521-af44, #3536-84a7, #3492-5f8b, #3500-4f37).
+- Delete bots even after their connection is gone and close their conversations on desktop and mobile (#3533-ef57, #3530-566d).
+- Show unavailable bot sessions as errors instead of healthy idle bots (#3523-3792).
+- Enforce trigger pauses consistently when editing a bot (#3522-5a44).
+- Apply executable, notes and engagement changes on the next bot launch. Settings and bot information show what the running bot still uses (#3514-9061).
+- Retry bot history writes. Pause and resume to acknowledge a recording gap, including from the edit form. Unrelated edits leave the warning in place (#3513-c98f).
+- Skip paused and faulted bot recovery and wait five minutes between failed automatic resumes (#3534-fa1e).
+- Respect pause for incoming bot mail, save queued history before deletion, stop workers even after their parent exits and keep unread markers from splitting related messages (#3486-4858).
+- Keep other workflow requests visible when one run cannot be read. Crew shows the 20 most recent runs and logs the affected run when details are unavailable (#3495-7bca, #3532-36c7, #3537-40a2).
+- Keep Bot and Workflow automation runs open when a temporary read error prevents TUIC from confirming the outcome (#3515-965a).
+- Keep the workflow inputs and subject JSON errors separate in the automation editor: a valid entry in one field no longer hides the error of the other (#3570-2926).
+- Keep the original workflow owner when an Automation starts or cancels a run (#3496-0bf7).
+- Render remote webhook control characters as data so payloads cannot break managed-agent bracketed paste (#3498-9f98).
+- MCP `search_tools` finds a multi-action tool by one of its actions: `story_list_stories` and `list stories` return `story`.
+- Restore the coordinator mail command in compact agent help.
+- Give workers the exact command to report back to their parent and keep bot-only instructions out of worker assignments, even with custom section order (#3485-648b).
+- Include webhook inspection, secret rotation and `activity_alerts` in Automation help (#3479-2f84).
+- Allow agents with the ordinary agent role to ask bot questions (#3490-2bf0).
+- Label ego-owned monthly usage-credit caps as "Usage credits (monthly cap)" instead of generic "usage", without changing remaining percentages or reset times (#3505-31c2).
 
 ## [2.1.5] - 2026-12-10
+### Changed
+
+- Keep terminal activity visible in stable working and idle groups, with one collapsed strip for actionable agent health and automation failures from the last 24 hours; expanded details scroll within a compact height. Open saved runs from the strip or all runs from the footer, preserving the dashboard host even when a remote project is active (#3479-2f84).
+### Fixed
+
+- Use one row-hover action bar for merged sidebar rows: options, add terminal, then Clean; keep held worktrees status-only and keep add-terminal available without sessions (#3480-eeac).
+### Added
+- Give factory workflow ACP children fresh run-scoped subscription access tokens
+  through the existing connection environment port. Keep secrets out of retained
+  workflow state and refuse missing, denied or cancelled credentials. (#3470-2c60)
+### Added
+
+- Add a bounded ledger problem-solving workflow template with fresh model roles and native sample verdicts (#3475-d426).
 
 ### CI
 

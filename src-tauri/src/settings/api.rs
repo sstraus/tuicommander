@@ -79,41 +79,6 @@ pub fn request_schema() -> Value {
     schema
 }
 
-static GENERATION: parking_lot::Mutex<u64> = parking_lot::const_mutex(0);
-
-/// Mint the next host-wide settings generation and send every event of that
-/// write inside `send`. The lock is held across mint and send, so delivery
-/// order equals generation order: clients drop a generation at or below the
-/// last one they saw, and a later generation sent first would hide an earlier
-/// write from them. `send` must only queue events, never announce again.
-pub(crate) fn announce<R>(send: impl FnOnce(u64) -> R) -> R {
-    let mut generation = GENERATION.lock();
-    *generation += 1;
-    send(*generation)
-}
-
-/// Shared by facade commits and the pre-existing AppConfig owner save seam.
-/// This cursor never fingerprints credentials or changes an owner's CAS revision.
-pub(crate) fn publish_change(state: &AppState, section: &str, applied: bool) -> u64 {
-    // Registration has its own announcer: one write, one generation, carried by both
-    // `repositories-changed` and the `settings-changed` of this section.
-    if section == "repositories_registration" {
-        return state.notify_repositories_changed();
-    }
-    if matches!(section, "repositories" | "repo_defaults") {
-        state.git_cache.refresh_worktree_storage_settings();
-    }
-    announce(|generation| {
-        state.publish_settings_changed(super::changes::SettingsChanged {
-            section: section.to_owned(),
-            generation,
-            persisted: true,
-            applied,
-        });
-        generation
-    })
-}
-
 pub struct Settings {
     catalogue: Arc<Catalogue>,
     registry: super::registry::Registry,
@@ -242,7 +207,7 @@ impl Settings {
             let applied = outcome
                 .as_ref()
                 .is_ok_and(|value| value["applied"].as_bool().unwrap_or(true));
-            let generation = publish_change(state, &section, applied);
+            let generation = crate::settings_changes::publish_change(state, &section, applied);
             match &mut outcome {
                 Ok(value) => {
                     if let Some(object) = value.as_object_mut() {
@@ -256,7 +221,10 @@ impl Settings {
         } else if let Ok(value) = &mut outcome
             && let Some(object) = value.as_object_mut()
         {
-            object.insert("generation".into(), json!(*GENERATION.lock()));
+            object.insert(
+                "generation".into(),
+                json!(crate::settings_changes::current_generation()),
+            );
         }
         outcome
     }

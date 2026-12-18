@@ -7,6 +7,8 @@ use super::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// One call of the story tool. Field names are snake_case here, camelCase inside `input`.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -326,7 +328,9 @@ fn story_action_with_source(
     let plan_in_project = |plan_id: &str| -> Result<Plan, String> {
         let plan = store.get_plan(plan_id)?;
         // Stored plans can predate canonical owner spelling (notably the verbatim prefix on Windows).
-        if std::fs::canonicalize(&plan.project).ok().as_deref()
+        if tuic_ipc::paths::canonicalize_verbatim(&plan.project)
+            .ok()
+            .as_deref()
             != Some(std::path::Path::new(&project))
         {
             return Err("plan does not belong to project".into());
@@ -881,7 +885,7 @@ mod tests {
         let _guard = crate::config::set_config_dir_override(dir.path().join("config"));
         let project_dir = dir.path().join("project");
         std::fs::create_dir(&project_dir).unwrap();
-        let canonical_project = project_dir.canonicalize().unwrap();
+        let canonical_project = project_dir.canonical_path().unwrap();
         let stored_project = format!("{}/./project", dir.path().display());
         let store = StoryStore::open().unwrap();
         let plan = store

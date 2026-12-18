@@ -1063,6 +1063,13 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 										</div>
 									</Show>
 									<Switch>
+										<Match when={entry.kind === "historyMarker" && entry}>
+											{(marker) => (
+												<div class={s.historyBoundary} role="separator" aria-label={marker().text}>
+													{marker().text}
+												</div>
+											)}
+										</Match>
 										<Match when={entry.kind === "freshStart" && entry}>
 											{(boundary) => (
 												<div class={s.freshStartBoundary}>

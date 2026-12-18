@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -55,13 +55,20 @@ pub(super) async fn proxy_http(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    let Some(session_id) = path
-        .strip_prefix("/sessions/")
-        .and_then(|rest| rest.split('/').next())
-    else {
+    let attachment = path == "/attachments/upload";
+    let session_id = if attachment {
+        Query::<crate::attachments::UploadQuery>::try_from_uri(request.uri())
+            .ok()
+            .filter(|query| query.kind == "pty")
+            .map(|query| query.id.clone())
+    } else {
+        path.strip_prefix("/sessions/")
+            .and_then(|rest| rest.split('/').next())
+            .map(str::to_owned)
+    };
+    let Some(session_id) = session_id else {
         return next.run(request).await;
     };
-    let session_id = session_id.to_owned();
     if session_id.is_empty()
         || state.session_maps.sessions.contains_key(&session_id)
         || request.headers().contains_key(header::UPGRADE)
@@ -80,15 +87,28 @@ pub(super) async fn proxy_http(
         Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
     };
     let content_type = request.headers().get(header::CONTENT_TYPE).cloned();
-    let bytes = match to_bytes(request.into_body(), super::MAX_BODY_BYTES).await {
+    // Binary attachments use their configured per-file cap, not the JSON RPC cap.
+    let body_limit = if attachment {
+        usize::try_from(state.config.read().attachment_max_bytes).unwrap_or(usize::MAX)
+    } else {
+        super::MAX_BODY_BYTES
+    };
+    let bytes = match to_bytes(request.into_body(), body_limit).await {
         Ok(bytes) => bytes,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    // A multi-megabyte attachment over a slow owner link outlasts the RPC
+    // timeout; the server request layer still bounds it.
+    let timeout = if attachment {
+        super::REQUEST_TIMEOUT
+    } else {
+        PROXY_TIMEOUT
     };
     let mut upstream = state
         .remote
         .http_client()
         .request(method, url)
-        .timeout(PROXY_TIMEOUT);
+        .timeout(timeout);
     if let Some(content_type) = content_type {
         upstream = upstream.header(header::CONTENT_TYPE, content_type);
     }
@@ -124,4 +144,99 @@ pub(super) async fn proxy_http(
     response
         .body(Body::from(bytes))
         .expect("valid proxied response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    // Catches: mirrored uploads return a local 404, inherit the 2 MiB JSON cap,
+    // or reach the owner with the phone's credential instead of its own.
+    #[tokio::test]
+    async fn mirrored_attachment_uploads_store_bytes_on_the_authenticated_owner() {
+        let owner = Arc::new(crate::state::tests_support::make_test_app_state());
+        crate::state::tests_support::insert_dummy_session(&owner, "remote-upload");
+        *owner.session_token.write() = "attachment-owner-token".into();
+        owner.config.write().services.auth.require_local_auth = true;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = crate::mcp_http::build_remote_router(owner.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let local = Arc::new(crate::state::tests_support::make_test_app_state());
+        crate::remote_mirror::store_seed_for_test(
+            &local,
+            "upload-owner",
+            vec![crate::mcp_http::types::SessionInfo {
+                session_id: "remote-upload".into(),
+                ..Default::default()
+            }],
+        );
+        local.remote.force_connected_for_test(
+            "upload-owner",
+            &format!("http://{addr}"),
+            Some("attachment-owner-token"),
+        );
+        let app = crate::mcp_http::build_router(local.clone(), false, true);
+        for (name, bytes) in [
+            ("tiny.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+            ("photo.jpg", vec![0xab; 3 * 1024 * 1024]),
+        ] {
+            let response = app.clone().oneshot(
+                HttpRequest::post(format!("/attachments/upload?kind=pty&id=remote-upload&name={name}&token=phone-token"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::COOKIE, "tui-session=phone-token")
+                    .body(Body::from(bytes.clone()))
+                    .unwrap(),
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            let reply: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            let path = std::path::Path::new(reply["path"].as_str().unwrap());
+            assert!(path.starts_with(owner.data_dir.join("attachments/pty-remote-upload")));
+            assert_eq!(reply["size"].as_u64().unwrap(), bytes.len() as u64);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        assert!(!local.data_dir.join("attachments").exists());
+        // A connected owner must still enforce the configured attachment cap.
+        local.config.write().attachment_max_bytes = 4;
+        let limited = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/attachments/upload?kind=pty&id=remote-upload&name=large.png")
+                    .body(Body::from("12345"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // An unavailable mirrored owner must not fall through to local storage.
+        crate::remote_mirror::store_seed_for_test(
+            &local,
+            "offline-owner",
+            vec![crate::mcp_http::types::SessionInfo {
+                session_id: "offline-upload".into(),
+                ..Default::default()
+            }],
+        );
+        let offline = app
+            .oneshot(
+                HttpRequest::post("/attachments/upload?kind=pty&id=offline-upload&name=tiny.png")
+                    .body(Body::from("png"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(offline.status(), StatusCode::SERVICE_UNAVAILABLE);
+        server.abort();
+    }
 }

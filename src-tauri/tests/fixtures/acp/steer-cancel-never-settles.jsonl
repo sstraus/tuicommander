@@ -1,0 +1,17 @@
+// Hand-written, not recorded: the agent receives session/cancel and stays silent
+// until the test releases it (the file `settle`), then settles the turn as
+// cancelled with the recorded idle frame. The next prompt must be the resend,
+// never the steering replacement.
+{"step":"expect","method":"initialize","capture":"c1","params":{"protocolVersion":2}}
+{"step":"respond","to":"c1","result_file":"ego-0.4.23-v2-initialize.json"}
+{"step":"expect","method":"session/new","capture":"c2"}
+{"step":"respond","to":"c2","result":{"sessionId":"steer-session"}}
+{"step":"expect","method":"session/prompt","capture":"c3","params":{"sessionId":"steer-session","prompt":[{"type":"text","text":"owner turn"}]}}
+{"step":"notify","method":"session/update","params":{"sessionId":"steer-session","update":{"sessionUpdate":"state_update","state":"running","background":[]}}}
+{"step":"respond","to":"c3","result":{"messageId":"01a22646-3ddc-777b-b523-365e827a3760"}}
+{"step":"expect","method":"session/cancel","params":{"sessionId":"steer-session"}}
+{"step":"await_file","path":"settle"}
+{"step":"notify","method":"session/update","params":{"sessionId":"steer-session","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":[]}}}
+{"step":"expect","method":"session/prompt","capture":"c4","params":{"sessionId":"steer-session","prompt":[{"type":"text","text":"Resend"}]}}
+{"step":"respond","to":"c4","result":{"messageId":"01a22646-48f4-70ef-a5e9-2aa9c3dd4624"}}
+{"step":"await_stdin_eof"}

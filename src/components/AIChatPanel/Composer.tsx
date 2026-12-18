@@ -313,40 +313,51 @@ export const Composer: Component<{
 		}
 	};
 
-	const attachFile = async (file: File) => {
+	const attachFiles = async (files: File[]) => {
+		if (!files.length || uploading()) return;
 		setPasteError(null);
-
 		const ownsDraft = aiChatDraft.captureOwnership();
 		let session = props.chat.sessionId() ?? "";
 		const stillOwnsDraft = () => ownsDraft(session) && (props.chat.sessionId() ?? "") === session;
+		const notices: string[] = [];
 		setUploading(true);
 		try {
-			if (file.type.startsWith("image/")) {
-				setPasteError(await stageImages([file]));
-				return;
-			}
 			const startedSession = await props.chat.ensureStarted();
 			session ||= startedSession ?? "";
 			if (!stillOwnsDraft()) return;
 			const connectionId = props.chat.connectionId();
 			if (!connectionId || !startedSession || startedSession !== session) throw new Error("AI Chat is not connected");
-			const receipt = await uploadAttachment(file, { kind: "acp", id: connectionId, session });
-			if (!stillOwnsDraft()) return;
-			aiChatDraft.stageFile({ name: file.name, path: receipt.path });
-			if (receipt.notice) setPasteError(receipt.notice);
+			for (const file of files) {
+				if (!stillOwnsDraft() || props.chat.connectionId() !== connectionId) break;
+				try {
+					if (file.type.startsWith("image/")) {
+						const error = await aiChatDraft.stageImage(file, props.chat.capabilities()?.promptImage === true);
+						if (error) notices.push(`${file.name}: ${error}`);
+					} else {
+						const receipt = await uploadAttachment(file, { kind: "acp", id: connectionId, session });
+						if (!stillOwnsDraft()) return;
+						aiChatDraft.stageFile({ name: file.name, path: receipt.path });
+						if (receipt.notice) notices.push(`${file.name}: ${receipt.notice}`);
+					}
+				} catch (error) {
+					notices.push(`${file.name}: ${error instanceof Error ? error.message : String(error)}`);
+				}
+				if (stillOwnsDraft()) setPasteError(notices.length ? notices.join("\n") : null);
+			}
 		} catch (error) {
 			if (stillOwnsDraft()) setPasteError(error instanceof Error ? error.message : String(error));
 		} finally {
 			setUploading(false);
 		}
 	};
+
 	createEffect(
 		on(
 			() => props.sharedFile,
 			(shared) => {
 				if (!shared) return;
 				props.onSharedFileConsumed?.();
-				void attachFile(shared);
+				void attachFiles([shared]);
 			},
 		),
 	);
@@ -474,7 +485,7 @@ export const Composer: Component<{
 				<Show when={props.mobileAttachments}>
 					<MobileComposerMenu
 						uploading={uploading()}
-						onAttach={(file) => void attachFile(file)}
+						onAttach={(files) => void attachFiles(files)}
 						onPark={() => {
 							browserDictation.cancel();
 							aiChatDraft.parkOrSwap();

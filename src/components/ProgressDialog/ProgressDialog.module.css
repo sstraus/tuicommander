@@ -8,13 +8,21 @@
 
 .embedded { width: 100%; max-width: none; max-height: none; height: 100%; border: 0; border-radius: 0; box-shadow: none; }
 
+/* Row one: the title and the view switch. The title keeps its width; only the
+   project name beside it gives way. */
 .header {
-  composes: toolbar from "../ui/FormControls.module.css"; display: flex; align-items: center; gap: 8px; padding: 12px 16px; background: var(--bg-tertiary); border-bottom: 1px solid var(--border); }
-.title { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
-.title h4 { margin: 0; font-size: var(--font-lg); font-weight: 600; color: var(--fg-primary); }
-.project { font-size: 11px; color: var(--fg-muted); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.terminalSelect { min-width: 110px; max-width: 210px; }
-.filter { display: flex; align-items: center; gap: 6px; color: var(--fg-secondary); font-size: var(--font-xs); cursor: pointer; white-space: nowrap; }
+  composes: toolbar from "../ui/FormControls.module.css"; display: flex; align-items: center; gap: 12px; padding: 10px 12px 10px 16px; background: var(--bg-tertiary); border-bottom: 1px solid var(--border); }
+.title { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1; }
+.title h4 { flex: 0 0 auto; margin: 0; font-size: var(--font-lg); font-weight: 600; color: var(--fg-primary); }
+.project { min-width: 0; font-size: var(--font-sm); color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.project::before { content: "· "; }
+.viewToggle { flex: 0 0 auto; white-space: nowrap; }
+/* Row two: the filters of the current view. */
+.toolbar {
+  composes: toolbar from "../ui/FormControls.module.css"; display: flex; align-items: center; gap: 12px; padding: 8px 12px 8px 16px; border-bottom: 1px solid var(--border); }
+.spacer { flex: 1; }
+.terminalSelect { min-width: 110px; max-width: 260px; }
+.filter { display: flex; align-items: center; gap: 6px; color: var(--fg-secondary); font-size: var(--font-sm); cursor: pointer; white-space: nowrap; }
 
 @media (max-width: 600px) {
   .embedded .header { flex-wrap: wrap; }
@@ -27,7 +35,7 @@
 .list { flex: 1; overflow-y: auto; padding: 4px 0; }
 .list[hidden] { display: none; }
 
-.entry { display: flex; align-items: flex-start; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--border); }
+.entry { display: flex; align-items: flex-start; gap: 10px; padding: 10px 16px 10px 13px; border-bottom: 1px solid var(--border); border-left: 3px solid transparent; }
 .entry:last-child { border-bottom: 0; }
 /* Hover-reveal like TabBar's .tabClose: no opacity transition. WKWebView left
    the icon at full opacity after the pointer moved off the row when the fade
@@ -44,14 +52,19 @@
    started, not what it finished, and muted italics alone do not say that. */
 .kindLabel { text-transform: uppercase; letter-spacing: 0.04em; }
 
-/* Blocked is the one entry the reader must not miss; intent is the one they may
-   skip. Everything else sits at the default weight. */
-.entry[data-kind="blocked"] .text { color: var(--error); }
+/* Blocked is the one entry the reader must not miss, a question the one that
+   waits for them: both get a coloured rail. Intent is the one they may skip.
+   Everything else sits at the default weight. */
+.entry[data-kind="blocked"], button[data-control-layout="row"].recentRow[data-kind="blocked"] { border-left-color: var(--error); }
+.entry[data-kind="question"], button[data-control-layout="row"].recentRow[data-kind="question"] { border-left-color: var(--warning); }
 .entry[data-kind="intent"] .text { color: var(--fg-muted); font-style: italic; }
 
-.icon { flex: 0 0 auto; margin-top: 2px; color: var(--fg-muted); }
-.entry[data-kind="blocked"] .icon { color: var(--error); }
-.entry[data-kind="done"] .icon { color: var(--success); }
+/* The kind glyph in a tinted square, coloured by the row's kind. */
+.icon { flex: 0 0 auto; display: grid; place-items: center; width: 22px; height: 22px; border-radius: var(--radius-sm); color: var(--fg-muted); background: color-mix(in srgb, currentColor 14%, transparent); }
+[data-kind="blocked"] .icon { color: var(--error); }
+[data-kind="done"] .icon { color: var(--success); }
+[data-kind="question"] .icon { color: var(--warning); }
+[data-kind="answer"] .icon { color: var(--accent); }
 
 .delete { flex: 0 0 auto; opacity: 0; }
 .delete:focus-visible { opacity: 1; }
@@ -104,24 +117,26 @@
   font-size: var(--font-sm);
 }
 
-.recentFilters {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 4px 0 8px;
+.dayHeading {
+  padding: 10px 16px 4px;
+  color: var(--fg-muted);
+  font-size: var(--font-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
 }
 
 button[data-control-layout="row"].recentRow {
   display: grid;
-  grid-template-columns: auto 1fr;
-  column-gap: 8px;
-  row-gap: 2px;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 10px;
   width: 100%;
-  padding: 6px 4px;
+  padding: 8px 14px 8px 13px;
   background: none;
   border: none;
-  border-bottom: 1px solid var(--border);
+  border-left: 3px solid transparent;
   color: var(--fg-primary);
+  font: inherit;
   text-align: left;
   cursor: pointer;
 }
@@ -134,12 +149,24 @@ button[data-control-layout="row"].recentRow[data-unread="true"] .recentText {
   font-weight: 600;
 }
 
-.recentText {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+button[data-control-layout="row"].recentRow[data-unread="false"] .recentText {
+  color: var(--fg-secondary);
 }
 
-button[data-control-layout="row"].recentRow .meta {
-  grid-column: 2;
+.recentBody { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.recentWho { display: flex; gap: 6px; min-width: 0; color: var(--fg-muted); font-size: var(--font-sm); white-space: nowrap; }
+.recentProject { flex: 0 0 auto; color: var(--fg-secondary); font-weight: 500; }
+.recentAgent { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+/* Two lines, then an ellipsis: one line cut every blocked report mid-cause. */
+.recentText {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
+
+.recentSide { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; color: var(--fg-muted); font-size: var(--font-xs); white-space: nowrap; }
+.unreadDot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }

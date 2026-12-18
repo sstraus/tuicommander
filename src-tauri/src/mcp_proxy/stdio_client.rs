@@ -508,7 +508,7 @@ impl StdioMcpClient {
         // then re-add only the variables needed for normal operation.
         let command = expand_tilde(&self.config.command);
         let args: Vec<String> = self.config.args.iter().map(|a| expand_tilde(a)).collect();
-        let mut cmd = std::process::Command::new(&command);
+        let mut cmd = tuic_ipc::process::background_command(&command);
         cmd.args(&args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
@@ -517,8 +517,7 @@ impl StdioMcpClient {
         // (CREATE_NO_WINDOW), and elsewhere an inherited stderr never reaches the app log.
         cmd.stderr(std::process::Stdio::piped());
 
-        crate::cli::apply_no_window(&mut cmd);
-        // After `apply_no_window`: on Windows this sets the creation flags too.
+        // On Windows this replaces the creation flags; it keeps CREATE_NO_WINDOW.
         let mut tree = crate::process_tree::ProcessTree::prepare(&mut cmd).map_err(|e| {
             format!(
                 "Upstream '{}': failed to prepare the process tree: {e}",

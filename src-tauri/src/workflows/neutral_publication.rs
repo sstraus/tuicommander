@@ -469,6 +469,33 @@ impl WorkflowStore {
         Ok(publication)
     }
 
+    pub(crate) fn latest_automation_publications(
+        &self,
+        project: &str,
+    ) -> Result<Vec<(String, PublicationRef)>, String> {
+        let conn = self.connect()?;
+        let mut query = conn
+            .prepare(
+                "SELECT p.id,MAX(p.revision),COALESCE(d.name,p.id)
+            FROM neutral_workflow_publications p LEFT JOIN neutral_workflow_drafts d
+            ON d.project=p.project AND d.id=p.id WHERE p.project=?1 GROUP BY p.id ORDER BY p.id",
+            )
+            .map_err(|error| error.to_string())?;
+        query
+            .query_map([project], |row| {
+                Ok((
+                    row.get(2)?,
+                    PublicationRef {
+                        project: project.into(),
+                        id: row.get(0)?,
+                        revision: row.get(1)?,
+                    },
+                ))
+            })
+            .and_then(|rows| rows.collect())
+            .map_err(|error| error.to_string())
+    }
+
     /// Read and verify content, instance pin coverage and current handler availability.
     /// A matching hash detects changes; it is not a signature or authorization.
     pub(crate) fn get_neutral_publication(

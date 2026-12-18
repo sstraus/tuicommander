@@ -978,6 +978,7 @@ button[data-control-layout="row"].searchResult:hover {
 .settingRowText .hint { color: var(--fg-secondary); margin-bottom: 0; }
 .settingRowControl { flex: 0 1 260px; min-width: 0; max-width: 48%; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
 /* Only aligned editors let named child layouts own their geometry. Other rows keep wrapping. */
+/* DEFERRED (2026-12-17) — PurgeCSS strips this pseudo-class argument in production; rewriting this selector needs an isolated visual check for row widths. */
 .settingRowControl > div:not(.settingRowValue):where(:not(.alignedRows [class])) { width: 100%; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
 .settingRowControl > div > [data-form-control]:not(button):not([data-form-control="switch"]):not([data-form-control="color"]):not([data-form-control="swatch"]) { width: 100%; }
 .settingRowControl > div > .hint { margin: 0; text-align: right; }
@@ -1029,6 +1030,7 @@ button[data-control-layout="row"].searchResult:hover {
 .applicationPage .notificationEventsHeading label { margin: 0; font-size: inherit; font-weight: inherit; color: inherit; }
 .soundControls { display: flex; justify-content: flex-end; align-items: center; gap: 12px; }
 .soundPattern { width: 36px; display: inline-flex; justify-content: center; padding: 4px; border-radius: var(--radius-md); background: var(--bg-tertiary); }
+.soundSelect { text-overflow: ellipsis; }
 
 @media (pointer: coarse) { .infoBadge { width: 44px; height: 44px; } }
 .infoBadge:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

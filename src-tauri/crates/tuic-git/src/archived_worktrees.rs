@@ -265,7 +265,7 @@ pub fn remove_archived_worktrees(
 fn same_path(listed: &str, requested: &str) -> bool {
     listed == requested
         || matches!(
-            (std::fs::canonicalize(listed), std::fs::canonicalize(requested)),
+            (tuic_ipc::paths::canonicalize_verbatim(listed), tuic_ipc::paths::canonicalize_verbatim(requested)),
             (Ok(a), Ok(b)) if a == b
         )
 }

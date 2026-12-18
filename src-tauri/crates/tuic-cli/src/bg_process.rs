@@ -64,7 +64,7 @@ fn stop(child: &mut Child) -> Result<(), String> {
 
 #[cfg(windows)]
 fn stop(child: &mut Child) -> Result<(), String> {
-    let status = Command::new("taskkill")
+    let status = tuic_ipc::process::background_command("taskkill")
         .args(["/PID", &child.id().to_string(), "/T", "/F"])
         .status()
         .map_err(|e| e.to_string())?;

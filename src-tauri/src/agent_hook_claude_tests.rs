@@ -7,7 +7,7 @@ use super::*;
 fn claude_permission_commands_emit_receipts_and_remain_inert_outside_tuic() {
     use base64::Engine;
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let output = scratch.path().join("frames");
     let events: Vec<serde_json::Value> =
@@ -21,7 +21,7 @@ fn claude_permission_commands_emit_receipts_and_remain_inert_outside_tuic() {
             .unwrap()
             .2;
         let command = command.replace(tty_resolve(), &format!("__t='{}'", output.display()));
-        let mut child = Command::new("sh")
+        let mut child = tuic_ipc::process::background_command("sh")
             .args(["-c", &command])
             .env("TUIC_SESSION", "own-tab")
             // The tty fallback: never post to the TUIC that runs this test.
@@ -57,7 +57,7 @@ fn claude_permission_commands_emit_receipts_and_remain_inert_outside_tuic() {
         assert_eq!(written, expected);
         std::fs::remove_file(&output).unwrap();
         assert!(
-            Command::new("sh")
+            tuic_ipc::process::background_command("sh")
                 .args(["-c", &command])
                 .env_remove("TUIC_SESSION")
                 .stdin(Stdio::null())

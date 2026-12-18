@@ -14,24 +14,50 @@ import { randomId } from "../utils/randomId";
 const [requestedDefinition, setRequestedDefinition] = createSignal<string | null>(null);
 const [requestedRun, setRequestedRun] = createSignal<string | null>(null);
 const [runOwner, setRunOwner] = createSignal<{ connectionId?: string }>();
+const [requestedRuns, setRequestedRuns] = createSignal(false);
+const [botFilter, setBotFilter] = createSignal<string | undefined>();
 const [visible, setVisible] = createSignal(false);
 export const automationsUi = {
 	visible,
+	botFilter,
+	openBot: (id: string) => {
+		setBotFilter(id);
+		setRunOwner(undefined);
+		setRequestedRuns(false);
+		setRequestedRun(null);
+		setRequestedDefinition(null);
+		setVisible(true);
+	},
+	requestedRuns,
 	requestedRun,
 	requestedDefinition,
 	runOwner,
 	openDefinition: (id: string) => {
+		setBotFilter(undefined);
+		setRequestedRuns(false);
 		setRequestedRun(null);
 		setRequestedDefinition(id);
 		setVisible(true);
 	},
+	openRuns: (owner?: { connectionId?: string }) => {
+		setBotFilter(undefined);
+		setRunOwner(owner);
+		setRequestedDefinition(null);
+		setRequestedRun(null);
+		setRequestedRuns(true);
+		setVisible(true);
+	},
 	open: () => {
+		setBotFilter(undefined);
+		setRequestedRuns(false);
 		setRunOwner(undefined);
 		setRequestedDefinition(null);
 		setRequestedRun(null);
 		setVisible(true);
 	},
 	openRun: (id: string, owner?: { connectionId?: string }) => {
+		setBotFilter(undefined);
+		setRequestedRuns(false);
 		setRunOwner(owner);
 		setRequestedDefinition(null);
 		setRequestedRun(id);
@@ -43,6 +69,7 @@ export const automationsUi = {
 /** Dialog-scoped state. The adapter owns validation, schedule interpretation and launch. */
 export function createAutomationsStore(adapter: AutomationAdapter) {
 	const [items, setItems] = createSignal<AutomationListItem[]>([]);
+	const [editorErrors, setEditorErrors] = createSignal<Record<string, string>>({});
 	const [draft, setDraft] = createSignal<AutomationDefinition>();
 	const [isNew, setIsNew] = createSignal(false);
 	const [loading, setLoading] = createSignal(false);
@@ -98,6 +125,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		historyEpoch++;
 		invalidatePreview();
 		setDraft(structuredClone(value));
+		setEditorErrors({});
 		setIsNew(creating);
 		setRuns([]);
 		setHistoryLoading(false);
@@ -120,7 +148,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		setNotice("");
 		try {
 			const run = await adapter.run(id);
-			const current = await adapter.list();
+			const current = await adapter.list(automationsUi.botFilter());
 			if (epoch !== selectionEpoch) return;
 			// A run's snapshot is history, never an editable replacement definition.
 			select(current.find((item) => item.definition.id === run.definition.id)?.definition);
@@ -134,7 +162,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		setLoading(true);
 		setError("");
 		try {
-			const values = await adapter.list();
+			const values = await adapter.list(automationsUi.botFilter());
 			if (epoch === listEpoch) setItems(values);
 		} catch (cause) {
 			if (epoch === listEpoch) setError(message(cause));
@@ -193,7 +221,10 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		}
 	}
 	return {
+		setEditorError: (field: string, error: string) => setEditorErrors((current) => ({ ...current, [field]: error })),
+		editorError: (field: string) => editorErrors()[field] ?? "",
 		profiles: adapter.profiles,
+		targets: adapter.targets,
 		/** History rows carry an output excerpt; the whole saved record comes from `run`. */
 		run: adapter.run,
 		async openDefinition(id: string) {
@@ -205,7 +236,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 			setHistoryLoading(false);
 			setError("");
 			try {
-				const current = await adapter.list();
+				const current = await adapter.list(automationsUi.botFilter());
 				if (epoch !== selectionEpoch) return false;
 				setItems(current);
 				const definition = current.find((item) => item.definition.id === id)?.definition;
@@ -255,6 +286,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		create() {
 			select(
 				{
+					target: automationsUi.botFilter() ? { type: "bot", id: automationsUi.botFilter()! } : undefined,
 					id: randomId("automation"),
 					name: "",
 					prompt: "",
@@ -277,6 +309,8 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 				const value = draft();
 				if (!value) return;
 				const epoch = selectionEpoch;
+				const invalid = Object.values(editorErrors()).find(Boolean);
+				if (invalid) throw new Error(invalid);
 				const saved = await adapter.save(structuredClone(value), isNew());
 				if (epoch === selectionEpoch) {
 					select(saved);

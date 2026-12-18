@@ -11,6 +11,7 @@ use crate::{
 /// All observations are scoped to the binding persisted by dispatch.
 #[derive(Default)]
 pub(crate) struct Observation {
+    pub native_status: Option<RunStatus>,
     pub task: Option<TaskStatus>,
     pub task_unknown_exit: bool,
     pub live: bool,
@@ -96,6 +97,9 @@ fn deadline(run: &AutomationRun) -> i64 {
 
 fn classify(o: &Observation) -> Option<RunStatus> {
     use crate::progress::ProgressKind;
+    if let Some(status) = o.native_status {
+        return Some(status);
+    }
     // Nonzero exit and explicit task failure outrank a previous progress report.
     if o.exit.is_some_and(|code| code != 0) || o.task == Some(TaskStatus::Failed) {
         Some(RunStatus::Failed)
@@ -119,6 +123,9 @@ fn classify(o: &Observation) -> Option<RunStatus> {
 pub(crate) struct NativeCompletion<'a>(pub &'a std::sync::Arc<AppState>);
 impl CompletionEffects for NativeCompletion<'_> {
     fn observe(&self, run: &AutomationRun) -> Observation {
+        if let Some(binding) = &run.target_binding {
+            return super::targets::observe(self.0, binding);
+        }
         let Some(session) = run.session_id.as_deref() else {
             return Observation::default();
         };
@@ -157,6 +164,7 @@ impl CompletionEffects for NativeCompletion<'_> {
                     .map(|entry| entry.kind)
             });
         Observation {
+            native_status: None,
             task: task.as_ref().map(|t| t.status),
             // PTY task completion explicitly permits absent exit codes. Automations
             // require positive evidence instead of inheriting that optimistic default.
@@ -191,6 +199,9 @@ impl CompletionEffects for NativeCompletion<'_> {
     }
 
     fn stop(&self, run: &AutomationRun) -> Result<(), String> {
+        if let Some(binding) = &run.target_binding {
+            return super::targets::stop(self.0, binding);
+        }
         let Some(session) = run.session_id.as_deref() else {
             return Ok(());
         };

@@ -3,7 +3,7 @@ use super::*;
 use crate::state::VtLogBuffer;
 use portable_pty::{Child, ChildKiller, ExitStatus};
 use std::io::{self, Read};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ fn insert_gated_child_with_diagnostic(
     libc::pid_t,
     Vec<u8>,
 ) {
-    let mut child = Command::new("/bin/sh")
+    let mut child = tuic_ipc::process::background_command("/bin/sh")
         .args([
             "-c",
             "printf 'startup diagnostic\\n'; exec 1>&-; read release; exit 7",

@@ -48,20 +48,33 @@ pub fn run_now(
     automation_id: &str,
     now: DateTime<Utc>,
 ) -> Result<AutomationRun, String> {
+    run_trigger(store, config, automation_id, RunTrigger::Manual, now)
+}
+
+pub(crate) fn run_trigger(
+    store: &RunStore,
+    config: &AutomationsConfig,
+    automation_id: &str,
+    trigger: RunTrigger,
+    now: DateTime<Utc>,
+) -> Result<AutomationRun, String> {
     config.validate()?;
     let definition = config
         .definitions
         .iter()
         .find(|definition| definition.id == automation_id)
         .ok_or("Automation definition not found")?;
+    if !matches!(trigger, RunTrigger::Manual) && !definition.enabled {
+        return Err("Automation triggers are paused".into());
+    }
     store
         .admit(
             definition,
-            RunTrigger::Manual,
+            trigger,
             config.max_concurrent_runs,
             now.timestamp_millis(),
         )?
-        .ok_or_else(|| "Manual automation reservation was not recorded".into())
+        .ok_or_else(|| "Automation reservation was not recorded".into())
 }
 
 #[cfg(test)]

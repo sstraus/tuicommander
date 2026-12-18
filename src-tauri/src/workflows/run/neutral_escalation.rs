@@ -118,6 +118,83 @@ pub(super) fn dispatch(store: &RunStore, after: i64) -> Result<Option<i64>, Stri
 }
 
 impl RunStore {
+    /// Read source-owned escalations and their current replayed state, without a queue copy.
+    pub(crate) fn attention_items(
+        &self,
+    ) -> Result<Vec<crate::boss_attention::AttentionItem>, String> {
+        use crate::boss_attention::{AttentionItem, AttentionKind, AttentionTarget};
+        let conn = self.connect()?;
+        let mut query = conn
+            .prepare("SELECT DISTINCT run_id FROM neutral_run_escalations ORDER BY run_id")
+            .map_err(|error| error.to_string())?;
+        let runs = query
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|error| error.to_string())?;
+        let mut items = Vec::new();
+        for id in runs {
+            let run = match self.neutral_execution(&id) {
+                Ok(run) => run,
+                Err(error) => {
+                    tracing::warn!(source="workflows",run_id=%id,%error,"Cannot read workflow attention ledger");
+                    continue;
+                }
+            };
+            let now = super::store::now_ms();
+            let questions = run
+                .effects
+                .values()
+                .filter(|effect| super::neutral_views::pending(effect, &run, now));
+            for effect in questions {
+                items.push(AttentionItem {
+                    id: format!("workflow:{id}:{}", effect.key.digest),
+                    kind: AttentionKind::Workflow,
+                    title: effect
+                        .question
+                        .as_ref()
+                        .map(|question| question.title.clone())
+                        .unwrap_or_else(|| "Workflow needs you".into()),
+                    detail: "Workflow question".into(),
+                    options: Vec::new(),
+                    project: run.run.request.publication.project.clone(),
+                    connection_id: None,
+                    plan_id: None,
+                    story: None,
+                    bot: None,
+                    target: Some(AttentionTarget::Workflow { run_id: id.clone() }),
+                });
+            }
+            // Lost is a typed worker outcome, not an inference from an exit code.
+            let lost = run.attempt.as_ref().is_some_and(|attempt| {
+                matches!(attempt.result.as_ref(), Some(NeutralResult::Completed { outcome, .. }) if outcome == "lost")
+                    || run.effects.values().any(|effect| effect.key.fence == attempt.fence
+                        && matches!(effect.observation.as_ref().map(|value| &value.outcome),
+                            Some(EffectOutcome::Completed { result: NeutralResult::Completed { outcome, .. } }) if outcome == "lost"))
+            });
+            let reason = match &run.status {
+                NeutralStatus::Failed { diagnostic } => Some(diagnostic.clone()),
+                NeutralStatus::Expired => Some("Workflow expired".into()),
+                NeutralStatus::Limited { reason } => Some(reason.clone()),
+                NeutralStatus::Running if lost => Some("Worker lost; no automatic resume".into()),
+                NeutralStatus::Completed { outcome } if outcome == "lost" => {
+                    Some("Worker lost; no automatic resume".into())
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                items.push(AttentionItem {
+                    id: format!("workflow:{id}"),
+                    kind: if lost || matches!(&run.status, NeutralStatus::Completed { outcome } if outcome == "lost") { AttentionKind::LostWorker } else { AttentionKind::Workflow },
+                    title: if lost { "Worker lost".into() } else { "Workflow needs you".into() },
+                    detail: reason, options: Vec::new(), project: run.run.request.publication.project.clone(),
+                    connection_id: None, plan_id: None, story: None, bot: None,
+                    target: Some(AttentionTarget::Workflow { run_id: id }),
+                });
+            }
+        }
+        Ok(items)
+    }
+
     /// Claim before the outbound call. A lost send reply is uncertain, not retried.
     pub(crate) fn claim_escalation_notice(&self, run: &str, sequence: i64) -> Result<bool, String> {
         self.connect()?.execute("UPDATE neutral_run_escalations SET telegram_state='uncertain' WHERE run_id=?1 AND event_sequence=?2 AND telegram_state='pending'", params![run, sequence]).map(|count| count == 1).map_err(|e| e.to_string())

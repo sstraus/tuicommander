@@ -2221,7 +2221,7 @@ pub fn set_correction_map(
     state: State<'_, Arc<crate::AppState>>,
 ) -> Result<(), String> {
     save_correction_map(&dictation.corrections, map)?;
-    crate::settings::api::publish_change(&state, "corrections", true);
+    crate::settings_changes::publish_change(&state, "corrections", true);
     Ok(())
 }
 
@@ -3061,7 +3061,7 @@ pub fn set_dictation_config(
     state: State<'_, Arc<crate::AppState>>,
 ) -> Result<(), String> {
     save_dictation_config(base, config, Some(&dictation))?;
-    crate::settings::api::publish_change(&state, "voice", true);
+    crate::settings_changes::publish_change(&state, "voice", true);
     Ok(())
 }
 

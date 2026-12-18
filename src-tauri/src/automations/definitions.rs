@@ -6,27 +6,35 @@ use std::path::PathBuf;
 
 pub struct DefinitionStore {
     file: ConfigFile<AutomationsConfig>,
+    webhook_path: PathBuf,
 }
 
 impl DefinitionStore {
     /// Use the selected application instance's configuration directory.
     pub fn new() -> Self {
-        Self::migrated(ConfigFile::new("automations.json"))
+        Self::at_path(crate::config::config_dir().join("automations.json"))
     }
 
     /// Use an explicit document, including isolated test documents.
     pub fn at_path(path: PathBuf) -> Self {
-        Self::migrated(ConfigFile::at_path(path))
+        Self::migrated(
+            ConfigFile::at_path(path.clone()),
+            path.with_file_name(crate::db::TUIC_DB),
+        )
     }
 
-    fn migrated(file: ConfigFile<AutomationsConfig>) -> Self {
+    fn migrated(file: ConfigFile<AutomationsConfig>, webhook_path: PathBuf) -> Self {
         if let Err(error) = file.rewrite_raw_with_backup(
             crate::db::legacy::LEGACY_BACKUP_SUFFIX,
             strip_legacy_sections,
         ) {
             tracing::warn!(source = "automations", %error, "Legacy automation sections not removed");
         }
-        Self { file }
+        Self { file, webhook_path }
+    }
+
+    pub(crate) fn webhook_path(&self) -> &std::path::Path {
+        &self.webhook_path
     }
 
     /// Read validated definitions without creating or rewriting the document.
@@ -124,7 +132,11 @@ impl DefinitionStore {
                 .ok_or("Automation not found")?;
             latest.definitions.remove(position);
             Ok(((), true))
-        })
+        })?;
+        if self.webhook_path.exists() {
+            super::webhook::WebhookStore::open(&self.webhook_path)?.remove(id)?;
+        }
+        Ok(())
     }
 
     /// Find one definition using the same validated read as list.

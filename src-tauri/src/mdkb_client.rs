@@ -876,7 +876,7 @@ pub(crate) mod tests {
     /// Same order the app uses: whatever is on `PATH` first, then the usual
     /// install location.
     fn installed_mdkb() -> Option<PathBuf> {
-        if let Ok(out) = std::process::Command::new("sh")
+        if let Ok(out) = tuic_ipc::process::background_command("sh")
             .args(["-c", "command -v mdkb"])
             .output()
             && out.status.success()
@@ -949,7 +949,7 @@ pub(crate) mod tests {
         .expect("daemon config");
 
         let run = |args: &[&str]| {
-            std::process::Command::new(&mdkb)
+            tuic_ipc::process::background_command(&mdkb)
                 .args(args)
                 .current_dir(&repo)
                 .env("HOME", &home)
@@ -979,7 +979,7 @@ pub(crate) mod tests {
             None => Err(anyhow::anyhow!("the isolated daemon never opened {sock:?}")),
         };
         // Stop the daemon before asserting, so a failure does not leak it.
-        std::process::Command::new(&mdkb)
+        tuic_ipc::process::background_command(&mdkb)
             .args(["daemon", "stop"])
             .env("HOME", &home)
             .output()

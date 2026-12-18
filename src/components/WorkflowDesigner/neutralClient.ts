@@ -108,7 +108,30 @@ export interface CorrectionRegionView {
 	region: CorrectionRegion;
 	definition: NeutralDefinition;
 }
+export type WorkflowEdit =
+	| { op: "route"; node: string; port: string; target: string }
+	| { op: "input_default"; field: string; value: JsonValue }
+	| { op: "model"; node: string; branch?: string; profile: string; model: string; effort: string }
+	| { op: "add_instruction"; node: string; branch?: string; text: string };
+
 export interface NeutralReplies {
+	authored:
+		| { saved: true; id: string; revision: number; name: string; warnings: JsonValue[] }
+		| {
+				saved: false;
+				digest: string;
+				name: string;
+				changes: JsonValue[];
+				validation: NeutralReplies["validation"];
+				warnings: JsonValue[];
+				operations: DescriptorId[];
+				requirements: ({ purpose: string; capabilities: string[]; policy: string } | null)[];
+				target_checked: boolean;
+				control: NeutralDefinition["control"];
+				forks: NeutralDefinition["forks"];
+				inputs: string[];
+				outcomes: string[];
+		  };
 	correction_region: CorrectionRegionView;
 	catalog: Catalog;
 	drafts: NeutralDraft[];
@@ -154,6 +177,16 @@ export interface ScriptRegistration {
 }
 
 export type NeutralAction =
+	| {
+			action: "author";
+			target_operations?: DescriptorId[];
+			base:
+				| { kind: "definition"; name: string; definition: NeutralDefinition; editor?: EditorMetadata }
+				| { kind: "template"; key: string; name: string }
+				| { kind: "draft"; id: string; expected_revision: number };
+			edits?: WorkflowEdit[];
+			save_digest?: string;
+	  }
 	| { action: "correction_region"; region: CorrectionRegion }
 	| { action: "trigger_schema"; source: TriggerSource; kind: string }
 	| { action: "trigger_bindings" }

@@ -16,6 +16,7 @@ pub(crate) struct NeutralTemplate {
 }
 
 const SOURCES: &[&str] = &[
+    include_str!("../templates/ledger-solve.json"),
     include_str!("../templates/github-issue-triage.json"),
     include_str!("../templates/github-issue-to-plan.json"),
     include_str!("../templates/github-pr-review.json"),
@@ -104,4 +105,40 @@ fn ci_wait() -> Result<NeutralTemplate, String> {
         },
     });
     serde_json::from_value(value).map_err(|e| format!("CI wait template: {e}"))
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+    use crate::workflows::catalog::WorkflowCatalog;
+
+    #[test]
+    fn ledger_template_validates_with_captured_script_contract() {
+        // Catch catalog omissions, malformed schema/projection bindings and
+        // undeclared graph ports before the Designer offers a broken template.
+        let template = templates()
+            .unwrap()
+            .into_iter()
+            .find(|template| template.key == "ledger-solve")
+            .unwrap();
+        let mut author: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../scripts/workflows/ledger-step.operation.json"
+        ))
+        .unwrap();
+        author["script"]["source"] = serde_json::json!({
+            "type": "text",
+            "text": include_str!("../../../../scripts/workflows/ledger_step.py")
+        });
+        let script: super::super::scripts::ScriptAuthoring =
+            serde_json::from_value(author["script"].clone()).unwrap();
+        let descriptor = script.capture("unused-for-inline-source").unwrap();
+        let handlers = [descriptor.handler.clone()].into();
+        let mut catalog = WorkflowCatalog::new();
+        let missing = super::super::validation::validate(&template.definition, &catalog, &handlers);
+        assert!(!missing.valid);
+        catalog.register(descriptor).unwrap();
+        let validation =
+            super::super::validation::validate(&template.definition, &catalog, &handlers);
+        assert!(validation.valid, "{:?}", validation.diagnostics);
+    }
 }

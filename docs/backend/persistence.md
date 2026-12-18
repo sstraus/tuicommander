@@ -28,7 +28,7 @@ the same directory as `config.json`), never in a repository. Stories 3104-2fd1,
 
 | File | Owning modules | What it saves | Write rate | Size before 2026-11-21 |
 |---|---|---|---|---|
-| `tuic.sqlite3` | `stories/store*`, `workflows/store.rs`, `workflows/{activity_preset,reusable_operation,neutral_publication,trigger_bindings}.rs`, `workflows/neutral_api/drafts.rs`, `mcp_http/launch_transaction.rs`, `mcp_http/mcp_usage_rollup.rs`, `work_item_visits.rs`, `worktree_policy.rs`, `timeline/` | Native plans and stories, workflow definitions, managed launch records, daily MCP usage | Per user action; MCP usage every 30 s | 2.8 MB across the 4 old files |
+| `tuic.sqlite3` | `stories/store*`, `workflows/store.rs`, `workflows/{activity_preset,reusable_operation,neutral_publication,trigger_bindings}.rs`, `workflows/neutral_api/drafts.rs`, `mcp_http/launch_transaction.rs`, `mcp_http/mcp_usage_rollup.rs`, `work_item_visits.rs`, `worktree_policy.rs`, `bots.rs`, `timeline/` | Native plans and stories, workflow definitions, managed launch records, daily MCP usage | Per user action; MCP usage every 30 s | 2.8 MB across the 4 old files |
 | `progress.sqlite3` | `progress/store.rs` | Progress journal entries, views, contextual replies | Every agent progress line | 61 MB |
 | `automation_runs.sqlite3` | `automations/store*` | Automation run ledger, schedule cursors, notification deliveries | Every run transition | 24 MB |
 | `workflow_runs.sqlite3` | `workflows/run/*` (schema: `db/workflow_runs.rs`) | Neutral workflow runs, events, effect resources, native batch and policy ledgers, trigger state | Every run event | 0.2 MB |
@@ -91,6 +91,8 @@ and the tunnel retention-on-connect.
 
 | Table | Saves | Read after close | Rule |
 |---|---|---|---|
+| `bots` | Bot identity, harness run configuration, engagement scope, notes path, pause flag, contract version and session-binding chain | Yes: direct read and `includeDeleted` list | Soft-delete; remove strictly more than 30 days after `deleted_ms` in the daily cleanup. Live records remain; deleting again does not restart the window. Active types are unique; deleted history does not reserve a type. |
+| `bot_history`, `bot_read_cursors`, `bot_runtime` | Session-attributed ACP events, rotation dividers, unread cursor, saved launch and refusal/fault | Yes: bot history API; deleted history remains readable | Owned by `bots` with cascading foreign keys; expire with the bot strictly after its 30-day deleted-history window. Live bot history remains user data. |
 | `plans`, `stories`, `story_notes` | Native plans, stories, notes | Yes: story UI and API | Keep (user data) |
 | `story_transitions`, `archive_history` | Transition and archive provenance | Yes: `transition_history`, `archive_history` API | Keep |
 | `story_ingest` | mdkb projection revisions and tombstones | Yes: ingest sweep | Keep (one row per story) |
@@ -112,7 +114,7 @@ and the tunnel retention-on-connect.
 | `progress` `pty_views`, `project_views` | Last-viewed markers | Yes: unread divider | Delete when not viewed within the window (project rows only once the project has no entries) |
 | `automation_runs` `automation_runs`, `automation_deliveries` | Run snapshots and notification receipts | Yes: history and summary | Delete runs finished more than `retention.automation_run_days` (90) ago; open statuses (`reserved`, `prechecking`, `running`, `needs_you`) are never deleted; deliveries cascade |
 | `automation_runs` `automation_cursors` | Last consumed occurrence per automation | Yes: prevents replaying a consumed schedule | Keep (one row per automation) |
-| `workflow_runs` (all tables) | Neutral run events, event-linked mail intents, and native ledgers | Yes: run replay derives status from events | Keep: a run's closed state is derived, not stored, and the file is small. Run summaries are a cache of that state; their `quiescent` flag (ended, every dispatched effect settled or resolved) only lets startup skip runs with nothing to recover. Mail intents and escalation records share event retention; their settlement is dispatch bookkeeping, not a delivery receipt. Trigger mapping waits retain exact per-binding events until intent reservation or until their binding is disabled/removed; an enabled failing binding keeps its retry evidence. |
+| `workflow_runs` (all tables, including `native_worker_allocations` and `native_worker_merges`) | Neutral run events, event-linked mail intents, and native ledgers | Yes: run replay derives status from events | Keep: a run's closed state is derived, not stored, and the file is small. Run summaries are a cache of that state; their `quiescent` flag (ended, every dispatched effect settled or resolved) only lets startup skip runs with nothing to recover. Mail intents and escalation records share event retention; their settlement is dispatch bookkeeping, not a delivery receipt. Trigger mapping waits retain exact per-binding events until intent reservation or until their binding is disabled/removed; an enabled failing binding keeps its retry evidence. |
 | `mail` `mail_events`, `mail_heads`, `mail_subscriptions` | Peer mail per recipient, newest 1000 | Yes: subscription inbox | A recipient is dead when it received nothing for `retention.mail_days` (14) and none of its subscriptions has unacknowledged mail; its rows in these three tables are deleted |
 | `mail` `workflow_mail_receipts` | Workflow event key, exact initiating session, and SHA-256 of rendered content; no body | Yes: deduplication of durable workflow acceptance | Keep for the journal database lifetime. Neither the 1000-message cap nor inactive-recipient cleanup removes receipts. Receipt pruning would need a matching end to all retries for the associated intents. |
 | `provider_cache` `l2_entries` | Provider response bodies, validators, TTL state | Yes: the L1-miss read path | Self-managed by `tuic_gateway::l2` (not the daily job): at start and every 5 min, delete rows unused for 7 days, then least recently used rows until the stored bytes fit 256 MiB; `incremental_vacuum` after; an account's rows are deleted on logout |
@@ -167,3 +169,72 @@ there is currently no run-retention policy, so completed and dead run rows and
 their provenance remain stored. A run deletion cascades to its provenance. It is not a
 client-writeable authorization document. Restore requires the same project and
 current Agent registration; missing or revoked Agents remain unbound.
+
+Worker fan-out allocation and integration intents live beside the neutral run
+ledger. Owners are unique per run; each stopped worker attempt has at most one
+merge intent. Receipts replace pending intents without append growth. Rows retain
+the run's audit/recovery history and cascade when that run is deleted. Inspection
+reports unresolved allocation intents and retained registered checkouts; a terminal
+run alone is not permission to remove either checkout data or recovery evidence.
+
+### Bot request receipts
+
+`bot_requests` in `tuic.sqlite3` stores the request text, source object, bot and
+execution state. It has a cascading bot foreign key and inherits the existing
+bot lifetime: bot cleanup removes request rows with the deleted bot after the
+normal 30-day history period. There is no separate snapshot or request-retention
+job. The SQLite autoincrement sequence prevents reuse of an `R-n` receipt.
+
+Bot-budget removal migrates existing bot documents without `dailyBudget`, clears only obsolete budget refusals, and drops the former cost-rollup table and columns. History and pause state stay intact.
+
+### Optional bot questions
+
+`bot_questions` lives in `tuic.sqlite3`. It stores the bound bot/session, question,
+first answer and mail-delivery state. The ticket ID is the normal-mail receipt
+ID, so a retry does not file another answer. Answered rows expire after 30 days.
+The bot foreign key cascades when retained bot cleanup deletes its owner.
+Unanswered rows remain available while their bot is retained; the attention
+projection limits delivered answers to the most recent 20.
+
+Automation native bindings stay in the existing `automation_runs` record and
+follow its existing retention policy; no additional scheduler or run database
+is introduced.
+
+Bot definitions retain optional `boundary` text inside the existing document JSON
+(no new table or database). Old definitions deserialize with an empty boundary;
+existing bot deletion/retention rules apply. Workspace crew and gate cards are
+read-only projections over session state and the workflow ledger, not new stores.
+
+### Orchestrator repository-set cutover (2.1.6)
+
+`Bot.coordinationRepositories` defaults to an empty list for existing records.
+Cutover replaces the sorted, deduplicated list in an immediate transaction on
+that bot's existing document. Deleted bots no longer claim repositories; the
+existing bot retention rule applies. No table, database or scheduler is added.
+See [the HTTP contract](../api/http-api.md#orchestrator-repository-set-cutover-216)
+for overlap refusal and workspace normalization.
+
+Hand-to receipts reuse `bot_requests.source_json` for source reference, repository,
+branch, target, engagement note and native dispatch identity/error. Final dispatch
+metadata and request state update in one transaction. Failure appends a Needs-you
+history entry in that transaction. Existing request ownership and bot retention
+apply; direct agent requests are owned by the Orchestrator.
+
+### Remote Automation webhook credentials (2.1.6)
+
+`automations/webhook.rs` owns `automation_webhooks` in shared `tuic.sqlite3`.
+One row per explicitly enabled definition stores its generated HMAC secret and
+last accepted positive sequence, not a delivery log. Conditional SQL advances
+the sequence only after authentication, so concurrent copies cannot both pass.
+Disable or definition deletion deletes the row. Enable/rotate issues a new secret
+and resets the sequence; old signatures cannot become valid again. There are no
+closed rows or replay-expiry windows. Payloads live only in the existing
+Automation run snapshots and follow their existing history retention.
+
+## Custom mods
+
+`custom_mod_approvals` in `tuic.sqlite3` stores a mod’s approved hash, source (for the review diff) and approval time. Directory reconciliation removes the row when the file is deleted.
+
+Bot history indexes cover retained event connection/sequence, connection/turn and session/turn lookups. Hand receipts index their source hand path. These indexes add no second history store and follow the existing bot-owned deletion retention.
+
+`bot_runtime.launch_stale` marks definition edits that require a refreshed next-launch snapshot. The prior `launch_json` remains readable for pending-settings comparisons until a successful replacement snapshot commits.

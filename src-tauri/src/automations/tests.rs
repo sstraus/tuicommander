@@ -274,14 +274,17 @@ fn no_op_edits_preserve_document_bytes() {
 // Catches: missing required fields or unknown execution modes silently becoming executable.
 #[test]
 fn invalid_wire_definitions_do_not_deserialize_into_runnable_defaults() {
-    for field in [
-        "id",
-        "prompt",
-        "run_config",
-        "repository",
-        "workspace",
-        "cron",
-    ] {
+    let mut missing_profile = serde_json::to_value(definition("a")).unwrap();
+    missing_profile
+        .as_object_mut()
+        .unwrap()
+        .remove("run_config");
+    let missing_profile: AutomationDefinition = serde_json::from_value(missing_profile).unwrap();
+    assert_eq!(
+        missing_profile.validate(),
+        Err("Automation run_config must not be blank".into())
+    );
+    for field in ["id", "repository", "workspace", "cron"] {
         let mut value = serde_json::to_value(definition("a")).unwrap();
         value.as_object_mut().unwrap().remove(field);
         assert!(

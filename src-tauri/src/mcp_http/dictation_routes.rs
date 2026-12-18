@@ -334,7 +334,7 @@ pub(super) async fn set_correction_map_http(
     let dictation = app.state::<DictationState>();
     let result = dictation::commands::save_correction_map(&dictation.corrections, body.map);
     if result.is_ok() {
-        crate::settings::api::publish_change(&state, "corrections", true);
+        crate::settings_changes::publish_change(&state, "corrections", true);
     }
     json_result(result)
 }
@@ -441,7 +441,7 @@ pub(super) async fn set_dictation_config_http(
         )
     };
     if result.is_ok() {
-        crate::settings::api::publish_change(&state, "voice", true);
+        crate::settings_changes::publish_change(&state, "voice", true);
     }
     json_result(result)
 }

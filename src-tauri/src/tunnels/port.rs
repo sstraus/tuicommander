@@ -28,34 +28,59 @@ fn is_tunnel_ssh(command_line: &str) -> bool {
 }
 
 /// Kill orphaned TUICommander tunnel SSH processes holding a local port.
-/// Uses `lsof` to find PIDs, then verifies each is one of our `ssh` tunnels before sending SIGTERM.
+/// Uses `lsof` to find PIDs, then verifies each natively (see
+/// [`is_our_tunnel_ssh`]) is one of our `ssh` tunnels before sending SIGTERM.
 #[cfg(unix)]
 pub async fn kill_ssh_on_port(port: u16) {
-    let output = tokio::process::Command::new("lsof")
+    let output = tuic_ipc::process::background_tokio_command("lsof")
         .args(["-ti", &format!("tcp:{port}"), "-sTCP:LISTEN"])
         .output()
         .await;
 
     let Ok(output) = output else { return };
-    let pids = String::from_utf8_lossy(&output.stdout);
-    for pid_str in pids.split_whitespace() {
-        let Ok(pid) = pid_str.parse::<i32>() else {
-            continue;
-        };
-        let ps = tokio::process::Command::new("ps")
-            .args(["-p", pid_str, "-o", "command="])
-            .output()
-            .await;
-        let is_ours = ps
-            .as_ref()
-            .map(|o| is_tunnel_ssh(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or(false);
-        if is_ours {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
+    terminate_ssh_pids(&String::from_utf8_lossy(&output.stdout));
+}
+
+/// SIGTERM every pid in `lsof -t` output that is one of our tunnel `ssh`
+/// processes; anything else holding the port is left alone. Returns the pids signalled.
+#[cfg(unix)]
+fn terminate_ssh_pids(lsof_pids: &str) -> Vec<u32> {
+    lsof_pids
+        .split_whitespace()
+        .filter_map(|pid| pid.parse::<u32>().ok())
+        .filter(|&pid| is_our_tunnel_ssh(pid))
+        .filter(|&pid| tuic_core::process_info::terminate(pid))
+        .collect()
+}
+
+/// Whether `pid` runs an `ssh` binary, by executable path or kernel name.
+/// Replaces `ps -p <pid> -o comm=`, which a sandboxed host refuses to exec —
+/// there the check read "not ssh" for everything and the orphan survived.
+#[cfg(unix)]
+fn is_ssh_process(pid: u32) -> bool {
+    // The executable path when it is readable; the kernel name only as a fallback. On
+    // macOS `comm` is cut at 16 bytes, so `xxxxxxxxxxxxxssh-agent-helper` reads
+    // `xxxxxxxxxxxxxssh`: trusting it over a readable path would SIGTERM an unrelated listener.
+    match tuic_core::process_info::exe(pid) {
+        Some(exe) => names_ssh(&exe.to_string_lossy()),
+        None => tuic_core::process_info::info(pid).is_some_and(|process| names_ssh(&process.comm)),
     }
+}
+
+/// Whether `pid` is an `ssh` binary whose argv carries our tunnel control path.
+/// Unreadable argv is not ours: the port is left to its unknown owner.
+#[cfg(unix)]
+fn is_our_tunnel_ssh(pid: u32) -> bool {
+    is_ssh_process(pid)
+        && tuic_core::process_info::info(pid)
+            .and_then(|process| process.argv.ok())
+            .is_some_and(|argv| is_tunnel_ssh(&argv.join(" ")))
+}
+
+/// The `ends_with("ssh")` rule the `ps comm` check applied.
+#[cfg(unix)]
+fn names_ssh(name: &str) -> bool {
+    name.trim().ends_with("ssh")
 }
 
 /// Find a free port on 127.0.0.1 by letting the OS assign one.
@@ -81,6 +106,78 @@ mod tests {
         assert!(is_tunnel_ssh(&format!("/usr/bin/{ours}")));
         assert!(!is_tunnel_ssh("/usr/bin/ssh -N -L 9000:r:1 u@h"));
         assert!(!is_tunnel_ssh("/opt/other -o ControlPath=~/.ssh/tuic-%C"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_detection_reads_the_process_natively() {
+        assert!(names_ssh("/usr/bin/ssh"));
+        assert!(names_ssh("ssh"));
+        assert!(!names_ssh("/bin/sleep"));
+        let mut sleeper = tuic_ipc::process::background_command("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let is_ssh = is_ssh_process(sleeper.id());
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        assert!(!is_ssh, "a sleep is not an ssh");
+    }
+
+    /// The positive half: our tunnel `ssh` among the port's holders is
+    /// terminated; a user's `ssh` without our control path, a non-ssh holder
+    /// and junk lines are not. The `ssh` is the
+    /// identity probe installed under that name (a copied system binary would
+    /// be SIGKILLed by the sandbox), blocked reading a pipe nobody writes.
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_holding_the_port_is_terminated_and_nothing_else() {
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let spawn = |name: &str, args: &[&str]| {
+            let probe = tuic_test_support::install_identity_probe(dir.path(), name);
+            tuic_ipc::process::background_command(probe)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn the identity probe")
+        };
+        let control = super::super::command::CONTROL_PATH_OPTION;
+        let mut ssh = spawn("ssh", &["-N", "-o", control]);
+        let mut users_ssh = spawn("user/ssh", &["-N", "-L", "9000:r:1"]);
+        let mut other = spawn("not-an-ssh-daemon", &[]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !is_our_tunnel_ssh(ssh.id()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the ssh probe never showed up"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let signalled = terminate_ssh_pids(&format!(
+            "{}\n{}\n{}\nnot-a-pid\n",
+            ssh.id(),
+            users_ssh.id(),
+            other.id()
+        ));
+
+        assert_eq!(signalled, vec![ssh.id()]);
+        let status = ssh.wait().expect("reap the ssh probe");
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        assert!(
+            matches!(other.try_wait(), Ok(None)),
+            "a non-ssh holder must survive"
+        );
+        assert!(
+            matches!(users_ssh.try_wait(), Ok(None)),
+            "a user's own ssh must survive"
+        );
+        for mut child in [other, users_ssh] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     #[tokio::test]

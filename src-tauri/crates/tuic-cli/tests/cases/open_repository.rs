@@ -1,9 +1,9 @@
 #![cfg(unix)]
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tuic_ipc::paths::CanonicalPath as _;
 
 // Catches: directory opens still invoke the OS URL handler instead of asking
 // the selected running server to register the repository; errors look successful.
@@ -71,9 +71,9 @@ fn directory_open_uses_server_registration_and_propagates_rejection() {
             }
         });
         let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .canonicalize()
+            .canonical_path()
             .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tuic"));
+        let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"));
         command
             .env("TUIC_SOCKET", &socket)
             .env("TUIC_SESSION", "test-open");
@@ -169,10 +169,10 @@ fn run_file_open(explicit: bool) {
             }
         });
         let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .canonicalize()
+            .canonical_path()
             .unwrap();
         let project = project.join("Cargo.toml");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tuic"));
+        let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"));
         command
             .env("TUIC_SOCKET", &socket)
             .env("TUIC_SESSION", "test-open");

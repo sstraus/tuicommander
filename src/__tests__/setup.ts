@@ -1,3 +1,5 @@
+// DOM matchers (toBeInTheDocument, toHaveValue, ...) and their types for every test file.
+import "@testing-library/jest-dom/vitest";
 import { afterEach, vi } from "vitest";
 
 // Every logger method this file mocks, so afterEach can clear what a test attached to them.

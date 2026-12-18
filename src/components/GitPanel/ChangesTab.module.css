@@ -306,7 +306,8 @@
   visibility: hidden;
 }
 
-.discardAction:is(:hover, :focus-visible):enabled {
+.discardAction:hover:enabled,
+.discardAction:focus-visible:enabled {
   color: var(--error);
   background: color-mix(in srgb, var(--error) 15%, transparent);
 }

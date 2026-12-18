@@ -1,5 +1,7 @@
 # TUICommander — Visual Style Guide
 
+
+- Production PurgeCSS strips pseudo-class arguments inside `:is()` and `:where()`; write those branches as separate selectors instead.
 Reference for all UI/CSS/layout work. Every visual change MUST follow this guide.
 
 Detail panels that show one item and its actions use the UI v3 layout: [ui-v3.md](ui-v3.md).
@@ -274,7 +276,7 @@ Branch item anatomy (left to right):
 - **PR marker** (optional): a 7px square plus `#N`, both in the state color, no fill or border. A conflict rotates the square into a diamond so it does not rely on color. Draft and Review outline the square instead of filling it, as their pills did (Review vs Changes requested differ only by fill). Motion matches the pill form: the conflict marker pulses at 1.5s, Checking and CI Running at 2s; the number never moves. The UI Legend renders this same component The state word (Review, Conflicts, …) and any uncommitted-file count live in the `data-tooltip`
 - **Unmerged mark** (optional): a 7px outlined square in `--fg-secondary`, centered in a 14px target with no pill background. It marks a worktree with commits outside the default branch even when its working tree is clean; hover or focus explains why branch deletion is blocked.
 - **Diff numbers** (optional): plain `+N -N` in `--font-2xs`, `--success` / `--diff-del`, no chip. Always shown beside the PR marker, never alternating with it
-- **Actions** (on hover only): reveal the natural width of shared compact `Button` controls (+, ×) over the row’s inline end on hover or keyboard focus, without reserving space or pushing facts outside the row. Compact actions are 22px high on desktop and at least 44px high at touch widths. Swipe-tray actions use shared stretch geometry; the open tray grows with its controls.
+- **Actions** (on hover only): reveal the natural width of shared compact `Button` controls (+, ×) over the row’s inline end on hover or keyboard focus, without reserving space or pushing facts outside the row. Compact actions are 22px high on desktop and at least 44px high at touch widths.
 
 ### Tab Bar
 
@@ -637,7 +639,7 @@ Excluded on toggle buttons and mic button.
 ### Hidden-until-hover
 Pattern used for actions that clutter the UI when always visible:
 - Repo actions: `opacity: 0; pointer-events: none;` → `opacity: 1; pointer-events: auto;` on `.repo-header:hover`
-- Branch actions: `max-width: 0; overflow: hidden;` → `max-width: 44px;` on `.branch-item:hover`
+- Branch actions: collapse the control group with `max-width: 0; overflow: hidden;` and reveal its full width on row hover or focus-within. Keep controls keyboard-focusable while collapsed. A rich merged row keeps its idle status in the same slot; row hover/focus replaces removable status with the single options, add-terminal, Clean bar.
 - Tab close button: `opacity: 0` → `opacity: 1` on `.tab:hover`
 
 ## Platform Differences
@@ -702,14 +704,12 @@ The foreground startup palette is defined once in `src/styles/foreground-tokens.
 - **No inline styles for theming** — all colors and spacing via CSS variables (desktop: `global.css`, mobile: `mobile.css`).
 
 
-### Touch Sidebar Action Trays
+### Touch Sidebar Branch Actions
 
-Keep branch actions hidden at rest on touch devices. A left swipe reveals a
-full-height tray with neutral More, accent Add, and error-coloured Remove
-buttons, with at least 44px width per action. Only removable linked worktrees
-show Remove. Keep native vertical scrolling with `touch-action: pan-y`.
-Use the existing palette and radius tokens, and disable slide transitions when
-reduced motion is requested. Mouse hover controls retain their existing layout.
+Keep the hover action bar hidden on touch rows. A long press on a branch row
+opens the row context menu, which holds Add Terminal, the agents and worktree
+removal. Touch rows suppress text selection and the native callout. Mouse hover
+controls retain their existing layout.
 
 Rich working agent rows reserve two clamped intent lines. Idle, awaiting-input and error rows stay on one line with status dots; their full intent, task or prompt remains in the tooltip. Compact rows keep their one-line layout.
 

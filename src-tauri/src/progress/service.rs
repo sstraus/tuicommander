@@ -2,6 +2,8 @@ use super::model::*;
 use super::ownership::resolve_owning_project;
 use super::store::ProgressStore;
 use std::sync::Arc;
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// Is Progress collecting for this agent?
 ///
@@ -395,7 +397,7 @@ mod tests {
         assert_eq!(entry.pty_id.as_deref(), Some("pty-a"));
         assert_eq!(
             entry.project,
-            project.path().canonicalize().unwrap().to_string_lossy()
+            project.path().canonical_path().unwrap().to_string_lossy()
         );
     }
 
@@ -439,7 +441,7 @@ mod tests {
             let hand_off = ProgressStore::open()
                 .unwrap()
                 .record_hand_off(
-                    &project.path().canonicalize().unwrap().to_string_lossy(),
+                    &project.path().canonical_path().unwrap().to_string_lossy(),
                     &NewProgressEntry {
                         kind,
                         text: format!("Review {secret}"),
@@ -513,7 +515,7 @@ mod tests {
         let hand_off = ProgressStore::open()
             .unwrap()
             .record_hand_off(
-                &project.path().canonicalize().unwrap().to_string_lossy(),
+                &project.path().canonical_path().unwrap().to_string_lossy(),
                 &NewProgressEntry {
                     kind: ProgressKind::Delegated,
                     text: "Review this".into(),
@@ -530,7 +532,7 @@ mod tests {
         let unicode_hand_off = ProgressStore::open()
             .unwrap()
             .record_hand_off(
-                &project.path().canonicalize().unwrap().to_string_lossy(),
+                &project.path().canonical_path().unwrap().to_string_lossy(),
                 &NewProgressEntry {
                     kind: ProgressKind::Message,
                     text: "Review this".into(),

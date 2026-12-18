@@ -48,10 +48,10 @@ fn the_default_stdio_server_runs_the_installed_bridge_for_the_peer() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn installing_ai_chat_mcp_does_not_bind_tcp_with_either_legacy_setting() {
-    use std::{collections::BTreeSet, net::TcpListener, process::Command};
+    use std::{collections::BTreeSet, net::TcpListener};
 
     fn listeners() -> BTreeSet<String> {
-        let output = Command::new("/usr/sbin/lsof")
+        let output = tuic_ipc::process::background_command("/usr/sbin/lsof")
             .args(["-nP", "-a", "-p"])
             .arg(std::process::id().to_string())
             .args(["-iTCP", "-sTCP:LISTEN", "-Fn"])

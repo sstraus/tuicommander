@@ -20,6 +20,7 @@ use crate::workflows::{WorkflowStore, github_event::from_rest};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use tuic_ipc::paths::CanonicalPath as _;
 
 const REPO: &str = "octo-org/example";
 
@@ -872,7 +873,7 @@ async fn active_poll_and_manual_review_share_one_run_and_one_http_review_post() 
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let path = project.path().canonicalize().unwrap();
+    let path = project.path().canonical_path().unwrap();
     super::check::git_output(&path, &["init", "-q"]).unwrap();
     super::check::git_output(
         &path,

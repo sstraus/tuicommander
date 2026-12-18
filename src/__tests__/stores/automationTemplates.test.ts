@@ -31,3 +31,23 @@ it.each(["edit", "select", "dispose"] as const)(
 		});
 	},
 );
+
+// Catches selecting a definition replacing a bot-filtered list with every automation.
+it("keeps the bot-filtered list when opening a definition", async () => {
+	const { automationsUi } = await import("../../stores/automations");
+	await createRoot(async (dispose) => {
+		const owned = { ...definition, id: "owned", target: { type: "bot" as const, id: "bot-a" } };
+		const other = { ...definition, id: "other" };
+		const row = (definition: AutomationDefinition) => ({ definition, next_run_ms: null, last_status: null });
+		const store = createAutomationsStore(
+			fakeAdapter({ list: async (botId) => (botId === "bot-a" ? [row(owned)] : [row(owned), row(other)]) }),
+		);
+		automationsUi.openBot("bot-a");
+		await store.refresh();
+		await store.openDefinition("owned");
+		expect(store.items().map((item) => item.definition.id)).toEqual(["owned"]);
+		expect(store.draft()?.id).toBe("owned");
+		automationsUi.close();
+		dispose();
+	});
+});

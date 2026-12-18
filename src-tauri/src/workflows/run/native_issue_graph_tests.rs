@@ -292,6 +292,7 @@ async fn native_issue_graph_joins_exact_preparation_created_story_and_returned_p
     )
     .unwrap();
     let request = super::neutral::NeutralStartRequest {
+        handoff: Default::default(),
         publication: PublicationRef {
             project: project.clone(),
             id: publication.id,

@@ -1,6 +1,8 @@
 #[allow(dead_code)]
 mod build_sidecars;
 
+// A build script runs at compile time, never inside the app.
+#[allow(clippy::disallowed_methods)]
 fn main() {
     // Tauri's generate_context! writes assets into OUT_DIR during macro
     // expansion, and the OUT_DIR that mbx shares is read-only. Keep Cargo's

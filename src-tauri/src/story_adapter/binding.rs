@@ -52,9 +52,9 @@ fn configured(project: &Path) -> Result<Option<Setting>, String> {
     };
     let settings: HashMap<PathBuf, Setting> = serde_json::from_str(&text)
         .map_err(|error| format!("story backend unavailable: {}: {error}", path.display()))?;
-    let mut matching = settings
-        .into_iter()
-        .filter(|(key, _)| std::fs::canonicalize(key).is_ok_and(|key| key == project));
+    let mut matching = settings.into_iter().filter(|(key, _)| {
+        tuic_ipc::paths::canonicalize_verbatim(key).is_ok_and(|key| key == project)
+    });
     let setting = matching.next().map(|(_, setting)| setting);
     if matching.next().is_some() {
         return Err("story backend unavailable: duplicate project overrides".into());
@@ -237,7 +237,9 @@ pub(crate) fn set_override(project: &Path, backend: &str) -> Result<(), String> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(e.to_string()),
     };
-    settings.retain(|key, _| !std::fs::canonicalize(key).is_ok_and(|key| key == project));
+    settings.retain(|key, _| {
+        !tuic_ipc::paths::canonicalize_verbatim(key).is_ok_and(|key| key == project)
+    });
     if backend != "automatic" {
         settings.insert(
             project.to_string_lossy().into_owned(),
@@ -263,7 +265,7 @@ pub(crate) fn watcher_event(
     }
     let (repo, paths, bus) = (repo.to_path_buf(), paths.to_vec(), bus.clone());
     rt.spawn_blocking(move || {
-        if let Ok(project) = std::fs::canonicalize(&repo) {
+        if let Ok(project) = tuic_ipc::paths::canonicalize_verbatim(&repo) {
             paths_changed(&project, &paths, &bus);
         }
     });
@@ -421,7 +423,7 @@ mod selection_regressions {
     fn unmarked_native_project_has_product_storage_reason() {
         let config = tempfile::TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
         let project_dir = tempfile::TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
-        let project = std::fs::canonicalize(project_dir.path()).unwrap();
+        let project = tuic_ipc::paths::canonical_path(project_dir.path()).unwrap();
         let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
         let plan = crate::stories::StoryStore::open()
             .unwrap()

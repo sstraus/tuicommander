@@ -1,10 +1,11 @@
-import { batch, createSignal } from "solid-js";
+import { batch, createEffect, createRoot, createSignal, on } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { invoke } from "../invoke";
 import { showNativeNotice } from "../services/nativeNotifications";
-import { owningConnectionFor } from "../transport";
+import { owningConnectionFor, subscribeEvents } from "../transport";
 import { type RemoteEventPayload, remoteEventOrigin } from "../utils/remoteEventOrigin";
 import { notificationsStore } from "./notifications";
+import { remoteConnectionsStore } from "./remoteConnections";
 import { repositoriesStore } from "./repositories";
 import { terminalsStore } from "./terminals";
 import { toastsStore } from "./toasts";
@@ -149,6 +150,9 @@ export function createProgressStore() {
 	const visitedScopes = new Set<string | null>();
 	// A refresh/selection change invalidates older-page responses, even for A → B → A.
 	let listEpoch = 0;
+	// An Inbox row owns its recorded backend, even if repo placement changes.
+	let requestedOrigin: string | null | undefined;
+	let requestedEntryId: number | undefined;
 	// The rich sidebar's own copy of each project's flow. Kept apart from
 	// `flows` because the dialog scopes that one to a terminal and guards it
 	// against the dialog's selection; the sidebar always wants the whole project.
@@ -164,6 +168,169 @@ export function createProgressStore() {
 	// Rows showing the flow of a project; the trailing refresh is cancelled when the last one leaves.
 	const sidebarFlowHolds = new Map<string, number>();
 
+	// Inbox receipts are independent of project-view dividers and terminal lifetime.
+	// Use the journal identity AND backend origin: ids are only unique on one daemon.
+	const READ_KEY = "tuic.inbox.read.v1";
+	function storedReads(): Set<string> | undefined {
+		try {
+			const value: unknown = JSON.parse(localStorage.getItem(READ_KEY) ?? "[]");
+			return new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []);
+		} catch {
+			return undefined;
+		}
+	}
+	const [inboxReads, setInboxReads] = createSignal(storedReads() ?? new Set<string>());
+	const [inboxEntries, setInboxEntries] = createSignal<ProgressEntry[]>([]);
+	const [inboxRevision, setInboxRevision] = createSignal(0);
+	const [inboxLoading, setInboxLoading] = createSignal(true);
+	const [inboxFailed, setInboxFailed] = createSignal(false);
+	const [inboxLiveFailed, setInboxLiveFailed] = createSignal(false);
+	const inboxId = (entry: ProgressEntry): string =>
+		`progress:${JSON.stringify([entry.originConnectionId ?? null, entry.project, entry.id, entry.createdAtMs])}`;
+	function setInboxReadsFor(ids: string[], read: boolean): void {
+		// Merge other windows' acknowledgements before applying this delta.
+		const next = new Set(storedReads() ?? inboxReads());
+		for (const id of ids) {
+			if (read) next.add(id);
+			else next.delete(id);
+		}
+		setInboxReads(next);
+		try {
+			localStorage.setItem(READ_KEY, JSON.stringify([...next]));
+		} catch {
+			// Storage unavailable: keep the current page functional.
+		}
+	}
+	function setInboxRead(id: string, read: boolean): void {
+		setInboxReadsFor([id], read);
+	}
+
+	let inboxHolders = 0;
+	let inboxEpoch = 0;
+	let stopInbox: (() => void) | undefined;
+	function retainInbox(): () => void {
+		if (++inboxHolders === 1) {
+			setInboxReads(storedReads() ?? inboxReads());
+			setInboxLiveFailed(false);
+			const epoch = ++inboxEpoch;
+			let running = false;
+			let dirty = false;
+			async function refresh(): Promise<void> {
+				if (epoch !== inboxEpoch) return;
+				if (running) {
+					dirty = true;
+					return;
+				}
+				running = true;
+				setInboxLoading(true);
+				do {
+					dirty = false;
+					let failed = false;
+					const scopes: (string | null)[] = [
+						null,
+						...Object.values(remoteConnectionsStore.getConnections())
+							.filter((c) => c.status === "connected")
+							.map((c) => c.connection.id),
+					];
+					const results = await Promise.all(
+						scopes.map(async (connectionId) => {
+							try {
+								// Read the actual journal, not registered repositories (which may no longer exist).
+								const entries: ProgressEntry[] = [];
+								let cursor: number | undefined;
+								for (;;) {
+									const page = await invoke<ProgressEntry[]>(
+										"progress_recent",
+										{ input: { inbox: true, cursor } },
+										connectionId,
+									);
+									if (epoch !== inboxEpoch) return [];
+									const next = page.at(-1)?.id;
+									if (next === undefined) break;
+									entries.push(...page.map((entry) => ({ ...entry, originConnectionId: connectionId })));
+									if (cursor !== undefined && next >= cursor) throw new Error("Progress pagination did not advance");
+									cursor = next;
+								}
+								return entries;
+							} catch {
+								failed = true;
+								return inboxEntries().filter((entry) => (entry.originConnectionId ?? null) === connectionId);
+							}
+						}),
+					);
+					if (epoch !== inboxEpoch) return;
+					// Offline scopes remain visible, rather than silently resolving unread outcomes.
+					const offline = inboxEntries().filter((entry) => !scopes.includes(entry.originConnectionId ?? null));
+					setInboxEntries([...results.flat(), ...offline].sort((a, b) => b.createdAtMs - a.createdAtMs || b.id - a.id));
+					setInboxFailed(failed);
+				} while (dirty && epoch === inboxEpoch);
+				running = false;
+				if (epoch === inboxEpoch) setInboxLoading(false);
+			}
+			const dispose = createRoot((dispose) => {
+				createEffect(
+					on(
+						() => [
+							inboxRevision(),
+							Object.values(remoteConnectionsStore.getConnections())
+								.map((c) => `${c.connection.id}:${c.status}`)
+								.join("|"),
+						],
+						() => void refresh(),
+						{ defer: true },
+					),
+				);
+				return dispose;
+			});
+			let unsubscribe: (() => void) | undefined;
+			function recorded(payload: ProgressRecordedPayload) {
+				if (epoch !== inboxEpoch) return;
+				const origin = remoteEventOrigin(payload);
+				if (payload.__tuic_origin !== undefined && !origin) return;
+				const entry = payload.payload.entry;
+				if (entry.type !== "done" && entry.type !== "answer" && !(entry.type === "message" && !entry.targetPtyId))
+					return;
+				if (running) {
+					dirty = true;
+					return;
+				}
+				const row = { ...entry, originConnectionId: origin?.connection ?? null };
+				setInboxEntries((current) => [row, ...current.filter((item) => inboxId(item) !== inboxId(row))]);
+			}
+			void subscribeEvents(
+				{ "progress-recorded": (payload) => recorded(payload as ProgressRecordedPayload) },
+				{ onResync: () => void refresh() },
+			)
+				.then((stop) => {
+					if (epoch !== inboxEpoch) stop();
+					else unsubscribe = stop;
+				})
+				.catch(() => {
+					if (epoch === inboxEpoch) setInboxLiveFailed(true);
+				})
+				.finally(() => void refresh());
+			const storage = (event: StorageEvent) => {
+				if (event.key === READ_KEY || event.key === null) setInboxReads(storedReads() ?? new Set<string>());
+			};
+			window.addEventListener("storage", storage);
+			stopInbox = () => {
+				dispose();
+				unsubscribe?.();
+				window.removeEventListener("storage", storage);
+			};
+		}
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			if (--inboxHolders === 0) {
+				inboxEpoch++;
+				stopInbox?.();
+				stopInbox = undefined;
+			}
+		};
+	}
+
 	function ensure(project: string): void {
 		if (state.projects[project]) return;
 		setState("projects", project, { entries: [], nextCursor: null, ptyIds: [], loading: false, error: null });
@@ -175,7 +342,7 @@ export function createProgressStore() {
 		ensure(project);
 		const current = state.projects[project];
 		if (older && (current.loading || current.nextCursor == null)) return;
-		const cursor = older ? current.nextCursor : null;
+		const cursor = older ? current.nextCursor : requestedEntryId === undefined ? null : requestedEntryId + 1;
 		const epoch = older ? listEpoch : ++listEpoch;
 		const ptyId = selectedPtyId();
 		const blocked = blockedOnly();
@@ -188,17 +355,22 @@ export function createProgressStore() {
 			showActivity() === activity;
 		setState("projects", project, { loading: true, error: null, ...(!older ? { nextCursor: null } : {}) });
 		try {
-			const originConnectionId = owningConnectionFor("progress_list", { project }) ?? null;
-			const page = await invoke<ProgressList>("progress_list", {
-				project,
-				input: {
-					includeActivity: activity,
-					blockedOnly: blocked,
-					...(ptyId ? { ptyId } : {}),
-					limit: 100,
-					...(cursor != null ? { cursor } : {}),
+			const originConnectionId =
+				requestedOrigin === undefined ? (owningConnectionFor("progress_list", { project }) ?? null) : requestedOrigin;
+			const page = await invoke<ProgressList>(
+				"progress_list",
+				{
+					project,
+					input: {
+						includeActivity: activity,
+						blockedOnly: blocked,
+						...(ptyId ? { ptyId } : {}),
+						limit: 100,
+						...(cursor != null ? { cursor } : {}),
+					},
 				},
-			});
+				originConnectionId,
+			);
 			if (!isCurrent()) return;
 			page.entries = page.entries.map((entry) => ({ ...entry, originConnectionId }));
 			const frozen = freezeDivider ? (state.projects[project]?.dividerMs ?? page.lastViewedMs) : page.lastViewedMs;
@@ -229,16 +401,21 @@ export function createProgressStore() {
 	/// order, arrows, redaction — so this only stores what came back.
 	async function refreshFlow(project: string): Promise<void> {
 		const ptyId = selectedPtyId();
+		const origin = requestedOrigin;
 		setState("flows", project, (current) => ({ ...(current ?? {}), loading: true, error: null }));
 		try {
-			const flow = await invoke<ProgressFlow>("progress_flow", {
-				project,
-				input: ptyId ? { ptyId } : {},
-			});
-			if (requestedProject() !== project || selectedPtyId() !== ptyId) return;
+			const flow = await invoke<ProgressFlow>(
+				"progress_flow",
+				{
+					project,
+					input: ptyId ? { ptyId } : {},
+				},
+				origin,
+			);
+			if (requestedProject() !== project || selectedPtyId() !== ptyId || requestedOrigin !== origin) return;
 			setState("flows", project, { data: flow, loading: false, error: null });
 		} catch (error) {
-			if (requestedProject() !== project || selectedPtyId() !== ptyId) return;
+			if (requestedProject() !== project || selectedPtyId() !== ptyId || requestedOrigin !== origin) return;
 			setState("flows", project, { loading: false, error: messageOf(error) });
 		}
 	}
@@ -306,7 +483,14 @@ export function createProgressStore() {
 		if (view() === "flow") void refreshFlow(project);
 	}
 
-	function open(project: string | null = null, ptyId?: string | null): void {
+	function open(
+		project: string | null = null,
+		ptyId?: string | null,
+		originConnectionId?: string | null,
+		entryId?: number,
+	): void {
+		requestedOrigin = originConnectionId;
+		requestedEntryId = entryId;
 		const target = project ?? repositoriesStore.state.activeRepoPath ?? null;
 		const activeId = terminalsStore.state.activeId;
 		const active = activeId ? terminalsStore.state.terminals[activeId] : undefined;
@@ -329,6 +513,7 @@ export function createProgressStore() {
 	}
 
 	function selectPty(ptyId: string | null): void {
+		requestedEntryId = undefined;
 		visitedScopes.add(ptyId);
 		setSelectedPtyId(ptyId);
 		const project = requestedProject();
@@ -341,13 +526,14 @@ export function createProgressStore() {
 
 	async function close(): Promise<void> {
 		const project = requestedProject();
+		const origin = requestedOrigin;
 		setDialogVisible(false);
 		listEpoch++;
 		if (!project) return;
 		let failure: unknown;
 		for (const ptyId of visitedScopes) {
 			try {
-				await invoke("progress_mark_viewed", { project, ...(ptyId ? { ptyId } : {}) });
+				await invoke("progress_mark_viewed", { project, ...(ptyId ? { ptyId } : {}) }, origin);
 			} catch (error) {
 				failure ??= error;
 			}
@@ -364,7 +550,13 @@ export function createProgressStore() {
 		ensure(project);
 		setState("projects", project, "error", null);
 		try {
-			await invoke("progress_delete", { project, input: { ids } });
+			await invoke(
+				"progress_delete",
+				{ project, input: { ids } },
+				requestedProject() === project ? requestedOrigin : undefined,
+			);
+			setLiveRevision((n) => n + 1);
+			setInboxRevision((n) => n + 1);
 			await refreshProject(project);
 			return true;
 		} catch (error) {
@@ -445,6 +637,16 @@ export function createProgressStore() {
 	}
 
 	return {
+		inboxEntries,
+		refreshInbox: () => setInboxRevision((n) => n + 1),
+		inboxLoading,
+		inboxFailed: () => inboxFailed() || inboxLiveFailed(),
+		inboxId,
+		inboxIsRead: (id: string) => inboxReads().has(id),
+		setInboxReadsFor,
+		inboxUnread: (entry: ProgressEntry) => !inboxReads().has(inboxId(entry)),
+		setInboxRead,
+		retainInbox,
 		popupsMuted,
 		mutePopups,
 		unmutePopups: () => setPopupsMuted(false),
@@ -486,6 +688,13 @@ export function createProgressStore() {
 		fetchFlowDetail: (detail: FlowDetailRef) =>
 			invoke<{ text: string }>("progress_flow_detail", { input: detail }).then((result) => result.text),
 		open,
+		/** Open the selected historical result, not merely the newest page for its agent. */
+		openEntry: (entry: ProgressEntry) => {
+			setBlockedOnly(false);
+			setShowActivity(entry.type === "message");
+			setView("list");
+			open(entry.project, entry.ptyId ?? null, entry.originConnectionId, entry.id);
+		},
 		close,
 		toggle: () => (dialogVisible() ? void close() : open()),
 		refreshProject,
@@ -499,6 +708,8 @@ export function createProgressStore() {
 		},
 		resetForTests() {
 			listEpoch++;
+			requestedOrigin = undefined;
+			requestedEntryId = undefined;
 			batch(() => {
 				setState("projects", reconcile({}));
 				setState("flows", reconcile({}));

@@ -35,6 +35,9 @@ on:
 # ci.yml and docs/guides/ci.md.
 env:
   SCCACHE_IDLE_TIMEOUT: "0"
+  SCCACHE_GHA_ENABLED: "false"
+  SCCACHE_DIR: ${{ github.workspace }}-sccache
+  SCCACHE_CACHE_SIZE: "500M"
   RUST_VERSION: "1.99.1"
 
 jobs:
@@ -42,6 +45,7 @@ jobs:
     timeout-minutes: ${{ matrix.platform == 'macos-latest' && 90 || 45 }}
     permissions:
       contents: write
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -72,6 +76,16 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
+      - name: Restore successful daemon evidence
+        id: reuse
+        uses: ./.github/actions/job-evidence
+        with:
+          job: daemon
+          workflow: .github/workflows/remote-daemon.yml
+          dimension: ${{ matrix.platform }}-${{ matrix.target }}
+          selection: ${{ inputs.nightly && format('nightly-{0}', github.run_id) || 'release' }}
+          payloads: ${{ format('[{0}]', toJSON(format('{0}/daemon-assets', runner.temp))) }}
+
       - name: Check tag matches version
         if: github.ref_type == 'tag'
         shell: bash
@@ -80,18 +94,18 @@ jobs:
       # Same stamp the desktop legs get, so /health.build.version of a nightly
       # daemon reads as a nightly, not as the stable it was branched from.
       - name: Patch nightly version
-        if: inputs.nightly
+        if: ${{ steps.reuse.outputs.restored != 'true' && (inputs.nightly) }}
         shell: bash
         run: bash scripts/patch-nightly-version.sh
 
       - name: Install Linux dependencies
-        if: startsWith(matrix.platform, 'ubuntu')
+        if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.platform, 'ubuntu')) }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev mold
 
       - name: Install cross-compilation tools (aarch64)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.target == 'aarch64-unknown-linux-gnu') }}
         run: |
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           {
@@ -101,23 +115,28 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Install Rust ${{ env.RUST_VERSION }}
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
 
       - name: Setup sccache
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: mozilla-actions/sccache-action@v0.0.10
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - name: Restore bounded compiler seed
+        id: compiler
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: ./.github/actions/compiler-cache
         with:
-          workspaces: './src-tauri -> target'
+          slot: daemon-${{ matrix.target }}
 
       - name: Build tuic-remote
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_ENABLED: "false"
           RUSTC_WRAPPER: "sccache"
           CARGO_INCREMENTAL: "0"
           CARGO_PROFILE_RELEASE_STRIP: 'true'
@@ -129,9 +148,10 @@ jobs:
       # agents to run a binary that was never published for their platform
       # (#793-23a5). Its own crate, three small dependencies — it costs seconds.
       - name: Build tuic-bridge
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         working-directory: src-tauri
         env:
-          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_ENABLED: "false"
           RUSTC_WRAPPER: "sccache"
           CARGO_INCREMENTAL: "0"
           CARGO_PROFILE_RELEASE_STRIP: 'true'
@@ -140,7 +160,7 @@ jobs:
 
       - name: Check named-instance CLI contract (Unix)
         # The Linux ARM artifact is cross-compiled on x64 and cannot run here.
-        if: matrix.platform != 'windows-latest' && matrix.target != 'aarch64-unknown-linux-gnu'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform != 'windows-latest' && matrix.target != 'aarch64-unknown-linux-gnu') }}
         working-directory: src-tauri
         shell: bash
         run: |
@@ -160,7 +180,7 @@ jobs:
           fi
 
       - name: Check named-instance CLI contract (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
         working-directory: src-tauri
         shell: pwsh
         run: |
@@ -179,7 +199,7 @@ jobs:
           }
 
       - name: Smoke test (Linux x64)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.target == 'x86_64-unknown-linux-gnu') }}
         working-directory: src-tauri
         run: |
           ./target/${{ matrix.target }}/release/tuic-remote &
@@ -197,7 +217,7 @@ jobs:
           exit 1
 
       - name: Smoke test (macOS)
-        if: startsWith(matrix.platform, 'macos-')
+        if: ${{ steps.reuse.outputs.restored != 'true' && (startsWith(matrix.platform, 'macos-')) }}
         working-directory: src-tauri
         run: |
           ./target/${{ matrix.target }}/release/tuic-remote &
@@ -215,7 +235,7 @@ jobs:
           exit 1
 
       - name: Smoke test (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
         working-directory: src-tauri
         shell: pwsh
         run: |
@@ -254,12 +274,45 @@ jobs:
               .draft and .tag_name == $tag and .target_commitish == $sha' >/dev/null
           fi
           ASSETS=""
+          stage="$RUNNER_TEMP/daemon-assets"
+          mkdir -p "$stage"
           for BIN in tuic-remote tuic-bridge; do
             ASSET="${BIN}-${{ matrix.target }}${{ matrix.ext }}"
-            cp "src-tauri/target/${{ matrix.target }}/release/${BIN}${{ matrix.ext }}" "$ASSET"
+            if [[ "${{ steps.reuse.outputs.restored }}" != true ]]; then
+              cp "src-tauri/target/${{ matrix.target }}/release/${BIN}${{ matrix.ext }}" "$stage/$ASSET"
+            fi
+            cp "$stage/$ASSET" "$ASSET"
             ASSETS="$ASSETS $ASSET"
           done
           # Nightly cleanup creates the release before this job starts.
           # The generated asset names carry no spaces.
           # shellcheck disable=SC2086
           gh release upload "${TAG}" $ASSETS --clobber
+
+      - name: Prepare successful daemon evidence
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: daemon
+          workflow: .github/workflows/remote-daemon.yml
+          dimension: ${{ matrix.platform }}-${{ matrix.target }}
+          selection: ${{ inputs.nightly && format('nightly-{0}', github.run_id) || 'release' }}
+          payloads: ${{ format('[{0}]', toJSON(format('{0}/daemon-assets', runner.temp))) }}
+
+      - name: Save successful daemon evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 14
+
+      - name: Save bounded default branch compiler seed
+        if: ${{ !cancelled() && steps.reuse.outputs.restored != 'true' && steps.compiler.outputs.hit != 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/compiler-cache
+        with:
+          operation: save
+          slot: daemon-${{ matrix.target }}

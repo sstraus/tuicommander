@@ -1,11 +1,6 @@
 import { type Component, createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { registerModal } from "../../stores/modalStack";
-import {
-	type ProgressFlow as FlowData,
-	type ProgressEntry,
-	type ProgressKind,
-	progressStore,
-} from "../../stores/progress";
+import { type ProgressFlow as FlowData, type ProgressEntry, progressStore } from "../../stores/progress";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
 import { formatRelativeTime } from "../../utils/time";
@@ -16,40 +11,11 @@ import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
 import { DiscussionAsk } from "./DiscussionAsk";
 import { DiscussionThread } from "./DiscussionThread";
+import { KindIcon } from "./KindIcon";
 import s from "./ProgressDialog.module.css";
 import { ProgressFlow } from "./ProgressFlow";
 import { ProgressRecent } from "./ProgressRecent";
 import { ProgressReply } from "./ProgressReply";
-
-const KIND_ICON: Record<ProgressKind, string> = {
-	// A check, a warning triangle and a small arrow. Monochrome paths, never emoji.
-	done: "M20 6 9 17l-5-5",
-	blocked: "M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
-	intent: "M5 12h14m-6-6 6 6-6 6",
-	// A fork into two branches, and a speech bubble.
-	delegated: "M6 3v6a6 6 0 0 0 6 6h6m-4-4 4 4-4 4M6 21V9",
-	message: "M4 5h16v11H8l-4 4z",
-	// A question mark in a circle, and a reply arrow.
-	question: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zm-2.9-13a3 3 0 0 1 5.8 1c0 2-3 3-3 3m.1 4h.01",
-	answer: "M9 17 4 12l5-5m-5 5h12a4 4 0 0 1 4 4v2",
-};
-
-const KindIcon: Component<{ kind: ProgressKind }> = (props) => (
-	<svg
-		class={s.icon}
-		width="14"
-		height="14"
-		viewBox="0 0 24 24"
-		fill="none"
-		stroke="currentColor"
-		stroke-width="2"
-		stroke-linecap="round"
-		stroke-linejoin="round"
-		aria-hidden="true"
-	>
-		<path d={KIND_ICON[props.kind]} />
-	</svg>
-);
 
 export interface ProgressDialogProps {
 	/**
@@ -161,67 +127,21 @@ export const ProgressDialog: Component<ProgressDialogProps> = (props) => {
 			<Show
 				when={props.embedded}
 				fallback={
-					<div class={s.header}>
-						<div class={s.title}>
-							<h4>Progress</h4>
-							<Show when={!showProjectSelector()}>
-								<span class={s.project}>{displayName()}</span>
-							</Show>
-						</div>
-						<Show when={showProjectSelector()}>
-							<Select
-								class={s.terminalSelect}
-								aria-label="Progress project"
-								value={project() ?? ""}
-								onChange={(event) => progressStore.open(event.currentTarget.value, null)}
-							>
-								<For each={props.projects}>
-									{(path) => <option value={path}>{path.split(/[\\/]/).pop() || path}</option>}
-								</For>
-							</Select>
-						</Show>
-						<Select
-							class={s.terminalSelect}
-							aria-label="Progress terminal"
-							onChange={(event) => progressStore.selectPty(event.currentTarget.value || null)}
-						>
-							<option value="" selected={!progressStore.selectedPtyId()}>
-								All repo
-							</option>
-							<For each={ptyOptions()}>
-								{(terminal) => (
-									<option value={terminal.id} selected={progressStore.selectedPtyId() === terminal.id}>
-										{terminal.label}
-									</option>
-								)}
-							</For>
-						</Select>
-						<SegmentedControl
-							class={s.viewToggle}
-							aria-label="Progress view"
-							options={viewOptions}
-							value={viewValue()}
-							onChange={chooseView}
-						/>
-						<Show when={!isFlow()}>
-							<label class={s.filter}>
-								<input
-									type="checkbox"
-									checked={progressStore.blockedOnly()}
-									onChange={(e) => progressStore.setBlockedOnly(e.currentTarget.checked)}
-								/>
-								Blocked only
-							</label>
-							<label class={s.filter} title="Intents, messages and delegations">
-								<input
-									type="checkbox"
-									checked={progressStore.showActivity()}
-									onChange={(e) => progressStore.setShowActivity(e.currentTarget.checked)}
-								/>
-								Activity
-							</label>
-						</Show>
-						<Show when={!props.embedded}>
+					<>
+						{/* Row one names the panel and switches the view. It never wraps:
+						    the filters live on row two, so the title is never squeezed. */}
+						<div class={s.header}>
+							<div class={s.title}>
+								<h4>Progress</h4>
+								<span class={s.project}>{allProjects() ? "all projects" : displayName()}</span>
+							</div>
+							<SegmentedControl
+								class={s.viewToggle}
+								aria-label="Progress view"
+								options={viewOptions}
+								value={viewValue()}
+								onChange={chooseView}
+							/>
 							<Button type="button" variant="ghost" aria-label="Close" onClick={() => void progressStore.close()}>
 								<svg
 									width="16"
@@ -236,8 +156,61 @@ export const ProgressDialog: Component<ProgressDialogProps> = (props) => {
 									<path d="M18 6 6 18M6 6l12 12" />
 								</svg>
 							</Button>
+						</div>
+						{/* Row two carries the filters of one project. The cross-project
+						    view brings its own filters, so this row is absent there. */}
+						<Show when={!allProjects()}>
+							<div class={s.toolbar}>
+								<Show when={showProjectSelector()}>
+									<Select
+										class={s.terminalSelect}
+										aria-label="Progress project"
+										value={project() ?? ""}
+										onChange={(event) => progressStore.open(event.currentTarget.value, null)}
+									>
+										<For each={props.projects}>
+											{(path) => <option value={path}>{path.split(/[\\/]/).pop() || path}</option>}
+										</For>
+									</Select>
+								</Show>
+								<Select
+									class={s.terminalSelect}
+									aria-label="Progress terminal"
+									onChange={(event) => progressStore.selectPty(event.currentTarget.value || null)}
+								>
+									<option value="" selected={!progressStore.selectedPtyId()}>
+										All repo
+									</option>
+									<For each={ptyOptions()}>
+										{(terminal) => (
+											<option value={terminal.id} selected={progressStore.selectedPtyId() === terminal.id}>
+												{terminal.label}
+											</option>
+										)}
+									</For>
+								</Select>
+								<Show when={!isFlow()}>
+									<span class={s.spacer} />
+									<label class={s.filter}>
+										<input
+											type="checkbox"
+											checked={progressStore.blockedOnly()}
+											onChange={(e) => progressStore.setBlockedOnly(e.currentTarget.checked)}
+										/>
+										Blocked only
+									</label>
+									<label class={s.filter} title="Intents, messages and delegations">
+										<input
+											type="checkbox"
+											checked={progressStore.showActivity()}
+											onChange={(e) => progressStore.setShowActivity(e.currentTarget.checked)}
+										/>
+										Activity
+									</label>
+								</Show>
+							</div>
 						</Show>
-					</div>
+					</>
 				}
 			>
 				<div class={s.mobileHeader}>

@@ -2,7 +2,6 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -65,7 +64,7 @@ fn wait_response(args: &[&str], delay: Duration) -> (std::process::Output, Durat
         let _ = reply(&mut stream, payload, false);
     });
     let start = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args(args)
         .env("TUIC_SOCKET", &socket)
         .env("TUIC_SESSION", "wait-test")
@@ -142,7 +141,7 @@ fn non_wait_request_still_times_out_after_about_three_seconds() {
         std::thread::sleep(Duration::from_millis(3500));
     });
     let start = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args(["ls"])
         .env("TUIC_SOCKET", &socket)
         .output()

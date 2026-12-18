@@ -19,6 +19,7 @@ use crate::workflows::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tuic_ipc::paths::CanonicalPath as _;
 
 pub(super) struct Scenario {
     pub name: &'static str,
@@ -111,7 +112,7 @@ fn model_rig(drift: bool, max_concurrency: u32, define: DefineGraph) -> Rig {
     let (project_dir, runtime) = run::neutral_model_adapter_tests::fixture("{\"next\":7}", drift);
     let project = project_dir
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();

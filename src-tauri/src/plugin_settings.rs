@@ -8,6 +8,7 @@ use crate::{
     },
 };
 use serde_json::Value;
+use tuic_ipc::paths::CanonicalPath as _;
 
 pub(crate) fn prepare_settings(
     manifest: &PluginManifest,
@@ -18,7 +19,7 @@ pub(crate) fn prepare_settings(
     let root = crate::config::config_dir()
         .join("plugins")
         .join(&manifest.id)
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|_| "Plugin settings root is unavailable")?;
     let path = checked_config_path(&root)?;
     let Some(definition) = definition else {
@@ -58,7 +59,7 @@ pub(crate) fn checked_config_path(root: &std::path::Path) -> Result<std::path::P
                     return Err("Plugin settings paths must not be symlinks".into());
                 }
                 let canonical = path
-                    .canonicalize()
+                    .canonicalize_verbatim()
                     .map_err(|_| "Plugin settings path is unavailable")?;
                 if !canonical.starts_with(root) {
                     return Err("Plugin settings path escapes its root".into());
@@ -116,8 +117,11 @@ pub(crate) async fn plugin_settings_action_impl(
     let mut reply = state.plugin_settings.action(&plugin_id, action).await?;
     if reply["persisted"] == true {
         let applied = reply["applied"].as_bool().unwrap_or(true);
-        let generation =
-            crate::settings::api::publish_change(state, &format!("plugins.{plugin_id}"), applied);
+        let generation = crate::settings_changes::publish_change(
+            state,
+            &format!("plugins.{plugin_id}"),
+            applied,
+        );
         reply["generation"] = serde_json::json!(generation);
     }
     Ok(reply)

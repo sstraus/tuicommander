@@ -1,4 +1,5 @@
 //! Typed peer reports. Text mail remains independent of this contract.
+pub use crate::bots::work::{Source as WorkItemSource, WorkItemRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -43,6 +44,9 @@ pub struct ReportQuestion {
 #[serde(deny_unknown_fields)]
 pub struct AgentReport {
     pub state: ReportState,
+    /// Explicit current source for the crew row; not a copied brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item: Option<WorkItemRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for: Option<WaitFor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

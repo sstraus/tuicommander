@@ -53,6 +53,8 @@ impl NeutralLimits {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NeutralStartRequest {
+    #[serde(flatten)]
+    pub(crate) handoff: crate::bots::handoff::Handoff,
     pub publication: PublicationRef,
     pub request_id: String,
     pub inputs: BTreeMap<String, Value>,
@@ -202,6 +204,7 @@ impl RuntimeOwner {
         if request.request_id.trim().is_empty() {
             return Err("neutral start requires a request identity".into());
         }
+        request.handoff.validate()?;
         request.limits.validate()?;
         let request_hash = content_digest(request)?;
         // An exact retry must not repin or depend on today's catalog/handlers.

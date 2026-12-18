@@ -1,3 +1,4 @@
+mod bot_views;
 pub(super) mod check;
 #[cfg(test)]
 mod check_tests;
@@ -30,6 +31,7 @@ mod neutral_views;
 mod neutral_views_tests;
 pub(crate) use neutral_effects::EffectKey as NeutralEffectKey;
 pub(crate) use neutral_runtime::NeutralHost;
+mod criterion_coverage;
 pub(crate) mod factory_credentials;
 mod native_agent;
 #[cfg(test)]
@@ -47,6 +49,7 @@ mod native_connectors;
 mod native_dispatch;
 #[cfg(test)]
 mod native_family_tests;
+mod native_fanout;
 mod native_git;
 #[cfg(test)]
 mod native_git_tests;
@@ -124,6 +127,7 @@ mod neutral_effect_tests;
 pub(crate) mod neutral_effects;
 mod neutral_escalation;
 mod neutral_execution;
+pub(crate) use neutral_execution::NeutralStatus;
 #[cfg(test)]
 mod neutral_execution_tests;
 mod neutral_github_admission;

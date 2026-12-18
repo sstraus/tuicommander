@@ -184,6 +184,11 @@ only if it names a stop reason.
   replace a turn, even when authenticated. Ordinary prompt admission is unchanged.
   Resend after a refused replacement keeps its payload and idempotency key but
   submits without cancelling the already-settled turn again.
+  If the agent has not settled the cancel within 5 s, the replacement is refused
+  as not sent (`invalid_input`, readable message): the host never dispatches it
+  later, the attachment stays `cancelling` until the agent's own idle, and Resend
+  submits an ordinary prompt. The client treats any structured host refusal as
+  definitively not sent; only a reply lost without one is shown as unconfirmed.
   A stale turn id is refused, never retargeted to a successor; another turn
   starting before replacement also refuses it. This uses standard v2 cancel and
   prompt messages, not the v1-only steering extension.

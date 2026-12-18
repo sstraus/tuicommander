@@ -7,6 +7,7 @@ import { initDebugGlobals } from "./debugGlobals";
 import { appLogger } from "./stores/appLogger";
 import { handleExternalLinkClick } from "./utils/externalLinkClick";
 import { startFrontendHeartbeat } from "./utils/frontendHeartbeat";
+import { logWindowError } from "./utils/logWindowError";
 import "./global.css";
 import "./styles.css";
 
@@ -18,13 +19,7 @@ initDebugGlobals();
 startFrontendHeartbeat();
 
 // Global error handlers — capture uncaught errors and unhandled promise rejections
-window.addEventListener("error", (event) => {
-	appLogger.error("app", `Uncaught: ${event.message}`, {
-		filename: event.filename,
-		lineno: event.lineno,
-		colno: event.colno,
-	});
-});
+window.addEventListener("error", logWindowError);
 
 window.addEventListener("unhandledrejection", (event) => {
 	const reason = event.reason instanceof Error ? event.reason.message : String(event.reason);

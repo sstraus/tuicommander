@@ -14,7 +14,7 @@ struct Bound {
 
 impl Bound {
     fn project(&self) -> PathBuf {
-        std::fs::canonicalize(self.dir.path()).unwrap()
+        tuic_ipc::paths::canonical_path(self.dir.path()).unwrap()
     }
 
     /// Rewrites the reference adapter's file, as a writer outside TUIC does.
@@ -60,7 +60,7 @@ fn bind_reference(native_plan: Option<&str>) -> Bound {
         config.path().to_path_buf(),
     ));
     let dir = scratch();
-    let project = std::fs::canonicalize(dir.path()).unwrap();
+    let project = tuic_ipc::paths::canonical_path(dir.path()).unwrap();
     if let Some(title) = native_plan {
         StoryStore::open()
             .unwrap()

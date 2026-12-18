@@ -1,7 +1,7 @@
 //! Unified git subprocess helper.
 //!
 //! Every git CLI invocation in the app should go through this module.
-//! It wraps `Command::new(resolve_cli("git"))`, captures output, and
+//! It wraps `tuic_ipc::process::background_command(resolve_cli("git"))`, captures output, and
 //! returns typed results with consistent error handling.
 
 use std::ffi::OsStr;
@@ -560,7 +560,7 @@ pub fn probe_index_lock_owner(lock: &Path) -> LockOwnership {
     // Deadlined: this runs inside `git_cmd`, so an `lsof` stuck on a wedged
     // network mount would wedge every git call in the app.
     classify_owner_probe(output_with_deadline(
-        Command::new("lsof").args([
+        tuic_ipc::process::background_command("lsof").args([
             OsStr::new("-w"),
             OsStr::new("-t"),
             OsStr::new("--"),
@@ -712,7 +712,7 @@ pub fn git_cmd(cwd: &Path) -> GitCmd {
         *GIT_CMD_FORKS.entry(cwd.to_path_buf()).or_insert(0) += 1;
     }
     remove_stale_index_lock(cwd);
-    let mut cmd = Command::new(resolve_cli("git"));
+    let mut cmd = tuic_ipc::process::background_command(resolve_cli("git"));
     cmd.current_dir(cwd);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     // Callers match git's English messages ("not fully merged", "already exists"...).
@@ -722,7 +722,6 @@ pub fn git_cmd(cwd: &Path) -> GitCmd {
     #[cfg(windows)]
     cmd.args(["-c", "core.longpaths=true"]);
     cmd.arg("--no-optional-locks");
-    tuic_core::cli::apply_no_window(&mut cmd);
     GitCmd {
         cmd,
         cwd: cwd.to_path_buf(),
@@ -839,19 +838,19 @@ mod tests {
     fn setup_test_repo() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_path_buf();
-        let init = Command::new("git")
+        let init = tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["init"])
             .output()
             .expect("git init");
         assert!(init.status.success(), "git init failed: {init:?}");
         assert_repo_root(&path);
-        Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["config", "user.email", "test@test.com"])
             .output()
             .expect("git config email");
-        Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["config", "user.name", "Test"])
             .output()
@@ -863,15 +862,15 @@ mod tests {
     /// under a parent repo would otherwise let later `git config` writes land
     /// in that parent's `.git/config`.
     fn assert_repo_root(path: &Path) {
-        let out = Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .current_dir(path)
             .args(["rev-parse", "--show-toplevel"])
             .output()
             .expect("git rev-parse");
         let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let want = std::fs::canonicalize(path).expect("canonicalize");
+        let want = tuic_ipc::paths::canonical_path(path).expect("canonicalize");
         assert!(
-            out.status.success() && std::fs::canonicalize(&top).is_ok_and(|t| t == want),
+            out.status.success() && tuic_ipc::paths::canonical_path(&top).is_ok_and(|t| t == want),
             "{} is not its own repo root (toplevel: {top:?})",
             path.display()
         );
@@ -899,7 +898,7 @@ mod tests {
     /// as leaky while they passed.
     fn sleeping_command(cwd: &Path) -> Command {
         let (program, args) = tuic_test_support::sleep_argv();
-        let mut cmd = Command::new(program);
+        let mut cmd = tuic_ipc::process::background_command(program);
         cmd.args(args);
         cmd.current_dir(cwd);
         cmd
@@ -910,7 +909,7 @@ mod tests {
     /// inert. `git worktree add` needs a commit to branch from, so one is made.
     fn linked_worktree(main: &Path) -> (tempfile::TempDir, PathBuf) {
         let run = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .current_dir(main)
                 .args(args)
                 .output()
@@ -1198,7 +1197,7 @@ DU src/deleted.rs
     #[cfg(unix)]
     #[test]
     fn probe_reports_unavailable_when_the_tool_is_missing() {
-        let mut missing = Command::new("tuic-no-such-owner-probe");
+        let mut missing = tuic_ipc::process::background_command("tuic-no-such-owner-probe");
         match classify_owner_probe(output_with_deadline(&mut missing, LOCK_OWNER_PROBE_TIMEOUT)) {
             LockOwnership::Unknown(UnknownOwner::Unavailable(detail)) => {
                 assert!(
@@ -1218,7 +1217,10 @@ DU src/deleted.rs
     #[test]
     fn probe_reports_deadline_exceeded_when_the_tool_is_slow() {
         let slow = Duration::from_millis(50);
-        match classify_owner_probe(output_with_deadline(Command::new("sleep").arg("30"), slow)) {
+        match classify_owner_probe(output_with_deadline(
+            tuic_ipc::process::background_command("sleep").arg("30"),
+            slow,
+        )) {
             LockOwnership::Unknown(UnknownOwner::DeadlineExceeded(after)) => {
                 assert_eq!(after, slow);
             }
@@ -1461,7 +1463,8 @@ DU src/deleted.rs
     fn test_run_spawn_failed() {
         let (_dir, path) = setup_test_repo();
         // Use a non-existent binary to trigger spawn failure
-        let mut cmd = Command::new("/nonexistent/git-binary-that-does-not-exist");
+        let mut cmd =
+            tuic_ipc::process::background_command("/nonexistent/git-binary-that-does-not-exist");
         cmd.current_dir(&path);
         cmd.args(["status"]);
         let gc = GitCmd {

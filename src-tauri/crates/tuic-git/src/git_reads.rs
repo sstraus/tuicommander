@@ -998,7 +998,8 @@ impl GitReads for GixGitReads {
         let grepo = self.repo(repo)?;
         let mut entries = Vec::new();
         let mut add = |base: &Path| {
-            let path = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+            let path =
+                tuic_ipc::paths::canonicalize_verbatim(base).unwrap_or_else(|_| base.to_path_buf());
             let head = crate::git::resolve_git_dir(&path)
                 .and_then(|dir| std::fs::read_to_string(dir.join("HEAD")).ok())
                 .unwrap_or_default();
@@ -1013,7 +1014,7 @@ impl GitReads for GixGitReads {
         };
         // Resolve common-dir before taking its parent: linked discovery may return
         // a path ending in `../..`, whose lexical parent is not the main checkout.
-        let common = std::fs::canonicalize(grepo.common_dir())
+        let common = tuic_ipc::paths::canonicalize_verbatim(grepo.common_dir())
             .map_err(|error| format!("Cannot resolve Git common directory: {error}"))?;
         if !grepo.is_bare()
             && let Some(main) = common.parent()
@@ -1334,12 +1335,12 @@ pub fn git_reads() -> &'static GitReadsRouter {
 #[cfg(test)]
 pub mod test_fixtures {
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+
     use tempfile::TempDir;
 
     /// Run a git command in `dir`, panicking with stderr on failure.
     pub fn run_git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .current_dir(dir)
             .args(args)
             .env("GIT_AUTHOR_NAME", "Test")
@@ -1361,7 +1362,7 @@ pub mod test_fixtures {
     /// Like `run_git`, but pins author+committer date to `ts` (RFC3339) so
     /// commits get distinct, deterministic timestamps for topo-order tests.
     pub fn run_git_at(dir: &Path, ts: &str, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .current_dir(dir)
             .args(args)
             .env("GIT_AUTHOR_NAME", "Test")
@@ -1666,7 +1667,11 @@ mod tests {
             );
             let inventory = serde_json::to_value(actual).unwrap();
             for path in &expected {
-                let path = git_spelling(&std::fs::canonicalize(path).unwrap().to_string_lossy());
+                let path = git_spelling(
+                    &tuic_ipc::paths::canonical_path(path)
+                        .unwrap()
+                        .to_string_lossy(),
+                );
                 let selectable = inventory["worktree_paths"]
                     .as_object()
                     .unwrap()
@@ -1702,7 +1707,9 @@ mod tests {
                 &["worktree", "add", "-b", branch, path.to_str().unwrap()],
             );
             expected.push(git_spelling(
-                &std::fs::canonicalize(&path).unwrap().to_string_lossy(),
+                &tuic_ipc::paths::canonical_path(&path)
+                    .unwrap()
+                    .to_string_lossy(),
             ));
             if branch.starts_with("deleted") {
                 std::fs::remove_dir_all(path).unwrap();
@@ -1851,7 +1858,11 @@ mod tests {
             &repo,
             &["worktree", "add", "--detach", detached.to_str().unwrap()],
         );
-        let expected = git_spelling(&std::fs::canonicalize(&detached).unwrap().to_string_lossy());
+        let expected = git_spelling(
+            &tuic_ipc::paths::canonical_path(&detached)
+                .unwrap()
+                .to_string_lossy(),
+        );
         let expected_head = run_git(&detached, &["rev-parse", "HEAD"])
             .trim()
             .to_string();
@@ -1893,7 +1904,11 @@ mod tests {
                 path.to_str().unwrap(),
             ],
         );
-        let expected = git_spelling(&std::fs::canonicalize(&repo).unwrap().to_string_lossy());
+        let expected = git_spelling(
+            &tuic_ipc::paths::canonical_path(&repo)
+                .unwrap()
+                .to_string_lossy(),
+        );
         let actual = GixGitReads::new().worktree_paths(&path).unwrap();
         assert!(
             actual.values().any(|entry| entry.path == expected),
@@ -2017,7 +2032,11 @@ mod tests {
                 path.to_str().unwrap(),
             ],
         );
-        let expected = git_spelling(&std::fs::canonicalize(&path).unwrap().to_string_lossy());
+        let expected = git_spelling(
+            &tuic_ipc::paths::canonical_path(&path)
+                .unwrap()
+                .to_string_lossy(),
+        );
         let actual = CliGitReads.worktree_paths(&repo).unwrap();
         assert_eq!(
             actual.get("newline-path").map(|entry| &entry.path),

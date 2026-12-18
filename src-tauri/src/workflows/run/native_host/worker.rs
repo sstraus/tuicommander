@@ -38,6 +38,40 @@ impl NativeHost {
                     return Err("worker launch requires the exact live dispatched attempt".into());
                 }
                 let workspace = request.workspace(bound.context.workspace_path())?;
+                let prompt = execution
+                    .run
+                    .request
+                    .handoff
+                    .prompt(&request.prompt, None)?;
+                if let Some(allocation) = super::super::native_fanout::allocation_for(
+                    &bound.store,
+                    &effect.key.fence.run,
+                    &workspace,
+                )? {
+                    if allocation.released || !request.stop_on_report {
+                        return Err("run-owned fan-out workers require an unreleased checkout and stop_on_report".into());
+                    }
+                    for previous in execution.effects.values().filter(|previous| {
+                        previous.key != effect.key
+                            && super::super::native_worker::owns(previous)
+                            && previous.dispatched
+                    }) {
+                        let previous_request = Request::parse(&previous.invocation.inputs)?;
+                        if previous_request.workspace_id != workspace {
+                            continue;
+                        }
+                        if previous.observation.as_ref().is_none_or(|o| !o.stopped) {
+                            return Err("owning worker still holds its checkout; correction requires stop proof".into());
+                        }
+                        launch_transaction::stop_worker(
+                            &state,
+                            &effect.key.fence.run,
+                            &previous.key.digest,
+                        )
+                        .await?
+                        .ok_or("previous owning worker process-exit proof absent")?;
+                    }
+                }
                 launch_transaction::launch_worker(
                     &state,
                     &effect.key.digest,
@@ -48,7 +82,7 @@ impl NativeHost {
                     &request.profile,
                     &workspace,
                     &request.name,
-                    &request.prompt,
+                    &prompt,
                 )
                 .await?;
             }

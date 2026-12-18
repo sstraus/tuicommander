@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 use crate::git_cli::git_cmd;
 
@@ -82,7 +84,7 @@ fn head_file(src: &Path) -> PathBuf {
 }
 
 fn clone_file_with(flags: &[&str], from: &Path, to: &Path) -> bool {
-    Command::new("cp")
+    tuic_ipc::process::background_command("cp")
         .args(flags)
         .arg(from)
         .arg(to)
@@ -118,7 +120,7 @@ fn same_volume(_left: &Path, _right: &Path) -> Option<bool> {
 /// order and never falling back to a byte copy.
 pub fn clone_tree(src: &Path, dest: &Path) -> Result<(), String> {
     clone_tree_with(src, dest, |flag| {
-        let mut command = Command::new("cp");
+        let mut command = tuic_ipc::process::background_command("cp");
         command.arg(flag).arg("-R").arg(src).arg(dest);
         let (status, stderr) = run_copy_command(&mut command, COW_COPY_TIMEOUT)?;
         if status.success() {
@@ -298,8 +300,10 @@ fn warm_candidates(
     copy: impl Fn(&Path, &Path) -> Result<(), String>,
 ) -> WarmingReport {
     let mut report = WarmingReport::default();
-    let src_root = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    let dest_root = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let src_root =
+        tuic_ipc::paths::canonicalize_verbatim(src).unwrap_or_else(|_| src.to_path_buf());
+    let dest_root =
+        tuic_ipc::paths::canonicalize_verbatim(dest).unwrap_or_else(|_| dest.to_path_buf());
 
     for relative in candidates {
         let from = src_root.join(&relative);
@@ -522,8 +526,9 @@ fn human_size(bytes: u64) -> String {
 }
 
 fn is_inside(inner: &Path, outer: &Path) -> bool {
-    let canonical =
-        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = |path: &Path| {
+        tuic_ipc::paths::canonicalize_verbatim(path).unwrap_or_else(|_| path.to_path_buf())
+    };
     canonical(inner).starts_with(canonical(outer))
 }
 
@@ -628,7 +633,7 @@ mod tests {
             "i=0; while [ $i -lt 4000 ]; do echo 'cp: cannot read file' >&2; i=$((i+1)); done; exit 1"
                 .to_string()
         };
-        let mut command = Command::new(shell);
+        let mut command = tuic_ipc::process::background_command(shell);
         command.arg(flag).arg(script);
 
         let (status, stderr) =
@@ -936,12 +941,11 @@ mod tests {
     fn provenance_fixture() -> (TempDir, PathBuf, PathBuf) {
         let fixture = warming_fixture();
         assert!(
-            fixture
-                .0
-                .path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            fixture.0.path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         fixture
     }

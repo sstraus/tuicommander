@@ -190,9 +190,15 @@ button.boardCard[data-control-layout="card"] small { color: var(--fg-muted); fon
 button.boardCard[data-control-layout="card"] { touch-action: pan-y; user-select: none; }
 
 /* The phone uses the same story detail and commands, one pane at a time. */
-.dialog[data-mobile="true"] { width: 100%; height: 100dvh; max-height: none; border: 0; border-radius: 0; }
+.dialog[data-mobile="true"] { box-sizing: border-box; width: 100%; height: 100dvh; max-height: none; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); border: 0; border-radius: 0; }
 .dialog[data-mobile="true"] .content[data-story-selected="true"] { display: block; overflow-y: auto; }
 .dialog[data-mobile="true"] .content[data-story-selected="true"] > .planColumn,
 .dialog[data-mobile="true"] .content[data-story-selected="true"] > .storyColumn,
 .dialog[data-mobile="true"] .content > [role="separator"] { display: none; }
 .dialog[data-mobile="true"] .detail { min-height: 0; }
+.dialog[data-mobile="true"] .headerTools { grid-column: 1 / -1; flex-wrap: wrap; }
+.dialog[data-mobile="true"] .storiesBar { flex-wrap: wrap; overflow-x: visible; }
+.dialog[data-mobile="true"] .storyListRow { flex-wrap: wrap; }
+.dialog[data-mobile="true"] .storyListRow > button.item[data-control-layout="row"] { flex-basis: 100%; }
+.dialog[data-mobile="true"] .storyListRow > .phaseSelector { margin: 0 12px 8px; padding: 0; }
+.dialog[data-mobile="true"] .backendDetails { position: fixed; top: auto; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); left: 12px; width: auto; max-height: min(60dvh, 480px); }

@@ -6,7 +6,7 @@ import s from "./MobileComposerMenu.module.css";
 export function MobileComposerMenu(props: {
 	disabled?: boolean;
 	uploading?: boolean;
-	onAttach?: (file: File) => void;
+	onAttach?: (files: File[]) => void;
 	onPark?: () => void;
 	parkLabel?: string;
 	parkDisabled?: boolean;
@@ -53,9 +53,9 @@ export function MobileComposerMenu(props: {
 		});
 	});
 	const pick = (event: Event & { currentTarget: HTMLInputElement }) => {
-		const file = event.currentTarget.files?.[0];
+		const files = Array.from(event.currentTarget.files ?? []);
 		event.currentTarget.value = "";
-		if (file) props.onAttach?.(file);
+		if (files.length && !props.disabled && !props.uploading) props.onAttach?.(files);
 	};
 	return (
 		<div ref={root} class={s.root}>
@@ -65,6 +65,7 @@ export function MobileComposerMenu(props: {
 					type="file"
 					accept="image/*,application/pdf,text/*"
 					aria-label="Choose attachment"
+					multiple
 					hidden
 					onChange={pick}
 				/>

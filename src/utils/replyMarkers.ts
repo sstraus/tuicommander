@@ -31,6 +31,28 @@ const ACK = /^TUICommander[\t ]+v[0-9][^\s]*[\t ]+is[\t ]+connected\.[\t ]*/;
 const BULLET = `(?:[${AGENT_BULLETS}][\\t ]+)?`;
 const INTENT = new RegExp(`^[\\t ]*${BULLET}intent:[\\t ]+(.+)$`);
 const SUGGEST = new RegExp(intentMarker.suggest);
+/** In the terminal the closing bracket ends the token even if the row has a tail, as in Rust. */
+const TERMINAL_SUGGEST = new RegExp(intentMarker.suggest.replace(/\[\\t \]\*\$$/, ""));
+
+/** The bracket contents as 2 to 4 non-empty items, as Rust's `suggestion_items`. */
+export function suggestionItems(inner: string): string[] | null {
+	const items = inner
+		.split("|")
+		.map((item) => item.trim())
+		.filter(Boolean);
+	return items.length >= 2 && items.length <= 4 ? items : null;
+}
+
+/**
+ * Whether one logical terminal line holds a suggest token that the Rust parser accepts.
+ * Like `parse_clean_lines` in Rust, it drops backticks first: Claude Code shows inline
+ * code with literal backticks, and the parser still turns such a list into chips.
+ */
+export function isTerminalSuggestLine(line: string): boolean {
+	const match = TERMINAL_SUGGEST.exec(line.replaceAll("`", ""));
+	return match !== null && suggestionItems(match[1]) !== null;
+}
+
 const TRAILING_SUGGEST = /[\t ]+suggest:[\t ]*\[([^[\]\r\n]*)\][\t ]*$/;
 // Only consecutive parenthesized groups belong to the marker prefix.
 // Prose after its title is reply text, even when that prose ends in parentheses.
@@ -84,11 +106,8 @@ export function projectChatProtocolText(text: string): ChatProtocolText {
 		const standaloneSuggest = SUGGEST.exec(line);
 		const suggestMatch = standaloneSuggest ?? (index === lastContentIndex ? TRAILING_SUGGEST.exec(line) : null);
 		if (suggestMatch) {
-			const items = suggestMatch[1]
-				.split("|")
-				.map((item) => item.trim())
-				.filter(Boolean);
-			if (items.length >= 2 && items.length <= 4) {
+			const items = suggestionItems(suggestMatch[1]);
+			if (items) {
 				suggestions = items;
 				if (!standaloneSuggest) body.push(line.slice(0, suggestMatch.index).trimEnd());
 				continue;

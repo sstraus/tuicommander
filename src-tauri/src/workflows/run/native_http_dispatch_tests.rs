@@ -100,6 +100,7 @@ async fn saved_http_write_after_approval(republish_mid_run: bool) {
         .start_neutral(
             &workflows,
             &NeutralStartRequest {
+                handoff: Default::default(),
                 publication: PublicationRef {
                     project: project.clone(),
                     id: publication.id,

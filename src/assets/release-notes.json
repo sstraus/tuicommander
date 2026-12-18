@@ -369,5 +369,23 @@
       "Run platform-sensitive release checks with shared native test archives and bounded compiler caches."
     ],
     "date": "2026-12-10"
+  },
+  "2.1.6": {
+    "highlights": [
+      "Bots: durable Orchestrator and Architect bots with their own conversation tabs, sidebar block, lifecycle controls, Needs you attribution, questions and mobile access.",
+      "Hand work to agents, bots and workflows from context menus, the palette or `tuic hand`, with durable request receipts.",
+      "Automations can target agents, bots and published workflows, and can deliver signed HTTPS webhooks.",
+      "Single-file desktop custom mods (JS and CSS) load after native approval, with hot reload.",
+      "Mobile: send several library attachments at once, and route attachments to the machine that owns a remote terminal.",
+      "Archive workspace checks show files, commits and sessions with inline diffs.",
+      "Sidebar: resize the Needs you list from its divider line; long press on touch opens the branch menu.",
+      "Read SHA-256 Git repositories and refresh the sidebar when another tool removes a worktree (#186, thanks to @fnicolelli-ls).",
+      "Show the comment bar next to code blocks, diagrams and tables (#185, thanks to @mliebischer).",
+      "Keep terminal output flowing across overlapping synchronized updates and show the last character a program prints before exiting.",
+      "Reload PR review threads after a cached session is evicted, keeping the comment draft.",
+      "MCP tool search finds multi-action tools by their action names.",
+      "Faster release CI: reuse unchanged validation results and bounded compiler caches across candidates."
+    ],
+    "date": "2026-12-18"
   }
 }

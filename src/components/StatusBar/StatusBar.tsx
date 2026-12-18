@@ -21,6 +21,7 @@ import { formatWaitTime } from "../../rate-limit";
 import { acpStore } from "../../stores/acp";
 import { appLogger } from "../../stores/appLogger";
 import { dictationStore } from "../../stores/dictation";
+import { handTo } from "../../stores/handTo";
 import { ideasStore } from "../../stores/ideas";
 import { notificationsStore } from "../../stores/notifications";
 import { prTabStore } from "../../stores/prTab";
@@ -214,6 +215,11 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 		onCleanup(() => cancelAnimationFrame(rafId));
 	});
 
+	const handPath = (repoPath: string) => {
+		const repo = repoPath ? repositoriesStore.state.repositories[repoPath] : undefined;
+		const workspace = repo?.activeWorkspaceId ? repo.workspaces[repo.activeWorkspaceId] : undefined;
+		return workspace?.worktreePath ?? repoPath;
+	};
 	// GitHub hook needs a getter function
 	const getRepoPath = () => props.currentRepoPath;
 	const github = useGitHub(getRepoPath);
@@ -443,10 +449,36 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 							number={activePrData()!.number}
 							title={activePrData()!.title}
 							readiness={prReadinessOf(activePrData()!)}
+							onContextMenu={(event) => {
+								if (props.currentRepoPath)
+									handTo.showMenu(
+										{
+											path: handPath(props.currentRepoPath),
+											branch: github.status()?.current_branch,
+											work_item: { source: "pr", id: String(activePrData()!.number) },
+										},
+										event,
+									);
+							}}
 							onClick={openPrTab}
 						/>
 						<Show when={activePrData()!.checks && activePrData()!.checks!.total > 0}>
-							<span onClick={openPrTab} style={{ cursor: "pointer" }}>
+							<span
+								onClick={openPrTab}
+								onContextMenu={(event) => {
+									if (props.currentRepoPath && activePrData()!.checks!.failed > 0)
+										handTo.showMenu(
+											{
+												path: handPath(props.currentRepoPath),
+												branch: github.status()?.current_branch,
+												work_item: { source: "pr", id: String(activePrData()!.number) },
+												engagement_note: "Investigate the failing CI checks.",
+											},
+											event,
+										);
+								}}
+								style={{ cursor: "pointer" }}
+							>
 								<CiBadge
 									status={
 										activePrData()!.checks!.failed > 0

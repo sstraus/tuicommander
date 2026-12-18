@@ -156,7 +156,7 @@ pub(crate) async fn request_jsonl_with_env(
     timeout: Duration,
     environment: &[(String, String)],
 ) -> Result<HashMap<u64, Value>, String> {
-    let mut command = std::process::Command::new(program);
+    let mut command = tuic_ipc::process::background_command(program);
     command.envs(environment.iter().cloned());
     command
         .args(args)
@@ -165,9 +165,8 @@ pub(crate) async fn request_jsonl_with_env(
         // Provider logs are verbose and can contain account metadata. Protocol
         // errors are returned on stdout, so stderr is deliberately discarded.
         .stderr(Stdio::null());
-    crate::cli::apply_no_window(&mut command);
     // `kill_on_drop` belongs to tokio's Command, not std's, so it is set after
-    // the conversion — the builder above is std because `apply_no_window` is.
+    // the conversion.
     let mut command: tokio::process::Command = command.into();
     command.kill_on_drop(true);
 

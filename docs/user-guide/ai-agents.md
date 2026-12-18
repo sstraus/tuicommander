@@ -59,6 +59,8 @@ Turn this setting off for an agent if you want to answer its normal trust questi
 
 ## Agent Detection
 
+When hooks report the end of a turn, a program status report about a running background shell does not start a new turn. You can submit input and the agent can receive mail.
+
 A supported agent started by hand in a terminal is detected from its foreground process on macOS, Linux and Windows. The backend records that identity in both desktop and headless builds, without requiring an open UI. HTTP and desktop foreground queries use the same detection logic. `TUIC_SESSION` identifies the terminal; it does not turn a plain shell into an agent. An agent stops being eligible when its foreground returns to a shell. Configured launch presets remain available during startup until a non-shell foreground is first observed, including a custom wrapper; startup helpers can intentionally disarm the preset early to prevent unattended shell input; after that they are also revoked on return to a shell. Transient tool subprocesses preserve agent identity. Submission and mail wake still require a ready composer with no partial user input or approval prompt.
 
 TUICommander auto-detects which agent is running in each terminal by matching output patterns. Detection uses agent-specific status line markers:
@@ -150,7 +152,7 @@ Resume launches get the flag too. Headless one-shot forms (`claude -p`, `codex e
 
 Open **Settings → Agents → Launch instructions** to select generated modules. Each supported agent has its own switches. A global off switch is a ceiling: an agent cannot re-enable that module. **Turn all launch instructions off** suppresses modules and user additions; an empty additions field adds nothing.
 
-Select **Add instructions**, or **Add instructions for <agent>**, to edit user additions. These fields never contain a copied default. TUIC appends the global additions after enabled modules, then appends the agent additions. Changes save on blur. **Clear global additions** and **Clear agent additions** remove only that layer. `{VER}` becomes the running TUIC version. Generated updates continue to reach agents with custom additions.
+Select **Add instructions**, or **Add instructions for `<agent>`**, to edit user additions. These fields never contain a copied default. TUIC appends the global additions after enabled modules, then appends the agent additions. Changes save on blur. **Clear global additions** and **Clear agent additions** remove only that layer. `{VER}` becomes the running TUIC version. Generated updates continue to reach agents with custom additions.
 
 The effective preview uses the selected machine, module switches, additions and marker flags. It stays unavailable while that machine loads or fails; another machine's preview is never reused. Root previews omit Children. Managed child launches use separate `instructions-<agent>-child` files so concurrent root launches do not overwrite their instructions.
 
@@ -234,7 +236,7 @@ alone does not start work. Print and RPC UI methods are not PTY modal owners.
 
 While an agent runs a tool, the status bar agent badge shows the tool name after a dot (for example `claude · Bash`). The mobile session card and the session details sheet show it as **Current tool**. The name comes only from verified native metadata of the terminal's own session: Claude, Codex and Grok hooks, ego terminal events, and the managed Pi extension and OpenCode plugin. TUIC shows only the name, at most 64 characters, and never the tool arguments. When several tools run at the same time, the newest one shows. The end of one tool removes only that tool. A turn end, a cancelled turn, a session end, a shell return or an idle prompt removes all of them. The readout never changes Working, Idle or Input. agy and ego AI Chat show no tool readout. After updating TUIC, reinstall the Pi extension and the OpenCode plugin in Settings (they show **Outdated**) to get their readout.
 
-Open the agent badge to compare remaining quota and credits. Each account names the agent that holds it, so accounts from the same provider are easier to distinguish.
+Open the agent badge to compare remaining quota and credits. Each account names the agent that holds it, so accounts from the same provider are easier to distinguish. For ego-owned Anthropic accounts, **Usage credits (monthly cap)** identifies the extra-usage spending cap, separately from the included five-hour and weekly limits. Percentages in this overview are **remaining**: 100% means all or nearly all remains after rounding, not that the account is blocked. Each row keeps its own provider-reported reset time.
 
 pi sessions signed in to Claude Pro/Max or ChatGPT (Codex) show that subscription quota in the status bar. The managed Pi extension sends TUIC the quota headers of each model response, never a token or cookie. When the session is idle for a while, TUIC reads the usage endpoint with the pi login in `~/.pi/agent/auth.json` (or `PI_CODING_AGENT_DIR`). The quota appears after the first model response of the session. GitHub Copilot quota is not available yet. Reinstall the Pi extension in Settings after updating TUIC.
 
@@ -433,6 +435,8 @@ echo "Last run: $(date)" > "/tmp/tuic-$TUIC_SESSION.log"
 ```
 
 ### Automatic Resume
+
+On Windows, TUIC ignores console host processes when it records the command to resume. PowerShell and pwsh use `&` to run a quoted executable path, including a path with spaces. Background Git and helper commands do not open console windows. Chat launches and reconnects use paths that external programs can open without changing the saved workspace identity.
 
 When TUICommander restores saved terminals after a restart, only tabs that had an active agent session (`agentType` set) are restored. Plain shell tabs are discarded and a fresh terminal is spawned instead. For agent tabs, TUICommander checks whether the session file exists on disk before deciding the resume strategy:
 

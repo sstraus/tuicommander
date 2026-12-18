@@ -9,11 +9,14 @@ use super::{
     store::RunStore,
 };
 use std::{future::Future, path::Path, sync::Arc};
+use tuic_ipc::paths::CanonicalPath as _;
 
 pub(crate) mod native;
 
 #[derive(Clone, Debug)]
 pub(crate) struct LaunchRequest {
+    pub target: super::model::AutomationTarget,
+    pub max_duration_secs: u64,
     pub run_id: String,
     pub name: String,
     pub run_config: String,
@@ -22,6 +25,7 @@ pub(crate) struct LaunchRequest {
 }
 
 pub(crate) struct LaunchBinding {
+    pub target_binding: Option<super::run::TargetBinding>,
     pub session_id: String,
     pub task_id: String,
 }
@@ -42,7 +46,7 @@ pub(crate) trait DispatchEffects: Send + Sync {
         &self,
         request: LaunchRequest,
     ) -> impl Future<Output = Result<LaunchBinding, String>> + Send;
-    fn stop(&self, binding: &LaunchBinding) -> Result<(), String>;
+    fn stop(&self, binding: &LaunchBinding) -> impl Future<Output = Result<(), String>> + Send;
     fn publish(&self, _run: &AutomationRun) {}
 }
 
@@ -59,6 +63,17 @@ impl<E: DispatchEffects> Dispatcher<E> {
     where
         E: 'static,
     {
+        self.run_trigger(id, RunTrigger::Manual).await
+    }
+
+    pub(crate) async fn run_trigger(
+        self: &Arc<Self>,
+        id: &str,
+        trigger: RunTrigger,
+    ) -> Result<AutomationRun, String>
+    where
+        E: 'static,
+    {
         let config = self.definitions.load()?;
         let definition = config
             .definitions
@@ -66,7 +81,7 @@ impl<E: DispatchEffects> Dispatcher<E> {
             .find(|d| d.id == id)
             .ok_or("Automation not found")?;
         definition.validate()?;
-        let run = scheduler::run_now(&self.runs, &config, id, chrono::Utc::now())?;
+        let run = scheduler::run_trigger(&self.runs, &config, id, trigger, chrono::Utc::now())?;
         // Admission and task creation have no intervening yield. The task holds
         // the writer/owner lock until dispatch settles, even if the caller drops.
         let dispatcher = self.clone();
@@ -111,7 +126,7 @@ impl<E: DispatchEffects> Dispatcher<E> {
         self.require_current(run)?;
         let workspace = self.effects.workspace(&run.definition, &run.id).await?;
         let path = Path::new(&workspace.path)
-            .canonicalize()
+            .canonicalize_verbatim()
             .map_err(|e| format!("resolve automation workspace: {e}"))?;
         if !path.is_dir() {
             return Err("Automation workspace is not a directory".into());
@@ -169,26 +184,29 @@ impl<E: DispatchEffects> Dispatcher<E> {
         let binding = self
             .effects
             .launch(LaunchRequest {
+                target: run.definition.target.clone(),
+                max_duration_secs: run.definition.max_duration_secs,
                 run_id: run.id.clone(),
                 name: run.definition.name.clone(),
                 run_config: run.definition.run_config.clone(),
                 workspace: path,
-                prompt,
+                prompt: run.trigger.prompt(&prompt),
             })
             .await?;
         let bound = self.runs.transition(
             &run.id,
             RunStatus::Running,
             RunDetails {
-                session_id: Some(binding.session_id.clone()),
-                task_id: Some(binding.task_id.clone()),
+                target_binding: binding.target_binding.clone(),
+                session_id: (!binding.session_id.is_empty()).then(|| binding.session_id.clone()),
+                task_id: (!binding.task_id.is_empty()).then(|| binding.task_id.clone()),
                 ..Default::default()
             },
             now_ms(),
         );
-        if !matches!(&bound, Ok(saved) if saved.status == RunStatus::Running && saved.session_id.as_deref() == Some(&binding.session_id))
+        if !matches!(&bound, Ok(saved) if saved.status == RunStatus::Running && saved.session_id.as_deref() == (!binding.session_id.is_empty()).then_some(binding.session_id.as_str()) && saved.target_binding == binding.target_binding)
         {
-            self.effects.stop(&binding)?;
+            self.effects.stop(&binding).await?;
             return Err("Automation stopped before launch binding; owned child terminated".into());
         }
         if let Ok(saved) = bound {

@@ -1,5 +1,9 @@
 # AI Chat
 
+> AI Chat remains a plain chat, independent of projects. The separate
+> [Architect bot](bots.md#architect-and-existing-ai-chat) handles project design
+> in its own tab; it does not replace or migrate AI Chat.
+
 While public reasoning streams, AI Chat keeps the **Working…** indicator in place. Completed public reasoning is available under **Thinking** in the transcript. Private provider continuation data is never displayed.
 
 While an agent works, Chat shows a breathing dot and ring in the theme accent color beside **Working…**. Desktop and mobile share this indicator. With reduced motion enabled, the dot is static and the ring is hidden. The indicator disappears when the turn ends; provider retry messages take its place while a request waits to retry.
@@ -384,9 +388,9 @@ read its full command and output.
   acknowledged; TUIC does not hold a second copy in a local queue.
   **Delivered in this turn** refers to admission in the replacement turn, not
   proof that the model acted on the correction. An explicit rejection shows **Not delivered**
-  and **Resend**, which retries the same submission. If TUIC loses the receipt
+  and **Resend**, which retries the same submission. This includes a Steer the agent could not act on because it had not yet stopped the running turn: nothing was sent, and **Resend** queues the text as an ordinary prompt. If TUIC loses the receipt
   it shows **Delivery not confirmed** rather than offering a potentially duplicate
-  resend. **Stop** affects the active turn on all devices and leaves your unsent
+  resend. While **Stopping…** shows and the agent has not confirmed the stop, **Reconnect** reopens the same conversation on a fresh agent process without sending anything; it also ends turns running in other windows on that connection. **Stop** affects the active turn on all devices and leaves your unsent
   draft in the composer. If mid-turn delivery is unavailable, you can send it
   after the turn ends.
 - The activity indicator stays on **Working…** while a turn runs. Tool names appear in their transcript entries, not in the activity indicator. If delegated agents are still active after the turn ends, the indicator shows their count. A message sent during a turn addresses the current chat turn, not a delegated agent directly.

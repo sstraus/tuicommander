@@ -1,6 +1,7 @@
 //! Critic tests for 1169-b790: dependency receipts, approval rule, migration, proposals.
 use super::*;
 use std::path::Path;
+use tuic_ipc::paths::CanonicalPath as _;
 
 fn open(dir: &Path) -> StoryStore {
     StoryStore::open_at(&dir.join("stories.sqlite3")).expect("store")
@@ -10,7 +11,7 @@ fn plan(store: &StoryStore, title: &str) -> Plan {
     store
         .create_plan(NewPlan {
             project: crate::test_support::test_temp_root()
-                .canonicalize()
+                .canonical_path()
                 .expect("project")
                 .to_string_lossy()
                 .into_owned(),

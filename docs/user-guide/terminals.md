@@ -132,6 +132,8 @@ Older recorded prompts with a prompt ID also appear when Claude did not record a
 
 ### Tab Names
 
+Hover over a shortened tab name to see the full name above the alias, shortcut and background work details. If the name fits, the tooltip does not repeat it.
+
 - Default naming: "Terminal 1", "Terminal 2", etc.
 - **Double-click** a tab to rename it (inline editing)
 - Press **Enter** to confirm, **Escape** to cancel
@@ -139,7 +141,7 @@ Older recorded prompts with a prompt ID also appear when Claude did not record a
 - Agent labels from the launch menus are base names, not custom names. The readable name is protected during launch. After the first ready agent state or return to the shell, terminal titles can replace it. Agent intent titles can refine it throughout. An explicit user or MCP rename remains protected.
 - Spawn-assigned agent labels are base names: an `intent: text (Title)` marker may replace them with the current work phase, even when its text wraps across many terminal rows
 - Mobile CLI also keeps complete `intent:` text visible, rejoins terminal soft wraps, and tints every browser-wrapped row with the same theme warning colour.
-- The canvas keeps `intent:` rows visible with a theme-aware warning tint for ego, Claude and Codex. It removes complete `suggest:` marker rows and their continuation rows from the displayed grid. They occupy no selectable line and are excluded from copied text, including selections that cross scrollback. Suggestion chips remain independent of this projection. When blank separators surround the removed block, one separator remains instead of two adjacent blank lines.
+- The canvas keeps `intent:` rows visible with a theme-aware warning tint for ego, Claude and Codex. It hides a `suggest:` marker and its terminal wraps. If the agent splits the list across lines, the canvas hides subsequent lines only when the list closes and parses correctly. A missing `]` cannot hide the next answer or input box. They occupy no selectable line and are excluded from copied text, including selections that cross scrollback. Suggestion chips remain independent of this projection. When blank separators surround the removed block, one separator remains instead of two adjacent blank lines.
 - Agent terminals show an expandable **Context** bar. It separates the model's current **Intent**, the orchestrator-owned **Assignment**, and the last substantial user **Prompt**. MCP-connected models are instructed to refresh intent at task start and whenever the material work phase changes
 - Captured intent and prompt are recovered when reconnecting to a live session, including an idle agent. **Prompt** retains the most recent submission with at least ten words; shorter follow-ups do not replace it.
 
@@ -565,6 +567,13 @@ Right-click a terminal tab or a session row in the sidebar and select **Add to G
 
 Use **Start agent** on the tab bar. The menu lists agents installed on the host that owns the repository. A successful probe with no installed agents shows no agents. While discovery is pending or unavailable, the agent menu is empty rather than claiming that every binary is missing. During launch, the tab uses its readable agent name; normal terminal titles resume after the first ready agent state or return to the shell.
 
-Right-click a terminal tab for **Split Right** or **Split Down**. Both use the same pane layout as the split shortcuts. Session identifiers, literal-read controls and captures are under **Diagnostics**; ordinary tab actions remain at the top level.
+Right-click a terminal tab for **Split Right** or **Split Down**. Both use the same pane layout as the split shortcuts. When a session has an alias, **Copy alias** at the top level shows and copies it. The session ID, literal-read controls and captures remain under **Diagnostics**.
 
 If Codex's **Chat** switch is unavailable, its tooltip explains that Chat needs a verified session binding. **Set up Chat** opens the existing agent settings. Install hooks there and review `/hooks` in Codex if requested; opening settings does not change hook installation or trust.
+
+### Bot binding history
+
+Ordinary Session Chat binding replacement still resets its terminal view. The
+Bots conversation instead renders a bot-owned, session-attributed history across
+rotations, with a carried-memory divider and an unread cursor. It does not reopen
+the previous harness transcript to stitch history. See [Bots](bots.md#session-lifecycle-foundation).

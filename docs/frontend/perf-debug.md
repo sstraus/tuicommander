@@ -22,3 +22,7 @@ The frontend counterpart to backend Diagnostics. **One master flag gates ALL fro
 **RULE for all future perf/debug instrumentation:** gate it on `isPerfDebug()` (or route it through a `perfTrace` helper, which already does). **Never ship always-on perf logging or per-frame timing.** Do not invent a second on/off flag — extend this one.
 
 **Reading the output** (only present when active): `appLogger.warn` lines like `SLOW <label>: <n>ms` (and `SLOW git.refreshBatch:<repo>: <n>ms (body Xms + flush Yms)` — body = our setState loop, flush = dependent effects/memos waking), plus `UI freeze: <n>ms main-thread block` carrying a `perfTrace` breadcrumb that names the culprit. Read via `GET http://localhost:9876/logs` (or `:9877` for a worktree build).
+
+## Bot history refresh
+
+With `perfDebug` enabled, open an existing bot and look for `Bot history refresh` in the app debug log. Compare refreshes at the same `nextSeq` and section count. `refreshMs` runs from the history request through synchronous store reconciliation, excluding paint and the size measurement. `jsonBytes` is the UTF-8 size of the decoded reply encoded as compact JSON, not compressed network traffic. The log contains no transcript text or bot identity. Disable `perfDebug` after sampling to avoid serializing large replies again.

@@ -242,13 +242,13 @@ fn github_transfer_is_not_refused_by_a_user_level_url_rewrite() {
         let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let inherited = std::env::var_os("GIT_CONFIG_GLOBAL");
         let read_global = || {
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .args(["config", "--global", "--list"])
                 .output()
                 .unwrap()
         };
         let before = read_global();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "workflows::run::native_github_tests::github_transfer_is_not_refused_by_a_user_level_url_rewrite",
@@ -275,7 +275,7 @@ fn github_transfer_is_not_refused_by_a_user_level_url_rewrite() {
     let root = std::path::PathBuf::from(root);
     // The test constructor replaces inherited Git config with a process-owned
     // file. Configure that child's file instead of changing the parent's env.
-    let configured = std::process::Command::new("git")
+    let configured = tuic_ipc::process::background_command("git")
         .args([
             "config",
             "--global",
@@ -287,7 +287,7 @@ fn github_transfer_is_not_refused_by_a_user_level_url_rewrite() {
     assert!(configured.status.success());
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let init = std::process::Command::new("git")
+    let init = tuic_ipc::process::background_command("git")
         .args(["init", "-q"])
         .current_dir(&repo)
         .status()

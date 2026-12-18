@@ -234,6 +234,7 @@ pub(super) fn parent(
     )
     .unwrap();
     let request = NeutralStartRequest {
+        handoff: Default::default(),
         publication: PublicationRef {
             project: project.into(),
             id: publication.id,

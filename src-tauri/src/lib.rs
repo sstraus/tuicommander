@@ -75,10 +75,12 @@ pub(crate) mod codex_usage;
 pub(crate) mod config;
 pub(crate) mod conflict_assist;
 pub(crate) mod content_index;
+mod custom_mods;
 pub(crate) mod mcp_capabilities;
 mod open_markdown_tabs;
 pub(crate) mod session_usage;
 pub mod settings;
+pub mod settings_changes;
 pub(crate) use tuic_git::cow;
 pub(crate) mod cpu_watchdog;
 pub(crate) use tuic_core::credentials;
@@ -113,6 +115,7 @@ pub(crate) mod git_graph;
 pub(crate) mod idle_close;
 pub(crate) use tuic_git::git_locks;
 pub(crate) use tuic_git::git_reads;
+pub(crate) mod bots;
 #[cfg(test)]
 mod critic_1420_tests;
 pub(crate) mod error_code;
@@ -679,9 +682,7 @@ async fn boss_attention(
     state: State<'_, Arc<AppState>>,
 ) -> Result<boss_attention::BossAttention, String> {
     let state = state.inner().clone();
-    tokio::task::spawn_blocking(move || boss_attention::snapshot(&state, false))
-        .await
-        .map_err(|error| error.to_string())
+    boss_attention::load(state, false).await
 }
 
 #[cfg(feature = "desktop")]
@@ -2309,6 +2310,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
 
             // Start plugin directory watcher for hot-reload
             plugins::start_plugin_watcher(app.handle());
+            custom_mods::start_watcher(app_state);
 
             // Auto-start repo watchers for known repositories.
             // Uses raw notify::RecommendedWatcher — registration is instant on
@@ -2569,6 +2571,24 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             github_review_threads::reply_pr_thread,
             github_review_threads::submit_pr_draft_review,
             work_item_visits::visit_work_item,
+            bots::create_bot,
+            bots::get_bot,
+            bots::suggest_bot_notes_folder,
+            bots::bot_workspace,
+            bots::bot_cutover,
+            bots::bot_hand,
+            bots::list_bots,
+            bots::bot_request,
+            bots::bot_question,
+            bots::update_bot,
+            bots::delete_bot,
+            bots::bot_session,
+            bots::bot_submit,
+            bots::bot_rotate,
+            bots::bot_pause,
+            bots::bot_stop_children,
+            bots::bot_history,
+            bots::bot_mark_read,
             review_suggestion::apply_review_suggestion,
             review_suggestion::pr_thread_agent_prompt,
             pr_conversation::pr_conversation_view,
@@ -2834,6 +2854,12 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             fs::fs_transfer_paths,
             remote_transfer::fs_transfer_remote_paths,
             fs::add_to_gitignore,
+            custom_mods::ipc::list_custom_mods,
+            custom_mods::ipc::read_custom_mod,
+            custom_mods::ipc::review_custom_mod,
+            custom_mods::ipc::set_custom_mod_enabled,
+            custom_mods::ipc::request_custom_mod_approval,
+            custom_mods::ipc::report_custom_mod_status,
             plugins::list_user_plugins,
             plugins::get_plugin_readme_path,
             plugins::read_plugin_data,
@@ -3155,6 +3181,9 @@ const BACKGROUND_SERVICES: &[BackgroundService] = &[
         AppState::spawn_session_state_accumulator(s.clone())
     }),
     service("idle_close", RunsOn::Both, |s| idle_close::spawn(s.clone())),
+    service("bot_sessions", RunsOn::Both, |s| {
+        bots::runtime::spawn(s);
+    }),
     service("acp_notice_pump", RunsOn::Both, |s| {
         AppState::spawn_acp_notice_pump(s.clone());
     }),
@@ -3699,7 +3728,7 @@ pub async fn run_remote(mut options: RemoteOptions) -> anyhow::Result<()> {
         }
         // Linux current_exe() refers to the deleted inode after replacement.
         // Relaunch the same startup path that the updater installed into.
-        let mut child = std::process::Command::new(executable);
+        let mut child = tuic_ipc::process::background_command(executable);
         child.args(
             std::env::args()
                 .skip(1)

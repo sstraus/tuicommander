@@ -22,6 +22,8 @@ Seven kinds of entry. The list shows `done`, `blocked`, `question` and
 | `question` | TUICommander | You asked the agent: a side question from the journal (step `side`), or a direct question captured from the terminal (step `direct`). |
 | `answer` | TUICommander | The answer, its step the classification (`answer`, `action`, `unknown`) or `failed`/`cancelled`. **Thread** opens the full texts inline. |
 
+The **Inbox** in the sidebar shows completed work, answers, messages for you and the results of answered yes/no questions. It excludes messages between agents and your outgoing discussion prompts. Opening the Progress dialog does not clear Inbox dots.
+
 ## Side questions
 
 With a terminal selected, the box above the list asks the agent a question
@@ -30,8 +32,10 @@ focused). TUIC answers it in a read-only fork of the agent's session that
 reuses the session's prompt cache; follow-ups in the thread continue the same
 fork. A question you type to a Claude agent directly in its terminal, ending
 with `?`, is filed with its final answer when the turn ends. **All projects**
-lists every project's entries, with kind and unread filters; a click opens the
-project and its terminal.
+lists every project's entries under Today, Yesterday and date headings, with
+kind tabs (All, Blocked, Questions, Done, Answers) and an **Unread only** filter
+in the toolbar; each row names the project and agent, shows two lines of text
+and marks unread entries with a dot. A click opens the project and its terminal.
 
 A `delegated` or `message` entry keeps its text redacted and cut to 500
 characters. Status mail that TUICommander sends on an agent's behalf is not
@@ -130,10 +134,13 @@ Each PTY and **All repo** has its own last-visit divider. The divider stays
 fixed while you read a view; switching views loads that view's mark. Closing
 the dialog marks every view you visited during that opening.
 
-On desktop, blocked entries are red and `intent` entries are muted, because
-they describe what an agent started rather than a result. Mobile keeps summary
-text in the primary foreground, with status colour in the icon and label. A checkbox narrows the list to blocked
-entries only. A row can be deleted, and deletion is permanent.
+On desktop, the dialog header holds the title, the project and the
+**List | Flow | All projects** switch; the terminal selector and the filters sit
+on a second toolbar row. Blocked entries carry a red edge and questions a yellow
+one, every kind icon sits in a tinted square, and `intent` entries are muted,
+because they describe what an agent started rather than a result. Mobile keeps
+summary text in the primary foreground, with status colour in the icon and
+label. A checkbox narrows the list to blocked entries only. A row can be deleted, and deletion is permanent.
 
 On a phone, Progress defaults to Started (intent), Done, and Blocked entries. The backend filters before paging, so messages do not leave short pages. Open **Filters** to select a terminal, show only blocked entries, or include **Messages and delegations**. **Flow** keeps all hand-offs regardless of the list filter. Each card shows the status, time, regular-weight summary and one agent identity. **Entry actions** opens the step, terminal, recipient and Delete action. Long summaries retain **More/Less**, and **Load older** reads the next page.
 

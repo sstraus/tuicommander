@@ -94,6 +94,7 @@ pub(super) fn capture(
     .unwrap();
     let owner = RuntimeOwner::acquire(&root.join("correction-runs.sqlite3")).unwrap();
     let request = NeutralStartRequest {
+        handoff: Default::default(),
         publication: PublicationRef {
             project: PROJECT.into(),
             id: publication.id,

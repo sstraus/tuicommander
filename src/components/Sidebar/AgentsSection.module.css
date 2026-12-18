@@ -103,7 +103,8 @@ svg.chevronOpen,
 }
 
 /* Block headings fold their block; the scroller keeps them pinned while rows scroll under. */
-button[data-control-layout="row"].blockLabel {
+button[data-control-layout="row"].blockLabel,
+summary.blockHeading {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -126,7 +127,8 @@ button[data-control-layout="row"].blockLabel {
   cursor: pointer;
 }
 
-button[data-control-layout="row"].blockLabel:hover {
+button[data-control-layout="row"].blockLabel:hover,
+summary.blockHeading:hover {
   color: var(--fg-primary);
 }
 
@@ -171,15 +173,8 @@ button[data-control-layout="row"].blockLabel:hover {
 
 .needsYou {
   flex: none;
-}
-
-.needsYou:not(:empty) {
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--border);
-}
-
-.needsLabel {
-  color: var(--agent-waiting);
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .blockCount {
@@ -218,16 +213,53 @@ button[data-control-layout="row"].blockLabel:hover {
   overflow-x: hidden;
 }
 
+/* A resize handle: 9px hit area, a line and a centred grip. At rest the grip blends with the
+   line; while hovered or dragged the line turns accent and the grip lights up. */
 .divider {
   flex: none;
-  height: 5px;
-  margin: 0 10px;
-  border-top: 1px solid var(--border);
+  position: relative;
+  height: 9px;
   cursor: row-resize;
 }
 
-.divider:hover {
-  border-top-color: var(--accent);
+.divider::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 4px;
+  height: 1px;
+  background: var(--border);
+}
+
+.divider::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  width: 32px;
+  height: 5px;
+  margin-left: -16px;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg-secondary);
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.divider:hover::before,
+.divider.dragging::before {
+  top: 3px;
+  height: 2px;
+  background: var(--accent);
+}
+
+.divider:hover::after,
+.divider.dragging::after {
+  border-color: var(--fg-primary);
+  background: var(--fg-primary);
 }
 
 .agent {
@@ -490,4 +522,138 @@ button[data-control-layout="row"].prNested {
   display: flex;
   gap: 6px;
   padding: 0 10px 4px 34px;
+}
+
+.nativeAnswer {
+  padding: 0 10px 4px 34px;
+  min-width: 0;
+}
+
+.questionAnswer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px 4px 34px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+button[data-control-layout="row"].botMain,
+.botChild {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 10px;
+  font-size: var(--font-xs);
+}
+
+.botName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button[data-control-layout="row"].botMain {
+  width: 100%;
+  min-height: 24px;
+  box-sizing: border-box;
+  border: none;
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+button[data-control-layout="row"].botMain:hover {
+  background: var(--bg-tertiary);
+}
+
+.botMain > .botShortcut {
+  min-height: 0;
+}
+
+.botDetail {
+  padding: 0 10px 4px 30px;
+  color: var(--fg-muted);
+  font-size: var(--font-2xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.botChildren {
+  padding-inline-start: 16px;
+}
+
+.workItem {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-secondary);
+  font-size: var(--font-2xs);
+}
+
+button[data-control-layout="row"].botMain.selected {
+  background: color-mix(in srgb, var(--fg-primary) 12%, transparent);
+}
+
+summary.blockHeading {
+  display: list-item;
+}
+
+/* The Inbox entry stays reachable even when the agents section is folded or empty. */
+button.inboxEntry[data-control-layout="row"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: var(--agent-waiting);
+  font: inherit;
+  font-size: var(--font-xs);
+  text-align: left;
+  cursor: pointer;
+}
+button.inboxEntry[data-control-layout="row"]:hover,
+button.inboxEntryOpen[data-control-layout="row"] {
+  background: var(--bg-highlight);
+}
+button.inboxEntry[data-control-layout="row"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.inboxLabel {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+.inboxUnread {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--unseen);
+  font-size: var(--font-2xs);
+}
+.inboxUnreadDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--unseen);
+}
+.inboxCount {
+  min-width: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }

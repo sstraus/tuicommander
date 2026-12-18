@@ -1,6 +1,5 @@
 #![cfg(unix)]
 
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 // Catches: bg appends instances/<id> twice, uses inherited identity for its
@@ -9,7 +8,7 @@ use std::time::{Duration, Instant};
 fn bg_explicit_instance_writes_one_namespace_and_runner_inherits_selection() {
     let temp = tuic_test_support::socket_dir();
     let log = temp.path().join("child.log");
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args(["--instance", "critic-bg", "bg"])
         .arg(&log)
         .args(["--", "/usr/bin/env"])

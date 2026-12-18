@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 use super::*;
 use crate::relay_tunnel::bundle::PairingBundle;
@@ -29,13 +29,14 @@ fn relay_binary() -> PathBuf {
         return PathBuf::from(path);
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/relay/Cargo.toml");
-    let output = std::process::Command::new(std::env::var("CARGO").unwrap_or("cargo".into()))
-        .args(["build", "--message-format=json-render-diagnostics"])
-        .arg("--manifest-path")
-        .arg(manifest)
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("run cargo to build the relay");
+    let output =
+        tuic_ipc::process::background_command(std::env::var("CARGO").unwrap_or("cargo".into()))
+            .args(["build", "--message-format=json-render-diagnostics"])
+            .arg("--manifest-path")
+            .arg(manifest)
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo to build the relay");
     assert!(output.status.success(), "building the relay failed");
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -69,7 +70,7 @@ impl Relay {
     }
 
     async fn spawn(&mut self) {
-        let child = Command::new(relay_binary())
+        let child = tuic_ipc::process::background_tokio_command(relay_binary())
             .args(["--bind", &format!("127.0.0.1:{}", self.port)])
             .arg("--db-path")
             .arg(self.db.path().join("relay.db"))
@@ -256,7 +257,7 @@ async fn desktop_attaches_through_the_relay_and_runs_a_command() {
     // A repository handler answers through the relay exactly as it does on a
     // direct connection: the daemon reads a repo on its own disk.
     let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let init = std::process::Command::new("git")
+    let init = tuic_ipc::process::background_command("git")
         .args(["init", "-q", "-b", "trunk"])
         .arg(repo.path())
         .status()

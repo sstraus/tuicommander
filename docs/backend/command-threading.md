@@ -1,5 +1,9 @@
 # Command threading
 
+## Bot CRUD
+
+`create_bot`, `get_bot`, `list_bots`, `update_bot` and `delete_bot` are async. IPC and HTTP share these functions; each dispatches SQLite work through `tokio::task::spawn_blocking`, never the desktop main thread.
+
 ## Session Chat Send now
 
 `send_queued_agent_command_now` is async. Both IPC and HTTP run the shared blocking queue claim and native submission on `tokio::task::spawn_blocking`. In the interrupt mode the command returns after the Escape write: the queue flush on the next idle edge types the prompt, so no command waits for idle evidence. The background mode sleeps the native key and submit gaps, and the idle flush writes to the PTY, so neither runs on a UI thread or a Tokio worker.

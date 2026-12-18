@@ -1,6 +1,7 @@
 use super::*;
 use crate::workflows::{catalog::*, neutral_api::model::*};
 use serde_json::{Value, json};
+use tuic_ipc::paths::CanonicalPath as _;
 
 use super::neutral_transport_fixture::{call, source, state};
 
@@ -15,7 +16,7 @@ async fn neutral_transport_draft_roundtrip_preserves_mapping_keys_and_project_re
     let (project, _source, definition) = source();
     let path = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -80,7 +81,7 @@ async fn neutral_transport_catalog_publication_preview_keep_native_authority() {
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -195,7 +196,7 @@ async fn neutral_transport_owner_emits_wait_and_result_cursors_and_retains_inspe
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -304,7 +305,7 @@ async fn script_authoring_test_recipe_runs_only_the_published_source_with_scoped
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let root = project.path().canonicalize().unwrap();
+    let root = project.path().canonical_path().unwrap();
     let path = root.to_str().unwrap();
     let state = state();
     let owner = RuntimeOwner::acquire(&config.path().join("workflow_runs.sqlite3")).unwrap();
@@ -430,7 +431,7 @@ fn script_source_authoring_pins_exact_versions_after_file_changes() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let root = project.path().canonicalize().unwrap();
+    let root = project.path().canonical_path().unwrap();
     let path = root.to_str().unwrap();
     let file = root.join("transform.sh");
     let marker = root.join("unexpected-execution");
@@ -505,7 +506,7 @@ async fn script_source_authoring_reports_http_source_and_contract_refusals() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let root = project.path().canonicalize().unwrap();
+    let root = project.path().canonical_path().unwrap();
     std::fs::write(root.join("large.sh"), "#".repeat(32_769)).unwrap();
     std::fs::write(root.join("binary.sh"), [0xff]).unwrap();
     let state = state();
@@ -656,6 +657,7 @@ fn preview_and_execution_agree_on_missing_required_inputs_and_defaults() {
             .start_neutral(
                 &workflows,
                 &NeutralStartRequest {
+                    handoff: Default::default(),
                     publication: PublicationRef {
                         project: "/project".into(),
                         id: published.id,
@@ -716,7 +718,7 @@ async fn neutral_publish_returns_the_existing_revision_and_codes_races_as_confli
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -761,4 +763,81 @@ async fn neutral_publish_returns_the_existing_revision_and_codes_races_as_confli
         .publish(Some(context.as_ref()), &path, &id, 0, definition.clone())
         .unwrap_err();
     assert_eq!(classify(&behind), Some(Refusal::Conflict), "{behind}");
+}
+
+// Catches: the boxed author base or the grouped author request changes the
+// wire decoding of ordinal mapping keys, the proposal digest or the save reply.
+#[tokio::test]
+async fn neutral_transport_author_proposes_then_saves_the_digest_it_returned() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let (project, source, definition) = source();
+    let path = tuic_ipc::paths::canonical_path(project.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let state = state();
+    state.workflow_runtime.install_neutral_catalog_host(source);
+    let author = |save_digest: Value| {
+        call(
+            &state,
+            &path,
+            json!({"action":"author","base":{"kind":"definition","name":"Authored","definition":definition},"target_operations":null,"save_digest":save_digest}),
+        )
+    };
+    let proposal = author(Value::Null).unwrap();
+    let value = &proposal["value"];
+    assert_eq!(
+        (
+            &proposal["type"],
+            &value["saved"],
+            &value["name"],
+            &value["changes"],
+            &value["outcomes"],
+            &value["validation"]["valid"],
+        ),
+        (
+            &json!("authored"),
+            &json!(false),
+            &json!("Authored"),
+            &json!([]),
+            &json!(["done"]),
+            &json!(true),
+        ),
+        "{proposal}"
+    );
+    let digest = value["digest"].clone();
+    assert!(digest.as_str().is_some_and(|d| !d.is_empty()), "{proposal}");
+    assert_eq!(author(Value::Null).unwrap()["value"]["digest"], digest);
+    let saved = author(digest).unwrap();
+    assert_eq!(
+        (
+            &saved["type"],
+            &saved["value"]["saved"],
+            &saved["value"]["name"],
+            &saved["value"]["revision"],
+        ),
+        (
+            &json!("authored"),
+            &json!(true),
+            &json!("Authored"),
+            &json!(1)
+        ),
+        "{saved}"
+    );
+    let draft = call(
+        &state,
+        &path,
+        json!({"action":"get_draft","id":saved["value"]["id"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        draft["value"]["definition"]["input_bindings"]["0"]["value"]["field"],
+        "value"
+    );
+    assert!(
+        author(json!("stale-digest"))
+            .unwrap_err()
+            .contains("proposal changed")
+    );
 }

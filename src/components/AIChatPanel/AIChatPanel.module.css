@@ -923,6 +923,12 @@
   color: var(--fg-muted);
 }
 
+.approvalOptionLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .approvalActions {
   display: flex;
   flex-wrap: wrap;

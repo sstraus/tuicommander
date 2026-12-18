@@ -1,4 +1,5 @@
 import { type Component, createEffect, createSignal, lazy, on, Show, Suspense } from "solid-js";
+import { botsUi } from "../stores/botsUi";
 import { diffTabsStore } from "../stores/diffTabs";
 import { globalWorkspaceStore, MANUAL_SCOPE } from "../stores/globalWorkspace";
 import { progressStore } from "../stores/progress";
@@ -16,6 +17,7 @@ import { FileBrowserPanel } from "./FileBrowserPanel";
 import type { FileBrowserView } from "./FileBrowserPanel/FileBrowserPanel";
 import { GitPanel, type GitPanelView } from "./GitPanel/GitPanel";
 import { IdeasPanel } from "./IdeasPanel";
+import { InboxPanel } from "./InboxPanel";
 import { MarkdownPanel } from "./MarkdownPanel";
 import { OutlinePanel } from "./OutlinePanel";
 import { ProgressDialog } from "./ProgressDialog";
@@ -25,6 +27,8 @@ import { RetainedPanel } from "./RetainedPanel";
 const StoriesDialog = lazy(() =>
 	import("./StoriesDialog/StoriesDialog").then((module) => ({ default: module.StoriesDialog })),
 );
+const BotForm = lazy(() => import("./Bots/BotForm").then((module) => ({ default: module.BotForm })));
+const BotsDialog = lazy(() => import("./Bots/BotsDialog").then((module) => ({ default: module.BotsDialog })));
 const WorkflowsDialog = lazy(() =>
 	import("./WorkflowsDialog/WorkflowsDialog").then((module) => ({ default: module.WorkflowsDialog })),
 );
@@ -76,6 +80,9 @@ export const PanelOrchestrator: Component<PanelOrchestratorProps> = (props) => {
 	return (
 		<>
 			<AutomationsHost />
+			<Show when={uiStore.state.inboxPanelVisible}>
+				<InboxPanel onOpenSettings={props.onOpenSettings} onClose={() => uiStore.setInboxPanelVisible(false)} />
+			</Show>
 			<Show when={!uiStore.isDetached("file-browser")}>
 				<RetainedPanel visible={filesVisible()} retain={retainFiles()}>
 					<FileBrowserPanel
@@ -167,6 +174,16 @@ export const PanelOrchestrator: Component<PanelOrchestratorProps> = (props) => {
 						</Suspense>
 					)}
 				</Show>
+			</Show>
+			<Show when={botsUi.creating()}>
+				<Suspense>
+					<BotForm initialType={botsUi.initialType()} onClose={botsUi.closeForm} />
+				</Suspense>
+			</Show>
+			<Show when={botsUi.visible()}>
+				<Suspense>
+					<BotsDialog onClose={botsUi.close} />
+				</Suspense>
 			</Show>
 			<Show when={workflowsUi.visible()}>
 				<Show when={workflowsUi.project()} keyed>

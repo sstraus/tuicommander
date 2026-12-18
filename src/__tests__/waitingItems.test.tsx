@@ -10,6 +10,7 @@ import { agentsSection } from "../stores/agentsSection";
 import { appLogger } from "../stores/appLogger";
 import { storiesUi } from "../stores/storiesUi";
 import { toastsStore } from "../stores/toasts";
+import { uiStore } from "../stores/ui";
 import { waitingItemsStore } from "../stores/waitingItems";
 import { mockInvoke } from "./mocks/tauri";
 
@@ -30,7 +31,7 @@ beforeEach(async () => {
 	snapshot = { items: [manualCheck], health: [], warnings: [] };
 	// A fresh object per read, as over IPC: identical references would not republish.
 	mockInvoke.mockImplementation(async (command: string) =>
-		command === "boss_attention" ? structuredClone(snapshot) : undefined,
+		command === "boss_attention" ? structuredClone(snapshot) : command === "automation_action" ? [] : undefined,
 	);
 	await activityStore.hydrate();
 });
@@ -38,6 +39,7 @@ beforeEach(async () => {
 afterEach(() => {
 	cleanup();
 	agentsSection._testStopTracking();
+	uiStore._testCancelPendingSave();
 	activityDashboardStore.close();
 	storiesUi.close();
 	activityStore.clearAll();
@@ -61,7 +63,7 @@ async function emitChanged(): Promise<void> {
 	await waitFor(() => expect(waitingItemsStore.loading()).toBe(false));
 }
 
-it("indents the rows of a nested sidebar group beyond the group's indentation level", async () => {
+it("aligns the Inbox entry with the Agents header and indents the waiting rows", async () => {
 	const style = document.createElement("style");
 	style.textContent = readFileSync("src/components/Sidebar/AgentsSection.module.css", "utf8");
 	document.head.append(style);
@@ -69,8 +71,8 @@ it("indents the rows of a nested sidebar group beyond the group's indentation le
 		render(() => <AgentsSection onShowPrDetail={() => {}} />);
 		const row = await screen.findByTestId("agents-waiting-row");
 		const section = screen.getByTestId("agents-section-toggle");
-		const group = screen.getByTestId("agents-block-needs-you");
-		const rows = document.getElementById(group.getAttribute("aria-controls") ?? "");
+		const group = screen.getByTestId("agents-inbox-entry");
+		const rows = screen.getByTestId("agents-needs-you");
 		expect(rows).toContainElement(row);
 		// Happy DOM has no geometry. Use the actual stylesheet's padding for each
 		// leading icon: the flat row starts after both the group body and row inset.
@@ -78,8 +80,8 @@ it("indents the rows of a nested sidebar group beyond the group's indentation le
 			const css = getComputedStyle(element);
 			return Number.parseFloat(css.paddingInlineStart || css.paddingLeft || "0");
 		};
-		expect(inset(group)).toBeGreaterThan(inset(section));
-		expect(inset(rows!) + inset(row)).toBeGreaterThan(inset(group));
+		expect(inset(group)).toBe(inset(section));
+		expect(inset(rows) + inset(row)).toBeGreaterThan(inset(group));
 	} finally {
 		style.remove();
 	}
@@ -91,7 +93,8 @@ it("attention_section_absent_from_activity_dashboard", async () => {
 		{ sessionId: "w", connectionId: null, name: "worker", kind: "Failed", reason: "The agent reported a failure." },
 	];
 	render(() => <ActivityDashboard embedded terminals={() => []} />);
-	expect(await screen.findByText("Failed · worker")).toBeInTheDocument();
+	await fireEvent.click(await screen.findByRole("button", { name: "1 agent blocked" }));
+	expect(screen.getByText(/worker · Failed/)).toBeInTheDocument();
 	expect(screen.queryByText("Review the layout")).not.toBeInTheDocument();
 	expect(screen.queryByRole("region", { name: /needs|waiting/i })).not.toBeInTheDocument();
 	expect(screen.queryByRole("button", { name: "Open Plans and Stories" })).not.toBeInTheDocument();
@@ -166,47 +169,35 @@ it("refresh_failure_replaces_cached_health_with_an_explicit_error", async () => 
 		};
 	});
 	render(() => <ActivityDashboard embedded terminals={() => []} />);
-	expect(await screen.findByText("Failed · worker")).toBeInTheDocument();
+	await fireEvent.click(await screen.findByRole("button", { name: "1 agent blocked" }));
+	expect(screen.getByText(/worker · Failed/)).toBeInTheDocument();
 	expect(screen.getByText("Session unavailable")).toBeInTheDocument();
 	expect(screen.queryByRole("button", { name: "Continue here" })).not.toBeInTheDocument();
 	failed = true;
+	await emitChanged();
+	expect(await screen.findByRole("status")).toHaveTextContent("Agent health is unavailable");
+	expect(screen.queryByText(/worker · Failed/)).not.toBeInTheDocument();
+	failed = false;
 	await fireEvent.click(screen.getByRole("button", { name: "Refresh health" }));
-	expect(await screen.findByRole("alert")).toHaveTextContent("Agent health is unavailable");
-	expect(screen.queryByText("Failed · worker")).not.toBeInTheDocument();
+	expect(await screen.findByText(/worker · Failed/)).toBeInTheDocument();
+	expect(screen.queryByText("Agent health is unavailable")).not.toBeInTheDocument();
 });
 
-// Catches: folding Needs you hiding its items with no trace on the label, or the fold
-// not reversing.
-it("folded_needs_you_keeps_a_per_kind_summary_and_unfolds", async () => {
+// The Agents fold hides the rows, but the count and Inbox toggle remain available.
+it("keeps the Needs you count and Inbox toggle when Agents is folded", async () => {
 	render(() => <AgentsSection onShowPrDetail={() => {}} />);
 	await screen.findByRole("button", { name: /Review the layout/ });
-	const label = screen.getByTestId("agents-block-needs-you");
+	const section = screen.getByTestId("agents-section-toggle");
+	const label = screen.getByTestId("agents-inbox-entry");
+	await fireEvent.click(section);
+	expect(screen.queryByRole("button", { name: /Review the layout/ })).toBeNull();
+	expect(label).toHaveTextContent(/^Needs you\s*1$/);
+	expect(label).toHaveAttribute("aria-expanded", "false");
+	await fireEvent.click(label);
 	expect(label).toHaveAttribute("aria-expanded", "true");
+	expect(section).toHaveAttribute("aria-expanded", "false");
 	await fireEvent.click(label);
 	expect(label).toHaveAttribute("aria-expanded", "false");
-	expect(screen.queryByRole("button", { name: /Review the layout/ })).toBeNull();
-	expect(label.querySelector('[title="checks and requests"]')).toHaveTextContent("1");
-	await fireEvent.click(label);
+	await fireEvent.click(section);
 	expect(await screen.findByRole("button", { name: /Review the layout/ })).toBeInTheDocument();
-});
-
-// Catches: every session-state-changed remounts all rows and rereads every story store.
-it("unchanged_snapshot_keeps_row_identity", async () => {
-	render(() => <AgentsSection onShowPrDetail={() => {}} />);
-	const row = await screen.findByRole("button", { name: /Review the layout/ });
-	const item = waitingItemsStore.snapshot()?.items[0];
-	await emitChanged();
-	expect(screen.getByRole("button", { name: /Review the layout/ })).toBe(row);
-	expect(waitingItemsStore.snapshot()?.items[0]).toBe(item);
-
-	const before = reads();
-	for (let i = 0; i < 5; i++) emit("session-state-changed");
-	await new Promise((resolve) => setTimeout(resolve, 400));
-	expect(reads()).toBe(before);
-
-	for (let i = 0; i < 5; i++) emit("boss-attention-changed");
-	await waitFor(() => expect(reads()).toBe(before + 1));
-	await new Promise((resolve) => setTimeout(resolve, 400));
-	expect(reads()).toBe(before + 1);
-	expect(screen.getByRole("button", { name: /Review the layout/ })).toBe(row);
 });

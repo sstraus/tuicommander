@@ -245,3 +245,78 @@ async fn native_public_start_continues_after_restart_without_repeated_start() {
     drop(restarted);
     drop(dir);
 }
+
+// Catches: Automation start loses authenticated native provenance, or Stop
+// cancels another run instead of its retained Workflow binding.
+#[tokio::test]
+async fn automation_workflow_target_starts_with_owner_and_cancels_exact_run() {
+    use super::super::{RunStore, neutral_execution::NeutralStatus, runtime::RuntimeOwner};
+    use crate::automations::{
+        dispatcher::LaunchRequest, model::AutomationTarget, run::TargetBinding, targets,
+    };
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let mut f = Fixture::new();
+    f.owner = RuntimeOwner::acquire(&crate::db::path(crate::db::WORKFLOW_RUNS_DB)).unwrap();
+    f.owner.neutral_host(f.host.clone());
+    attach(&f);
+    // This native fixture waits for explicit permission; no command is approved.
+    let saved = request(&f, "commit.create", commit_request());
+    let binding = targets::launch(
+        &f.state,
+        &LaunchRequest {
+            target: AutomationTarget::Workflow {
+                publication: saved.publication,
+                inputs: saved.inputs,
+                subject: saved.subject,
+            },
+            max_duration_secs: 60,
+            run_id: "saved-workflow-automation".into(),
+            name: "Workflow automation".into(),
+            run_config: String::new(),
+            workspace: f.context.workspace_path().to_string_lossy().into(),
+            prompt: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let TargetBinding::Workflow { project, run_id } = &binding else {
+        panic!("Workflow binding required")
+    };
+    assert_eq!(project, f.context.workspace_path().to_str().unwrap());
+    let running = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let run = RunStore::open().unwrap().neutral_execution(run_id).unwrap();
+            assert_eq!(run.status, NeutralStatus::Running, "{run:?}");
+            if run.effects.values().any(|effect| !effect.dispatched) {
+                break run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("native fixture must reach its unanswered permission");
+    assert_eq!(
+        running.run.request.request_id,
+        "automation:saved-workflow-automation"
+    );
+    let state = f.state.clone();
+    let stop_binding = binding.clone();
+    tokio::task::spawn_blocking(move || targets::stop(&state, &stop_binding))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        RunStore::open()
+            .unwrap()
+            .neutral_execution(run_id)
+            .unwrap()
+            .status,
+        NeutralStatus::Cancelled
+    );
+    let state = f.state.clone();
+    tokio::task::spawn_blocking(move || targets::stop(&state, &binding))
+        .await
+        .unwrap()
+        .unwrap();
+}

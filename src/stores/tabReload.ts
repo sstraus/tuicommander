@@ -45,6 +45,8 @@ function validTab(name: string, tab: Record<string, unknown>): boolean {
 				Number.isSafeInteger(tab.prNumber) &&
 				Number(tab.prNumber) > 0
 			);
+		case "bot":
+			return strings("title", "botId");
 		case "browser":
 			return strings("title") && typeof tab.url === "string";
 		case "claude-usage":

@@ -1,5 +1,6 @@
 import { type Component, createSignal, lazy, onCleanup, Show, Suspense } from "solid-js";
 import { ApplicationOverlays } from "./components/ApplicationOverlays/ApplicationOverlays";
+import { HandToMenuHost } from "./components/Bots/HandTo";
 import { BranchSwitcher } from "./components/BranchSwitcher/BranchSwitcher";
 import { CommandPalette } from "./components/CommandPalette";
 import { urlPasteActions } from "./components/CommandPalette/urlPaste";
@@ -9,6 +10,7 @@ import { PromptDrawer } from "./components/PromptDrawer";
 import { PromptInspector } from "./components/PromptInspector/PromptInspector";
 import { PromptOverlay } from "./components/PromptOverlay";
 import type { SettingsContext } from "./components/SettingsPanel";
+import { CustomModReview } from "./components/SettingsPanel/CustomModsSection";
 import { SETTINGS_SECTION_EGO } from "./components/SettingsPanel/sections";
 import { Sidebar } from "./components/Sidebar";
 import {
@@ -970,6 +972,7 @@ const App: Component = () => {
 					/>
 				)}
 			</Show>
+			<HandToMenuHost />
 			<CommandPalette actions={actionEntries()} browserMode={!isTauri()} urlActions={paletteUrlActions} />
 
 			{/* Quick branch switcher */}
@@ -1010,6 +1013,7 @@ const App: Component = () => {
 
 			{/* MCP servers popup (per-repo) */}
 			<McpPopup onOpenSettings={openSettings} />
+			<CustomModReview />
 
 			{/* Error log panel */}
 			<ErrorLogPanel />

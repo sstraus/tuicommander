@@ -4258,7 +4258,7 @@ mod tests {
         let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let cache = dir.path().join(".cache/tuic");
         std::fs::create_dir_all(&cache).unwrap();
-        let mut daemon = tokio::process::Command::new("sh")
+        let mut daemon = tuic_ipc::process::background_tokio_command("sh")
             .args(["-c", "exec sleep 120"])
             .kill_on_drop(true)
             .spawn()

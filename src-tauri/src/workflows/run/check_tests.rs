@@ -3,7 +3,6 @@ use super::check::*;
 
 #[test]
 fn tuic_check_receipt_binds_a_clean_commit_and_reports_failures() {
-    use std::process::Command;
     let repo = tempfile::tempdir().expect("repo");
     for args in [
         vec!["init", "-q"],
@@ -11,7 +10,7 @@ fn tuic_check_receipt_binds_a_clean_commit_and_reports_failures() {
         vec!["config", "user.email", "workflow@example.test"],
     ] {
         assert!(
-            Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .args(args)
                 .current_dir(repo.path())
                 .status()
@@ -21,7 +20,7 @@ fn tuic_check_receipt_binds_a_clean_commit_and_reports_failures() {
     }
     std::fs::write(repo.path().join("file.txt"), "first\n").expect("file");
     assert!(
-        Command::new("git")
+        tuic_ipc::process::background_command("git")
             .args(["add", "file.txt"])
             .current_dir(repo.path())
             .status()
@@ -29,7 +28,7 @@ fn tuic_check_receipt_binds_a_clean_commit_and_reports_failures() {
             .success()
     );
     assert!(
-        Command::new("git")
+        tuic_ipc::process::background_command("git")
             .args(["commit", "-qm", "initial"])
             .current_dir(repo.path())
             .status()
@@ -82,7 +81,6 @@ fn cancelled_pinned_check_stops_descendants_and_fences_late_workers() {
 
 #[cfg(unix)]
 fn assert_check_tree_stops(cancel: bool) {
-    use std::process::Command;
     let repo = tempfile::tempdir().expect("repo");
     let pid_dir = tempfile::tempdir().expect("pid dir");
     let pid_file = pid_dir.path().join("worker.pid");
@@ -93,7 +91,7 @@ fn assert_check_tree_stops(cancel: bool) {
         vec!["commit", "-q", "--allow-empty", "-m", "initial"],
     ] {
         assert!(
-            Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .args(args)
                 .current_dir(repo.path())
                 .status()
@@ -174,7 +172,7 @@ fn original_process_gone_refuses_a_surviving_group_and_accepts_a_gone_one() {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let db = dir.path().join("runs.sqlite3");
     assert_eq!(original_process_gone(&db, "run:script:abc"), Ok(()));
-    let mut child = std::process::Command::new("sleep")
+    let mut child = tuic_ipc::process::background_command("sleep")
         .arg("30")
         .process_group(0)
         .spawn()
@@ -207,7 +205,7 @@ fn failing_check_reason_is_retained_bounded_and_redacted_without_rerun() {
         vec!["commit", "-q", "--allow-empty", "-m", "initial"],
     ] {
         assert!(
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .args(args)
                 .current_dir(repo.path())
                 .status()

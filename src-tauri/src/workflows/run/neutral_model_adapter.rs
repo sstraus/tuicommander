@@ -1,4 +1,5 @@
 //! Exact ACP requests; interrupted turns continue only as explicit new prompts.
+use super::factory_credentials::FactoryCredentials;
 use super::neutral_effects::{EffectCommand, NeutralEffect};
 use super::neutral_model_request::ModelRequest;
 use super::neutral_model_tools::ModelSession;
@@ -30,8 +31,11 @@ impl RuntimeOwner {
         effect: &NeutralEffect,
         runtime: &EgoAcpConfig,
         root: PathBuf,
+        credentials: &FactoryCredentials,
     ) -> Result<BTreeMap<String, Value>, String> {
-        let request = model_request(effect)?;
+        let mut request = model_request(effect)?;
+        let run = self.store.neutral_run(&effect.key.fence.run)?;
+        request.instructions = run.request.handoff.prompt(&request.instructions, None)?;
         request.validate(runtime)?;
         if effect.model_session.is_some()
             || effect.tool.is_some()
@@ -43,17 +47,51 @@ impl RuntimeOwner {
             );
         }
         let host = super::neutral_model_mcp::ModelMcpHost::new(self, effect.key.clone())?;
-        run_request(manager, &request, runtime, root, host, |session| {
-            self.neutral_effect_command(
-                &effect.key.fence.run,
-                EffectCommand::BindModel {
-                    key: effect.key.clone(),
-                    session,
-                },
-            )
-            .map(|_| ())
-        })
+        run_request(
+            manager,
+            &request,
+            runtime,
+            root,
+            Some((credentials, self, &effect.key.fence.run)),
+            host,
+            |session| {
+                self.neutral_effect_command(
+                    &effect.key.fence.run,
+                    EffectCommand::BindModel {
+                        key: effect.key.clone(),
+                        session,
+                    },
+                )
+                .map(|_| ())
+            },
+        )
         .await
+    }
+}
+
+impl RuntimeOwner {
+    async fn model_connection_env(
+        &self,
+        credentials: &FactoryCredentials,
+        run: &str,
+    ) -> Result<Option<BTreeMap<String, String>>, String> {
+        if !credentials.enabled() {
+            return Ok(None);
+        }
+        let check_live = || {
+            let snapshot = self.store.neutral_execution(run)?;
+            if snapshot.status != super::neutral_execution::NeutralStatus::Running
+                || super::store::now_ms() >= snapshot.deadline_ms
+            {
+                return Err("workflow credential launch requires a live run".to_owned());
+            }
+            Ok(())
+        };
+        check_live()?;
+        let env = credentials.connection_env(run).await?;
+        // Cancellation/expiry may commit while node resolution is in flight.
+        check_live()?;
+        Ok(env)
     }
 }
 
@@ -116,17 +154,22 @@ pub(super) async fn run_request(
     request: &ModelRequest,
     runtime: &EgoAcpConfig,
     root: PathBuf,
+    credentials: Option<(&FactoryCredentials, &RuntimeOwner, &str)>,
     host: Arc<dyn McpBridgeHost>,
     bind: impl FnOnce(ModelSession) -> Result<(), String>,
 ) -> Result<BTreeMap<String, Value>, String> {
     request.validate(runtime)?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(request.limits.timeout_ms);
+    let env = match credentials {
+        Some((credentials, owner, run)) => owner.model_connection_env(credentials, run).await?,
+        None => None,
+    };
     let connection = manager
         .connect_mediated(
             runtime,
             AcpConnectRequest {
                 root: root.clone(),
-                env: None,
+                env,
             },
             Duration::from_millis(request.limits.timeout_ms).min(INITIALIZE_TIMEOUT),
             uuid::Uuid::new_v4().to_string(),

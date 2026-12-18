@@ -5,6 +5,7 @@ use crate::workflows::WorkflowStore;
 use crate::workflows::neutral_api::model::NeutralAction;
 use crate::workflows::neutral_host::NeutralCatalogHost;
 use serde_json::json;
+use tuic_ipc::paths::CanonicalPath as _;
 
 // Catches: verification step always refused with unknown host verification check
 // in production, start JSON selecting arbitrary names, or retry losing capture.
@@ -139,7 +140,8 @@ async fn native_public_worktree_check_policy_keeps_project_identity_after_invent
         &["worktree", "add", "-b", "task", task.to_str().unwrap()],
     )
     .unwrap();
-    let task = task.canonicalize().unwrap();
+    // Production keeps the verbatim Windows spelling here (story 3581-da01).
+    let task = task.canonicalize_verbatim().unwrap();
     std::fs::rename(common.join(".tuic"), task.join(".tuic")).unwrap();
     let project = task.to_str().unwrap();
     let registry_file = config.path().join("repositories.json");
@@ -256,7 +258,7 @@ async fn native_public_worktree_check_policy_keeps_project_identity_after_invent
     let refused = f
         .host
         .verification_checks(
-            &unregistered.canonicalize().unwrap(),
+            &unregistered.canonical_path().unwrap(),
             &["exact-tree".into()],
         )
         .unwrap_err();

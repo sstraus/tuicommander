@@ -19,6 +19,14 @@ pub(crate) const OPERATIONS: &[(&str, &str)] = &[
         "Review an exact native artifact under an immutable run-wide reviewer admission budget",
     ),
     (
+        "worker.workspace",
+        "Allocate or resolve one registered run-owned linked worker checkout",
+    ),
+    (
+        "worker.integrate",
+        "Integrate one stopped worker commit, or return its conflict owner",
+    ),
+    (
         "agent.worker",
         "Run a visible worker and wait for its typed report",
     ),
@@ -178,6 +186,7 @@ pub(crate) fn native_operation_catalog() -> Result<WorkflowCatalog, String> {
                         ("name", ValueType::String, false),
                         ("idle_ms", ValueType::Integer, true),
                         ("overall_ms", ValueType::Integer, true),
+                        ("stop_on_report", ValueType::Boolean, false),
                     ]
                     .into_iter()
                     .map(|(name, value_type, required)| {
@@ -220,6 +229,10 @@ pub(crate) fn native_operation_catalog() -> Result<WorkflowCatalog, String> {
                 .into()
             } else if *name == "agent.worker.stop" {
                 BTreeSet::from(["stopped".into()])
+            } else if *name == "worker.workspace" {
+                BTreeSet::from(["ok".into(), "uncertain".into()])
+            } else if *name == "worker.integrate" {
+                BTreeSet::from(["merged".into(), "conflict".into(), "uncertain".into()])
             } else if *name == "issue.publication" {
                 BTreeSet::from(["published".into(), "refused".into(), "uncertain".into()])
             } else if name.starts_with("operator.") {

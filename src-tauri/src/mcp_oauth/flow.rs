@@ -103,7 +103,7 @@ pub(crate) struct OAuthFlowManager {
     http_client: reqwest::Client,
     /// Timeout after which a flow is considered abandoned.
     timeout: Duration,
-    pub(crate) settings_publisher: parking_lot::RwLock<crate::settings::changes::Publisher>,
+    pub(crate) settings_publisher: parking_lot::RwLock<crate::settings_changes::Publisher>,
 }
 
 impl OAuthFlowManager {

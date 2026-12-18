@@ -120,6 +120,8 @@ impl AutomationRuntime {
                     event = events.recv() => {
                         match event.as_ref().map(|shared| &shared.event) {
                             Ok(crate::state::AppEvent::AutomationRunChanged { .. }
+                                | crate::state::AppEvent::WorkflowRunChanged { .. }
+                                | crate::state::AppEvent::BossAttentionChanged
                                 | crate::state::AppEvent::ProgressRecorded { .. }
                                 | crate::state::AppEvent::PtyExit { .. }
                                 | crate::state::AppEvent::SessionClosed { .. }
@@ -231,6 +233,16 @@ impl AutomationRuntime {
 
     /// Step 8 exposes this same owner-guarded boundary through HTTP and IPC.
     pub(crate) async fn run_now(state: &Arc<AppState>, id: &str) -> Result<AutomationRun, String> {
+        Self::run_trigger(state, id, super::run::RunTrigger::Manual).await
+    }
+    pub(crate) async fn webhook(state: &Arc<AppState>, id: &str) -> Result<AutomationRun, String> {
+        Self::run_trigger(state, id, super::run::RunTrigger::Webhook).await
+    }
+    pub(crate) async fn run_trigger(
+        state: &Arc<AppState>,
+        id: &str,
+        trigger: super::run::RunTrigger,
+    ) -> Result<AutomationRun, String> {
         if state.automation_runtime.disabled.load(Ordering::Acquire) {
             return Err("Automations are disabled: this daemon runs with --no-automations".into());
         }
@@ -245,7 +257,7 @@ impl AutomationRuntime {
             runs,
             effects: NativeEffects(state.clone()),
         })
-        .run_now(id)
+        .run_trigger(id, trigger)
         .await
     }
 }

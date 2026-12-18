@@ -116,7 +116,7 @@ pub fn request() -> bool {
 /// Open the macOS System Settings pane for microphone privacy.
 #[cfg(target_os = "macos")]
 pub fn open_settings() {
-    let mut command = std::process::Command::new("open");
+    let mut command = tuic_ipc::process::background_command("open");
     command.arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone");
     if let Err(error) = tuic_core::child_reaping::spawn_reaped(command) {
         tracing::warn!(source = "dictation", %error, "Failed to open microphone settings");

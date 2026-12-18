@@ -1,5 +1,5 @@
 import intentMarker from "../../../src-tauri/crates/tuic-terminal/src/intent_marker.json";
-import { AGENT_BULLETS, ANSWER_MARKER_RE, splitIntentAnswer } from "../../utils/replyMarkers";
+import { AGENT_BULLETS, ANSWER_MARKER_RE, isTerminalSuggestLine, splitIntentAnswer } from "../../utils/replyMarkers";
 
 export { AGENT_BULLETS, ANSWER_MARKER_RE, splitIntentAnswer } from "../../utils/replyMarkers";
 
@@ -69,6 +69,23 @@ const ANSWER_STRUCTURE_RE = /^ {2,}(?:[-*+•] |\d+[.)] |\||>)/;
 /** Codex's indented turn-duration footer is terminal status, not answer prose. */
 const CODEX_FOOTER_RE =
 	/^\s*Worked for \d+(?:\.\d+)?(?:ms|[smh])(?:\s+\d+(?:\.\d+)?(?:ms|[smh]))*(?:\s*•\s*\d{1,2}:\d{2})?\s*$/;
+
+/** A native reply's answer marker sits at column 0, with no agent bullet or indent. */
+const NATIVE_ANSWER_RE = /^\u{1F4AC} /u;
+/** Rows that end a native (ego) turn: prompt echo, tool rows, notices, the busy line. */
+const NATIVE_TURN_BOUNDARY_RE =
+	/^(?:> |[\u2713\u2717] |\u03b5go: |[\u25d0\u25d1\u25d2\u25d3] |\s*[\u25cf\u23fa\u276f\u203a])/u;
+
+/** A row a native reply's gutter never bridges. */
+function isNativeTurnBoundary(text: string): boolean {
+	return (
+		NATIVE_TURN_BOUNDARY_RE.test(text) ||
+		TOOL_RECEIPT_RE.test(text) ||
+		CODEX_FOOTER_RE.test(text) ||
+		SUGGEST_ANCHOR_RE.test(text) ||
+		INTENT_HIGHLIGHT_RE.test(text)
+	);
+}
 
 /** A new output, prompt, status or protocol row cannot belong to an answer. */
 function isAnswerBoundary(text: string): boolean {
@@ -211,19 +228,35 @@ export function answerBlockRanges(blocks: readonly ChatBlock[]): [number, number
  *  first `|` to arrive on a wrapped continuation line, so a row like
  *  `suggest: long item that wraps...` (with the pipe on the next row) is
  *  still a new block boundary and the walk MUST stop here. (#1380-3b9c) */
-const SUGGEST_STOP_RE = new RegExp(`^[\\t ]*(?:[${AGENT_BULLETS}][\\t ]+)?suggest:\\s+\\S`);
+const SUGGEST_STOP_RE = new RegExp(`^[\\t ]*(?:[${AGENT_BULLETS}][\\t ]+)?suggest:`);
+
+/** Rows an agent may hard-wrap a token onto after its anchor. More than the parser
+ *  joins: a longer list gives no chips, but must not show up in pieces either. */
+const MAX_TAIL_ROWS = 8;
+
+/** Column 0 only: a hard-wrapped item is indented and may start with such a glyph. */
+const BLOCK_GLYPH_RE = new RegExp(`^[${AGENT_BULLETS}❯›]`);
+
+function startsNewBlock(text: string): boolean {
+	return [SUGGEST_STOP_RE, INTENT_RE, BLOCK_GLYPH_RE, ANSWER_MARKER_RE, FENCE_RE].some((re) => re.test(text));
+}
 
 /**
  * Given a suggest anchor row at `anchorIndex`, return the 0-based indexes of
  * subsequent rows that should be visually hidden as continuations of the same
- * `suggest: [ … ]` block.
+ * `suggest: [ … ]` block. A single-line suggest closes on the anchor itself, so
+ * nothing extra is hidden.
  *
- * The bracket pair bounds the token: the closing `]` is a hard terminator, so
- * the walk simply hides every row after the anchor up to and including the row
- * that carries `]`. A single-line suggest closes on the anchor itself → nothing
- * extra to hide. A new `suggest:`/`intent:` token before the `]` stops the walk
- * defensively. Because the `]` bounds the block, stray pipe rows (Makefile /
- * mermaid / tables) can never be swallowed.
+ * Rows the terminal wrapped from the anchor's line are part of it, so they are
+ * always hidden, closed or not. Rows the agent wrapped look like any other row.
+ * They are hidden only when the list closes and the joined line is one the reply
+ * grammar accepts, as the Rust parser that turns it into chips. The walk reads at
+ * most [`MAX_TAIL_ROWS`] of them and stops at a blank row or a new block. Rows the
+ * terminal wrapped from them belong to their line and do not count.
+ *
+ * A list that never closes on the known rows, or a stray `]` that does not make a
+ * list, leaves the agent's rows visible. A recap cut off before its `]` would else
+ * hide the output below it, up to the agent's input box.
  */
 export function continuationRowsAfterSuggest(
 	anchorIndex: number,
@@ -234,16 +267,31 @@ export function continuationRowsAfterSuggest(
 	// Single-line bracketed suggest closes on the anchor row.
 	if (!anchor || anchor.text.includes("]")) return [];
 	const hidden: number[] = [];
+	// Leading rows of `hidden` that the terminal wrapped from the anchor's line.
+	let softRows = 0;
+	// Rows in `hidden` that the agent wrapped. Only these count towards the bound.
+	let agentRows = 0;
+	// The logical line read so far. An agent wrap joins with one space, as in Rust.
+	let line = anchor.text;
+	let closed = false;
 	for (let i = anchorIndex + 1; i < totalRows; i++) {
 		const row = getRow(i);
 		if (!row) break;
-		// A new token begins a different block — stop before it.
-		if (SUGGEST_STOP_RE.test(row.text) || INTENT_RE.test(row.text)) break;
+		if (row.isWrapped) {
+			if (softRows === hidden.length) softRows++;
+			line += row.text;
+		} else {
+			if (row.text.trim() === "" || agentRows >= MAX_TAIL_ROWS || startsNewBlock(row.text)) break;
+			agentRows++;
+			line = `${line.trimEnd()} ${row.text.trimStart()}`;
+		}
 		hidden.push(i);
-		// The closing `]` ends the bracketed token — hide it, then stop.
-		if (row.text.includes("]")) break;
+		if (row.text.includes("]")) {
+			closed = true;
+			break;
+		}
 	}
-	return hidden;
+	return closed && isTerminalSuggestLine(line) ? hidden : hidden.slice(0, softRows);
 }
 
 /**
@@ -313,6 +361,7 @@ export function planSuggestOverlay(
 	const blocks: OverlayBlock[] = [];
 	const parts: string[] = [];
 	let lastAnswerEnd: number | undefined;
+	let lastAnswerNative = false;
 	let inFence = false;
 	for (let row = firstRow; row < totalRows; row++) {
 		const snapshot = getRow(row);
@@ -369,16 +418,23 @@ export function planSuggestOverlay(
 			// their blank separators and indented headings. A later answer must
 			// close the gap: trailing blanks/prose never inherit the gutter.
 			if (lastAnswerEnd !== undefined) {
+				// Native column-zero replies (ego) put lists, tables and plain
+				// paragraphs at column 0 too, so one reply keeps one gutter until
+				// the turn ends; indented agents keep the stricter scope rule.
+				const native = lastAnswerNative && NATIVE_ANSWER_RE.test(text);
 				let gap = lastAnswerEnd + 1;
 				for (; gap < row; gap++) {
 					const between = getRow(gap);
-					if (!between) break;
-					if (between.text.trim() === "") continue;
+					// The live canvas frame keeps no row object for a blank row; both
+					// answers around the gap are present, so a missing row is a blank one.
+					if (!between || between.text.trim() === "") continue;
+					if (between.isWrapped) continue;
 					if (
-						!between.isWrapped &&
-						(!ANSWER_CONTINUATION_RE.test(between.text) ||
-							isAnswerBoundary(between.text) ||
-							ANSWER_STRUCTURE_RE.test(between.text))
+						native
+							? isNativeTurnBoundary(between.text)
+							: !ANSWER_CONTINUATION_RE.test(between.text) ||
+								isAnswerBoundary(between.text) ||
+								ANSWER_STRUCTURE_RE.test(between.text)
 					)
 						break;
 				}
@@ -390,6 +446,7 @@ export function planSuggestOverlay(
 				}
 			}
 			lastAnswerEnd = last;
+			lastAnswerNative = NATIVE_ANSWER_RE.test(text);
 			for (; row <= last; row++) {
 				blocks.push({ row, kind: "answer" });
 				parts.push(`a${row}`);
@@ -450,6 +507,7 @@ export function planSuggestOverlay(
 					parts.push(`a${answerRow}${answerRow === first.row ? `:${startColumn}` : ""}`);
 				}
 				lastAnswerEnd = last;
+				lastAnswerNative = false;
 				row = last;
 			}
 		}

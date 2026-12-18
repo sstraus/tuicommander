@@ -203,7 +203,7 @@ pub(super) async fn put_notification_config(
     }
     match crate::config::save_notification_config(request.base, request.config) {
         Ok(()) => {
-            crate::settings::api::publish_change(&state, "notifications", true);
+            crate::settings_changes::publish_change(&state, "notifications", true);
             (StatusCode::OK, Json(serde_json::json!({"ok": true})))
         }
         Err(e) => (
@@ -239,7 +239,7 @@ pub(super) async fn put_ui_prefs(
     match crate::config::save_ui_prefs(request.base, request.config) {
         Ok(changed) => {
             if changed {
-                crate::settings::api::publish_change(&state, "preferences", true);
+                crate::settings_changes::publish_change(&state, "preferences", true);
             }
             (StatusCode::OK, Json(serde_json::json!({"ok": true})))
         }
@@ -264,7 +264,7 @@ pub(super) async fn put_repo_settings(
     }
     match crate::config::save_repo_settings(request.base, request.config) {
         Ok(()) => {
-            crate::settings::api::publish_change(&state, "repositories", true);
+            crate::settings_changes::publish_change(&state, "repositories", true);
             (StatusCode::OK, Json(serde_json::json!({"ok": true})))
         }
         Err(e) => (
@@ -348,7 +348,7 @@ pub(super) async fn put_pane_layout(
     }
     match crate::config::save_pane_layout(request.base, request.config) {
         Ok(()) => {
-            crate::settings::api::publish_change(&state, "pane_layout", true);
+            crate::settings_changes::publish_change(&state, "pane_layout", true);
             (StatusCode::OK, Json(serde_json::json!({"ok": true})))
         }
         Err(e) => (
@@ -403,7 +403,7 @@ pub(super) async fn put_prompt_library(
     }
     match crate::config::save_prompt_library(request.base, request.config) {
         Ok(()) => {
-            crate::settings::api::publish_change(&state, "prompts", true);
+            crate::settings_changes::publish_change(&state, "prompts", true);
             (StatusCode::OK, Json(serde_json::json!({"ok": true})))
         }
         Err(e) => (
@@ -429,7 +429,7 @@ pub(super) async fn put_repo_defaults(
     }
     match crate::config::save_repo_defaults(request.base, request.config) {
         Ok(()) => {
-            crate::settings::api::publish_change(&state, "repo_defaults", true);
+            crate::settings_changes::publish_change(&state, "repo_defaults", true);
             (StatusCode::OK, Json(serde_json::json!({"ok": true})))
         }
         Err(e) => (
@@ -514,7 +514,7 @@ pub(super) async fn put_keybindings(
     }
     match crate::config::save_keybindings(request.base, request.config) {
         Ok(()) => {
-            crate::settings::api::publish_change(&state, "keybindings", true);
+            crate::settings_changes::publish_change(&state, "keybindings", true);
             (StatusCode::OK, Json(serde_json::json!({"ok": true})))
         }
         Err(e) => (
@@ -551,7 +551,7 @@ pub(super) async fn put_agents_config(
     }
     match crate::config::save_agents_config(request.base, request.config) {
         Ok(()) => {
-            crate::settings::api::publish_change(&state, "agents", true);
+            crate::settings_changes::publish_change(&state, "agents", true);
             (StatusCode::OK, Json(serde_json::json!({"ok": true})))
         }
         Err(e) => (

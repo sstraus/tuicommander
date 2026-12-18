@@ -666,3 +666,71 @@ fn shared_api_persists_close_on_finish_and_defaults_to_false() {
         );
     }
 }
+
+// Catches: skipped/successful runs or old/future failures becoming alerts, a ten-run
+// page hiding failures, and creation time hiding a long-running failure completed today.
+#[test]
+fn activity_alerts_use_finished_24h_window_without_history_page_or_output() {
+    let (_dir, definitions, owner) = setup();
+    let runs = owner.store();
+    let definition = serde_json::from_value(definition("alerts")).unwrap();
+    let now_ms = now().timestamp_millis();
+    let cutoff = now_ms - 86_400_000;
+    let mut expected = Vec::new();
+    for (index, (status, finished, actionable)) in [
+        (RunStatus::Failed, cutoff - 1, false),
+        (RunStatus::Failed, cutoff, true),
+        (RunStatus::TimedOut, now_ms, true),
+        (RunStatus::Failed, now_ms + 1, false),
+        (RunStatus::Completed, now_ms, false),
+        (RunStatus::SkippedOverlap, now_ms, false),
+        (RunStatus::SkippedPrecheck, now_ms, false),
+        (RunStatus::Interrupted, now_ms, false),
+        (RunStatus::Unknown, now_ms, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = runs
+            .reserve(&definition, RunTrigger::Manual, cutoff - 100 - index as i64)
+            .unwrap()
+            .unwrap();
+        runs.transition(
+            &run.id,
+            status,
+            RunDetails {
+                stdout: Some("not an alert payload".repeat(5000)),
+                ..Default::default()
+            },
+            finished,
+        )
+        .unwrap();
+        if actionable {
+            expected.push(run.id);
+        }
+    }
+    for index in 0..12 {
+        let run = runs
+            .reserve(&definition, RunTrigger::Manual, now_ms - 20 + index)
+            .unwrap()
+            .unwrap();
+        runs.transition(&run.id, RunStatus::Failed, RunDetails::default(), now_ms)
+            .unwrap();
+        expected.push(run.id);
+    }
+    let alerts = call(&definitions, runs, json!({"action":"activity_alerts"})).unwrap();
+    let mut actual: Vec<_> = alerts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            assert_eq!(row["name"], "Review");
+            assert!(row.get("stdout").is_none());
+            assert!(row.get("definition").is_none());
+            row["id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+}

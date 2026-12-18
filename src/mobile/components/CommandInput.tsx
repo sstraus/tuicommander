@@ -81,7 +81,7 @@ export function CommandInput(props: CommandInputProps) {
 	}
 	onCleanup(cancelPress);
 	function startPress(event: PointerEvent) {
-		if (event.button !== 0 || submitting()) return;
+		if (event.button !== 0 || submitting() || uploading()) return;
 		cancelPress();
 		held = false;
 		pressTimer = setTimeout(() => {
@@ -326,36 +326,48 @@ export function CommandInput(props: CommandInputProps) {
 		textareaEl.focus();
 	}
 
-	async function attachFile(file: File): Promise<void> {
+	let disposed = false;
+	onCleanup(() => {
+		disposed = true;
+	});
+	async function attachFiles(files: File[]): Promise<void> {
+		if (!files.length || uploading() || submitting() || atomicReply() || props.sessionExists === false) return;
 		const sessionId = props.sessionId;
-		setUploading(file.name);
+		const ownsDraft = () => !disposed && props.sessionId === sessionId && props.sessionExists !== false;
+		browserDictation.cancel();
+		setUploading(files[0].name);
 		try {
-			const receipt = await uploadAttachment(file, { kind: "pty", id: sessionId });
-			if (receipt.notice) toastsStore.add("Attachment access", receipt.notice, "warn", true);
-			// The textarea now holds another session's draft: never add this path to it.
-			if (props.sessionId !== sessionId) {
-				toastsStore.add(
-					"Attachment not added",
-					`The session changed during the upload. The file is at @${receipt.path}`,
-					"warn",
-					true,
-				);
-				return;
+			for (const file of files) {
+				if (!ownsDraft()) break;
+				setUploading(file.name);
+				try {
+					const receipt = await uploadAttachment(file, { kind: "pty", id: sessionId });
+					if (receipt.notice) toastsStore.add("Attachment access", receipt.notice, "warn", true);
+					if (!ownsDraft()) {
+						toastsStore.add(
+							"Attachment not added",
+							`The session changed during the upload. ${file.name} is at @${receipt.path}`,
+							"warn",
+							true,
+						);
+						break;
+					}
+					const current = textareaEl?.value ?? value();
+					const next = `${current}${current && !/\s$/.test(current) ? " " : ""}@${receipt.path}`;
+					setValue(next);
+					syncDelta(next);
+					if (textareaEl) {
+						textareaEl.value = next;
+						autoResize();
+					}
+				} catch (err) {
+					const message = err instanceof Error ? err.message : String(err);
+					toastsStore.add("Attachment failed", `${file.name}: ${message}`, "error", true);
+				}
 			}
-			const current = textareaEl?.value ?? value();
-			const next = `${current}${current && !/\s$/.test(current) ? " " : ""}@${receipt.path}`;
-			setValue(next);
-			syncDelta(next);
-			if (textareaEl) {
-				textareaEl.value = next;
-				textareaEl.focus();
-				autoResize();
-			}
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			toastsStore.add("Attachment failed", message, "error", true);
 		} finally {
 			setUploading(null);
+			if (ownsDraft()) textareaEl?.focus();
 		}
 	}
 
@@ -443,7 +455,7 @@ export function CommandInput(props: CommandInputProps) {
 	async function send() {
 		sendTrace.record("send");
 		const text = (textareaEl?.value ?? value()).trim();
-		if (!text || props.sessionExists === false || submitting()) return;
+		if (!text || props.sessionExists === false || submitting() || uploading()) return;
 		const sessionId = props.sessionId;
 		const agentType = props.agentType;
 
@@ -701,7 +713,7 @@ export function CommandInput(props: CommandInputProps) {
 			<MobileComposerMenu
 				disabled={submitting() || props.sessionExists === false}
 				uploading={!!uploading()}
-				onAttach={atomicReply() ? undefined : (file) => void attachFile(file)}
+				onAttach={atomicReply() ? undefined : (files) => void attachFiles(files)}
 				onQueue={() => void queueDraft()}
 				queueDisabled={!value().trim()}
 				queueOnly={queueMenu()}
@@ -748,7 +760,7 @@ export function CommandInput(props: CommandInputProps) {
 				class={styles.send}
 				type="button"
 				aria-label="Send"
-				disabled={props.sessionExists === false || submitting()}
+				disabled={props.sessionExists === false || submitting() || !!uploading()}
 				aria-haspopup="menu"
 				aria-expanded={queueMenu()}
 				ref={sendButton}

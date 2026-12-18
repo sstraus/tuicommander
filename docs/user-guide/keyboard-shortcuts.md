@@ -315,7 +315,7 @@ Hold `Cmd` alone (`Ctrl` on Windows/Linux) for 450 ms to show shortcut badges on
 | `activity-dashboard` | `Cmd+Shift+A` | Activity dashboard |
 | `toggle-error-log` | `Cmd+Shift+E` | Toggle error log |
 | `toggle-mcp-popup` | `Cmd+Shift+I` | MCP servers popup (per-repo) |
-| `switch-branch-1..9` | `Cmd+Ctrl+1..9` | Switch to branch N |
+| `switch-branch-1..9` | `Cmd+Ctrl+1..9` | Sidebar: Orchestrator (1), Architect (2), visible branches (3–9); Global Workspace: tab N |
 | `scroll-to-top` | `Cmd+Home` | Scroll to top |
 | `scroll-to-bottom` | `Cmd+End` | Scroll to bottom |
 | `scroll-page-up` | `Shift+PageUp` | Scroll page up |

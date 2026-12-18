@@ -105,19 +105,6 @@ fn resolve_cli_uncached(name: &str) -> String {
     name.to_string()
 }
 
-/// Apply `CREATE_NO_WINDOW` on Windows to suppress console window flash.
-///
-/// No-op on other platforms. Use for background `.output()` and piped
-/// `.spawn()` calls — never for interactive processes that need a visible window.
-pub fn apply_no_window(_cmd: &mut std::process::Command) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        _cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-}
-
 /// Expand a leading `~` or `~/` to `$HOME`. `std::process::Command` and
 /// `std::fs` APIs do not invoke a shell, so tilde is treated as a literal
 /// character and the OS returns ENOENT.
@@ -170,9 +157,8 @@ pub fn which_cli(name: &str) -> Option<String> {
     } else {
         "which"
     };
-    let mut cmd = std::process::Command::new(checker);
+    let mut cmd = tuic_ipc::process::background_command(checker);
     cmd.arg(name);
-    apply_no_window(&mut cmd);
     if let Ok(output) = cmd.output()
         && output.status.success()
         && let Some(line) = String::from_utf8_lossy(&output.stdout).lines().next()

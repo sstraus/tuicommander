@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -158,7 +158,7 @@ pub fn launch(log: &str, command: &[String]) -> Result<(), String> {
         &caller,
         &serde_json::json!({"status": "retrying", "attempts": 0}),
     )?;
-    let mut runner = Command::new(exe);
+    let mut runner = tuic_ipc::process::background_command(exe);
     runner.env("TUIC_BG_COMPLETION_ORIGIN", &origin);
     runner.env(LEGACY_HOST_ENV, if legacy_host { "1" } else { "0" });
     #[cfg(unix)]
@@ -234,7 +234,7 @@ pub fn run(log: &str, caller: &str, command: &[String]) -> Result<(), String> {
     writeln!(output, "tuic bg: command={full_command}")
         .map_err(|e| format!("Cannot write background log header {log}: {e}"))?;
     let stderr = output.try_clone().map_err(|e| e.to_string())?;
-    let mut process = Command::new(&command[0]);
+    let mut process = tuic_ipc::process::background_command(&command[0]);
     process
         .args(&command[1..])
         // The command is not the foreground peer. A detached reviewer that

@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 #[cfg(feature = "desktop")]
@@ -5349,7 +5347,7 @@ mod tests {
         println!("GraphQL returned {} PRs", graphql_prs.len());
 
         // 6. Compare with gh CLI (if available)
-        let gh_output = Command::new(crate::agent::resolve_cli("gh"))
+        let gh_output = tuic_ipc::process::background_command(crate::agent::resolve_cli("gh"))
             .current_dir(&repo_root)
             .args([
                 "pr",

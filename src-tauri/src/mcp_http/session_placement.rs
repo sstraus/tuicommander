@@ -30,14 +30,15 @@ pub(super) fn declare_worktree(
     if !crate::fs::is_absolute_on_any_platform(path) {
         return Err("worktree_path must be an absolute existing worktree path".into());
     }
-    let target = std::fs::canonicalize(path).map_err(|e| format!("Unknown worktree path: {e}"))?;
+    let target = tuic_ipc::paths::canonicalize_verbatim(path)
+        .map_err(|e| format!("Unknown worktree path: {e}"))?;
     let launch_cwd = state
         .session_maps
         .sessions
         .get(session_id)
         .and_then(|session| session.lock().initial_cwd.clone())
         .ok_or("Caller has no live session launch directory")?;
-    let launch = std::fs::canonicalize(&launch_cwd)
+    let launch = tuic_ipc::paths::canonicalize_verbatim(&launch_cwd)
         .map_err(|e| format!("Caller launch directory is unavailable: {e}"))?;
     let config = crate::config::load_repositories();
     let repos = config["repos"]
@@ -50,14 +51,14 @@ pub(super) fn declare_worktree(
         if repo.get("connectionId").and_then(|v| v.as_str()).is_some() {
             continue;
         }
-        let Ok(root) = std::fs::canonicalize(repo_path) else {
+        let Ok(root) = tuic_ipc::paths::canonicalize_verbatim(repo_path) else {
             continue;
         };
         let Ok(worktrees) = crate::worktree::get_worktree_paths(repo_path.clone()) else {
             continue;
         };
         for (workspace_id, worktree) in worktrees {
-            let Ok(checkout) = std::fs::canonicalize(&worktree.path) else {
+            let Ok(checkout) = tuic_ipc::paths::canonicalize_verbatim(&worktree.path) else {
                 continue;
             };
             if launch.starts_with(&checkout) && checkout.components().count() > owner_depth {

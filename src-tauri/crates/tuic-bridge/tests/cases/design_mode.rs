@@ -3,13 +3,14 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use tuic_ipc::paths::CanonicalPath as _;
 
 fn install(dir: &Path) -> std::path::PathBuf {
     let repo = dir.join("repo");
     std::fs::create_dir(&repo).unwrap();
     assert!(
-        Command::new("git")
+        tuic_ipc::process::background_command("git")
             .arg("init")
             .arg(&repo)
             .output()
@@ -33,7 +34,7 @@ fn install(dir: &Path) -> std::path::PathBuf {
         .unwrap();
     });
     let profile = dir.join("profile");
-    let result = Command::new(env!("CARGO_BIN_EXE_tuic-bridge"))
+    let result = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic-bridge"))
         .arg("--design-install")
         .arg(&profile)
         .arg(&repo)
@@ -81,13 +82,14 @@ fn design_mode_native_host_replies_to_a_framed_version_mismatch() {
     let dir = scratch();
     let profile = install(dir.path());
     // Installation's health listener is gone; a bypass would return an IPC failure instead.
-    let mut host = Command::new(profile.join("tuic-design-host/tuic-design-host"))
-        .arg("chrome-extension://eefbgjmmpaimpeaflioojmdipmfchefo/")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut host =
+        tuic_ipc::process::background_command(profile.join("tuic-design-host/tuic-design-host"))
+            .arg("chrome-extension://eefbgjmmpaimpeaflioojmdipmfchefo/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
     let request =
         serde_json::to_vec(&json!({"id":"old-client","version":"1.0.0","action":"hello"})).unwrap();
     let mut input = host.stdin.take().unwrap();
@@ -179,7 +181,7 @@ fn design_mode_real_native_port_preserves_command_reply_correlation_and_disconne
     // The installer listener has closed, but Unix socket names persist until unlinked.
     std::fs::remove_file(dir.path().join("s")).unwrap();
     let listener = UnixListener::bind(dir.path().join("s")).unwrap();
-    let repo = dir.path().join("repo").canonicalize().unwrap();
+    let repo = dir.path().join("repo").canonical_path().unwrap();
     let expected_repo = repo.clone();
     let server = std::thread::spawn(move || {
         let mut requests = 0;
@@ -211,13 +213,14 @@ fn design_mode_real_native_port_preserves_command_reply_correlation_and_disconne
             requests += 1;
         }
     });
-    let mut host = Command::new(profile.join("tuic-design-host/tuic-design-host"))
-        .arg("chrome-extension://eefbgjmmpaimpeaflioojmdipmfchefo/")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut host =
+        tuic_ipc::process::background_command(profile.join("tuic-design-host/tuic-design-host"))
+            .arg("chrome-extension://eefbgjmmpaimpeaflioojmdipmfchefo/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
     let mut input = host.stdin.take().unwrap();
     let mut output = host.stdout.take().unwrap();
     native_send(
@@ -248,7 +251,7 @@ fn design_mode_real_native_port_times_out_a_mute_ipc_reply() {
     // The installer listener has closed, but Unix socket names persist until unlinked.
     std::fs::remove_file(dir.path().join("s")).unwrap();
     let listener = UnixListener::bind(dir.path().join("s")).unwrap();
-    let repo = dir.path().join("repo").canonicalize().unwrap();
+    let repo = dir.path().join("repo").canonical_path().unwrap();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -262,13 +265,14 @@ fn design_mode_real_native_port_times_out_a_mute_ipc_reply() {
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
     });
-    let mut host = Command::new(profile.join("tuic-design-host/tuic-design-host"))
-        .arg("chrome-extension://eefbgjmmpaimpeaflioojmdipmfchefo/")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut host =
+        tuic_ipc::process::background_command(profile.join("tuic-design-host/tuic-design-host"))
+            .arg("chrome-extension://eefbgjmmpaimpeaflioojmdipmfchefo/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
     let mut input = host.stdin.take().unwrap();
     let mut output = host.stdout.take().unwrap();
     native_send(

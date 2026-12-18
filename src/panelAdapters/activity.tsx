@@ -70,6 +70,7 @@ const DetachedActivityDashboard: Component<{ params: URLSearchParams }> = () => 
 			terminals={rows}
 			onOpenSession={(sessionId, connectionId) => void emitAction("attention-session", { sessionId, connectionId })}
 			onOpenRun={(id) => void emitAction("open-run", { id })}
+			onOpenRuns={() => void emitAction("open-runs", {})}
 			onSelect={(id) => void emitAction("navigate", { termId: id })}
 			onPromote={(id) => void emitAction("promote", { termId: id })}
 		/>
@@ -93,6 +94,11 @@ export const activityPanelAdapter: PanelAdapter = {
 				void invoke("focus_main_window");
 				navigateToTerminal(id);
 			}
+			return;
+		}
+		if (action === "open-runs") {
+			void invoke("focus_main_window");
+			automationsUi.openRuns({ connectionId: undefined });
 			return;
 		}
 		if (action === "open-run" && typeof d?.id === "string") {

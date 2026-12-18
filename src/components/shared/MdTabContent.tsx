@@ -26,6 +26,7 @@ const GithubOpsDashboard = lazy(() =>
 	import("../GithubOpsDashboard").then((module) => ({ default: module.GithubOpsDashboard })),
 );
 const BrowserTab = lazy(() => import("../BrowserTab").then((module) => ({ default: module.BrowserTab })));
+const BotWorkspace = lazy(() => import("../Bots/BotWorkspace").then((module) => ({ default: module.BotWorkspace })));
 const TasksShell = lazy(() => import("../Tasks/TasksShell").then((module) => ({ default: module.TasksShell })));
 const HtmlPreviewTab = lazy(() => import("../HtmlPreviewTab").then((module) => ({ default: module.HtmlPreviewTab })));
 const MarkdownTab = lazy(() => import("../MarkdownTab").then((module) => ({ default: module.MarkdownTab })));
@@ -48,6 +49,7 @@ export const MdTabContent: Component<{ tab: MdTabData; onClose: () => void; visi
 				if (tab.type === "command-overview") return <CommandOverview />;
 				if (tab.type === "browser")
 					return <BrowserTab tab={tab as BrowserTabData} onClose={props.onClose} visible={props.visible} />;
+				if (tab.type === "bot") return <BotWorkspace botId={tab.botId} visible={props.visible} />;
 				if (tab.type === "tasks") return <TasksShell visible={props.visible} />;
 				if (tab.type === "plugin-panel")
 					return <PluginPanel tab={tab} onClose={props.onClose} visible={props.visible} />;

@@ -281,7 +281,7 @@ mod tests {
         mode: &str,
     ) -> serde_json::Value {
         use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
         let source = serde_json::to_string(&opencode_plugin_source()).unwrap();
         let events = serde_json::to_string(events).unwrap();
@@ -328,7 +328,7 @@ clearTimeout(guard);
 process.stdout.write(JSON.stringify({{trace, cleanup: writes, subscribed}}));
 "#
         );
-        let mut command = Command::new("node");
+        let mut command = tuic_ipc::process::background_command("node");
         command.arg("--input-type=module").arg("-").arg(mode);
         if in_tuic {
             command.env("TUIC_SESSION", "fixture-owner");

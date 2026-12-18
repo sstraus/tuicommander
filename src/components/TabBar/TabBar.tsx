@@ -424,6 +424,7 @@ export const TabBar: Component<TabBarProps> = (props) => {
 			);
 		}
 		const diagnostics: ContextMenuItem[] = [...sessionCopyItems()];
+		items.push(...sessionCopyItems("alias"));
 		// Global workspace promote/unpromote
 		const isPromoted = globalWorkspaceStore.isPromoted(id);
 		items.push(

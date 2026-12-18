@@ -3,6 +3,7 @@ use super::check::{clean_artifact, git_output};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use tuic_ipc::paths::CanonicalPath as _;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,10 +51,14 @@ impl CoarseWorkspace {
         mutation: WorkspaceMutation,
     ) -> Result<Self, String> {
         let path = path
-            .canonicalize()
+            .canonicalize_verbatim()
             .map_err(|e| format!("coarse workspace: {e}"))?;
         let top = git_output(&path, &["rev-parse", "--show-toplevel"])?;
-        if Path::new(&top).canonicalize().map_err(|e| e.to_string())? != path {
+        if Path::new(&top)
+            .canonicalize_verbatim()
+            .map_err(|e| e.to_string())?
+            != path
+        {
             return Err("coarse workspace must be the exact checkout root".into());
         }
         let git_dir = git_output(&path, &["rev-parse", "--absolute-git-dir"])?;
@@ -71,7 +76,11 @@ impl CoarseWorkspace {
     }
 
     pub(super) fn verify_identity(&self) -> Result<(), String> {
-        if self.path.canonicalize().map_err(|e| e.to_string())? != self.path
+        if self
+            .path
+            .canonicalize_verbatim()
+            .map_err(|e| e.to_string())?
+            != self.path
             || git_output(&self.path, &["rev-parse", "--absolute-git-dir"])? != self.git_dir
         {
             return Err(

@@ -215,7 +215,8 @@ async fn execute(state: &Arc<AppState>, run: Run) -> Result<serde_json::Value, S
     if run.names.is_empty() || run.names.len() > 16 || run.names.iter().any(|n| !valid_name(n)) {
         return Err("Invalid secret names".into());
     }
-    let cwd = std::fs::canonicalize(&run.cwd).map_err(|_| "Invalid working directory")?;
+    let cwd = tuic_ipc::paths::canonicalize_verbatim(&run.cwd)
+        .map_err(|_| "Invalid working directory")?;
     if !cwd.is_dir() {
         return Err("Working directory is not a directory".into());
     }
@@ -262,7 +263,8 @@ async fn execute(state: &Arc<AppState>, run: Run) -> Result<serde_json::Value, S
 fn resolve_program(program: &str) -> Result<std::path::PathBuf, String> {
     let path = std::path::Path::new(program);
     if path.is_absolute() {
-        return std::fs::canonicalize(path).map_err(|_| "Program was not found".into());
+        return tuic_ipc::paths::canonicalize_verbatim(path)
+            .map_err(|_| "Program was not found".into());
     }
     if program.contains(['/', '\\']) {
         return Err("Program must be an absolute path or executable name".into());
@@ -277,7 +279,7 @@ fn resolve_program(program: &str) -> Result<std::path::PathBuf, String> {
         let candidates = [dir.join(program)];
         for candidate in candidates {
             if candidate.is_file() {
-                return std::fs::canonicalize(candidate)
+                return tuic_ipc::paths::canonicalize_verbatim(candidate)
                     .map_err(|_| "Program was not found".into());
             }
         }
@@ -300,7 +302,7 @@ async fn run_child_within(
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value, String> {
     use std::process::Stdio;
-    let mut command = tokio::process::Command::new(&argv[0]);
+    let mut command = tuic_ipc::process::background_tokio_command(&argv[0]);
     command.env_clear();
     for name in [
         "PATH",
@@ -341,8 +343,6 @@ async fn run_child_within(
             });
         }
     }
-    #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let mut child = command
         .spawn()
         .map_err(|_| "Secret command could not start")?;

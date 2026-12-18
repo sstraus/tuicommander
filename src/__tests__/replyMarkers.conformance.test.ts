@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import cases from "../../src-tauri/crates/tuic-terminal/src/reply_marker_cases.json";
 import { answerMarkerOffset, INTENT_HIGHLIGHT_RE, SUGGEST_ANCHOR_RE } from "../components/Terminal/suggestOverlay";
-import { projectChatProtocolText, REPLY_BULLET_BEFORE_ANSWER_RE, stripReplyBullet } from "../utils/replyMarkers";
+import {
+	isTerminalSuggestLine,
+	projectChatProtocolText,
+	REPLY_BULLET_BEFORE_ANSWER_RE,
+	stripReplyBullet,
+} from "../utils/replyMarkers";
 import { stripAnswerMarkers, stripChatAnswerMarkers } from "../utils/stripAnswerMarkers";
 
 describe("reply marker conformance", () => {
@@ -11,6 +16,8 @@ describe("reply marker conformance", () => {
 			const projected = projectChatProtocolText(test.input);
 			expect.soft(projected.intent, test.name).toEqual(test.intent);
 			expect.soft(projected.suggestions, test.name).toEqual(test.suggestions);
+			// The terminal overlay hides wrapped rows only for a list that the Rust parser accepts.
+			expect.soft(isTerminalSuggestLine(test.input), test.name).toBe(test.suggestions.length > 0);
 			expect.soft(stripAnswerMarkers(test.input), test.name).toBe(test.markerless);
 			expect.soft(stripChatAnswerMarkers(projected.body), test.name).toBe(test.chatBody);
 			expect.soft(INTENT_HIGHLIGHT_RE.test(test.input), test.name).toBe(test.intent !== null);

@@ -1193,6 +1193,9 @@ pub(crate) async fn local_peer_call_with_message_id(
     }
 }
 
+/// The reserved `send` address of the caller's spawning parent.
+pub(crate) const PARENT_ADDRESS: &str = "parent";
+
 /// Resolve the reserved role address from managed ancestry, then repository scope.
 /// Names are not roles: a peer named "orchestrator" cannot capture this address.
 fn resolve_orchestrator_recipient(
@@ -1508,6 +1511,15 @@ fn handle_typed_messaging_with_message_id(
                 .or_else(|| existing.as_ref().map(|(name, _)| name.clone()))
                 .unwrap_or_else(|| "agent".to_string());
             let project = path.or_else(|| existing.and_then(|(_, project)| project));
+            let _coordination = state.bots.coordination.lock();
+            if orchestrator
+                && let Err(error) = crate::bots::coordination::registration_conflict(
+                    &tuic_session,
+                    project.as_deref(),
+                )
+            {
+                return serde_json::json!({"error":error,"code":"coordination_conflict"});
+            }
             let now_ms = now_unix_ms();
 
             // Presence in mcp_sessions is not proof of liveness: protocol sessions
@@ -1859,6 +1871,17 @@ fn handle_typed_messaging_with_message_id(
                 match resolve_orchestrator_recipient(state, mcp_session_id) {
                     Ok(recipient) => Some(recipient),
                     Err(error) => return serde_json::json!({"error": error}),
+                }
+            } else if requested_to == PARENT_ADDRESS {
+                // A child reports without knowing or discovering its parent's address.
+                match super::mcp_transport_ancillary::resolve_mcp_parent_session(
+                    state,
+                    mcp_session_id,
+                ) {
+                    Some(parent) => Some(parent),
+                    None => {
+                        return serde_json::json!({"error": "to=parent requires a managed child: this caller has no spawning parent. Address the recipient by name, alias or tuic_session."});
+                    }
                 }
             } else {
                 match crate::session_wake::retained(requested_to) {

@@ -587,7 +587,21 @@ fn managed_child_progress_launch_guidance_uses_parent_mail_not_user_reports() {
     let (app, agents) = (AppConfig::default(), AgentsConfig::default());
     for agent in AGENTS {
         let child = effective_text_with(&app, &agents, agent, true, false);
-        assert!(child.contains("agent action=send to=<parent>"));
+        // The reply needs no address lookup in any transport the child may hold.
+        for command in [
+            "`agent action=send to=parent message=<report>`",
+            r#"`call_tool tool_name=agent_send arguments={"to":"parent","message":"<report>"}`"#,
+            r#"`tuic mcp agent '{"action":"send","to":"parent","message":"<report>"}'`"#,
+        ] {
+            assert!(
+                child.contains(command),
+                "{agent} launch is missing {command}"
+            );
+            assert!(
+                !effective_text_with(&app, &agents, agent, false, false).contains(command),
+                "{agent} root launch includes child return command {command}"
+            );
+        }
         assert!(
             !child.contains("progress type=done"),
             "root duty leaked to {agent}"

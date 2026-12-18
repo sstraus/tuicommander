@@ -6,6 +6,7 @@
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
+use tuic_ipc::paths::CanonicalPath as _;
 
 fn excluded(name: &str) -> bool {
     matches!(
@@ -69,7 +70,7 @@ pub(crate) fn digest(root: &Path) -> Result<String, String> {
     let mut files = Vec::new();
     collect(root, "", &mut files)?;
     files.sort();
-    let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+    let canonical = root.canonicalize_verbatim().map_err(|e| e.to_string())?;
     let shared = FILE_HASHES.get_with(canonical, Default::default);
     let mut hashes = shared.lock();
     hashes.retain(|path, _| files.binary_search(path).is_ok());

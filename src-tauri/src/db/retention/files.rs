@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::time::UNIX_EPOCH;
+use tuic_ipc::paths::CanonicalPath as _;
 
 pub(super) const AGENT_CAPABILITIES: &str = "agent-capabilities";
 pub(super) const BG_WAKES: &str = "bg-wakes";
@@ -21,8 +22,8 @@ pub(in crate::db) fn remove(root: &Path, path: &Path) -> Result<(), String> {
             .components()
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir));
     let resolved = || -> Option<bool> {
-        let root = root.canonicalize().ok()?;
-        let parent = path.parent()?.canonicalize().ok()?;
+        let root = root.canonicalize_verbatim().ok()?;
+        let parent = path.parent()?.canonicalize_verbatim().ok()?;
         Some(parent.starts_with(&root))
     };
     if !lexical || resolved() != Some(true) {

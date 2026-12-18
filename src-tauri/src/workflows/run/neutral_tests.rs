@@ -126,6 +126,7 @@ fn fixture() -> (
         .save_neutral_contract_fixture("/project", "root", 0, root, &catalog, &handlers)
         .unwrap();
     let request = NeutralStartRequest {
+        handoff: Default::default(),
         publication: PublicationRef {
             project: "/project".into(),
             id: root.id,

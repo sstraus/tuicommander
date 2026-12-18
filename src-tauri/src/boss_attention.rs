@@ -7,6 +7,9 @@ use crate::{AppState, agent_report::ReportState, mcp_http::types::SessionInfo};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
+#[path = "bots_attention_tests.rs"]
+mod bots_tests;
+#[cfg(test)]
 #[path = "boss_attention_tests.rs"]
 mod tests;
 
@@ -38,6 +41,13 @@ pub(crate) struct OptionLabel {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AttentionKind {
     ManualCheck,
+    Bot,
+    AcpPermission,
+    AcpQuestion,
+    Workflow,
+    TriggerError,
+    LostWorker,
+    QuestionTicket,
     /// A Fabbrica help request (elicitation); see `fabbrica_attention.rs`.
     Help,
     /// A Fabbrica permission question.
@@ -59,6 +69,178 @@ pub(crate) struct AttentionItem {
     /// Plan that holds the story; the link target in Plans and Stories.
     pub plan_id: Option<String>,
     pub story: Option<StoryContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AttentionTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<BotAttribution>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotAttribution {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum AttentionTarget {
+    Question {
+        ticket: crate::bots::questions::Question,
+    },
+    Acp {
+        connection_id: crate::acp::AcpConnectionId,
+        session_id: String,
+        request_id: crate::acp::AcpHostRequestId,
+    },
+    Workflow {
+        run_id: String,
+    },
+    Automation {
+        automation_id: String,
+        run_id: String,
+        last_success_ms: Option<i64>,
+    },
+}
+
+/// The two transports call this service; SQLite stays off the async executor,
+/// while ACP questions are read from their live owner, not a mounted view.
+pub(crate) async fn load(
+    state: std::sync::Arc<AppState>,
+    local_only: bool,
+) -> Result<BossAttention, String> {
+    let reader = state.clone();
+    let (mut result, bots) = tokio::task::spawn_blocking(move || {
+        let mut result = snapshot(&reader, local_only);
+        let bots = match crate::bots::list_at(&crate::db::path(crate::db::TUIC_DB), false) {
+            Ok(bots) => bots,
+            Err(error) => {
+                result
+                    .warnings
+                    .push(format!("Bot attribution unavailable: {error:?}"));
+                Vec::new()
+            }
+        };
+        match crate::bots::sidebar::rows_at(
+            &crate::db::path(crate::db::TUIC_DB),
+            &reader.acp.chat_snapshots(),
+            &bots,
+            crate::bots::sidebar::workers(&reader),
+        ) {
+            Ok(rows) => result.bots = rows,
+            Err(error) => result
+                .warnings
+                .push(format!("Bot rows unavailable: {error:?}")),
+        }
+        (result, bots)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    for connection in state.acp.chat_snapshots() {
+        match state
+            .acp
+            .pending_interactions(connection.connection_id)
+            .await
+        {
+            Ok(interactions) => {
+                result
+                    .items
+                    .extend(acp_items(&connection, interactions, &bots));
+            }
+            Err(error) => result
+                .warnings
+                .push(format!("Conversation attention unavailable: {error:?}")),
+        }
+    }
+    for row in &mut result.bots {
+        row.needs_you = result
+            .items
+            .iter()
+            .filter(|item| item.bot.as_ref().is_some_and(|bot| bot.id == row.id))
+            .count()
+            + row
+                .children
+                .iter()
+                .filter(|child| {
+                    matches!(child.status, "waiting" | "error")
+                        && state.session_maps.sessions.contains_key(&child.id)
+                })
+                .count();
+    }
+    result.items.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(result)
+}
+
+fn acp_items(
+    connection: &crate::acp::AcpConnectionSnapshot,
+    interactions: Vec<crate::acp::AcpPendingInteraction>,
+    bots: &[crate::bots::Bot],
+) -> Vec<AttentionItem> {
+    let mut items = Vec::new();
+    for interaction in interactions {
+        let session = interaction.session_id().to_string();
+        let attachment = connection
+            .attachments
+            .iter()
+            .find(|a| a.session_id.to_string() == session);
+        let bot = bots
+            .iter()
+            .find(|b| b.definition.current_session_binding.as_deref() == Some(session.as_str()));
+        let (kind, title, detail, options) = match &interaction {
+            crate::acp::AcpPendingInteraction::Permission { request, .. } => (
+                AttentionKind::AcpPermission,
+                request.title.clone(),
+                "Native permission request".to_owned(),
+                request
+                    .options
+                    .iter()
+                    .map(|option| OptionLabel {
+                        id: option.option_id.to_string(),
+                        label: option.name.clone(),
+                    })
+                    .collect(),
+            ),
+            crate::acp::AcpPendingInteraction::Elicitation { request, .. } => (
+                AttentionKind::AcpQuestion,
+                request.message.clone(),
+                "Conversation question".to_owned(),
+                Vec::new(),
+            ),
+        };
+        let request_id = interaction.request_id();
+        let identity =
+            serde_json::to_value(request_id).expect("ACP request IDs serialize as UUIDs");
+        items.push(AttentionItem {
+            id: format!("acp:{}", identity.as_str().unwrap_or_default()),
+            kind,
+            title: bot.map_or_else(
+                || title.clone(),
+                |bot| format!("{} › {title}", bot.definition.name),
+            ),
+            detail,
+            options,
+            project: attachment
+                .map(|a| a.cwd.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            connection_id: None,
+            plan_id: None,
+            story: None,
+            target: Some(AttentionTarget::Acp {
+                connection_id: connection.connection_id,
+                session_id: session,
+                request_id,
+            }),
+            bot: bot.map(|b| BotAttribution {
+                id: b.id.clone(),
+                name: b.definition.name.clone(),
+            }),
+        });
+    }
+    items
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -73,6 +255,8 @@ pub(crate) struct AgentHealth {
 
 #[derive(Default, Debug, Serialize)]
 pub(crate) struct BossAttention {
+    pub bots: Vec<crate::bots::sidebar::Row>,
+    pub resolved: Vec<AttentionItem>,
     pub items: Vec<AttentionItem>,
     pub health: Vec<AgentHealth>,
     pub warnings: Vec<String>,
@@ -84,6 +268,15 @@ pub(crate) fn snapshot(state: &AppState, local_only: bool) -> BossAttention {
     let rows = crate::mcp_http::session::session_rows_including_remote(state);
     let projects = crate::config::local_repository_paths();
     let mut result = BossAttention::default();
+    match crate::bots::questions::projection_at(&crate::db::path(crate::db::TUIC_DB)) {
+        Ok((pending, resolved)) => {
+            result.items.extend(pending);
+            result.resolved = resolved;
+        }
+        Err(error) => result
+            .warnings
+            .push(format!("Question tickets unavailable: {error:?}")),
+    }
     match StoryStore::open() {
         Ok(stories) => {
             for project in projects {
@@ -98,6 +291,90 @@ pub(crate) fn snapshot(state: &AppState, local_only: bool) -> BossAttention {
     }
     if !local_only {
         crate::remote_mirror::add_manual_checks(state, &mut result);
+    }
+    match crate::bots::runtime::refusals_at(&crate::db::path(crate::db::TUIC_DB)) {
+        Ok(refusals) => {
+            for (id, name, reason) in refusals {
+                result.items.push(AttentionItem {
+                    id: format!("bot:{id}"),
+                    kind: AttentionKind::Bot,
+                    title: format!("{name} › Needs you"),
+                    detail: reason,
+                    options: vec![],
+                    project: String::new(),
+                    connection_id: None,
+                    plan_id: None,
+                    story: None,
+                    target: None,
+                    bot: Some(BotAttribution {
+                        id: id.clone(),
+                        name: name.clone(),
+                    }),
+                });
+            }
+        }
+        Err(error) => result
+            .warnings
+            .push(format!("Bot state unavailable: {error:?}")),
+    }
+    match crate::workflows::RunStore::open().and_then(|store| store.attention_items()) {
+        Ok(items) => result.items.extend(items),
+        Err(error) => result
+            .warnings
+            .push(format!("Workflow attention unavailable: {error}")),
+    }
+    match crate::automations::store::RunStore::open().and_then(|store| store.attention_failures()) {
+        Ok(failures) => {
+            for (run, last_success_ms) in failures {
+                // Native questions already have their exact source-owned row.
+                if run.status == crate::automations::run::RunStatus::NeedsYou
+                    && !run.definition.target.is_agent()
+                {
+                    continue;
+                }
+                let bot = match &run.definition.target {
+                    crate::automations::model::AutomationTarget::Bot { id } => {
+                        crate::bots::get_at(&crate::db::path(crate::db::TUIC_DB), id)
+                            .ok()
+                            .map(|bot| BotAttribution {
+                                id: bot.id,
+                                name: bot.definition.name,
+                            })
+                    }
+                    _ => None,
+                };
+
+                result.items.push(AttentionItem {
+                    id: format!("automation:{}", run.definition.id),
+                    kind: AttentionKind::TriggerError,
+                    title: format!(
+                        "{}{} › Trigger failed",
+                        bot.as_ref()
+                            .map(|bot| format!("{} › ", bot.name))
+                            .unwrap_or_default(),
+                        run.definition.name
+                    ),
+                    detail: run.reason.unwrap_or_else(|| format!("{:?}", run.status)),
+                    options: vec![OptionLabel {
+                        id: "retry".into(),
+                        label: "Retry".into(),
+                    }],
+                    project: run.definition.repository,
+                    connection_id: None,
+                    plan_id: None,
+                    story: None,
+                    bot,
+                    target: Some(AttentionTarget::Automation {
+                        automation_id: run.definition.id,
+                        run_id: run.id,
+                        last_success_ms,
+                    }),
+                });
+            }
+        }
+        Err(error) => result
+            .warnings
+            .push(format!("Trigger attention unavailable: {error}")),
     }
     add_health(&mut result, rows);
     crate::fabbrica_attention::add_to(&mut result, state);
@@ -131,6 +408,8 @@ pub(crate) fn add_project(
                     connection_id: None,
                     plan_id: Some(story.plan_id.clone()),
                     story: Some(context),
+                    target: None,
+                    bot: None,
                 });
             }
         }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::stories::{NewPlan, NewStory, StoryAction, StoryCommand, StoryOrigin};
+use tuic_ipc::paths::CanonicalPath as _;
 
 // Catches: a missing live stage creates a warning solely from a managed identity.
 #[test]
@@ -27,6 +28,7 @@ fn boss_attention_health_keeps_real_problems_visible() {
     let mut failed_report = base.clone();
     failed_report.agent_report.report = Some(crate::agent_report::AgentReport {
         state: ReportState::Failed,
+        work_item: None,
         wait_for: None,
         question: None,
         artifacts: Vec::new(),
@@ -124,7 +126,7 @@ fn boss_attention_native_story_qa_is_current_not_cached() {
     let _guard = crate::config::set_config_dir_override(dir.path().join("config"));
     let project = dir
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();

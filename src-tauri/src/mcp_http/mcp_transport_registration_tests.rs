@@ -5,7 +5,7 @@ async fn repo_add_persists_workspace_and_preserves_repeat_registration() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let input_path = project.path().canonicalize().unwrap();
+    let input_path = project.path().canonical_path().unwrap();
     let path = tuic_core::path_spelling::portable_spelling(&input_path.to_string_lossy());
     let state = test_state();
     let mut events = state.event_bus.subscribe();
@@ -92,7 +92,7 @@ async fn repo_add_uses_real_git_head_and_invalid_paths_do_not_change_config() {
         .args(["init", "-b", "feature-registration"])
         .run()
         .unwrap();
-    let input_path = project.path().canonicalize().unwrap();
+    let input_path = project.path().canonical_path().unwrap();
     let path = tuic_core::path_spelling::portable_spelling(&input_path.to_string_lossy());
     let state = test_state();
     let result = handle_repo(

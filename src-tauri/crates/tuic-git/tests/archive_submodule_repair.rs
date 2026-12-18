@@ -3,12 +3,11 @@
 //! usable after the move. Real git, real filesystem, public entry points only.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use tuic_git::worktree::{WorktreeConfig, archive_worktree, create_workspace_recycling};
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = tuic_ipc::process::background_command("git")
         .arg("-C")
         .arg(dir)
         .args([
@@ -86,8 +85,8 @@ fn assert_module_usable_at(checkout: &Path, name: &str) {
     let module = checkout.join(name);
     let top = git(&module, &["rev-parse", "--show-toplevel"]);
     assert_eq!(
-        std::fs::canonicalize(&top).unwrap(),
-        std::fs::canonicalize(&module).unwrap(),
+        tuic_ipc::paths::canonical_path(&top).unwrap(),
+        tuic_ipc::paths::canonical_path(&module).unwrap(),
         "submodule {name} resolves to a different worktree"
     );
     assert_eq!(
@@ -123,8 +122,8 @@ fn archive_still_repairs_an_absorbed_submodule_of_a_linked_worktree() {
         ],
     );
     assert_eq!(
-        std::fs::canonicalize(configured).unwrap(),
-        std::fs::canonicalize(archived.join("plugins")).unwrap()
+        tuic_ipc::paths::canonical_path(configured).unwrap(),
+        tuic_ipc::paths::canonical_path(archived.join("plugins")).unwrap()
     );
 }
 
@@ -183,8 +182,8 @@ fn restore_after_archive_keeps_absorbed_and_embedded_submodules_usable() {
         .expect("restore archived checkout");
 
     assert_eq!(
-        std::fs::canonicalize(&restored.path).unwrap(),
-        std::fs::canonicalize(&wt).unwrap()
+        tuic_ipc::paths::canonical_path(&restored.path).unwrap(),
+        tuic_ipc::paths::canonical_path(&wt).unwrap()
     );
     assert_module_usable_at(&wt, "plugins");
     assert_module_usable_at(&wt, "vendor");
@@ -201,12 +200,13 @@ fn archive_embedded_only_checkout_registers_the_new_path() {
     let archived = PathBuf::from(archive_worktree(&base, "feat", None).expect("archive"));
 
     let listed = git(&base, &["worktree", "list", "--porcelain"]);
-    let archived_canon = std::fs::canonicalize(&archived).unwrap();
+    let archived_canon = tuic_ipc::paths::canonical_path(&archived).unwrap();
     assert!(
         listed
             .lines()
             .filter_map(|l| l.strip_prefix("worktree "))
-            .any(|p| std::fs::canonicalize(p).ok().as_deref() == Some(archived_canon.as_path())),
+            .any(|p| tuic_ipc::paths::canonical_path(p).ok().as_deref()
+                == Some(archived_canon.as_path())),
         "archived path not registered: {listed}"
     );
     assert!(

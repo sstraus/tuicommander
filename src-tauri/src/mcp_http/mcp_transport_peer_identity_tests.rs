@@ -13,7 +13,7 @@ impl IdentityTerminal {
         // Protected Apple executables do not expose their environment to sysctl.
         #[cfg(target_os = "macos")]
         assert!(
-            std::process::Command::new("/usr/bin/codesign")
+            tuic_ipc::process::background_command("/usr/bin/codesign")
                 .args(["--force", "--sign", "-"])
                 .arg(&executable)
                 .status()

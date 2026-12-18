@@ -33,7 +33,18 @@ fn action(state: &Arc<AppState>, request: &serde_json::Value) -> Result<serde_js
             let input =
                 serde_json::from_value::<crate::session_resume::ResumeRequest>(request.clone())
                     .map_err(|e| e.to_string())?;
-            serde_json::to_value(crate::session_resume::resolve(&input)).map_err(|e| e.to_string())
+            let resolution = crate::session_resume::resolve(&input);
+            #[cfg(windows)]
+            let resolution = {
+                let shell = crate::pty::resolve_shell(crate::config::load_app_config().shell);
+                crate::session_resume::ResumeResolution {
+                    cmd: resolution
+                        .cmd
+                        .map(|cmd| crate::session_resume::for_shell(&shell, cmd)),
+                    ..resolution
+                }
+            };
+            serde_json::to_value(resolution).map_err(|e| e.to_string())
         }
         "suspend" => {
             let session_id = request["sessionId"]

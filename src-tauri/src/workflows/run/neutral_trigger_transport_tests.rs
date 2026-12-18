@@ -1,5 +1,6 @@
 use super::neutral_transport_fixture::{call, source, state};
 use serde_json::json;
+use tuic_ipc::paths::CanonicalPath as _;
 
 // Catches: the public trigger action reshapes mappings/revisions, loses exact
 // overlap acknowledgements or trusts caller schemas.
@@ -10,7 +11,7 @@ async fn neutral_transport_trigger_mapping_and_overlap_revisions_share_the_autho
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -124,7 +125,7 @@ async fn enabling_a_github_binding_subscribes_its_repository_for_intake_at_once(
             vec!["init", "--quiet"],
             vec!["remote", "add", "origin", "https://github.com/org/repo.git"],
         ] {
-            let out = std::process::Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .arg("-C")
                 .arg(&repo)
                 .args(args)
@@ -146,7 +147,7 @@ async fn enabling_a_github_binding_subscribes_its_repository_for_intake_at_once(
         let (project, source, definition) = source();
         let path = project
             .path()
-            .canonicalize()
+            .canonical_path()
             .unwrap()
             .to_string_lossy()
             .into_owned();
@@ -223,7 +224,7 @@ async fn a_binding_on_an_unregistered_repository_does_not_block_intake_for_the_o
         vec!["init", "--quiet"],
         vec!["remote", "add", "origin", "https://github.com/org/repo.git"],
     ] {
-        let out = std::process::Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .arg("-C")
             .arg(&repo)
             .args(args)
@@ -244,7 +245,7 @@ async fn a_binding_on_an_unregistered_repository_does_not_block_intake_for_the_o
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();

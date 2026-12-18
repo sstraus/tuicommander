@@ -1,0 +1,38 @@
+name: Bounded default branch compiler cache
+description: One immutable local sccache seed per native lane and compiler version
+inputs:
+  operation:
+    description: restore or save
+    default: restore
+  slot:
+    description: Stable lane name, independent of branch and source hash
+    required: true
+outputs:
+  hit:
+    description: Whether the compiler seed was restored
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Restore default branch seed
+      id: restore
+      if: inputs.operation == 'restore'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ env.SCCACHE_DIR }}
+        key: tuic-compiler-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.slot }}-${{ env.RUST_VERSION }}
+    - name: Stop compiler cache before saving
+      if: inputs.operation == 'save' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      shell: bash
+      run: sccache --stop-server || true
+    - name: Enforce compiler slot size
+      id: budget
+      if: inputs.operation == 'save' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      shell: bash
+      run: python3 scripts/ci/compiler_cache.py
+    - name: Save default branch seed
+      if: inputs.operation == 'save' && steps.budget.outputs.fits == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ env.SCCACHE_DIR }}
+        key: tuic-compiler-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.slot }}-${{ env.RUST_VERSION }}

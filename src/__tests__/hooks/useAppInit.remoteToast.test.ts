@@ -1,4 +1,7 @@
+import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { createComponent } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ToastList } from "../../components/ToastContainer/ToastList";
 import "../mocks/tauri";
 
 const { mockRpc, mockNavigate } = vi.hoisted(() => ({
@@ -66,7 +69,7 @@ describe("remote mcp-toast (1439-d84f)", () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		vi.mocked(listen).mockReset().mockResolvedValue(vi.fn());
-		mockNavigate.mockClear();
+		mockNavigate.mockReset();
 		activityStore.clearAll();
 		for (const id of terminalsStore.getIds()) terminalsStore.remove(id);
 		for (const path of repositoriesStore.getPaths()) repositoriesStore.remove(path);
@@ -75,6 +78,7 @@ describe("remote mcp-toast (1439-d84f)", () => {
 	});
 
 	afterEach(() => {
+		cleanup();
 		vi.restoreAllMocks();
 		vi.useRealTimers();
 		setSessionConnectionLookup(() => undefined);
@@ -100,6 +104,36 @@ describe("remote mcp-toast (1439-d84f)", () => {
 		});
 		activityStore.getForSection("messages")[0]?.onClick?.();
 		expect(mockNavigate).not.toHaveBeenCalled();
+	});
+
+	// Catches: Open terminal treating a stable caller UUID as a PTY id, and remaining actionable after close.
+	it("opens a stable TUIC caller terminal and hides unavailable notification targets", async () => {
+		const navigation = await vi.importActual<typeof import("../../utils/navigateToTerminal")>(
+			"../../utils/navigateToTerminal",
+		);
+		mockNavigate.mockImplementation(navigation.navigateToTerminal);
+		const fire = await bootToastListener();
+		const current = terminalsStore.add(makeTerminal({ sessionId: "pty-current" }));
+		const target = terminalsStore.add(makeTerminal({ sessionId: "pty-origin", tuicSession: "tuic-origin" }));
+		terminalsStore.setActive(current);
+		const notice = {
+			title: "Ready",
+			message: "Review the result",
+			level: "info",
+			urgency: "urgent",
+			origin_session_id: "tuic-origin",
+		};
+		fire(notice);
+		render(() => createComponent(ToastList, { onDismiss: () => {}, repoName: () => null }));
+		fireEvent.click(screen.getByRole("button", { name: "Open terminal" }));
+		expect(terminalsStore.state.activeId).toBe(target);
+		fire({ ...notice, title: "Waiting" });
+		expect(screen.getByRole("button", { name: "Open terminal" })).toBeInTheDocument();
+		terminalsStore.setSessionId(target, null);
+		expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull();
+		terminalsStore.remove(target);
+		fire({ ...notice, title: "Closed" });
+		expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull();
 	});
 
 	// Catches: the click handler caches the terminal at arrival time and

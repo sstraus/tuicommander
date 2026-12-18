@@ -47,7 +47,7 @@ export const DiscussionAsk: Component<{ sessionId: string }> = (props) => {
 	return (
 		<Show
 			when={!unavailableReason(props.sessionId)}
-			fallback={<p class={s.hint}>{unavailableReason(props.sessionId)}</p>}
+			fallback={<p class={`${s.hint} ${s.askHint}`}>{unavailableReason(props.sessionId)}</p>}
 		>
 			<div class={s.ask}>
 				<Textarea

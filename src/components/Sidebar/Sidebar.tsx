@@ -1,4 +1,4 @@
-import { type Accessor, type Component, createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { type Accessor, type Component, createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { t } from "../../i18n";
 import { togglePanel } from "../../panelRouter";
 import { githubStore } from "../../stores/github";
@@ -10,6 +10,7 @@ import { settingsStore } from "../../stores/settings";
 import { tunnelPanelStore } from "../../stores/tunnelPanel";
 import { tunnelsStore } from "../../stores/tunnels";
 import { SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, uiStore } from "../../stores/ui";
+import { FIRST_BRANCH_SHORTCUT } from "../../utils/quickSwitcherHints";
 import { getRepoTextColor } from "../../utils/repoColor";
 import { SidebarDensityContext, sidebarDensity } from "../../utils/sidebarDensity";
 import { ContextMenu, type ContextMenuItem, createContextMenu } from "../ContextMenu";
@@ -140,14 +141,6 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		return items;
 	});
 
-	const [openSwipeRow, setOpenSwipeRow] = createSignal<string | null>(null);
-	const closeSwipeOutside = (e: PointerEvent) => {
-		const row = (e.target as Element).closest?.("[data-swipe-row]");
-		if (row?.getAttribute("data-swipe-row") !== openSwipeRow()) setOpenSwipeRow(null);
-	};
-	document.addEventListener("pointerdown", closeSwipeOutside, true);
-	onCleanup(() => document.removeEventListener("pointerdown", closeSwipeOutside, true));
-
 	// Parked repos popover state
 	const [parkedPopoverVisible, setParkedPopoverVisible] = createSignal(false);
 	const [staleTempPopoverVisible, setStaleTempPopoverVisible] = createSignal(false);
@@ -218,11 +211,11 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		document.body.style.userSelect = "none";
 	};
 
-	// Compute the starting shortcut index for each repo (1-based, cumulative across all groups then ungrouped).
+	// Compute the starting shortcut index for each repo (after the two bot slots, cumulative across all groups then ungrouped).
 	// Only counts visible repos (expanded, not collapsed, in non-collapsed groups).
 	const repoShortcutStarts = createMemo(() => {
 		const starts: Record<string, number> = {};
-		let counter = 1;
+		let counter = FIRST_BRANCH_SHORTCUT;
 		const layout = filteredLayout();
 		// Groups first — skip collapsed groups and collapsed/non-expanded repos
 		for (const entry of layout.groups) {
@@ -262,8 +255,6 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 		return (
 			<RepoSection
 				idleSummary={idleSummary}
-				openSwipeRow={openSwipeRow()}
-				onSwipeRowChange={setOpenSwipeRow}
 				repo={repo}
 				nameColor={nameColor()}
 				isDragging={drag.draggedRepoPath() === repo.path}
@@ -346,7 +337,10 @@ export const Sidebar: Component<SidebarProps> = (props) => {
 				data-density={density()}
 				data-text-step={sidebarTextStep(uiStore.state.sidebarWidth)}
 			>
-				<AgentsSection onShowPrDetail={(repoPath, branch) => prTabStore.open(repoPath, branch)} />
+				<AgentsSection
+					quickSwitcherActive={props.quickSwitcherActive}
+					onShowPrDetail={(repoPath, branch) => prTabStore.open(repoPath, branch)}
+				/>
 				{/* Content */}
 				<div class={s.content} ref={contentRef}>
 					{/* Repo filter status — only rendered while the "active only" filter is

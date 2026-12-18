@@ -4,6 +4,7 @@ import { agentsSection } from "../../stores/agentsSection";
 import { appLogger } from "../../stores/appLogger";
 import { githubStore } from "../../stores/github";
 import { globalWorkspaceStore } from "../../stores/globalWorkspace";
+import { handTo } from "../../stores/handTo";
 import type { RepositoryState, WorkspaceState } from "../../stores/repositories";
 import { repositoriesStore } from "../../stores/repositories";
 import { type TerminalState, terminalsStore } from "../../stores/terminals";
@@ -11,6 +12,7 @@ import { writeClipboard } from "../../utils/clipboard";
 import { _resetMergedActivityAccum, activePrStatus } from "../../utils/mergedPrGrace";
 import { effectiveMergeMethod } from "../../utils/prMerge";
 import { revealRepoInSidebar } from "../../utils/revealRepoInSidebar";
+import { HandReceiptChip, handToSubmenu } from "../Bots/HandTo";
 import { createSessionCopyItems } from "../ContextMenu/sessionCopyItems";
 import { Button } from "../ui/Button";
 import { removeSelectedWorktrees, SafeWorktreesDialog, type SafeWorktreesReport } from "./SafeWorktreesDialog";
@@ -56,7 +58,11 @@ import { terminalActivityOf } from "../../utils/terminalActivityOf";
 import { isWorkingActivity, terminalVisualState } from "../../utils/terminalVisualState";
 import type { ContextMenuItem } from "../ContextMenu";
 import { ContextMenu, createContextMenu } from "../ContextMenu";
-import { createAgentLaunchMenu } from "../ContextMenu/createAgentLaunchMenu";
+import {
+	AGENT_LAUNCH_LONG_PRESS_MS,
+	createAgentLaunchMenu,
+	swallowReleaseMouseDown,
+} from "../ContextMenu/createAgentLaunchMenu";
 import { remoteUrlToGitHub } from "../GitPanel/BranchesTab";
 import { PromptDialog } from "../PromptDialog";
 import b from "../shared/branch.module.css";
@@ -731,8 +737,6 @@ const MergedLock = () => (
 /** Branch item component */
 export const BranchItem: Component<{
 	branch: WorkspaceState;
-	openSwipeRow?: string | null;
-	onSwipeRowChange?: (row: string | null) => void;
 	repoPath: string;
 	isActive: boolean;
 	canRemove: boolean;
@@ -872,58 +876,28 @@ export const BranchItem: Component<{
 		props.onShowChanges?.();
 	};
 
-	const [pillHot, setPillHot] = createSignal(false);
-	const clean = (e: Event) => {
-		e.stopPropagation();
-		if (!props.isRemoving) props.onRemove();
-	};
+	const mergedLocked = () => !!mergedHold() || keptCheckoutsStore.isKept(props.repoPath, props.branch.branchName);
 	const canRemoveWorktree = () =>
 		!props.branch.isMain &&
 		!!props.branch.worktreePath &&
 		props.branch.worktreePath !== props.repoPath &&
-		props.canRemove;
+		props.canRemove &&
+		!(facts().state === "merged" && mergedLocked());
 	const MergedPill = () => (
-		<Show
-			when={canRemoveWorktree()}
-			fallback={
-				<span
-					class={cx(s.richPill, s.richPillMerged)}
-					data-tooltip={mergedTip()}
-					data-tooltip-pos="bottom"
-					data-tooltip-align="right"
-				>
-					<Show when={mergedHold()}>
-						<MergedLock />
-					</Show>
-					{t("sidebar.merged", "Merged")}
-				</span>
-			}
+		<span
+			class={cx(s.richPill, s.richPillMerged)}
+			data-testid="merged-badge"
+			data-tooltip={mergedTip()}
+			data-tooltip-pos="bottom"
+			data-tooltip-align="right"
 		>
-			<span
-				class={cx(s.richPill, s.richPillMerged, pillHot() && s.richPillClean)}
-				role="button"
-				tabIndex={0}
-				aria-disabled={props.isRemoving || undefined}
-				data-testid="merged-clean"
-				data-tooltip={mergedTip()}
-				data-tooltip-pos="bottom"
-				data-tooltip-align="right"
-				style={{ cursor: "pointer" }}
-				onMouseEnter={() => setPillHot(true)}
-				onMouseLeave={() => setPillHot(false)}
-				onFocus={() => setPillHot(true)}
-				onBlur={() => setPillHot(false)}
-				onClick={clean}
-				onKeyDown={onClickKeyDown(clean)}
-			>
-				{props.isRemoving
-					? t("sidebar.removingWorktree", "Removing…")
-					: pillHot()
-						? t("sidebar.clean", "Clean")
-						: [mergedHold() && <MergedLock />, t("sidebar.merged", "Merged")]}
-			</span>
-		</Show>
+			<Show when={mergedLocked()}>
+				<MergedLock />
+			</Show>
+			{t("sidebar.merged", "Merged")}
+		</span>
 	);
+
 	const shortcutHint = () => (props.shortcutIndex !== undefined ? keyFor(`switch-branch-${props.shortcutIndex}`) : "");
 	const prBadge = () => (
 		<Show when={pr()}>
@@ -938,6 +912,16 @@ export const BranchItem: Component<{
 				}}
 			>
 				<PrStateBadge
+					onContextMenu={(event) =>
+						handTo.showMenu(
+							{
+								path: props.branch.worktreePath ?? props.repoPath,
+								branch: props.branch.branchName,
+								work_item: { source: "pr", id: String(pr()!.number) },
+							},
+							event,
+						)
+					}
 					compact
 					prNumber={pr()!.number}
 					state={pr()!.state}
@@ -1092,7 +1076,9 @@ export const BranchItem: Component<{
 		}
 
 		// Group 3 — PR / workflow actions (plugin + built-in smart prompts).
-		const workflow: ContextMenuItem[] = [];
+		const workflow: ContextMenuItem[] = hasBranch
+			? [handToSubmenu({ path: props.branch.worktreePath ?? props.repoPath, branch: props.branch.branchName })]
+			: [];
 		const branchActions = isShell ? [] : contextMenuActionsStore.getContextActions("branch");
 		if (branchActions.length > 0) {
 			const ctx = { target: "branch" as const, repoPath: props.repoPath, branchName: props.branch.branchName };
@@ -1140,107 +1126,143 @@ export const BranchItem: Component<{
 
 	const isPendingOp = () => props.branch.isRemoving;
 	const pendingLabel = () => "Removing…";
-	const swipeId = () => JSON.stringify([props.repoPath, props.branch.workspaceId]);
-	const swipeOpen = () => props.openSwipeRow === swipeId();
-	let gesture: { id: number; x: number; y: number; horizontal: boolean } | undefined;
-	let swallowSwipeClick = false;
+	// Touch and pen: a long press on the row opens the row menu (Add Terminal, the
+	// agents, Branch › Delete Worktree). Movement beyond the slop is a scroll and
+	// cancels it; a short tap still selects the row.
+	const PRESS_SLOP_PX = 10;
+	let press: { id: number; x: number; y: number; timer: ReturnType<typeof setTimeout> } | undefined;
+	let pressOpened = false;
+	let swallowPressClick = false;
 	const [touchRow, setTouchRow] = createSignal(false);
-	const startSwipe = (e: PointerEvent) => {
-		swallowSwipeClick = false;
-		gesture = undefined;
+	const cancelPress = () => {
+		if (press) clearTimeout(press.timer);
+		press = undefined;
+	};
+	const openPressMenu = () => {
+		const at = press;
+		cancelPress();
+		if (!at) return;
+		pressOpened = true;
+		swallowPressClick = true;
+		void handTo.load(props.branch.worktreePath ?? props.repoPath);
+		ctxMenu.openAt(at.x, at.y);
+	};
+	onCleanup(cancelPress);
+	const startPress = (e: PointerEvent) => {
+		cancelPress();
+		pressOpened = false;
+		swallowPressClick = false;
 		setTouchRow(e.pointerType === "touch");
-		if (e.pointerType !== "touch" || (e.target as Element).closest("button")) return;
-		gesture = { id: e.pointerId, x: e.clientX, y: e.clientY, horizontal: false };
+		if (e.pointerType !== "touch" && e.pointerType !== "pen") return;
+		if (e.button !== 0 || (e.target as Element).closest("button, [role='button']")) return;
+		press = {
+			id: e.pointerId,
+			x: e.clientX,
+			y: e.clientY,
+			timer: setTimeout(openPressMenu, AGENT_LAUNCH_LONG_PRESS_MS),
+		};
 	};
-	const moveSwipe = (e: PointerEvent) => {
-		if (!gesture || gesture.id !== e.pointerId) return;
-		const dx = e.clientX - gesture.x;
-		const dy = e.clientY - gesture.y;
-		if (!gesture.horizontal && Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
-			gesture = undefined;
-			return;
-		}
-		if (Math.abs(dx) >= 30 && Math.abs(dx) > Math.abs(dy)) {
-			gesture.horizontal = true;
-			swallowSwipeClick = true;
-			props.onSwipeRowChange?.(dx < 0 ? swipeId() : null);
+	const movePress = (e: PointerEvent) => {
+		if (!press || press.id !== e.pointerId) return;
+		if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > PRESS_SLOP_PX) cancelPress();
+	};
+	const endPress = (e: PointerEvent) => {
+		cancelPress();
+		if (pressOpened && (e.pointerType === "touch" || e.pointerType === "pen")) swallowReleaseMouseDown();
+	};
+	const onRowContextMenu = (e: MouseEvent) => {
+		// A touch long press may also fire the native contextmenu: before the timer
+		// it opens the menu at the press point; after it, the open menu stays as is.
+		if (press) {
+			e.preventDefault();
+			openPressMenu();
+		} else if (pressOpened && ctxMenu.visible()) {
+			e.preventDefault();
+		} else {
+			void handTo.load(props.branch.worktreePath ?? props.repoPath);
+			ctxMenu.open(e);
 		}
 	};
-	const renderActions = (tray: boolean) => (
+	const renderActions = () => (
 		<div
-			class={tray ? s.branchSwipeActions : s.branchActions}
+			class={cx(s.branchActions, rich() && facts().state === "merged" && s.branchActionsMerged)}
 			style={{ display: props.shortcutIndex !== undefined ? "none" : undefined }}
 		>
-			<Button
-				size="compact"
-				variant="ghost"
-				geometry={tray ? "stretch" : "default"}
-				class={s.branchMoreBtn}
-				onClick={(e) => {
-					e.stopPropagation();
-					const rect = e.currentTarget.getBoundingClientRect();
-					ctxMenu.openAt(rect.right - 160, rect.bottom + 4);
-					if (tray) props.onSwipeRowChange?.(null);
-				}}
-				aria-label={t("sidebar.branchOptions", "Branch options")}
-				data-tooltip={t("sidebar.branchOptions", "Branch options")}
-				data-tooltip-pos="bottom"
-				data-tooltip-align="right"
-			>
-				{tray ? t("sidebar.more", "More") : "⋯"}
-			</Button>
-			<Button
-				size="compact"
-				variant="primary"
-				geometry={tray ? "stretch" : "default"}
-				class={s.branchAddBtn}
-				onClick={(e) => {
-					e.stopPropagation();
-					if (agentLaunchMenu.consumeClick()) return;
-					props.onAddTerminal();
-					if (tray) props.onSwipeRowChange?.(null);
-				}}
-				{...agentLaunchMenu.buttonHandlers}
-				aria-label={t("sidebar.addTerminal", "Add terminal")}
-				data-tooltip={t("sidebar.addTerminal", "Add terminal")}
-				data-tooltip-pos="bottom"
-				data-tooltip-align="right"
-			>
-				+
-			</Button>
-			{/* Only linked worktrees can be removed — never the main checkout, whose
+			<Show when={rich() && facts().state === "merged"}>
+				<MergedPill />
+			</Show>
+			<div class={s.branchActionControls}>
+				<Button
+					size="compact"
+					variant="ghost"
+					class={s.branchMoreBtn}
+					onClick={(e) => {
+						e.stopPropagation();
+						void handTo.load(props.branch.worktreePath ?? props.repoPath);
+						const rect = e.currentTarget.getBoundingClientRect();
+						ctxMenu.openAt(rect.right - 160, rect.bottom + 4);
+					}}
+					aria-label={t("sidebar.branchOptions", "Branch options")}
+					data-tooltip={t("sidebar.branchOptions", "Branch options")}
+					data-tooltip-pos="bottom"
+					data-tooltip-align="right"
+				>
+					⋯
+				</Button>
+				<Button
+					size="compact"
+					variant="primary"
+					class={s.branchAddBtn}
+					onClick={(e) => {
+						e.stopPropagation();
+						if (agentLaunchMenu.consumeClick()) return;
+						props.onAddTerminal();
+					}}
+					{...agentLaunchMenu.buttonHandlers}
+					aria-label={t("sidebar.addTerminal", "Add terminal")}
+					data-tooltip={t("sidebar.addTerminal", "Add terminal")}
+					data-tooltip-pos="bottom"
+					data-tooltip-align="right"
+				>
+					+
+				</Button>
+				{/* Only linked worktrees can be removed — never the main checkout, whose
 					    worktreePath IS the repo root. `isMain` is name-based (main/master/
 					    develop) so it misses a main checkout sitting on a differently-named
 					    branch; the worktreePath !== repoPath test is the reliable signal and
 					    mirrors the context-menu `isLinkedWorktree` predicate. */}
-			<Show when={canRemoveWorktree()}>
-				<Button
-					size="compact"
-					variant="danger"
-					geometry={tray ? "stretch" : "default"}
-					class={cx(s.branchRemoveBtn, tray && s.branchSwipeDelete)}
-					disabled={props.isRemoving}
-					onClick={(e) => {
-						e.stopPropagation();
-						props.onRemove();
-						if (tray) props.onSwipeRowChange?.(null);
-					}}
-					aria-label={
-						props.isRemoving
-							? t("sidebar.removingWorktree", "Removing…")
-							: t("sidebar.removeWorktree", "Remove worktree")
-					}
-					data-tooltip={
-						props.isRemoving
-							? t("sidebar.removingWorktree", "Removing…")
-							: t("sidebar.removeWorktree", "Remove worktree")
-					}
-					data-tooltip-pos="bottom"
-					data-tooltip-align="right"
-				>
-					{props.isRemoving ? "…" : "×"}
-				</Button>
-			</Show>
+				<Show when={canRemoveWorktree()}>
+					<Button
+						size="compact"
+						variant="danger"
+						class={cx(s.branchRemoveBtn, facts().state === "merged" && s.branchCleanBtn)}
+						data-testid={facts().state === "merged" ? "merged-clean" : undefined}
+						disabled={props.isRemoving}
+						onClick={(e) => {
+							e.stopPropagation();
+							props.onRemove();
+						}}
+						aria-label={
+							props.isRemoving
+								? t("sidebar.removingWorktree", "Removing…")
+								: facts().state === "merged"
+									? t("sidebar.clean", "Clean")
+									: t("sidebar.removeWorktree", "Remove worktree")
+						}
+						data-tooltip={
+							props.isRemoving
+								? t("sidebar.removingWorktree", "Removing…")
+								: facts().state === "merged"
+									? t("sidebar.clean", "Clean")
+									: t("sidebar.removeWorktree", "Remove worktree")
+						}
+						data-tooltip-pos="bottom"
+						data-tooltip-align="right"
+					>
+						{props.isRemoving ? "…" : facts().state === "merged" ? t("sidebar.clean", "Clean") : "×"}
+					</Button>
+				</Show>
+			</div>
 		</div>
 	);
 
@@ -1273,36 +1295,29 @@ export const BranchItem: Component<{
 			}
 		>
 			<div
-				class={cx(s.branchSwipeRow, swipeOpen() && s.branchSwipeOpen)}
-				data-swipe-row={swipeId()}
+				class={s.branchRow}
 				data-touch={touchRow() ? "true" : undefined}
-				onPointerDown={startSwipe}
-				onPointerMove={moveSwipe}
-				onPointerUp={() => {
-					gesture = undefined;
-				}}
-				onPointerCancel={() => {
-					gesture = undefined;
-				}}
+				onPointerDown={startPress}
+				onPointerMove={movePress}
+				onPointerUp={endPress}
+				onPointerCancel={cancelPress}
 				on:click={{
 					capture: true,
 					handleEvent: (e) => {
-						if (swallowSwipeClick && !(e.target as Element).closest("button")) {
-							swallowSwipeClick = false;
-							e.stopPropagation();
-							e.preventDefault();
-						} else if (!(e.target as Element).closest("button")) {
-							props.onSwipeRowChange?.(null);
-						}
+						// The release of a long press must not also select the row.
+						if (!swallowPressClick) return;
+						swallowPressClick = false;
+						e.stopPropagation();
+						e.preventDefault();
 					},
 				}}
 			>
-				<Show when={swipeOpen()}>{renderActions(true)}</Show>
 				<div
 					class={cx(s.branchItem, props.isActive && s.active)}
 					data-sidebar-branch={props.branch.branchName}
+					data-testid={mergedSummary() ? "merged-worktree-summary" : undefined}
 					onClick={() => props.onSelect()}
-					onContextMenu={ctxMenu.open}
+					onContextMenu={onRowContextMenu}
 				>
 					{/* Compact lays these out inline (display: contents); rich makes them the
 					    name line, which keeps the whole name and wraps it only when it is
@@ -1366,8 +1381,12 @@ export const BranchItem: Component<{
 							</Show>
 						</Show>
 					</div>
+					<Show when={rich()}>
+						<HandReceiptChip path={props.branch.worktreePath ?? props.repoPath} branch={props.branch.branchName} />
+					</Show>
 					<Show when={!rich()}>
 						<BranchItemBadge repoPath={props.repoPath} branch={props.branch.branchName} />
+						<HandReceiptChip path={props.branch.worktreePath ?? props.repoPath} branch={props.branch.branchName} />
 					</Show>
 					{/* The badge answers one question — what would removing this workspace
 				    lose? A main checkout is never removed here, so it gets no badge at
@@ -1438,7 +1457,6 @@ export const BranchItem: Component<{
 							/>
 						</div>
 					</Show>
-					<Show when={!mergedSummary()}>{renderActions(false)}</Show>
 					<span
 						class={s.branchShortcut}
 						style={{ display: props.shortcutIndex !== undefined ? undefined : "none" }}
@@ -1446,14 +1464,9 @@ export const BranchItem: Component<{
 					>
 						{shortcutHint()}
 					</span>
-					{/* Rich merged worktree: one line. The Merged pill turns into the Clean action
-					    on hover or focus and starts the usual removal preflight. */}
-					<Show when={mergedSummary()}>
-						<span class={s.mergedSummary} data-testid="merged-worktree-summary">
-							{dirtyBadge()}
-							<MergedPill />
-						</span>
-					</Show>
+					<Show when={mergedSummary()}>{dirtyBadge()}</Show>
+					{renderActions()}
+
 					{/* Rich facts sit right of the name and drop to their own right-aligned
 					    line when both do not fit; the PR line spans the row below. */}
 					<Show when={rich() && !props.branch.isShell && !mergedSummary()}>
@@ -1478,7 +1491,7 @@ export const BranchItem: Component<{
 							{dirtyBadge()}
 							<Show when={facts().state}>
 								{(state) => (
-									<Show when={state() !== "merged"} fallback={<MergedPill />}>
+									<Show when={state() !== "merged"}>
 										<span
 											class={cx(s.richPill, s.richPillState)}
 											data-tooltip={state() === "stale" ? staleTooltip() : mergedTip()}
@@ -1561,8 +1574,6 @@ import { GitHubPanel } from "./GitHubPanel";
 export const RepoSection: Component<{
 	repo: RepositoryState;
 	idleSummary?: boolean;
-	openSwipeRow?: string | null;
-	onSwipeRowChange?: (row: string | null) => void;
 	nameColor?: string;
 	isDragging?: boolean;
 	dragOverClass?: string;
@@ -1745,8 +1756,6 @@ export const RepoSection: Component<{
 		<div class={cx(s.branchGroup, !branch.tabsCollapsed && getBranchTabsAvailable(branch) && s.branchGroupExpanded)}>
 			<BranchItem
 				branch={branch}
-				openSwipeRow={props.openSwipeRow}
-				onSwipeRowChange={props.onSwipeRowChange}
 				repoPath={props.repo.path}
 				isActive={
 					repositoriesStore.state.activeRepoPath === props.repo.path &&

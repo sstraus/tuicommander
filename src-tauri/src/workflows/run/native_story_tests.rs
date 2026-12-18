@@ -118,7 +118,7 @@ fn run_story_backend_is_the_one_bound_to_the_project() {
     let f = Fixture::new();
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
-    let project = std::fs::canonicalize(f.context.workspace_path()).unwrap();
+    let project = tuic_ipc::paths::canonical_path(f.context.workspace_path()).unwrap();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../scripts/story-adapter-reference/adapter.mjs");
     std::fs::write(

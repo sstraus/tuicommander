@@ -70,7 +70,13 @@ impl NeutralHost for RecoveryHost {
         let root = self.root.clone();
         Box::pin(async move {
             let outputs = owner
-                .resume_model_activity(&AcpClientManager::new(), &effect, &runtime, root)
+                .resume_model_activity(
+                    &AcpClientManager::new(),
+                    &effect,
+                    &runtime,
+                    root,
+                    &super::super::super::factory_credentials::FactoryCredentials::default(),
+                )
                 .await?;
             Ok(EffectObservation {
                 stopped: true,

@@ -97,6 +97,35 @@ impl Reports {
         reports.insert(peer.into(), accepted);
     }
 
+    /// Reuse the report's assignment binding; a new PTY input must not inherit an old work item.
+    pub(crate) fn work_item(
+        &self,
+        state: &AppState,
+        peer: &str,
+    ) -> Option<crate::bots::work::WorkItemRef> {
+        let accepted = self.reports.lock().get(peer).cloned()?;
+        if let Some((pty, epoch)) = accepted.binding {
+            if state.live_pty_for_peer(peer).as_deref() != Some(pty.as_str())
+                || state
+                    .session_maps
+                    .session_states
+                    .get(&pty)
+                    .map(|s| s.turn_epoch)
+                    .unwrap_or(0)
+                    != epoch.unwrap_or(0)
+            {
+                return None;
+            }
+        } else if state
+            .acp
+            .peer_snapshot(peer)
+            .is_none_or(|snapshot| snapshot.settlement.is_some())
+        {
+            return None;
+        }
+        accepted.report.work_item
+    }
+
     pub(crate) fn view(
         &self,
         state: &AppState,

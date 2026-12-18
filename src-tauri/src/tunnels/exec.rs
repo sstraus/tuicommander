@@ -3,7 +3,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use super::agent::discover_agent_socket;
 use super::classifier::{ExitReason, classify_exit};
@@ -98,7 +97,7 @@ async fn run_process(
     let agent_socket = discover_agent_socket();
     let env = build_ssh_env(agent_socket.as_deref());
 
-    let mut command = Command::new(binary);
+    let mut command = tuic_ipc::process::background_tokio_command(binary);
     command
         .args(args)
         .envs(

@@ -285,6 +285,7 @@ pub(super) fn fixture_with_limits(
         .publish_test_workflow("/project", "execution", 0, definition, &catalog, &handlers)
         .unwrap();
     let request = NeutralStartRequest {
+        handoff: Default::default(),
         publication: PublicationRef {
             project: "/project".into(),
             id: publication.id,

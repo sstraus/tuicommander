@@ -409,6 +409,21 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 				)}
 			</Show>
 
+			{/* The turn settles only when the agent confirms the stop. Reconnect is
+			    the existing recovery: it reopens this same conversation on a fresh
+			    agent process, keeps the draft and sends nothing. */}
+			<Show when={chat.stopping?.()}>
+				<div class={s.errorBanner} role="status">
+					<span class={s.errorText}>
+						Waiting for the agent to confirm the stop. If it never does, Reconnect reopens this conversation and keeps
+						your draft; it also ends turns running in other windows on this connection.
+					</span>
+					<Button type="button" variant="danger" class={s.retryBtn} onClick={() => void chat.recover()}>
+						Reconnect
+					</Button>
+				</div>
+			</Show>
+
 			<Show when={chat.error()}>
 				{(message) => (
 					<div class={s.errorBanner}>

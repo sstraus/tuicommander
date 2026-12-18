@@ -645,6 +645,7 @@ mod tests {
             id,
             crate::agent_report::AgentReport {
                 state: crate::agent_report::ReportState::Waiting,
+                work_item: None,
                 wait_for: Some(crate::agent_report::WaitFor::Dependency),
                 question: None,
                 artifacts: Vec::new(),

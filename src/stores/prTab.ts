@@ -69,7 +69,11 @@ export const prTabStore = {
 		const key = prKey(repoPath, prNumber);
 		let session = sessions.get(key);
 		if (session) sessions.delete(key);
-		else session = createReviewSession(repoPath, prNumber);
+		else {
+			session = createReviewSession(repoPath, prNumber);
+			// An evicted session no longer holds the threads covered by its read claim.
+			setTracks(key, (track) => ({ lastSeenAt: track?.lastSeenAt ?? null, readKey: null }));
+		}
 		sessions.set(key, session);
 		for (const old of sessions.keys()) {
 			if (sessions.size <= MAX_CACHED_SESSIONS) break;

@@ -1113,7 +1113,7 @@ mod tests {
         let mut defaults = base.clone();
         defaults.setup_script = "echo setup".into();
         crate::config::save_repo_defaults(base, defaults).unwrap();
-        crate::settings::api::publish_change(&state, "repo_defaults", true);
+        crate::settings_changes::publish_change(&state, "repo_defaults", true);
         assert!(Arc::ptr_eq(
             &cached,
             &state.git_cache.worktree_paths.get(&repo).unwrap()
@@ -1123,7 +1123,7 @@ mod tests {
         let mut defaults = base.clone();
         defaults.worktree_storage = WorktreeStorage::InsideRepo;
         crate::config::save_repo_defaults(base, defaults).unwrap();
-        crate::settings::api::publish_change(&state, "repo_defaults", true);
+        crate::settings_changes::publish_change(&state, "repo_defaults", true);
         assert!(
             !crate::worktree::get_worktree_paths_cached(&state, &repo)
                 .unwrap()
@@ -1149,7 +1149,7 @@ mod tests {
             )]),
         };
         crate::config::save_repo_settings(Default::default(), settings.clone()).unwrap();
-        crate::settings::api::publish_change(&state, "repositories", true);
+        crate::settings_changes::publish_change(&state, "repositories", true);
         assert!(
             cached_worktree_paths(&state, repo.clone())
                 .await
@@ -1159,14 +1159,14 @@ mod tests {
         );
         let cached = state.git_cache.worktree_paths.get(&repo).unwrap();
         crate::config::save_repo_settings(settings.clone(), settings.clone()).unwrap();
-        crate::settings::api::publish_change(&state, "repositories", true);
+        crate::settings_changes::publish_change(&state, "repositories", true);
         assert!(Arc::ptr_eq(
             &cached,
             &state.git_cache.worktree_paths.get(&repo).unwrap()
         ));
 
         crate::config::save_repo_settings(settings, Default::default()).unwrap();
-        crate::settings::api::publish_change(&state, "repositories", true);
+        crate::settings_changes::publish_change(&state, "repositories", true);
         assert!(
             !crate::worktree::get_worktree_paths_cached(&state, &repo)
                 .unwrap()
@@ -1391,7 +1391,9 @@ mod tests {
 
     async fn check_external_removal(via_git: bool) {
         let scratch = tempfile::tempdir().unwrap();
-        let root = scratch.path().canonicalize().unwrap();
+        // The test temp root is already physical; canonicalize would add a verbatim
+        // prefix on Windows, under which `git worktree add` cannot create directories.
+        let root = scratch.path().to_path_buf();
         let path = root.join("repo");
         std::fs::create_dir(&path).unwrap();
         let git = |args: &[&str]| git_cmd(&path).args(args).run().unwrap();

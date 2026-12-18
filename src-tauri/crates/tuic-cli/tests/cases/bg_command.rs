@@ -27,7 +27,7 @@ fn socket_path(_name: &str) -> std::path::PathBuf {
 }
 
 fn bg_command(log: &std::path::Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tuic"));
+    let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"));
     command.env("TUIC_BG_WAKE_DIR", format!("{}.markers", log.display()));
     command
 }
@@ -604,7 +604,7 @@ fn bg_command_survives_killing_its_launchers_process_group() {
 
     let log = test_path("group.log");
     let marker = test_path("group.marker");
-    let mut shell = Command::new("sh");
+    let mut shell = tuic_ipc::process::background_command("sh");
     shell.args([
         "-c",
         "\"$1\" bg \"$2\" -- sh -c 'echo started; sleep 2; touch \"$1\"' _ \"$3\"; sleep 30",
@@ -888,7 +888,7 @@ fn background_wait_past_ceiling_is_stopped_and_reported() {
     );
     // Observe beyond the descendant's scheduled effect, not just the root's exit.
     assert!(
-        Command::new("sh")
+        tuic_ipc::process::background_command("sh")
             .args(["-c", "sleep 2"])
             .status()
             .unwrap()

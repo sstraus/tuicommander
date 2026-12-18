@@ -4,6 +4,18 @@ import { createContextMenu } from "./ContextMenu";
 
 export const AGENT_LAUNCH_LONG_PRESS_MS = 500;
 
+/**
+ * A touch release is followed by emulated mouse events; a menu closes on any
+ * mousedown outside it, so the mousedown that ends the press that opened it
+ * would shut the menu the instant the finger lifts. Browsers that send none
+ * (iOS Safari on a long press) leave the one-shot listener to expire.
+ */
+export function swallowReleaseMouseDown() {
+	const stop = (e: Event) => e.stopPropagation();
+	document.addEventListener("mousedown", stop, { capture: true, once: true });
+	setTimeout(() => document.removeEventListener("mousedown", stop, { capture: true }), 500);
+}
+
 /** The agent builder nests every agent under one "Add Agent" entry; under a + the list is the menu. */
 function flattenAgentItems(items: AgentLaunchMenuItem[]): AgentLaunchMenuItem[] {
 	return items.length === 1 && items[0].children ? items[0].children : items;
@@ -44,16 +56,6 @@ export function createAgentLaunchMenu(
 	const cancelPress = () => {
 		clearTimeout(pressTimer);
 		pressTimer = undefined;
-	};
-
-	// A touch release is followed by emulated mouse events; the menu closes on any
-	// mousedown outside it, so the mousedown that ends the press that opened it
-	// would shut the list the instant the finger lifts. Browsers that send none
-	// (iOS Safari on a long press) leave the one-shot listener to expire.
-	const swallowReleaseMouseDown = () => {
-		const stop = (e: Event) => e.stopPropagation();
-		document.addEventListener("mousedown", stop, { capture: true, once: true });
-		setTimeout(() => document.removeEventListener("mousedown", stop, { capture: true }), 500);
 	};
 
 	const onPointerUp = (e: PointerEvent) => {

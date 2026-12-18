@@ -6,6 +6,7 @@ use super::neutral_pr_review::{self as pr, PullRequestUrl};
 use super::pr_review_workflow_tests::{Fixture, fixture};
 use crate::workflows::neutral_api::refusal::{self, Refusal, classify};
 use serde_json::json;
+use tuic_ipc::paths::CanonicalPath as _;
 
 const URL: &str = "https://github.com/octo-org/example/pull/1347";
 
@@ -227,7 +228,7 @@ async fn manual_review_start_provenance_preserves_exact_terminal_receipt() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let path = project.path().canonicalize().unwrap();
+    let path = project.path().canonical_path().unwrap();
     let f = super::pr_review_workflow_tests::manual_start_fixture(path.to_str().unwrap());
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
     f.attach_native_provenance(&state);
@@ -315,7 +316,7 @@ async fn manual_review_start_provenance_types_resolved_mcp_without_capability() 
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let path = project.path().canonicalize().unwrap();
+    let path = project.path().canonical_path().unwrap();
     super::check::git_output(&path, &["init", "-q"]).unwrap();
     super::check::git_output(
         &path,

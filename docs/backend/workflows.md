@@ -2,6 +2,17 @@
 
 Agents: read [Engaging TUIC workflows from an agent](../guides/workflow-engagement.md) first.
 
+## Draft proposals
+
+`author` is a neutral action over the existing desktop, HTTP and MCP transports. See [Conversational drafts](../guides/workflow-engagement.md#conversational-drafts). A `definition` base supplies a new neutral `definition`, `name` and optional `editor`. A template base supplies `key` and `name`; an existing draft requires its project-local `id` and `expected_revision`. Apply up to 64 ordered edits:
+
+- `route`: existing `node` and `port`, new `target`.
+- `input_default`: `field` and non-null typed `value`; this does not change a run limit.
+- `model`: `node`, optional fork `branch`, `profile`, `model`, `effort`.
+- `add_instruction`: the same node selector and `text` appended to existing model instructions.
+
+Without `save_digest`, `authored` returns the proposed routes, operations, changes, diagnostics and advisory warnings. A direct worker projection for a verification or review artifact in a graph containing integration is a warning, not a proof of path ordering. Model fields are checked for presence, not provider availability. The digest covers project, base, resulting name, definition, editor metadata, operation requirements and optional target inventory. `requirements` corresponds to `operations` by activity index (null for an unknown descriptor). `target_checked` means only that the supplied `target_operations` inventory was compared by exact namespace, name and version; even an empty inventory is checked. Neither a match nor an absent inventory proves admission, worker availability, identity, permissions or successful execution. It grants no authority. A matching save revalidates the draft, returning `validation` without a write on structural failure, or `authored` with `saved`, `id`, `name`, `revision` and warnings. Revision conflicts require a fresh proposal. No publication, schedule, grant or run is created.
+
 ## Graph-first neutral Designer
 
 The production Designer renders `NeutralDefinition.control` as a layered 2D graph.
@@ -1315,6 +1326,12 @@ start a workflow of native operations, which run only in their bound project.
 `editor` and `definition`. The Designer opens one as a new unsaved draft; Save,
 Publish and the trigger binding are the normal draft actions.
 
+The `ledger-solve` template uses the same captured-script activity host for a
+finite manager/worker/sample-check graph with one Finish. Install its shipped
+`project.ledger.step` operation before validation and publication. Native sample
+verdicts override model completion claims. Setup, execution effects, limits and
+retention are in [Ledger problem solver](../user-guide/ledger-workflow.md).
+
 The issue-read model text and PR-review snapshot text are marked as untrusted
 data, and the built-in model prompts tell the model not to follow instructions
 in that text. Other fields and custom model inputs are not automatically marked.
@@ -1656,6 +1673,95 @@ Run progress also projects optional resource-owner waits as `resource_waits` wit
 
 ### Visible worker activity
 
+### Delegating a story or plan from the Orchestrator
+
+Use the existing `workflow start` action, supplying the normal publication,
+inputs, limits and request identity plus `work_item: {"source":"story"|"plan","id":"…"}`.
+The run retains the initiating bot/session and the reference; it does not create
+an agent lead, another scheduler, or a mail-digest reporting channel. The existing
+Crew popover shows the run's ledger state and its `native.agent.worker` implementer
+attempts by name and state, including stopped, failed and lost attempts.
+
+For referenced story/plan runs, the analyst uses the existing model request or
+worker step to produce a complete partition. Pass that result to every
+`native/worker.integrate@1` request as `subtasks`, alongside `attempt`:
+
+```json
+{"attempt":"<worker attempt digest>","subtasks":[
+  {"owner":"subtask-a","criteria":[{"story":"story-id","index":1,"text":"Exact source criterion"}]}
+]}
+```
+
+`owner` is the stable `worker.workspace` owner, not a session display name.
+`index` is one-based; `text` must match the source byte-for-byte, including whitespace.
+For a plan, cite the criteria of every unarchived story in that plan, using the
+story id to disambiguate equal indices or equal text. A partition must have unique
+nonempty owners, each with citations, and include the integrating worker's owner.
+Integration resolves a linked checkout to its owning project, reads the current
+source through the selected story backend, and refuses
+missing, repeated, unknown or paraphrased criteria **before recording a merge intent**.
+An absent partition is not accepted for a story/plan run. Source edits therefore
+require the analyst to update the partition, not a pinned revision or addendum.
+Runs without a story/plan reference retain ordinary fan-out integration semantics.
+
+### Isolated worker fan-out
+
+A workflow can allocate worker checkouts with `native/worker.workspace@1`.
+Its request is `{"owner":"subtask-a"}`. The owner is stable inside the run
+(a non-empty label). The `ok` receipt contains
+`owner`, `branch`, `workspace_id`, a typed `workspace` reference, `base`, and
+`released`. The service creates a registered linked checkout from the clean
+story tip. Calling it again for that owner resolves the same allocation; it
+does not allocate another checkout. Interrupted allocation returns `uncertain`
+and retains the owner and branch for inspection.
+
+Project `/workspace` from that receipt into `native/agent.worker@1` and set
+`stop_on_report: true`. This setting is mandatory for run-owned checkouts.
+The worker still uses a normal managed PTY, never an implementer child in the
+story checkout. A report seals intake and stops the exact process before the
+activity returns its report port. Thus a fork or collection slot remains held
+until stop proof. Set the run-start `limits.max_concurrency` to the lease k;
+the published fork or collection bound cannot raise that ceiling. This is a
+per-run bound, not a scheduler across stories.
+
+After the workers return, use `native/worker.integrate@1` with
+`{"attempt":"<worker receipt /attempt>"}`. The trusted run must still own the
+non-canonical story branch and the allocated worker checkout. Integration
+requires the worker's retained `ready` artifact, a clean unchanged worker tip,
+and process-exit proof. It never pushes or touches a canonical branch.
+
+Integration returns one of these named ports and a `receipt`:
+
+- `merged`: `owner`, `workspace`, `branch`, exact `worker_commit`,
+  `story_parent`, and resulting `story_commit`.
+- `conflict`: the same owner/checkouts and commits, plus every exact conflicting
+  `paths` entry. The story is clean at `story_parent` after a proved merge abort.
+- `uncertain`: a diagnostic, with the owner and workspace when known. A failed
+  abort or missing durable receipt is not a conflict and must not start correction.
+
+Route `conflict` in the graph to another worker activity. Bind its `workspace`
+from the conflict receipt and include the owner, paths and current story commit
+in its brief. That worker merges the story tip into its own checkout, resolves
+the conflict, commits, and reports ready. Integrate its **new attempt**, not the
+previous report. The native adapter does not launch a correction itself or
+re-dispatch other owners. Each owning checkout admits a correction only after
+all prior attempts have stop proof. The regression graph in
+`run/native_fanout/tests.rs` exercises this route with two conflicting paths.
+
+Allocation and merge intents are durable before Git effects. Reconciliation
+reads retained receipts only: it never repeats allocation, launch or merge.
+Unfinished workers retain the existing typed `lost` recovery path. A second
+integration of the same worker attempt resolves its first receipt, even if a
+different graph activity asks for it.
+
+Run inspection includes `progress.worker_workspaces`, including interrupted
+allocations. `release_workspace` is terminal-only and adds `worktrees` dispositions:
+`released` or `retained` with a diagnostic. Release requires process-exit proof,
+a clean owned checkout, and a tip contained in the story branch. It removes the
+checkout without force and keeps its branch. Dirty, unintegrated, interrupted,
+or unproved checkouts remain registered and reported. Allocation and integration
+rows share the run ledger's retention; deleting a run cascades those rows.
+
 `native/agent.worker@1` runs a saved `run_config` in a normal TUIC tab. Supply
 `workspace` as `{ "reference": "workspace", "id": "/absolute/checkout" }`, a
 `prompt`, an optional `name`, and positive `idle_ms` and `overall_ms`
@@ -1850,3 +1956,25 @@ observation, including its original uncertain outcome and diagnostic. They do
 not repeat the review or invent process-stop evidence. Missing or unstopped
 observations still require service evidence; workspace-release policy is
 unchanged (#3478-8457).
+
+### Workflow ACP subscription environment
+
+Factory workflow-owned model connections (including issue triage) resolve the
+run's live credential binding immediately before each new ACP connection.
+The node request is `POST /credential` with
+`{"kind":"openai-codex","repository":"owner/repo","bearer":"<lease bearer>"}`.
+A successful response is `{"token":"<access token>"}`. The node must check its
+live lease before and after refreshing the subscription token. Expired, denied,
+cancelled and quarantined leases must return a refusal, not another identity.
+The existing `kind: github` resolver remains separate and unchanged.
+
+Only `OPENAI_CODEX_ACCESS_TOKEN` is passed to the owning ACP child's existing
+per-connection environment port. There is no arbitrary workflow environment map,
+global daemon mutation, credential cache, or additional secret store. The ordinary
+`start_factory` transport-only reference and in-memory project/request/run binding
+are reused. Missing registration after restart refuses a new connection. Terminal
+settlement releases the binding; cancellation or expiry during resolution refuses
+the launch. Resolver refusals return fixed text, never response bytes or secrets.
+Run inputs, start records, events, inspection and model-session receipts contain
+neither the token nor its launch environment. Non-factory workflows keep their
+existing launch behavior.
