@@ -24,7 +24,7 @@ export interface Toast {
 	 *  where it is what makes the toast clickable: a repo holds many tabs, so
 	 *  only the session id can name the terminal that actually spoke. */
 	sessionId?: string;
-	action?: { label: string; onClick: () => void };
+	action?: { label: string; onClick: () => void; available?: () => boolean };
 	secondaryAction?: { label: string; onClick: () => void };
 	/** Presentation group for dismissing visible and queued cards together. */
 	dismissGroup?: string;
@@ -206,7 +206,7 @@ function createToastsStore() {
 			message = "",
 			level: "info" | "warn" | "error" = "info",
 			sound = false,
-			action?: { label: string; onClick: () => void },
+			action?: Toast["action"],
 			durationMs?: number,
 			repoPath?: string,
 			sessionId?: string,

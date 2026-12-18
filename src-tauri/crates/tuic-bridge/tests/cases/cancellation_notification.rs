@@ -12,7 +12,7 @@ async fn cancellation_notification_is_silent_and_original_response_is_delivered_
     let sockets = tuic_test_support::socket_dir();
     let socket = sockets.path().join("mcp.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    let mut bridge = tokio::process::Command::new(env!("CARGO_BIN_EXE_tuic-bridge"))
+    let mut bridge = tuic_ipc::process::background_tokio_command(env!("CARGO_BIN_EXE_tuic-bridge"))
         .env("TUIC_SOCKET", &socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

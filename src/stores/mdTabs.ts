@@ -144,6 +144,12 @@ export interface BrowserTab extends BaseTab {
 	attachId?: string;
 }
 
+export interface BotTab extends BaseTab {
+	type: "bot";
+	title: string;
+	botId: string;
+}
+
 /** Discriminated union of all markdown tab types */
 export type MdTabData =
 	| FileTab
@@ -157,7 +163,8 @@ export type MdTabData =
 	| HtmlPreviewTab
 	| CommandOverviewTab
 	| TasksTab
-	| BrowserTab;
+	| BrowserTab
+	| BotTab;
 
 /**
  * Resolve a caller-supplied path (repo root or PTY cwd) to a registered repo path.
@@ -718,6 +725,24 @@ function createMdTabsStore() {
 
 			const id = base._nextId("md");
 			return base._addTab({ type: "command-overview", id, title: "Commands", pinned: true } as CommandOverviewTab);
+		},
+
+		/** A bot conversation is global, with the same pane support as other panel tabs. */
+		addBot(botId: string, title: string): string {
+			const existing = Object.values(base.state.tabs).find((tab) => tab.type === "bot" && tab.botId === botId);
+			if (existing) {
+				base._setState("tabs", existing.id, "title" as keyof MdTabData, title as never);
+				base.setActive(existing.id);
+				return existing.id;
+			}
+			return base._addTab({
+				type: "bot",
+				id: base._nextId("md"),
+				botId,
+				title,
+				pinned: true,
+				pinAcrossRepos: true,
+			} as BotTab);
 		},
 
 		/** Add the Tasks tab (singleton — reuses existing if open) */

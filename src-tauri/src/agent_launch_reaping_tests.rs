@@ -46,7 +46,7 @@ fn run_case(case: &str, test: &str) {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Isolate PATH/EDITOR changes from every other test thread. The script
     // models only process exit, not an editor or System Settings protocol.
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(ROLE, root.path())
         .env("PATH", root.path())

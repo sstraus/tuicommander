@@ -1,7 +1,23 @@
 /** Shared backend boundary. Rust model fields retain their serde spelling.
  * Keep API integration changes in transportAdapter.ts; Rust owns cron validation and occurrence calculation; UI may format labels.
  */
+export type AutomationTarget =
+	| { type: "agent" }
+	| { type: "bot"; id: string }
+	| {
+			type: "workflow";
+			publication: { project: string; id: string; revision: number };
+			inputs: Record<string, unknown>;
+			subject?: Record<string, unknown> | null;
+	  };
+export interface AutomationTargetChoice {
+	key: string;
+	label: string;
+	target: AutomationTarget;
+	repository: string | null;
+}
 export interface AutomationDefinition {
+	target?: AutomationTarget;
 	id: string;
 	name: string;
 	prompt: string;
@@ -53,7 +69,11 @@ export interface AutomationRun {
 	id: string;
 	definition: AutomationDefinition;
 	status: RunStatus;
-	trigger: { kind: "manual" } | { kind: "scheduled"; occurrence_ms: number };
+	trigger:
+		| { kind: "manual" }
+		| { kind: "scheduled"; occurrence_ms: number }
+		| { kind: "webhook" }
+		| { kind: "remote_webhook"; data: string };
 	created_ms: number;
 	updated_ms: number;
 	finished_ms: number | null;
@@ -66,6 +86,12 @@ export interface AutomationRun {
 	reason: string | null;
 	precheck_context?: { injected: boolean; bytes: number } | null;
 	precheck: { exit_code: number | null; timed_out: boolean; stdout: SavedOutput; stderr: SavedOutput } | null;
+}
+export interface AutomationActivityAlert {
+	id: string;
+	name: string;
+	status: "failed" | "timed_out";
+	at_ms: number;
 }
 export interface SchedulePreview {
 	cron: string;
@@ -93,20 +119,24 @@ export interface AutomationTemplate {
 	name: string;
 }
 export interface AutomationAdapter {
+	targets(): Promise<AutomationTargetChoice[]>;
 	templates(): Promise<AutomationTemplate[]>;
 	profiles(): Promise<string[]>;
+	activityAlerts(): Promise<AutomationActivityAlert[]>;
 	template(
 		template_id: string,
 		repository: string,
 		run_config: string,
 		timezone: string,
 	): Promise<AutomationDefinition>;
-	list(): Promise<AutomationListItem[]>;
+	list(botId?: string): Promise<AutomationListItem[]>;
 	run(id: string): Promise<AutomationRun>;
 	save(definition: AutomationDefinition, create: boolean): Promise<AutomationDefinition>;
 	setEnabled(id: string, enabled: boolean): Promise<void>;
 	remove(id: string): Promise<void>;
 	runNow(id: string): Promise<RunReceipt>;
+	/** Hide one failed run from Needs You; the automation and its history stay. */
+	dismissFailure(runId: string): Promise<void>;
 	history(id?: string, offset?: number, limit?: number, groupFailures?: boolean): Promise<AutomationRun[]>;
 	summary(window: "24h" | "7d"): Promise<RunSummary>;
 	preview(cron: string, timezone: string): Promise<SchedulePreview>;
@@ -116,13 +146,15 @@ export interface AutomationAdapter {
 
 /** Request contract for automation_action; serde model payloads are unchanged. */
 export type AutomationAction =
-	| { action: "list" | "templates" | "profiles" }
+	| { action: "templates" | "profiles" | "activity_alerts" | "targets" }
+	| { action: "list"; bot_id?: string }
 	| { action: "template"; template_id: string; repository: string; run_config: string; timezone: string | null }
 	| { action: "create" | "update"; definition: AutomationDefinition }
 	| { action: "update"; id: string; enabled: boolean }
 	| { action: "get" | "run" | "worktree_preview" | "cleanup_worktree"; id: string }
 	| { action: "summary"; window: "24h" | "7d" }
 	| { action: "delete" | "run_now" | "pause" | "resume"; id: string }
+	| { action: "dismiss_failure"; run_id: string }
 	| { action: "list_runs"; id?: string; limit: number; offset?: number; group_failures?: boolean }
 	| { action: "preview"; cron: string; timezone: string | null; count: number }
 	| { action: "preview_definition"; definition: AutomationDefinition; count: number }

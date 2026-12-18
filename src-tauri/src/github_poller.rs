@@ -1132,7 +1132,7 @@ mod tests {
             ],
         ] {
             assert!(
-                std::process::Command::new("git")
+                tuic_ipc::process::background_command("git")
                     .arg("-C")
                     .arg(&repo)
                     .args(args)
@@ -1260,7 +1260,7 @@ mod tests {
                     "https://github.com/sstraus/tuicommander.git",
                 ],
             ] {
-                let output = std::process::Command::new("git")
+                let output = tuic_ipc::process::background_command("git")
                     .args(args)
                     .current_dir(&repo)
                     .output()
@@ -1341,7 +1341,7 @@ mod tests {
                 vec!["init", "--quiet"],
                 vec!["remote", "add", "origin", remote.as_str()],
             ] {
-                let output = std::process::Command::new("git")
+                let output = tuic_ipc::process::background_command("git")
                     .args(args)
                     .current_dir(&repo)
                     .output()
@@ -1756,7 +1756,7 @@ mod tests {
             ],
         ] {
             assert!(
-                std::process::Command::new("git")
+                tuic_ipc::process::background_command("git")
                     .arg("-C")
                     .arg(&repo)
                     .args(args)

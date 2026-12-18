@@ -527,7 +527,7 @@ async fn ego_report(
     session: &str,
 ) -> Result<Value, String> {
     const MAX_REPORT: u64 = 4 * 1024 * 1024;
-    let mut command = std::process::Command::new(program);
+    let mut command = tuic_ipc::process::background_command(program);
     command
         .args([
             "usage",
@@ -544,7 +544,6 @@ async fn ego_report(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    crate::cli::apply_no_window(&mut command);
     let mut command: tokio::process::Command = command.into();
     command.kill_on_drop(true);
     let mut child = command.spawn().map_err(|_| "ego usage unavailable")?;

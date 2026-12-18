@@ -269,7 +269,7 @@ impl UpstreamEntry {
 pub(crate) struct UpstreamRegistry {
     /// `upstream_name` → entry
     entries: DashMap<String, Arc<UpstreamEntry>>,
-    pub(crate) settings_publisher: parking_lot::RwLock<crate::settings::changes::Publisher>,
+    pub(crate) settings_publisher: parking_lot::RwLock<crate::settings_changes::Publisher>,
     /// Broadcast bus for emitting upstream status change events (optional).
     event_bus: parking_lot::RwLock<Option<crate::app_event_bus::AppEventBus>>,
     /// MCP tools_changed signal — fired when upstream tool availability changes.
@@ -1068,7 +1068,7 @@ fn server_config_changed(old: &UpstreamMcpServer, new: &UpstreamMcpServer) -> bo
 fn build_client(
     name: &str,
     config: &UpstreamMcpServer,
-    publisher: crate::settings::changes::Publisher,
+    publisher: crate::settings_changes::Publisher,
 ) -> Result<UpstreamClient, String> {
     match &config.transport {
         UpstreamTransport::Http { .. } => {

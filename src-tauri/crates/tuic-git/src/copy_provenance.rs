@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use tuic_ipc::paths::CanonicalPath as _;
 
 const MARKER: &str = "tuic-copy-provenance.json";
 
@@ -126,8 +127,10 @@ pub(crate) fn record(
     if files.is_empty() {
         return Ok(());
     }
-    let checkout = checkout.canonicalize().map_err(|e| e.to_string())?;
-    let source = source.canonicalize().map_err(|e| e.to_string())?;
+    let checkout = checkout
+        .canonicalize_verbatim()
+        .map_err(|e| e.to_string())?;
+    let source = source.canonicalize_verbatim().map_err(|e| e.to_string())?;
     let path = marker(&checkout)?;
     let mut receipt = match read(&checkout)? {
         Some(receipt) if receipt.source == source => receipt,
@@ -137,7 +140,7 @@ pub(crate) fn record(
             git_dir: path
                 .parent()
                 .unwrap()
-                .canonicalize()
+                .canonicalize_verbatim()
                 .map_err(|e| e.to_string())?,
             source: source.clone(),
             files: BTreeMap::new(),
@@ -145,7 +148,8 @@ pub(crate) fn record(
     };
     // A copied .gitignore can change destination rules. Only paths Git actually
     // reports as untracked after the copy may receive an exemption.
-    let visible = git_cmd(&checkout)
+    // The receipt keeps its original identity spelling; only Git needs a portable cwd.
+    let visible = git_cmd(tuic_ipc::paths::program_path(&checkout))
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .run()
         .map_err(|e| e.to_string())?;
@@ -238,7 +242,7 @@ fn read(checkout: &Path) -> Result<Option<Receipt>, String> {
         != path
             .parent()
             .unwrap()
-            .canonicalize()
+            .canonicalize_verbatim()
             .map_err(|e| e.to_string())?
     {
         return Err("Copy provenance checkout identity changed".into());

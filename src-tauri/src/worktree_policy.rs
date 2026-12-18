@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
+use tuic_ipc::paths::CanonicalPath as _;
 
 type PolicyLock = parking_lot::Mutex<()>;
 static POLICY_LOCKS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Weak<PolicyLock>>>> =
@@ -47,7 +48,7 @@ pub(crate) fn keep_effect_guard() -> Result<std::fs::File, String> {
 fn keep_keys(repo: &str, path: &str) -> (String, String) {
     let repo = tuic_git::git::canonical_repo_root(Path::new(repo));
     let checkout = Path::new(path)
-        .canonicalize()
+        .canonicalize_verbatim()
         .unwrap_or_else(|_| path.into());
     (
         repo.to_string_lossy().into_owned(),

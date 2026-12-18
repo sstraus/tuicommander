@@ -100,7 +100,7 @@ mod tests {
     // Repeated Stop must observe the same completed wait, not race a disappearing reply channel.
     #[tokio::test]
     async fn stop_reaps_the_process_started_by_design_mode() {
-        let mut command = Command::new("/bin/sh");
+        let mut command = tuic_ipc::process::background_command("/bin/sh");
         command.args(["-c", "kill -STOP $$"]);
         let process = ExtensionProcess::spawn(command).await.unwrap();
         let pid = process.pid as i32;

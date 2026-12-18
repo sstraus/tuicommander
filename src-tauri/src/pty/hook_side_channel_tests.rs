@@ -102,14 +102,14 @@ impl HookChannelSession {
     /// if it wrote anything to the tty the TUI is redrawing.
     async fn hook(&self, command: &str, event: &serde_json::Value) {
         use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         let command = command.replace(
             crate::agent_hook::tty_resolve(),
             &format!("__t='{}'", self.tty.display()),
         );
         let (owner, socket, input) = (self.owner, self.socket.clone(), event.to_string());
         tokio::task::spawn_blocking(move || {
-            let mut child = Command::new("sh")
+            let mut child = tuic_ipc::process::background_command("sh")
                 .args(["-c", &command])
                 .env("TUIC_SESSION", owner)
                 .env("TUIC_SOCKET", socket)

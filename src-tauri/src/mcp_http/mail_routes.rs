@@ -77,7 +77,20 @@ pub(super) async fn webhook(
     if let Err(reply) = caller.require_owner() {
         return reply.into_response();
     }
-    let reply = super::mcp_transport_peer::webhook_send(&state, &to, &body).await;
+    let reply = if let Some(id) = to.strip_prefix("bot:") {
+        match crate::bots::runtime::BotRuntime::submit(&state, id.into(), body).await {
+            Ok(turn) => serde_json::json!({"bot_id": id, "turn_id": turn}),
+            Err(error) => serde_json::json!({"error": error}),
+        }
+    } else if let Some(id) = to.strip_prefix("automation:") {
+        // The saved definition owns its target, prompt and structured workflow inputs.
+        match crate::automations::runtime::AutomationRuntime::webhook(&state, id).await {
+            Ok(run) => serde_json::json!({"run": run}),
+            Err(error) => serde_json::json!({"error": error}),
+        }
+    } else {
+        super::mcp_transport_peer::webhook_send(&state, &to, &body).await
+    };
     let status = if reply.get("error").is_some() {
         StatusCode::BAD_REQUEST
     } else {

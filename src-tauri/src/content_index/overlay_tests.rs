@@ -33,7 +33,7 @@ fn write(dir: &str, rel: &str, text: &str) {
 /// `only_here.rs` without committing it. `drift.rs` keeps the committed text.
 fn checkouts() -> Checkouts {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical_path().unwrap();
     let main = root.join("main");
     fs::create_dir_all(&main).unwrap();
     git(&main, &["init", "-q"]);
@@ -159,11 +159,11 @@ async fn a_changed_file_ranks_by_its_worktree_content() {
         index
             .read()
             .absolute_path(&found[0].rel_path)
-            .canonicalize()
+            .canonical_path()
             .unwrap(),
         Path::new(&c.worktree)
             .join("shared.rs")
-            .canonicalize()
+            .canonical_path()
             .unwrap()
     );
 }
@@ -174,7 +174,7 @@ async fn a_changed_file_ranks_by_its_worktree_content() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_file_with_a_newline_in_its_name_ranks_by_its_worktree_content() {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical_path().unwrap();
     let main = root.join("main");
     fs::create_dir_all(&main).unwrap();
     git(&main, &["init", "-q"]);
@@ -238,7 +238,7 @@ async fn opening_a_worktree_embeds_only_its_delta_over_the_shared_main_index() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unchanged_worktree_scores_exactly_like_main() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical_path().unwrap();
     let main = root.join("main");
     fs::create_dir_all(&main).unwrap();
     git(&main, &["init", "-q"]);

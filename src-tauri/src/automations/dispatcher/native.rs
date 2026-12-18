@@ -6,7 +6,7 @@ pub(crate) struct NativeEffects(pub Arc<AppState>);
 
 fn destination(path: &str) -> Result<String, String> {
     let path = Path::new(path)
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("resolve automation destination: {e}"))?;
     if !path.is_dir() || crate::git::resolve_git_dir(&path).is_none() {
         return Err("Automation destination is not a Git workspace".into());
@@ -43,6 +43,14 @@ impl DispatchEffects for NativeEffects {
     }
 
     async fn launch(&self, request: LaunchRequest) -> Result<LaunchBinding, String> {
+        if !request.target.is_agent() {
+            let binding = super::super::targets::launch(&self.0, &request).await?;
+            return Ok(LaunchBinding {
+                target_binding: Some(binding),
+                session_id: String::new(),
+                task_id: String::new(),
+            });
+        }
         let state = self.0.clone();
         tokio::task::spawn_blocking(move || {
             if destination(&request.workspace)? != request.workspace {
@@ -64,6 +72,7 @@ impl DispatchEffects for NativeEffects {
                 return Err("Managed launch returned no task id; owned child stopped".into());
             };
             Ok(LaunchBinding {
+                target_binding: None,
                 session_id: session.into(),
                 task_id: task.into(),
             })
@@ -77,7 +86,16 @@ impl DispatchEffects for NativeEffects {
         crate::automations::completion::NativeCompletion(&self.0).publish(run);
     }
 
-    fn stop(&self, binding: &LaunchBinding) -> Result<(), String> {
+    async fn stop(&self, binding: &LaunchBinding) -> Result<(), String> {
+        if let Some(target) = &binding.target_binding {
+            let state = self.0.clone();
+            let target = target.clone();
+            return tokio::task::spawn_blocking(move || {
+                super::super::targets::stop(&state, &target)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        }
         crate::launch_service::managed::stop(&self.0, &binding.session_id)
     }
 }

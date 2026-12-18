@@ -17,11 +17,11 @@ import { repositoriesStore } from "./repositories";
 import { terminalsStore } from "./terminals";
 import { uiStore } from "./ui";
 import { type WaitingItem, waitingItemsStore } from "./waitingItems";
-import { workflowApprovals } from "./workflowApprovals";
 
-/** Collapsed state and divider height are remembered per window (sessionStorage). */
+/** Collapsed state and divider heights are remembered per window (sessionStorage). */
 const COLLAPSED_KEY = "tuic.agentsSection.collapsed";
 const HEIGHT_KEY = "tuic.agentsSection.height";
+const NEEDS_HEIGHT_KEY = "tuic.agentsSection.needsHeight";
 const GROUPS_KEY = "tuic.agentsSection.collapsedGroups";
 
 function readSession(key: string): string | null {
@@ -41,8 +41,20 @@ function writeSession(key: string, value: string | null): void {
 }
 
 const [collapsed, setCollapsedSignal] = createSignal(readSession(COLLAPSED_KEY) === "1");
-const storedHeight = Number(readSession(HEIGHT_KEY));
-const [height, setHeightSignal] = createSignal<number | null>(storedHeight > 0 ? storedHeight : null);
+/** A divider height remembered per window; null is the natural height up to the cap. */
+function storedHeightSignal(key: string): [() => number | null, (value: number | null) => void] {
+	const stored = Number(readSession(key));
+	const [value, setValue] = createSignal<number | null>(stored > 0 ? stored : null);
+	return [
+		value,
+		(next) => {
+			setValue(next);
+			writeSession(key, next === null ? null : String(Math.round(next)));
+		},
+	];
+}
+const [height, setHeight] = storedHeightSignal(HEIGHT_KEY);
+const [needsHeight, setNeedsHeight] = storedHeightSignal(NEEDS_HEIGHT_KEY);
 const [collapsedGroups, setCollapsedGroups] = createSignal<Set<string>>(
 	new Set((readSession(GROUPS_KEY) ?? "").split("\n").filter(Boolean)),
 );
@@ -120,6 +132,9 @@ function agentInputs(): AgentInput[] {
 		const where = placement(id);
 		out.push({
 			id,
+			botId: waitingItemsStore
+				.snapshot()
+				?.bots?.find((bot) => bot.children.some((child) => child.id === term.sessionId))?.id,
 			name: term.name,
 			repoPath: where.repoPath,
 			repoName: where.repoName,
@@ -135,28 +150,37 @@ function agentInputs(): AgentInput[] {
 }
 
 function waitingKind(item: WaitingItem): WaitingInput["kind"] {
-	if (item.kind === "manual_check") return "manual-check";
-	return item.kind === "outside_request" ? "outside-request" : "fabbrica";
+	switch (item.kind) {
+		case "manual_check":
+			return "manual-check";
+		case "outside_request":
+			return "outside-request";
+		case "workflow":
+			return "workflow";
+		case "acp_permission":
+		case "acp_question":
+			return "native";
+		case "trigger_error":
+			return "trigger";
+		case "question_ticket":
+			return "question";
+		case "bot":
+			return "bot";
+		case "lost_worker":
+			return "lost-worker";
+		default:
+			return "fabbrica";
+	}
 }
 
 function waitingInputs(): WaitingInput[] {
-	const items: WaitingInput[] = (waitingItemsStore.snapshot()?.items ?? []).map((item) => ({
+	return (waitingItemsStore.snapshot()?.items ?? []).map((item) => ({
 		id: item.id,
 		kind: waitingKind(item),
 		title: item.title,
 		detail: item.kind === "manual_check" ? (item.story?.title ?? item.detail) : item.detail,
 		since: null,
 	}));
-	for (const question of workflowApprovals.pending()) {
-		items.push({
-			id: question.id,
-			kind: "workflow",
-			title: `${question.name} needs approval`,
-			detail: question.approval.question.title.split("\n", 1)[0],
-			since: null,
-		});
-	}
-	return items;
 }
 
 let memo: (() => AgentsOverview) | undefined;
@@ -226,12 +250,12 @@ export const agentsSection = {
 		setCollapsedSignal(value);
 		writeSession(COLLAPSED_KEY, value ? "1" : null);
 	},
-	/** Height of the scrolling part set by the divider; null is the natural height up to the cap. */
+	/** Height of the agents list set by the lower divider. */
 	height,
-	setHeight(value: number | null): void {
-		setHeightSignal(value);
-		writeSession(HEIGHT_KEY, value === null ? null : String(Math.round(value)));
-	},
+	setHeight,
+	/** Height of the Needs you list set by the divider above it. */
+	needsHeight,
+	setNeedsHeight,
 	isGroupCollapsed: (id: string) => collapsedGroups().has(id),
 	toggleGroup(id: string): void {
 		const next = new Set(collapsedGroups());

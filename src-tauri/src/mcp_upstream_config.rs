@@ -682,11 +682,11 @@ pub(crate) async fn save_mcp_upstreams_with_credentials_inner(
     .await
     {
         if persisted.load(std::sync::atomic::Ordering::Acquire) {
-            crate::settings::api::publish_change(state, "upstreams", false);
+            crate::settings_changes::publish_change(state, "upstreams", false);
         }
         return Err(error);
     }
-    crate::settings::api::publish_change(state, "upstreams", true);
+    crate::settings_changes::publish_change(state, "upstreams", true);
     Ok(())
 }
 

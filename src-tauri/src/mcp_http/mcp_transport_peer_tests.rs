@@ -5928,7 +5928,7 @@ async fn assert_scrubbed_bridge_ancestry(background: bool, isolated: bool) {
     // A copied Apple binary loses its platform signature and is killed at exec.
     #[cfg(target_os = "macos")]
     assert!(
-        std::process::Command::new("codesign")
+        tuic_ipc::process::background_command("codesign")
             .args(["-s", "-", "-f"])
             .arg(&holder)
             .status()
@@ -5943,7 +5943,7 @@ async fn assert_scrubbed_bridge_ancestry(background: bool, isolated: bool) {
     } else {
         r#"env -u TUIC_SESSION "$0" -c 'echo "$$ $PPID"; exec sleep 60' & wait"#
     };
-    let mut parent = std::process::Command::new(&holder)
+    let mut parent = tuic_ipc::process::background_command(&holder)
         // Publish the PIDs from the scrubbed child, after `env` has exec'd it.
         // An absent environment during exec is not proof that scrubbing finished.
         .args(["-c", command])
@@ -6026,9 +6026,13 @@ async fn assert_scrubbed_bridge_ancestry(background: bool, isolated: bool) {
         .iter()
         .map(|entry| entry.value().clone())
         .collect();
-    let _ = std::process::Command::new("kill").arg(&bridge_pid).status();
+    let _ = tuic_ipc::process::background_command("kill")
+        .arg(&bridge_pid)
+        .status();
     if background || isolated {
-        let _ = std::process::Command::new("kill").arg(holder_pid).output();
+        let _ = tuic_ipc::process::background_command("kill")
+            .arg(holder_pid)
+            .output();
     }
     let _ = parent.kill();
     let _ = parent.wait();
@@ -6960,6 +6964,54 @@ fn coordinator_address_delivers_to_registered_role_without_discovery() {
         "{inbox}"
     );
     assert!(!state.agent_inbox.contains_key(COORDINATOR_OTHER_PEER));
+}
+
+/// Catches: a child's `to=parent` reply resolving to a peer named "parent"
+/// or needing the parent's address, instead of reaching its spawning parent.
+#[test]
+fn parent_address_delivers_to_spawning_parent_without_discovery() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    register_peer(&state, TEST_UUID_B, "lead", "mcp-lead");
+    register_peer(&state, COORDINATOR_OTHER_PEER, "parent", "mcp-decoy");
+    state
+        .session_maps
+        .session_parent
+        .insert(TEST_UUID_A.into(), TEST_UUID_B.into());
+    let sent = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"send", "to":"parent", "message":"RESULT done"}),
+        Some("mcp-worker"),
+    );
+    assert!(sent.get("error").is_none(), "{sent}");
+    let inbox = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"inbox"}),
+        Some("mcp-lead"),
+    );
+    assert_eq!(inbox["messages"][0]["content"], "RESULT done", "{inbox}");
+    assert!(!state.agent_inbox.contains_key(COORDINATOR_OTHER_PEER));
+}
+
+/// Catches: a caller with no spawning parent silently mailing some peer.
+#[test]
+fn parent_address_refuses_callers_without_a_parent() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    register_peer(&state, TEST_UUID_B, "parent", "mcp-decoy");
+    let result = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"send", "to":"parent", "message":"result"}),
+        Some("mcp-worker"),
+    );
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("no spawning parent"),
+        "{result}"
+    );
+    assert!(!state.agent_inbox.contains_key(TEST_UUID_B));
 }
 
 /// Catches: an absent role falls through to an ordinary peer name.

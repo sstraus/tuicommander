@@ -34,6 +34,22 @@ The same service also answers desktop IPC `workflow_neutral_action` and HTTP `PO
 - An agent may `answer` only questions of its **own** run. The authenticated owner (Boss) may answer any run.
 - Fields in a request never grant authority.
 
+## Conversational drafts
+
+Start with the user's goal, not a component form. Reuse the bound project, available templates and known model settings. Ask about missing prerequisites and material decisions only. Explain the trigger, external writes, stop conditions and differences from the previous draft. Do not infer publication, trigger activation or run permission from a request to edit.
+
+Example: “Do not post the review if verification fails.” Send the following through `workflow`:
+
+```json
+{"action":"neutral","input":{"action":"author","base":{"kind":"template","key":"github-pr-review","name":"Verified review"},"edits":[{"op":"route","node":"verified","port":"false","target":"blocked"}]}}
+```
+
+Read `value.changes`, `validation` and `warnings`. Configure both `checks` branches (`review`, `verify`) with the `model` edit using the project's actual profile, model and effort. Repeat the proposal without a digest after changing any edit. To save, repeat the same input with `save_digest` set to the returned `value.digest`. Keep the returned draft ID and revision. If the reply is lost on creation, check `list_drafts` before retrying: creating from a template or definition is not idempotent.
+
+For subsequent requests use `base: {kind:"draft", id, expected_revision}`. On conflict, inspect the current draft and propose again. For a new topology, compose from `catalog` and use `base: {kind:"definition", name, definition}`. To replace the topology of an existing draft, use validate and revision-checked update rather than creating a second draft.
+
+For a Fabbrica local candidate, pass the target lock’s `native_operations` array as `target_operations`. Report `missing_target_operation` with the exact required version. If the inventory is unavailable, state that the comparison was skipped. Check the target’s actual admission decision separately: the lock is not a live capability negotiation. Describe `requirements` by activity, including capabilities and execution policy. If requirements are unknown, do not promise absence of external effects. Never present structural validation as proof of execution or remote eligibility.
+
 ## 4. Entry points
 
 | Goal | Neutral action | Notes |

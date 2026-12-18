@@ -6,9 +6,9 @@ import { getRepoConnection } from "../../transportRuntime";
 const Dialog = lazy(() => import("./AutomationsDialog").then((module) => ({ default: module.AutomationsDialog })));
 function OwnedDialog() {
 	const owner = createMemo(() =>
-		automationsUi.requestedDefinition()
+		automationsUi.requestedDefinition() || automationsUi.botFilter()
 			? undefined
-			: automationsUi.requestedRun() && automationsUi.runOwner()
+			: (automationsUi.requestedRun() || automationsUi.requestedRuns()) && automationsUi.runOwner()
 				? automationsUi.runOwner()?.connectionId
 				: getRepoConnection(repositoriesStore.state.activeRepoPath),
 	);

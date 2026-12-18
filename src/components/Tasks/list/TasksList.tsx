@@ -295,6 +295,7 @@ export function TasksList(props: TasksListProps) {
 				<p class={s.empty}>No tasks match this query.</p>
 			</Show>
 			<TaskRows
+				repoPath={props.repoPath}
 				items={shownItems()}
 				groups={shownGroups()}
 				loading={model.state().loading}

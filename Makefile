@@ -1,9 +1,6 @@
 # TUICommander Makefile
-# Builds, signs, and packages the Tauri app for macOS distribution
+# Build, test, and maintain TUICommander.
 
-APP_NAME=TUICommander
-BINARY_NAME=tuicommander
-BUNDLE_ID=com.tuic.commander
 VERSION=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 
 # Optional runtime override used by isolated verification sessions. An empty
@@ -19,28 +16,16 @@ RTK?=$(shell command -v rtk)
 # `rtk err <cmd>` keeps only <cmd>'s errors; with no rtk, run <cmd> unfiltered.
 RTK_ERR=$(if $(RTK),$(RTK) err,)
 
-# Code signing identity: override with SIGN_IDENTITY env var.
-# Auto-detection order: Developer ID > ad-hoc.
-SIGN_IDENTITY?=-
-
-# Tauri build output
-TAURI_TARGET=src-tauri/target/release/bundle/macos
-APP_BUNDLE=$(TAURI_TARGET)/$(APP_NAME).app
-
-# Distribution output
-DIST_DIR=dist-release
-
 # Updater artifacts (.sig/.tar.gz for auto-update) require TAURI_SIGNING_PRIVATE_KEY.
 # CI/release builds set it; local/dev builds don't, so skip updater artifact
 # generation in that case rather than failing the whole build.
 TAURI_BUILD_FLAGS=$(if $(TAURI_SIGNING_PRIVATE_KEY),,--config '{"bundle":{"createUpdaterArtifacts":false}}')
 
 
-.PHONY: all clean dev test agent-test agent-test-stop workflow-e2e discovery-e2e agent-test-github agent-test-github-stop test-shell build build-dmg check check-desktop-embedding cov crap fmt sign verify-sign notarize release dist \
-       nightly github-release preview bump release-notes hooks docs docs-serve \
-       gh-debug-on gh-debug-off gh-debug-status gh-debug-logs gh-rate logs
+.PHONY: all clean dev test agent-test agent-test-stop workflow-e2e discovery-e2e agent-test-github agent-test-github-stop test-shell build build-dmg check check-desktop-embedding cov crap fmt \
+       nightly github-release public-imports bump release-notes hooks docs docs-serve logs
 
-all: build sign
+all: build
 
 # Directory searched by test-shell. Override for the runner's isolated fixture.
 SHELL_TEST_DIR ?= scripts
@@ -176,6 +161,7 @@ check: test-shell check-desktop-embedding
 	@scripts/with-test-tmp.sh $(RTK) pnpm exec tsc --noEmit && echo "  tsc ✓"
 	@scripts/with-test-tmp.sh $(RTK) pnpm exec biome check --max-diagnostics=100 src/ && echo "  biome ✓"
 	@scripts/with-test-tmp.sh $(RTK) pnpm check:source && echo "  source policy (cycles, HOME Gits paths, hard-coded temp dirs, test mock levels) ✓"
+	@scripts/with-test-tmp.sh $(RTK) pnpm check:no-process-exec && scripts/with-test-tmp.sh $(RTK) pnpm check:no-process-exec:test && echo "  no ps/pgrep/pkill exec ✓"
 	@scripts/with-test-tmp.sh bash -c 'caps=$$(sed -n "/const KNOWN_CAPABILITIES/,/];/p" src-tauri/src/plugins.rs | grep -oE "\"[a-z][a-z:_-]+\"" | tr -d "\""); miss=0; for c in $$caps; do for d in src-tauri/src/mcp_http/plugin_docs.rs docs/plugins.md; do grep -qF "$$c" "$$d" || { echo "  ✗ capability $$c missing from $$d"; miss=1; }; done; done; [ $$miss -eq 0 ]' && echo "  plugin-docs-sync ✓"
 	@scripts/with-test-tmp.sh bash scripts/check-make-instance-scope.sh && echo "  make-instance-scope ✓"
 	@scripts/with-test-tmp.sh bash scripts/check-make-dev-builds-sibling.sh && echo "  make-dev-builds-sibling ✓"
@@ -226,80 +212,10 @@ crap:
 	@cd src-tauri && test -f lcov.info || { echo "src-tauri/lcov.info missing — run 'make cov' first"; exit 1; }
 	@cd src-tauri && $(RTK) cargo crap --lcov lcov.info --top 30
 
-# GitHub API debug logging — toggle at runtime, view logs
-gh-debug-on:
-	@curl -s -X POST localhost:9876/repo/github-poller/api-debug -H 'Content-Type: application/json' -d '{"enabled":true}' && echo ""
-
-gh-debug-off:
-	@curl -s -X POST localhost:9876/repo/github-poller/api-debug -H 'Content-Type: application/json' -d '{"enabled":false}' && echo ""
-
-gh-debug-status:
-	@curl -s localhost:9876/repo/github-poller/api-debug && echo ""
-
-gh-debug-logs:
-	@curl -s 'localhost:9876/logs?source=github_api&limit=30'
-
 # Tail recent terminal logs (needs Remote Access enabled in Settings).
 # Override source/limit: make logs SRC=mcp N=100
 logs:
 	@curl -s "localhost:9876/logs?source=$(or $(SRC),terminal)&limit=$(or $(N),50)"
-
-gh-rate:
-	@curl -sH "Authorization: Bearer $$(gh auth token)" https://api.github.com/rate_limit | jq '.resources | {graphql, core}'
-
-# Sign the built .app bundle
-sign:
-	@# Auto-detect best available signing certificate
-	@if [ "$(SIGN_IDENTITY)" != "-" ]; then \
-		SIGN_ID="$(SIGN_IDENTITY)"; \
-	else \
-		SIGN_ID=$$(security find-identity -v -p codesigning 2>/dev/null | grep "Developer ID Application:" | head -1 | sed 's/.*"\(.*\)".*/\1/'); \
-		if [ -z "$$SIGN_ID" ]; then \
-			echo "WARNING: No Developer ID found — using ad-hoc signing. Recipients will need to right-click > Open."; \
-			SIGN_ID="-"; \
-		fi; \
-	fi; \
-	echo "Signing with: $$SIGN_ID"; \
-	codesign --force --deep --sign "$$SIGN_ID" \
-		--entitlements src-tauri/Entitlements.plist \
-		--identifier "$(BUNDLE_ID)" \
-		--options runtime \
-		"$(APP_BUNDLE)"; \
-	echo "Signed: $(APP_BUNDLE)"
-
-# Verify code signature
-verify-sign:
-	codesign -dvvv "$(APP_BUNDLE)"
-
-# Notarize with Apple (requires stored credentials).
-# First run: xcrun notarytool store-credentials "TUICommander" --apple-id YOUR_ID --team-id YOUR_TEAM
-notarize: sign
-	@echo "Creating zip for notarization..."
-	@mkdir -p $(DIST_DIR)
-	ditto -c -k --keepParent "$(APP_BUNDLE)" "$(DIST_DIR)/$(BINARY_NAME)-notarize.zip"
-	@echo "Submitting to Apple notary service..."
-	xcrun notarytool submit "$(DIST_DIR)/$(BINARY_NAME)-notarize.zip" --keychain-profile "TUICommander" --wait
-	@echo "Stapling notarization ticket..."
-	xcrun stapler staple "$(APP_BUNDLE)"
-	@rm -f "$(DIST_DIR)/$(BINARY_NAME)-notarize.zip"
-	@echo "Notarization complete."
-
-# Build, sign, notarize, and create distributable zip
-release: build-dmg sign notarize
-	@echo "Creating distributable zip..."
-	@mkdir -p $(DIST_DIR)
-	ditto -c -k --keepParent "$(APP_BUNDLE)" "$(DIST_DIR)/$(BINARY_NAME)-$(VERSION).zip"
-	@echo "Release artifact: $(DIST_DIR)/$(BINARY_NAME)-$(VERSION).zip"
-	@ls -lh "$(DIST_DIR)/$(BINARY_NAME)-$(VERSION).zip"
-
-# Quick distribution without notarization (friends can right-click > Open)
-dist: build sign
-	@echo "Creating distributable zip (not notarized)..."
-	@mkdir -p $(DIST_DIR)
-	ditto -c -k --keepParent "$(APP_BUNDLE)" "$(DIST_DIR)/$(BINARY_NAME)-$(VERSION).zip"
-	@echo "Distributable: $(DIST_DIR)/$(BINARY_NAME)-$(VERSION).zip"
-	@echo "NOTE: Recipients must right-click > Open on first launch (not notarized)."
-	@ls -lh "$(DIST_DIR)/$(BINARY_NAME)-$(VERSION).zip"
 
 # --- GitHub CI workflows ---
 
@@ -354,16 +270,6 @@ github-release:
 		--phase "$(RELEASE_PHASE)" --notes "$(RELEASE_NOTES)" --commit "$(RELEASE_COMMIT)" \
 		--version "$(V)"
 
-# Build a debug preview with a different app name to avoid conflicts with the real app.
-# The resulting .app is named "TUIC-preview" with a separate bundle ID, so macOS and
-# tests won't confuse it with the production TUICommander.
-# Uses --debug for fast iteration; full release build only on github-release.
-preview:
-	@echo "Building TUIC-preview $(VERSION) (debug mode)..."
-	pnpm tauri build --debug --bundles app --config '{"productName":"TUIC-preview","identifier":"com.tuic.preview","bundle":{"createUpdaterArtifacts":false},"app":{"windows":[{"title":"TUIC-preview","width":1200,"height":800,"minWidth":800,"minHeight":600,"decorations":true,"transparent":false,"resizable":true,"fullscreen":false,"hiddenTitle":true,"titleBarStyle":"Overlay","trafficLightPosition":{"x":13,"y":20},"backgroundColor":"#000000","dragDropEnabled":true}]}}'
-	@echo "Launching TUIC-preview..."
-	open "src-tauri/target/debug/bundle/macos/TUIC-preview.app"
-
 # Build the documentation book + Pagefind search index into docs/book.
 # Same script CI runs, so a local preview matches the deployed site exactly.
 docs:
@@ -376,5 +282,5 @@ docs-serve: docs
 
 # Clean build artifacts
 clean:
-	rm -rf $(DIST_DIR) docs/book
+	rm -rf docs/book
 	cd src-tauri && cargo clean

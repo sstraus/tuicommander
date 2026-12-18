@@ -1,5 +1,30 @@
 # Agent Teams
 
+## Bot-coordinated work (2.1.6)
+
+The Orchestrator and Architect are long-lived [Bots](bots.md), not extra worker
+personas. Ordinary workers keep their existing launch and mail mechanisms.
+A bot-launched worker receives the contract's **Worker standing directives**,
+not the bot role or permission to create nested teams. The contract content
+version is retained with the launch; machine overrides affect new launches only.
+
+Agent spawn and workflow start accept `work_item: {source, id}` (`story`, `plan`,
+`issue`, `pr`, `request`) and an optional `engagement_note` of at most 4,000
+Unicode characters. The worker reads the current source; the launch brief carries
+only the reference, contract version and separately marked note, not a copied task.
+A note requires a reference. Free-text launches remain supported.
+
+Workers send one terminal report to the reserved `parent` address using the return
+call supplied in their child launch instructions; peer discovery is unnecessary.
+The Orchestrator can delegate a story or plan to a workflow run for overload relief.
+Analyst partitions cite each criterion's story id, one-based index and verbatim
+text; integration checks current-source coverage exactly once. Crew displays the
+workflow ledger's run and implementer states, including typed lost outcomes without
+automatic resume. Existing capacity and build owners remain responsible for load.
+
+See [engagement contracts](../backend/engagement-contracts.md) and
+[workflow delegation](../backend/workflows.md#delegating-a-story-or-plan-from-the-orchestrator).
+
 Agent Teams let Claude Code spawn teammate agents that work in parallel, each in its own TUICommander terminal tab. Teammates share a task list, communicate directly with each other, and coordinate autonomously.
 
 ## How It Works
@@ -324,6 +349,10 @@ The server binds the sender identity. `message` remains required:
 ```
 
 `report.state` is `ready`, `waiting`, `blocked`, `failed`, `dropped` or `progress`.
+Optional `report.work_item` is `{ "source": "story" | "issue" | "pr" | "request",
+"id": "opaque source id" }`. Include it when reporting current work so the bot's
+crew row can show the source glyph and identifier. Current story claims take
+precedence. TUIC does not infer a work item from message text.
 `waiting` requires `wait_for`: `boss`, `review` or `dependency`. Other states must
 omit it. An optional `question` is allowed only with `waiting` on `boss`:
 
@@ -482,4 +511,4 @@ Use **Needs you** for live waiting items, including agents waiting for input. Th
 
 ## Agent health
 
-Activity Dashboard shows reported failures, blocked agents, undelivered input and the owning host's explicit stalled flag. The view does not run its own silence timer. Missing live stage data is shown as unknown. Refresh health retries a failed read. Connected remote sessions supply their host-owned stages.
+Activity Dashboard shows reported failures, blocked agents, undelivered input and the owning host's explicit stalled flag. The view does not run its own silence timer. Missing live stage data is shown as unknown. The compact alert strip expands for health details; blocked health states also appear on terminal rows. Refresh health retries a failed read. Connected remote sessions supply their host-owned stages.

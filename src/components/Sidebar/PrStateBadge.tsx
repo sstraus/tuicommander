@@ -66,6 +66,7 @@ export const PrStateBadge: Component<{
 	/** Branch-row form: a colored marker and the number, the state word moved
 	 *  into a `data-tooltip` (WKWebView never renders a native `title`). */
 	compact?: boolean;
+	onContextMenu?: (event: MouseEvent) => void;
 }> = (props) => {
 	const dirtySuffix = () =>
 		props.dirtyFiles ? ` — ${props.dirtyFiles} uncommitted file${props.dirtyFiles === 1 ? "" : "s"}` : "";
@@ -84,6 +85,7 @@ export const PrStateBadge: Component<{
 		return (
 			<span
 				class={cx(s.prBadge, s.prBadgeCompact, PR_MARK_CLASSES[badge().cls])}
+				onContextMenu={props.onContextMenu}
 				data-tooltip={tooltip()}
 				data-tooltip-pos="bottom"
 				data-tooltip-align="right"
@@ -97,6 +99,7 @@ export const PrStateBadge: Component<{
 	return (
 		<span
 			class={cx(s.prBadge, PR_BADGE_CLASSES[badge().cls])}
+			onContextMenu={props.onContextMenu}
 			data-tooltip={`PR #${props.prNumber}${dirtySuffix()}`}
 			data-tooltip-pos="bottom"
 			data-tooltip-align="right"

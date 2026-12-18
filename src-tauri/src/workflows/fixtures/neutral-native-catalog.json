@@ -1834,6 +1834,11 @@
                 "required": true,
                 "default": null
               },
+              "stop_on_report": {
+                "value_type": "boolean",
+                "required": false,
+                "default": null
+              },
               "workspace": {
                 "value_type": "workspace_reference",
                 "required": true,
@@ -3515,6 +3520,115 @@
           },
           "outcomes": [
             "ok"
+          ],
+          "required_capabilities": [],
+          "execution_policies": [
+            "native"
+          ]
+        },
+        {
+          "id": {
+            "namespace": "native",
+            "name": "worker.integrate",
+            "version": 1
+          },
+          "purpose": "Integrate one stopped worker commit, or return its conflict owner",
+          "handler": {
+            "name": "native.worker.integrate",
+            "version": 1
+          },
+          "target": null,
+          "config": {
+            "fields": {}
+          },
+          "inputs": {
+            "fields": {
+              "request": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "subject": {
+            "required": true,
+            "fields": {
+              "fields": {
+                "workspace": {
+                  "value_type": "workspace_reference",
+                  "required": true,
+                  "default": null
+                }
+              }
+            }
+          },
+          "outputs": {
+            "fields": {
+              "receipt": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "outcomes": [
+            "conflict",
+            "merged",
+            "uncertain"
+          ],
+          "required_capabilities": [],
+          "execution_policies": [
+            "native"
+          ]
+        },
+        {
+          "id": {
+            "namespace": "native",
+            "name": "worker.workspace",
+            "version": 1
+          },
+          "purpose": "Allocate or resolve one registered run-owned linked worker checkout",
+          "handler": {
+            "name": "native.worker.workspace",
+            "version": 1
+          },
+          "target": null,
+          "config": {
+            "fields": {}
+          },
+          "inputs": {
+            "fields": {
+              "request": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "subject": {
+            "required": true,
+            "fields": {
+              "fields": {
+                "workspace": {
+                  "value_type": "workspace_reference",
+                  "required": true,
+                  "default": null
+                }
+              }
+            }
+          },
+          "outputs": {
+            "fields": {
+              "receipt": {
+                "value_type": "object",
+                "required": true,
+                "default": null
+              }
+            }
+          },
+          "outcomes": [
+            "ok",
+            "uncertain"
           ],
           "required_capabilities": [],
           "execution_policies": [

@@ -117,7 +117,7 @@ pub(crate) struct HttpMcpClient {
     /// popups for upstreams that don't need credentials.
     has_auth: bool,
     headers: Vec<UpstreamHeader>,
-    settings_publisher: crate::settings::changes::Publisher,
+    settings_publisher: crate::settings_changes::Publisher,
 }
 
 impl HttpMcpClient {
@@ -175,7 +175,7 @@ impl HttpMcpClient {
 
     pub(crate) fn with_settings_publisher(
         mut self,
-        publisher: crate::settings::changes::Publisher,
+        publisher: crate::settings_changes::Publisher,
     ) -> Self {
         self.settings_publisher = publisher;
         self

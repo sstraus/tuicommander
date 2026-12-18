@@ -55,6 +55,7 @@ jobs:
     needs: draft
     permissions:
       contents: write
+      actions: read
     uses: ./.github/workflows/remote-daemon.yml
     with:
       draft_id: ${{ needs.draft.outputs.id }}
@@ -83,15 +84,16 @@ jobs:
           VERSION=$(jq -r '.version' src-tauri/tauri.conf.json)
           TAG="v${VERSION}"
           # Extract changelog section for this version
-          mkdir -p .tmp/tuic-tests
-          awk "/^## \[${VERSION}\]/{found=1; next} /^## \[/{if(found) exit} found" CHANGELOG.md > .tmp/tuic-tests/changelog-section.md
+          SCRATCH="${RUNNER_TEMP:?}/tuic-tests"
+          mkdir -p "${SCRATCH}"
+          awk "/^## \[${VERSION}\]/{found=1; next} /^## \[/{if(found) exit} found" CHANGELOG.md > "${SCRATCH}/changelog-section.md"
 
           # Build release body: changelog + download legend
           {
             echo "## What's Changed"
             echo ""
-            if [ -s .tmp/tuic-tests/changelog-section.md ]; then
-              cat .tmp/tuic-tests/changelog-section.md
+            if [ -s "${SCRATCH}/changelog-section.md" ]; then
+              cat "${SCRATCH}/changelog-section.md"
             else
               echo "See [CHANGELOG.md](https://github.com/sstraus/tuicommander/blob/main/CHANGELOG.md) for details."
             fi
@@ -148,15 +150,15 @@ jobs:
           irm https://tuicommander.com/install.ps1 | iex
           ```
           FOOTER
-          } > .tmp/tuic-tests/release-body.md
+          } > "${SCRATCH}/release-body.md"
 
           # GitHub rejects bodies over 125000 characters. A byte budget is stricter
           # for UTF-8; reserve the complete download footer and full-changelog link.
-          python3 - "${TAG}" <<'PY'
+          python3 - "${TAG}" "${SCRATCH}/release-body.md" <<'PY'
           from pathlib import Path
           import sys
 
-          path = Path(".tmp/tuic-tests/release-body.md")
+          path = Path(sys.argv[2])
           body = path.read_bytes()
           if len(body) > 120000:
               notes, separator, footer = body.rpartition("\n---\n\n📦 **Downloads**".encode("utf-8"))
@@ -174,5 +176,5 @@ jobs:
           # Keep the SHA marker in the draft; publication is external to CI.
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/${{ needs.draft.outputs.id }}" \
             -f tag_name="$CANDIDATE_TAG" -f target_commitish="$GITHUB_SHA" \
-            -f body="$(printf '<!-- tuic-candidate-sha: %s -->\n\n' "$GITHUB_SHA"; cat .tmp/tuic-tests/release-body.md)" \
+            -f body="$(printf '<!-- tuic-candidate-sha: %s -->\n\n' "$GITHUB_SHA"; cat "${SCRATCH}/release-body.md")" \
             -F draft=true -F prerelease=true >/dev/null

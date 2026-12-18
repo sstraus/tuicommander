@@ -409,6 +409,8 @@ pub enum AppEvent {
     #[serde(rename = "plugin-changed")]
     #[allow(dead_code)] // reserved for future plugin hot-reload notifications
     PluginChanged { plugin_ids: Vec<String> },
+    #[serde(rename = "custom-mods-changed")]
+    CustomModsChanged(crate::custom_mods::ModChange),
     #[serde(rename = "upstream-status-changed")]
     UpstreamStatusChanged { name: String, status: String },
     /// Frontend should open the user's browser at `authorization_url` —
@@ -487,7 +489,7 @@ pub enum AppEvent {
     #[serde(rename = "boss-attention-changed")]
     BossAttentionChanged,
     #[serde(rename = "settings-changed")]
-    SettingsChanged(crate::settings::changes::SettingsChanged),
+    SettingsChanged(crate::settings_changes::SettingsChanged),
     #[serde(rename = "open-markdown-tabs-changed")]
     OpenMarkdownTabsChanged,
     /// A page event of a native Browser tab; `event` is `browser::events::BrowserEvent`.
@@ -935,6 +937,9 @@ pub(crate) struct StartupDialog {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SessionState {
+    /// Immutable launch-time engagement version, shared by IPC and HTTP status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engagement_contract: Option<crate::bots::contracts::ContractBinding>,
     pub background_wake_origin: BackgroundWakeOrigin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_recovery: Option<crate::output_parser::ProviderRecovery>,
@@ -1285,7 +1290,8 @@ impl PartialEq for SessionState {
 
 impl SessionState {
     fn eq_except_shell_and_queue(&self, other: &Self) -> bool {
-        self.background_wake_origin == other.background_wake_origin
+        self.engagement_contract == other.engagement_contract
+            && self.background_wake_origin == other.background_wake_origin
             && self.provider_recovery == other.provider_recovery
             && self.native_children == other.native_children
             && self.native_turn_outcome == other.native_turn_outcome
@@ -2529,6 +2535,8 @@ pub struct AppState {
     /// Centralized application log ring buffer (1000 entries).
     /// Frontend pushes via push_log, reads via get_logs.
     /// Wrapped in Arc so the tracing subscriber layer can share the same buffer.
+    pub(crate) custom_mod_status:
+        parking_lot::RwLock<std::collections::BTreeMap<String, crate::custom_mods::RuntimeStatus>>,
     pub(crate) log_buffer: Arc<Mutex<crate::app_logger::LogRingBuffer>>,
     /// Broadcast channel for all backend events (SSE, WebSocket, live consumers).
     /// Capacity 256 — lagged receivers get `RecvError::Lagged` and should reconnect.
@@ -2669,6 +2677,7 @@ pub struct AppState {
     /// here — it is read from configuration at each connect, so a changed
     /// setting takes effect without a restart.
     pub(crate) acp: crate::acp::AcpClientManager,
+    pub(crate) bots: crate::bots::runtime::BotRuntime,
     pub(crate) one_shot_requests: crate::acp::oneshot::OneShotRequests,
     /// Mobile alert windows for ACP conversations, separate from PTY state.
     acp_push_last_ms: DashMap<String, Option<u64>>,
@@ -4167,6 +4176,7 @@ impl AppState {
             claude_usage_cache: parking_lot::Mutex::new(crate::claude_usage::load_cache_from_disk()),
             claude_usage_scan: Default::default(),
             provider_quota: Default::default(),
+            custom_mod_status: Default::default(),
             log_buffer,
             event_bus: crate::app_event_bus::AppEventBus::new(256),
             remote_survive_secs: None,
@@ -4211,6 +4221,7 @@ impl AppState {
                 crate::tailscale::TailscaleState::NotInstalled,
             ),
             acp: crate::acp::AcpClientManager::new(),
+            bots: crate::bots::runtime::BotRuntime::default(),
             one_shot_requests: Default::default(),
             acp_push_last_ms: DashMap::new(),
             ai_chat_successor: Default::default(),
@@ -4244,7 +4255,7 @@ impl AppState {
     /// Wire event bus and MCP registry after construction.
     /// Must be called after wrapping in `Arc`.
     pub fn wire_event_bus(self: &Arc<Self>) {
-        let settings_publisher = crate::settings::changes::Publisher::new(self);
+        let settings_publisher = crate::settings_changes::Publisher::new(self);
         *self.mcp.upstream_registry.settings_publisher.write() = settings_publisher.clone();
         *self.mcp.oauth_flow_manager.settings_publisher.write() = settings_publisher;
         self.mcp
@@ -5045,7 +5056,7 @@ impl AppState {
     /// bus-to-window forwarder: the desktop WebView listens on the Tauri event,
     /// browser and PWA clients on the `/events` SSE bus.
     pub(crate) fn notify_repositories_changed(&self) -> u64 {
-        crate::settings::api::announce(|generation| {
+        crate::settings_changes::announce(|generation| {
             let _ = self
                 .event_bus
                 .send(AppEvent::RepositoriesChanged { generation });
@@ -5056,7 +5067,7 @@ impl AppState {
                     serde_json::json!({ "generation": generation }),
                 );
             }
-            self.publish_settings_changed(crate::settings::changes::SettingsChanged {
+            self.publish_settings_changed(crate::settings_changes::SettingsChanged {
                 section: "repositories_registration".to_owned(),
                 generation,
                 persisted: true,
@@ -5078,7 +5089,7 @@ impl AppState {
     /// Dual-emit the same value-free payload; there is no bus-to-window forwarder.
     pub(crate) fn publish_settings_changed(
         &self,
-        notice: crate::settings::changes::SettingsChanged,
+        notice: crate::settings_changes::SettingsChanged,
     ) {
         if matches!(notice.section.as_str(), "voice" | "telegram") {
             let _ = self.mcp.tools_changed.send(());
@@ -5259,6 +5270,7 @@ impl AppState {
                             let _ = app.emit("acp-notice", &notice);
                         }
                         let _ = state.event_bus.send(AppEvent::AcpNotice(notice.clone()));
+                        crate::boss_attention::changed(&state);
                         if notice.kind == crate::acp::AcpNoticeKind::InteractionPending {
                             let pending = state
                                 .acp
@@ -6376,6 +6388,7 @@ impl AppState {
             | AppEvent::HeadChanged { .. }
             | AppEvent::RepoChanged { .. }
             | AppEvent::PluginChanged { .. }
+            | AppEvent::CustomModsChanged(_)
             | AppEvent::UpstreamStatusChanged { .. }
             | AppEvent::McpOAuthStart { .. }
             | AppEvent::McpToast { .. }
@@ -6496,6 +6509,8 @@ pub(crate) struct PtyConfig {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct AgentConfig {
+    #[serde(flatten)]
+    pub(crate) handoff: crate::bots::handoff::Handoff,
     pub(crate) prompt: String,
     pub(crate) cwd: Option<String>,
     pub(crate) model: Option<String>,

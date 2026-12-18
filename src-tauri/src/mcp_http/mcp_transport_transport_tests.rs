@@ -2199,7 +2199,7 @@ fn wait_for_file_content_survives_a_truncate_then_delayed_write() {
         ": > '{0}'; sleep 0.2; printf 'ready' >> '{0}'",
         output.display()
     );
-    let mut writer = std::process::Command::new("/bin/sh")
+    let mut writer = tuic_ipc::process::background_command("/bin/sh")
         .arg("-c")
         .arg(&command)
         .spawn()
@@ -2241,7 +2241,7 @@ async fn wait_for_file_content_async_survives_a_truncate_then_delayed_write() {
         ": > '{0}'; sleep 0.2; printf 'ready' >> '{0}'",
         output.display()
     );
-    let mut writer = std::process::Command::new("/bin/sh")
+    let mut writer = tuic_ipc::process::background_command("/bin/sh")
         .arg("-c")
         .arg(&command)
         .spawn()
@@ -4949,7 +4949,7 @@ const MOCK_CODEX_ARGV_SCRIPT: &str = "#!/bin/sh\n[ -n \"$ARGV_OUTPUT\" ] || exit
 #[test]
 fn codex_mock_writes_nothing_without_an_output_path() {
     let cwd = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let status = std::process::Command::new("/bin/sh")
+    let status = tuic_ipc::process::background_command("/bin/sh")
         .args(["-c", MOCK_CODEX_ARGV_SCRIPT, "mock-codex", "--help"])
         .current_dir(cwd.path())
         .env_remove("ARGV_OUTPUT")
@@ -4976,7 +4976,7 @@ async fn codex_mock_argv_is_published_only_after_writer_finishes() {
     let script = format!(
         "printf() {{\n shift\n command printf '%s\\0' \"$1\"\n shift\n command printf ready > \"$ARGV_READY\"\n read -r release\n command printf '%s\\0' \"$@\"\n}}\n{MOCK_CODEX_ARGV_SCRIPT}"
     );
-    let mut writer = std::process::Command::new("/bin/sh")
+    let mut writer = tuic_ipc::process::background_command("/bin/sh")
         .args(["-c", &script, "mock-codex", "--search", "exec", "task"])
         .env("ARGV_OUTPUT", &output)
         .env("ARGV_READY", &ready)

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(feature = "desktop")]
 use tauri::State;
+use tuic_ipc::paths::CanonicalPath as _;
 
 pub(crate) use tuic_git::worktree::*;
 
@@ -276,6 +277,18 @@ pub(crate) struct WorktreeRemovalPreview {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ArchiveChecklist {
     pub checks: Vec<ArchiveCheck>,
+    pub checkout_path: Option<String>,
+    pub repo_path: String,
+    pub repo_name: String,
+    pub workspace_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty_entries: Option<Vec<tuic_git::git::ChangedFile>>,
+    pub files_more: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_commits: Option<Vec<WorkspaceOutsideCommit>>,
+    pub commits_more: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<WorktreeLiveSession>>,
     pub can_delete: bool,
     /// Clean, session-free checkout whose commits lack integration proof: the
     /// folder can go while the local branch keeps every commit.
@@ -288,6 +301,7 @@ pub(crate) struct ArchiveChecklist {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ArchiveCheck {
+    pub kind: &'static str,
     pub passed: bool,
     pub label: String,
 }
@@ -303,7 +317,7 @@ pub(crate) struct WorktreeLiveSession {
 /// Durable tabs still own their checkout even though their PTY has ended.
 fn suspended_users_in(checkout: &Path) -> Result<Vec<WorktreeLiveSession>, String> {
     let root = checkout
-        .canonicalize()
+        .canonicalize_verbatim()
         .unwrap_or_else(|_| checkout.to_path_buf());
     Ok(crate::suspended_sessions::list()?
         .into_values()
@@ -316,7 +330,7 @@ fn suspended_users_in(checkout: &Path) -> Result<Vec<WorktreeLiveSession>, Strin
                         .map(|worktree| worktree.path.as_path()),
                 )
                 .any(|path| {
-                    path.canonicalize()
+                    path.canonicalize_verbatim()
                         .unwrap_or_else(|_| path.to_path_buf())
                         .starts_with(&root)
                 })
@@ -397,13 +411,13 @@ fn live_process_cwd(_pid: u32) -> Option<PathBuf> {
 /// "who is working in this checkout" for every removal guard.
 pub(crate) fn live_sessions_in(state: &AppState, checkout: &Path) -> Vec<WorktreeLiveSession> {
     let root = checkout
-        .canonicalize()
+        .canonicalize_verbatim()
         .unwrap_or_else(|_| checkout.to_path_buf());
     let mut live_sessions = Vec::new();
     for entry in &state.session_maps.sessions {
         let session = entry.value().lock();
         let in_checkout = |path: &Path| {
-            path.canonicalize()
+            path.canonicalize_verbatim()
                 .unwrap_or_else(|_| path.to_path_buf())
                 .starts_with(&root)
         };
@@ -445,6 +459,10 @@ pub(crate) fn live_sessions_in(state: &AppState, checkout: &Path) -> Vec<Worktre
     }
     live_sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
     live_sessions
+}
+
+fn archive_count_noun(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 { singular } else { plural }
 }
 
 pub(crate) fn inspect_worktree_removal(
@@ -529,7 +547,9 @@ pub(crate) fn inspect_worktree_removal(
     if let Some(total) = lifecycle.dirty_files.filter(|total| *total > 0) {
         let untracked = untracked_files.unwrap_or(0);
         warnings.push(format!(
-            "{total} uncommitted files, including {untracked} untracked files"
+            "{total} uncommitted {}, including {untracked} untracked {}",
+            archive_count_noun(total, "file", "files"),
+            archive_count_noun(untracked, "file", "files")
         ));
     }
     warnings.extend(
@@ -556,30 +576,51 @@ pub(crate) fn inspect_worktree_removal(
         .any(|session| session.session_id == "suspended-storage-unavailable");
     let mut checks = vec![
         ArchiveCheck {
+            kind: "files",
             passed: dirty == Some(0),
             label: match dirty {
                 Some(0) => "No uncommitted changes".into(),
-                Some(count) => format!("{count} files changed and not committed"),
+                Some(count) => format!(
+                    "{count} uncommitted {}{}",
+                    archive_count_noun(count, "file", "files"),
+                    match untracked_files {
+                        Some(n) if n > 0 => format!(" ({n} untracked)"),
+                        _ => String::new(),
+                    }
+                ),
                 None => "Uncommitted changes could not be checked".into(),
             },
         },
         ArchiveCheck {
+            kind: "commits",
             passed: commits_passed,
             label: match (&commits, &squashed) {
                 (_, Some((base, _))) => format!("All changes are in {base} (squash merge)"),
                 (Ok((base, 0)), _) if integrated => format!("All commits are in {base}"),
-                (Ok((base, count)), _) if *count > 0 => format!("{count} commits not in {base}"),
+                (Ok((base, count)), _) if *count > 0 => format!(
+                    "{count} {} not in {base}",
+                    archive_count_noun(*count, "commit", "commits")
+                ),
                 _ => "Branch integration could not be verified".into(),
             },
         },
         ArchiveCheck {
+            kind: "sessions",
             passed: live_sessions.is_empty(),
             label: if sessions_unknown {
                 "Open terminals or agents could not be checked".into()
             } else if live_sessions.is_empty() {
                 "No terminal or agent open here".into()
             } else {
-                format!("{} terminals or agents open here", live_sessions.len())
+                format!(
+                    "{} {} open here",
+                    live_sessions.len(),
+                    archive_count_noun(
+                        live_sessions.len(),
+                        "terminal or agent",
+                        "terminals or agents"
+                    )
+                )
             },
         },
     ];
@@ -587,10 +628,13 @@ pub(crate) fn inspect_worktree_removal(
     // the three primary checks, even when the parent checkout looks clean.
     for entry in &lifecycle.submodule_unpushed_commits {
         checks.push(ArchiveCheck {
+            kind: "submodule",
             passed: false,
             label: format!(
-                "{}: {} commits not on a remote-tracking branch",
-                entry.path, entry.count
+                "{}: {} {} not on a remote-tracking branch",
+                entry.path,
+                entry.count,
+                archive_count_noun(entry.count, "commit", "commits")
             ),
         });
     }
@@ -611,14 +655,20 @@ pub(crate) fn inspect_worktree_removal(
         && lifecycle.submodule_unpushed_commits.is_empty();
     let unproven = match &commits {
         Ok((base, count)) if *count > 0 => {
-            format!("{count} commits are not proven to be in {base}")
+            format!(
+                "{count} {} not proven to be in {base}",
+                archive_count_noun(*count, "commit is", "commits are")
+            )
         }
         _ => "branch integration is not proven".into(),
     };
     let remove_explanation = match &workspace {
         Some(workspace) if can_remove_keeping_branch => {
             let kept = match &commits {
-                Ok((_, count)) if *count > 0 => format!("its {count} commits"),
+                Ok((_, count)) if *count > 0 => format!(
+                    "its {count} {}",
+                    archive_count_noun(*count, "commit", "commits")
+                ),
                 _ => "all its commits".into(),
             };
             format!(
@@ -630,19 +680,30 @@ pub(crate) fn inspect_worktree_removal(
     };
     let mut losses = Vec::new();
     if let Some(count) = dirty.filter(|count| *count > 0) {
-        losses.push(format!("{count} changes"));
+        losses.push(format!(
+            "{count} uncommitted {}",
+            archive_count_noun(count, "file", "files")
+        ));
     }
     if let Ok((_, count)) = &commits
         && *count > 0
         && squashed.is_none()
     {
-        losses.push(format!("{count} commits"));
+        losses.push(format!(
+            "{count} {}",
+            archive_count_noun(*count, "commit", "commits")
+        ));
     }
     let mut delete_explanation = if can_remove_keeping_branch {
         format!("{unproven}, so the branch is not deleted.")
     } else if let (true, Some((base, count))) = (can_delete, &squashed) {
         format!(
-            "removes the folder and the local branch. Its {count} commits are not kept, but their changes are already in {base}."
+            "removes the folder and the local branch. Its {count} {} changes are already in {base}.",
+            archive_count_noun(
+                *count,
+                "commit is not kept, but its",
+                "commits are not kept, but their"
+            )
         )
     } else if can_delete {
         if live_sessions.is_empty() {
@@ -660,8 +721,13 @@ pub(crate) fn inspect_worktree_removal(
                 String::new()
             } else {
                 format!(
-                    " {} open terminals or agents would also be interrupted.",
-                    live_sessions.len()
+                    " {} open {} would also be interrupted.",
+                    live_sessions.len(),
+                    archive_count_noun(
+                        live_sessions.len(),
+                        "terminal or agent",
+                        "terminals or agents"
+                    )
                 )
             }
         )
@@ -670,8 +736,13 @@ pub(crate) fn inspect_worktree_removal(
             .into()
     } else if !live_sessions.is_empty() {
         format!(
-            "{} open terminals or agents would be interrupted.",
-            live_sessions.len()
+            "{} open {} would be interrupted.",
+            live_sessions.len(),
+            archive_count_noun(
+                live_sessions.len(),
+                "terminal or agent",
+                "terminals or agents"
+            )
         )
     } else {
         "workspace safety could not be verified. Review the failed checks.".into()
@@ -686,15 +757,73 @@ pub(crate) fn inspect_worktree_removal(
             }
         ));
     }
+    // Reuse the Git panel sources; HEAD includes staged and unstaged work, while
+    // the working-tree source contributes untracked files without duplicating paths.
+    let dirty_entries = if dirty == Some(0) {
+        Some(Vec::new())
+    } else {
+        worktree_path.as_ref().and_then(|path| {
+            let path = path.to_string_lossy().into_owned();
+            let mut files =
+                tuic_git::git::get_changed_files_blocking(path.clone(), Some("head".into()))
+                    .ok()?;
+            files.extend(
+                tuic_git::git::get_changed_files_blocking(path, None)
+                    .ok()?
+                    .into_iter()
+                    .filter(|file| file.status == "?"),
+            );
+            files.truncate(50);
+            Some(files)
+        })
+    };
+    let files_more = dirty
+        .zip(dirty_entries.as_ref().map(Vec::len))
+        .filter(|(total, shown)| total > shown)
+        .map(|(total, shown)| {
+            let count = total - shown;
+            format!(
+                "+{count} more {} — open in Git panel",
+                archive_count_noun(count, "file", "files")
+            )
+        })
+        .unwrap_or_default();
+    let outside_commits = match &commits {
+        Ok((_, 0)) => Some(Vec::new()),
+        Ok(_) => workspace_outside_commit_summaries(repo_path, workspace_id).ok(),
+        Err(_) => None,
+    };
+    let commits_more = commits
+        .as_ref()
+        .ok()
+        .zip(outside_commits.as_ref())
+        .filter(|((_, total), shown)| *total > shown.len())
+        .map(|((_, total), shown)| {
+            let count = total - shown.len();
+            format!(
+                "+{count} more {} — open in Git panel",
+                archive_count_noun(count, "commit", "commits")
+            )
+        })
+        .unwrap_or_default();
     let archive_checklist = ArchiveChecklist {
+        checkout_path: workspace.as_ref().map(|workspace| workspace.path.clone()),
+        repo_path: repo_path.to_string_lossy().into_owned(),
+        repo_name: repo_path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        workspace_id: workspace_id.into(),
+        dirty_entries,
+        files_more,
+        outside_commits,
+        commits_more,
+        sessions: (!sessions_unknown).then(|| live_sessions.clone()),
         checks,
         can_delete,
         can_remove_keeping_branch,
         remove_explanation,
         archive_explanation: if can_delete {
-            "the folder is kept for reuse, the branch stays."
+            "Moves the folder to __archived/ for reuse. The branch and all files stay."
         } else {
-            "keeps everything, branch and changes included."
+            "Moves the folder to __archived/. The branch, commits and uncommitted files stay as they are."
         }
         .into(),
         delete_explanation,
@@ -2623,10 +2752,11 @@ mod tests {
     fn cleanup_rejects_empty_and_unknown_paths_1488() {
         let repo = setup_test_repo();
         assert!(
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         let state = crate::state::tests_support::make_test_app_state();
         let path = repo.path().to_string_lossy();
@@ -2695,7 +2825,7 @@ mod tests {
             let repo = setup_orphan_repo();
             let state = crate::state::tests_support::make_test_app_state();
             let repo_path = repo.path().to_str().unwrap();
-            let root = repo.path().canonicalize().unwrap();
+            let root = repo.path().canonical_path().unwrap();
             let git = |args: &[&str]| git_cmd(repo.path()).args(args).run().unwrap();
             let paths = ["first", "second"].map(|name| {
                 let path = root.join(name);
@@ -2762,7 +2892,7 @@ mod tests {
             .run()
             .unwrap();
         let path = tuic_core::path_spelling::portable_spelling(
-            checkout.canonicalize().unwrap().to_str().unwrap(),
+            checkout.canonical_path().unwrap().to_str().unwrap(),
         );
         let generation =
             begin_orphan_cleanup_internal(&state, repo_path, vec![path.clone()]).unwrap();
@@ -2884,10 +3014,11 @@ mod tests {
     fn removal_preview_names_live_nested_session_and_counts_untracked_work() {
         let repo = setup_test_repo();
         assert!(
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         let worktree = worktree_with(repo.path(), "active-work", false);
         fs::create_dir_all(worktree.join("nested")).expect("nested cwd");
@@ -3025,6 +3156,64 @@ mod tests {
         assert!(!worktree.exists());
     }
 
+    // Catches: singular Delete consequences retaining plural commit/session nouns while checklist rows are correct.
+    #[test]
+    fn archive_checklist_count_copy_matches_real_git_and_session_counts() {
+        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+        let repo = setup_test_repo();
+        let worktree = worktree_with(repo.path(), "count-copy", false);
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let base = base_branch_of(repo.path());
+        let expected = [
+            (
+                "1 uncommitted file (1 untracked)",
+                format!("1 commit not in {base}"),
+                "1 terminal or agent open here",
+                "you would lose 1 uncommitted file and 1 commit. 1 open terminal or agent would also be interrupted.",
+            ),
+            (
+                "2 uncommitted files (2 untracked)",
+                format!("2 commits not in {base}"),
+                "2 terminals or agents open here",
+                "you would lose 2 uncommitted files and 2 commits. 2 open terminals or agents would also be interrupted.",
+            ),
+        ];
+        for (index, (files, commits, sessions, consequence)) in expected.into_iter().enumerate() {
+            let committed = format!("committed-{index}.txt");
+            fs::write(worktree.join(&committed), "committed content").unwrap();
+            git_cmd(&worktree).args(["add", &committed]).run().unwrap();
+            git_cmd(&worktree)
+                .args(["commit", "-m", "Add content"])
+                .run()
+                .unwrap();
+            fs::write(
+                worktree.join(format!("dirty-{index}.txt")),
+                "keep this file",
+            )
+            .unwrap();
+            let session_id = format!("count-copy-{index}");
+            crate::state::tests_support::insert_dummy_session(&state, &session_id);
+            crate::state::tests_support::set_session_cwd(
+                &state,
+                &session_id,
+                &worktree.to_string_lossy(),
+            );
+
+            let preview = inspect_worktree_removal(&state, repo.path(), "count-copy");
+            let checklist = &preview.archive_checklist;
+            assert_eq!(
+                checklist
+                    .checks
+                    .iter()
+                    .map(|check| check.label.as_str())
+                    .collect::<Vec<_>>(),
+                vec![files, commits.as_str(), sessions]
+            );
+            assert_eq!(checklist.delete_explanation, consequence);
+        }
+    }
+
     // Catches: the archive checklist hides dirty files/unmerged commits or allows stale Delete.
     #[test]
     fn archive_checklist_counts_real_git_work_and_delete_rechecks_it() {
@@ -3058,14 +3247,14 @@ mod tests {
         assert!(!checklist.checks[0].passed);
         assert_eq!(
             checklist.checks[0].label,
-            "3 files changed and not committed"
+            "3 uncommitted files (3 untracked)"
         );
         assert!(!checklist.checks[1].passed);
         assert!(checklist.checks[1].label.starts_with("2 commits not in "));
         assert!(checklist.checks[2].passed);
         assert_eq!(
             checklist.delete_explanation,
-            "you would lose 3 changes and 2 commits."
+            "you would lose 3 uncommitted files and 2 commits."
         );
         let deleted = remove_worktree_with_presence_confirmation(
             &state,
@@ -4415,7 +4604,7 @@ mod tests {
         #[cfg(unix)]
         let expected = format!(
             "{}/worktrees/feat-archive-locked",
-            repo.path().canonicalize().unwrap().display()
+            repo.path().canonical_path().unwrap().display()
         );
         #[cfg(windows)]
         let expected = format!(
@@ -4428,7 +4617,7 @@ mod tests {
                 .lines()
                 .filter_map(|line| line.strip_prefix("worktree "))
                 .any(|path| {
-                    Path::new(path).canonicalize().unwrap() == worktree.canonicalize().unwrap()
+                    Path::new(path).canonical_path().unwrap() == worktree.canonical_path().unwrap()
                 })
         );
     }
@@ -4530,7 +4719,7 @@ mod tests {
 
         fn detached(repo: &Path, name: &str) -> PathBuf {
             let path = repo.join(name);
-            let out = std::process::Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .current_dir(repo)
                 .args(["worktree", "add", "--detach"])
                 .arg(&path)
@@ -4637,7 +4826,7 @@ mod tests {
 
         fn detached(repo: &Path, name: &str) -> PathBuf {
             let path = repo.join(name);
-            let out = std::process::Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .current_dir(repo)
                 .args(["worktree", "add", "--detach"])
                 .arg(&path)
@@ -4872,7 +5061,7 @@ mod tests {
                     Path::new(&row.assessment.path) == linked && row.assessment.safe
                 })
             );
-            let rescue = std::process::Command::new("git")
+            let rescue = tuic_ipc::process::background_command("git")
                 .current_dir(&linked)
                 .args(["branch", "rescued-active", "HEAD"])
                 .output()
@@ -5058,7 +5247,7 @@ mod tests {
 
         fn detached(repo: &Path, name: &str) -> PathBuf {
             let path = repo.join(name);
-            let out = std::process::Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .current_dir(repo)
                 .args(["worktree", "add", "--detach"])
                 .arg(&path)

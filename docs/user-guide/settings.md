@@ -1,5 +1,20 @@
 # Settings
 
+## Bot configuration (2.1.6)
+
+Configure Bots through **Bots** in the Command Palette, not AI Chat settings.
+**New bot** and the bot information panel's **Edit** use one form for name, type,
+ego ACP executable, repository scope, notes folder, boundary in words and trigger
+pause state. The executable must be an absolute path. **Create and open** opens
+the bot's global conversation. The **Architect** palette entry opens the existing
+Architect or presets this form when none exists.
+
+The optional boundary is engagement prose added on the next launch, not a tool
+restriction. Main sessions retain their saved launch snapshot across reconnects.
+Configure individual triggers in **Automations**, including its Bot-menu filtered
+view. AI Chat keeps its separate executable/model settings, history and existing
+entry points; no history is migrated. See [Bots](bots.md) for lifecycle controls.
+
 If a saved setting has an invalid type or enum value, TUIC resets that field and
 keeps valid settings. Missing font settings and theme use their defaults. A
 **Settings recovered** warning lists the reset fields and the backup path of the
@@ -176,7 +191,8 @@ After you enable the setting, a branch gets an activity caret when it has at lea
   - Warning
   - Info
   - Attention (agent needs you)
-- **Test buttons** — Test each sound individually. Normal notifications share one anti-spam interval across every sound type so a burst cannot play overlapping tones. The Test button bypasses that limit, so rapid A/B volume comparisons always play.
+- **Sound per event** (desktop) — each event row has a sound picker: **Built-in tone**, the chosen file, or **Choose file…** to pick a local WAV or Ogg Vorbis file that plays instead of the tone. Cancelling the file dialog keeps the current sound. A file plays for at most 4 seconds and fades out when the limit cuts it. Only a regular file is played. A file that is missing, unreadable, has no audio or fails while decoding plays the built-in tone and writes a warning to the log. Volume, output device, the per-event toggle and the play button apply to files too. Browser and mobile clients always play the built-in tones and show the tone pattern instead of the picker.
+- **Play buttons (▶)** — Preview each sound individually, built-in tone or file. Normal notifications share one anti-spam interval across every sound type and a new sound fades out one that is still playing, so a burst cannot play overlapping sounds. The play button bypasses the interval, so rapid A/B volume comparisons always play.
 - **Silence subagent sounds and notifications** — On desktop, browser-desktop and mobile/PWA, mute all session sounds and OS notifications from sessions spawned by another agent, including questions, errors, completion, attention requests and Progress updates. Tab state, Activity and bell entries still update; urgent user cards still show. Mobile question and completion Web Push also follow this host setting, including process exit after session teardown. Mobile sounds retain their per-device switch and visible-Sessions-list gate. Parent and user-started sessions are unaffected. This extends the existing orchestration control and keeps its default (on) and saved preference. Unparented HTTP/MCP sessions retain the completion-chime mute only. Each busy cycle can notify at most once, even when idle and process exit arrive separately.
 - **Reset to Defaults** — Restore default notification settings
 - **Keep toasts in the bell** — Retain user-action toasts in the toolbar bell's **MESSAGES** section, including their level and explicit action. Turning this off leaves ordinary user feedback transient; agent/MCP notices and agent spawns still go directly to the bell (identical consecutive notices within five seconds are deduplicated), and overflow from the two-card limit is retained there regardless of this setting. Dedicated-domain toasts that explicitly opt out of Messages remain visible or queued. Transient cards sit top-right of the terminal, clear of docked panels and bottom input; same-kind bursts within five seconds show ×N and restart their dismissal timer. Informational toasts leave after 20 seconds and warnings after 60 seconds; an error toast stays until you click it away (the bell keeps a copy). Errors take priority over informational cards, and tall cards scroll to keep actions reachable. This setting is visual and remains available without audio output.
@@ -267,7 +283,7 @@ session tool.
 
 **Launch instructions** combines generated modules with user additions. Select Markers, Working with the user, Waiting and long work, Git and worktrees, Process safety, and Children. Each module has a (?) control that explains its instructions and the agent behavior they enable. Waiting continues independent work during background tasks and yields only for a needed result or your answer; yield reports are not completion claims. Children applies only to spawned children. Global switches are ceilings for the per-agent switches. Changing a module refreshes the generated preview without detaching Settings or resetting the page scroll position. **Turn all launch instructions off** suppresses the complete text, including additions. When mdkb is installed, a fixed "Code search" rule (search with MDKB first) follows the modules; it has no toggle and is absent without mdkb.
 
-**Add instructions** and **Add instructions for <agent>** open empty user-addition fields, not copies of the generated text. TUIC appends global additions and then agent additions after enabled modules. Save on blur; clear a layer with **Clear global additions** or **Clear agent additions**. Empty adds nothing. `{VER}` becomes the TUIC version.
+**Add instructions** and **Add instructions for `<agent>`** open empty user-addition fields, not copies of the generated text. TUIC appends global additions and then agent additions after enabled modules. Save on blur; clear a layer with **Clear global additions** or **Clear agent additions**. Empty adds nothing. `{VER}` becomes the TUIC version.
 
 Read-only effective previews follow the selected machine and draft changes. While its configuration loads, or if it fails, previews stay unavailable and **Add instructions** is disabled; text from the previous machine is not reused. Legacy default copies migrate away without duplication; custom text remains an addition. See [AI Agents](ai-agents.md#launch-instructions-tuic-output-markers).
 
@@ -781,3 +797,7 @@ After updating native hooks in agent settings, relaunch Grok to load completion,
 ### Windows agent hook controls
 
 Native Windows does not install or inject TUIC's external POSIX status hooks. Hook state returns `unsupported`, and hook/status setters reject changes before writing preferences or user hook files. Saved preferences and existing hooks remain intact. Settings hides these controls based on the owning backend response, including remote machines. External agents retain heuristic detection; ego keeps native PTY OSC signals and its separate ACP path.
+
+## Custom mods
+
+On desktop, **Manage plugins → Custom** lists local [custom mods](../custom-mods.md), their approval and load status, and a persistent enable switch. **Open folder** opens the mod directory.

@@ -28,7 +28,7 @@ fn auth_headers_never_cross_the_pi_channel() {
     let dir = tempfile::TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
     let source = dir.path().join("tuic.mjs");
     std::fs::write(&source, crate::agent_hook_pi::pi_extension_source()).unwrap();
-    let output = std::process::Command::new("node")
+    let output = tuic_ipc::process::background_command("node")
         .args([
             "--input-type=module",
             "-e",

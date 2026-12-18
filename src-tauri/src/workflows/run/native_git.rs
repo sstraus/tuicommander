@@ -4,6 +4,7 @@ use super::check::{clean_artifact, git_output};
 use super::native_operations::NativeContext;
 use super::neutral_effects::EffectKey;
 use serde::{Deserialize, Serialize};
+use tuic_ipc::paths::CanonicalPath as _;
 
 #[derive(Debug)]
 pub(super) enum NativeFailure {
@@ -55,7 +56,7 @@ pub(super) fn run_covered(
 }
 
 /// An attached branch that is neither a main-branch name nor the repository default.
-fn story_branch(path: &std::path::Path) -> bool {
+pub(super) fn story_branch(path: &std::path::Path) -> bool {
     let Ok(branch) = git_output(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
         return false;
     };
@@ -172,7 +173,7 @@ pub(super) fn push(
         tuic_core::path_spelling::portable_spelling(&path.to_string_lossy())
     };
     if !remote.is_absolute()
-        || spelled(&remote.canonicalize().map_err(|e| e.to_string())?) != spelled(remote)
+        || spelled(&remote.canonicalize_verbatim().map_err(|e| e.to_string())?) != spelled(remote)
         || git_output(remote, &["rev-parse", "--is-bare-repository"])? != "true"
     {
         return Err(NativeFailure::Refused(

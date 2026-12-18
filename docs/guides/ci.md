@@ -14,7 +14,7 @@ Five GitHub Actions workflows compile Rust:
 ## Native Rust jobs, caches and release candidates
 
 macOS and Windows build one nextest archive and run four partitions of it; only
-default-branch runs save target caches; release candidates run a platform
+default-branch runs save bounded compiler seeds; release candidates run a platform
 selection. See [Native Rust CI](ci-native-rust.md).
 
 ## Frontend test shards
@@ -127,6 +127,8 @@ Local validation has distinct limits:
 
 - `actionlint` checks workflow syntax, expressions and embedded shell scripts.
   It does not execute hosted actions, signing, notarization or artifact uploads.
+  The pre-commit hook runs it on all workflows when a staged change touches
+  `.github/workflows/` (bypass: `TUIC_SKIP_ACTIONLINT_GATE=1`).
 - A local shell probe can verify environment-file writes, including paths with
   spaces. It cannot prove the native package matrix.
 - Snapshot preflight receipts belong to an exact exported commit, tree and
@@ -459,33 +461,112 @@ Linux display or produced desktop artifact was available in the implementation
 session; a daemon launch or a compile alone does not satisfy this gate.
 
 
+## Progressive successful-job reuse
+
+`ci.yml`, the shared desktop workflow and the shared daemon workflow use
+`scripts/ci/job_evidence.py` and `.github/actions/job-evidence`. A successful job
+publishes a `passed-<job>-<sha256>` artifact. The key hashes Git tree entries
+(path, mode and blob/submodule ID) selected by `scripts/ci/job-inputs.json`, the
+job's workflow file, the evidence implementation and the matrix/selection
+identity. Packaging also hashes its caller workflow files. A workflow edit
+therefore invalidates every job that reads that workflow, even when its source
+paths did not change. Unrelated website, story and plan edits do not invalidate
+native builds. Windows/macOS Tauri overlays invalidate only their native target;
+frontend source-policy checks still inspect both overlays.
+
+Input manifests are conservative directory inventories, not a dependency
+scanner. Add a path when a job starts reading it. The frontend check job reads
+Rust/workflow files through policy and workflow-contract scripts. Frontend test
+shards also read explicit backend JSON/capture fixtures, themes, capabilities,
+embedded browser scripts, the design-mode extension, user-guide text and the
+transport snapshot; these paths are listed without treating unrelated Rust
+source as frontend input. The bridge embeds `browser-extension/design-mode`,
+so every native build and package manifest includes the extension. Native test
+manifests also include `tools/relay`, `reports/agent-hooks/fixtures` and
+`.github/workflows/remote-daemon.yml`, which tests build, load or embed. Native
+tests can read frontend fixtures, scripts and documentation, so native manifests
+include those directories. This is intentionally broader
+than compile-only dependencies.
+
+Lookup searches name-filtered repository artifacts across branches and SHAs,
+not only the previous numbered candidate or the latest whole green run. It
+requires a completed same-repository push, schedule or dispatch from the expected
+workflow. PR/foreign-repository evidence is not promoted. The source commit is
+fetched if needed and its input key is recomputed; a matching artifact name
+alone is insufficient. The archive digest and marker identity must also match.
+A passing job can be reused when a sibling job failed. Missing/expired outputs,
+lookup errors or mismatched evidence run the job normally.
+
+Evidence-consuming validation jobs and daemon/caller jobs explicitly request
+`actions: read`. Existing contents/packages access is preserved; no Actions write
+permission or cache-pruning permission is added.
+
+Archives and JUnit inventories travel with their pass marker. Reused native
+archives are re-uploaded under the existing downstream artifact names and are
+checked against their input key rather than their producer commit SHA. Reused
+packages and daemon binaries are attached to the current SHA-bound draft after
+its existing identity check; no release is published by this lookup. Binaries
+retain their producer's embedded build identifier, as existing candidate package
+reuse did. Evidence records the source run, not a claim that the binary was
+compiled at the new SHA.
+
+Required aggregate checks always evaluate the current dependency results and
+inventory. They cannot reuse an old green result over a failed dependency.
+The external supply-chain scan also remains live. `full_selection=true` is an
+explicit comparison control: it bypasses pass reuse as well as running the full
+selection. Full and release test selections never share a marker. A new nightly
+package has a wall-clock version stamp; its run ID is an additional input, so it
+cannot reuse a stable candidate's differently versioned packages. Nightly and
+candidate packaging still call the same jobs and evidence implementation.
+
+Run the script contracts with:
+
+```sh
+bash scripts/with-test-tmp.sh python3 scripts/ci/tests/test_job_evidence.py
+bash scripts/with-test-tmp.sh python3 scripts/ci/tests/test_compiler_cache.py
+actionlint .github/workflows/ci.yml .github/workflows/desktop-packages.yml .github/workflows/remote-daemon.yml
+```
+
 ## Candidate cache reuse and budget
 
-CI uses the existing `main` push build as its cache warmer. After publishing a
-release, ensure that build has finished on public `main`; if publication did not
-produce a main push run, the release owner dispatches `ci.yml --ref main`.
-The workflow ref, not the checkout ref, determines cache scope. Running a warmer
-on a release tag and checking out main would not warm main's scope.
+Pass evidence avoids a job entirely. A compiler seed is separate: on a miss,
+`.github/actions/compiler-cache` restores one local sccache store before a real
+build. `SCCACHE_GHA_ENABLED=false` applies to CI, desktop and daemon builds.
+There are no per-object GHA entries or retained Cargo target/registry archives
+in these flows. Node/Vulkan caches in these flows are also disabled. Linked
+executables are restored through pass evidence, not compiler caches.
 
-The [GitHub cache reference](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
-sections **Cache key matching**, **Restrictions for accessing a cache**, and
-**Usage limits and eviction policy** explain why another numbered candidate is
-not a cache source: restoration searches the current/default branch (plus the
-base branch for PR runs), not siblings. Entries unused for seven days expire;
-the default repository budget is 10 GB and least-recently-accessed entries are
-evicted when the budget is exceeded. Fewer keys alone cannot cross that boundary.
+Only the default branch saves compiler seeds. A seed key contains OS, runner
+architecture, one fixed lane and the pinned Rust version, not a commit, branch,
+lockfile hash or run ID. Candidates and PRs only restore. The
+[GitHub cache reference](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
+explains the default-branch fallback: sibling candidate caches are not readable
+merely because their keys match. Checking out main from a tag run does not
+change its cache scope.
 
-Each CI Rust job uses local sccache with a 256 MiB limit, saved inside its one
-`rust-cache` archive, alongside the existing Cargo target/registry artifacts.
-The Windows archive still includes `C:/t`; linked binaries cannot be recovered
-from sccache alone. `v1-local-sccache-rust` separates this layout from the previous
-archives. Only runs on the default branch save Rust archives; candidates and PRs
-restore without creating duplicate archives. This is cache retention, not a
-change to workflow token permissions. No new cache service or paid storage is
-required. See the [sccache local storage documentation](https://github.com/mozilla/sccache/blob/main/docs/Local.md)
-and [rust-cache inputs](https://github.com/Swatinem/rust-cache#example-usage).
+The local store is a sibling of the checkout and sccache targets 500 MiB.
+Before a save, the server stops and `scripts/ci/compiler_cache.py` rejects empty
+stores and stores larger than 512 MiB. Six CI lanes, four desktop targets and
+four daemon targets give fourteen immutable slots per pinned compiler:
+`14 * 536870912 = 7516192768` bytes (7.52 decimal GB), before compression. New
+source commits do not add slots. This leaves 2.48 GB of the 10 GB budget for
+other workflows and migration overlap; total repository usage still needs the
+hosted measurement below. Old-generation/legacy entries can cause one migration
+or toolchain-bump eviction wave; these workflows do not create new candidate
+copies on every run. No live cache deletion or permission change is part of
+this cache layout.
 
-### Measured baseline and expected footprint
+Public main CI is the validation-cache warmer. After a release, ensure a main
+push has populated the six native validation slots. If a warmer is necessary,
+the release owner can dispatch CI on **main**, with `full_selection=true` only
+when deliberately forcing a fresh seed/control. To seed desktop and daemon
+slots in default-branch scope, the release owner can dispatch the existing
+nightly workflow on **main** after the release cycle; it still builds the exact
+nightly snapshot and publishes the normal rolling nightly. This is a real
+nightly publication, not a dry run. No dispatch or publication is authorized
+by this documentation or performed by the private implementation task.
+
+### Historical cache evidence
 
 On December 6, 2026, candidate-9 run `47659856510`, Windows job `146114663534`,
 reported `No cache found`, 134 sccache hits and 3,366 misses (3.83%). Its total job
@@ -497,49 +578,28 @@ days before this observation. The usage API at the observation reported
 13,312,149,816 bytes in 5,288 entries, not the earlier story's 10 GB/7,392-entry
 snapshot. This confirms pressure, not that usage accounting is a strict quota.
 
-The four candidate-10 target/registry archives measured in the cache API give
-this planning budget (decimal GB; local sccache allowance is pre-compression):
-
-| CI job | Existing archive | Added local sccache maximum | Expected archive budget |
-| --- | ---: | ---: | ---: |
-| Linux desktop | 2.480 GB | 0.268 GB | 2.749 GB |
-| Linux headless | 0.849 GB | 0.268 GB | 1.118 GB |
-| macOS | 0.668 GB | 0.268 GB | 0.936 GB |
-| Windows | 3.055 GB | 0.268 GB | 3.323 GB |
-
-Expected steady state: four Rust entries per dependency/toolchain generation,
-about 8.126 GB total, plus the observed 0.143 GB pnpm entry: about 8.269 GB,
-leaving about 1.73 GB of a 10 GB budget. These are estimates, not measured new
-archive sizes or hard bounds on Cargo target growth. Old generations and other
-workflows still consume storage; release/nightly/remote-daemon workflows retain
-their separate compiler-cache settings. Existing entries are not deleted by this
-change. Inspect total usage after those run too; the two-run capacity criterion
-is not met merely by limiting the CI compiler store.
-
 ### Public verification after the release cycle
 
-Do not change the active candidate. The first main warming run after this change
-is published will be cold because of the new archive layout. Before the next
-candidate cycle, the release owner must finish a main run, then verify:
+Hosted proof is an **open evidence criterion for the next 2.1.6 candidate**, not
+a blocker on private implementation/review. Do not change the active 2.1.5
+candidate or claim a hit rate from static checks.
 
-1. In each new candidate Rust job, capture rust-cache's `Cache restored` /
-   `Restored from cache key` line and key. The matching cache API entry must have
-   `ref: refs/heads/main`, not a previous candidate or PR merge ref.
-2. Record sccache hits, misses and hit rate from its post-run statistics; target
-   above 70% (`hits / (hits + misses)`). If no cacheable requests run because the
-   Cargo targets were reused, report that rather than claiming a 100% hit rate.
-   A 256 MiB compiler store is deliberately small; the >70% goal remains an
-   experiment, not an implementation guarantee.
-3. After warming and after each of two candidates, record
-   `gh api repos/sstraus/tuicommander/actions/cache/usage` and list entries with
-   `gh api --paginate 'repos/sstraus/tuicommander/actions/caches?per_page=100'`.
-   Confirm four new-layout main Rust entries for one generation, no new-layout
-   candidate Rust entries, total below 10 GB, and no loss of the warmed main
-   entries between candidates. Include other workflow/old-generation usage.
-4. Record job start/end and Tests step timestamps from the jobs API, with
-   conclusion, compile time, and test execution time where available. Compare
-   like-for-like work; a failed test job is not a green end-to-end speedup.
+1. Record the default-branch seed run IDs. On the next candidate, record a
+   restored `tuic-compiler-v2-*` key and sccache hits/misses per rebuilt job.
+   The existing greater-than-70-percent target remains unproven until measured.
+2. Make a second candidate with a narrow platform input change. Record the
+   unchanged jobs' source run IDs and absence of compile/test steps, and the
+   changed jobs' actual execution. Check required aggregates and the current
+   draft's complete package, signature and updater assets.
+3. Query `actions/cache/usage` and `actions/caches?per_page=100` after both runs.
+   Record total bytes below 10 GB, fourteen or fewer active-generation seeds,
+   no candidate-scoped seeds, and retention of the warmed default-branch keys.
+   Include other workflows and old-generation entries in the measured total.
+4. Record per-job wall times and the selected-versus-full control, including
+   the platform-only negative control on a disposable branch. Keep its broken
+   assertion out of accepted source. An overall failed run is not an end-to-end
+   green duration baseline.
 
-Static workflow checks do not prove restoration, capacity, hit rate or runtime.
-Do not mark those acceptance criteria complete until these public measurements
-are recorded.
+Static script tests and actionlint do not prove hosted restoration, capacity,
+hit rate, complete release assets or wall time. Leave those criteria open until
+the measurements exist.

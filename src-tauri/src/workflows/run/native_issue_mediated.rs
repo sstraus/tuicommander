@@ -86,6 +86,11 @@ impl IssueServices for MediatedIssueServices {
                 &request,
                 &runtime,
                 bound.context.workspace_path().into(),
+                Some((
+                    &state.workflow_runtime.factory_credentials,
+                    &owner,
+                    &key.fence.run,
+                )),
                 host,
                 |session| {
                     owner

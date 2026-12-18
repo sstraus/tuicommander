@@ -1,6 +1,5 @@
 #![cfg(windows)]
 
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 fn test_root() -> std::path::PathBuf {
@@ -38,7 +37,7 @@ fn bg_windows_parent_returns_before_detached_command_and_records_its_exit() {
     let exit_file = std::path::PathBuf::from(format!("{}.exit", log.display()));
     let _ = std::fs::remove_file(&exit_file);
     let _ = std::fs::remove_file(&log);
-    Command::new(env!("CARGO_BIN_EXE_tuic"))
+    tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .arg("--version")
         .output()
         .unwrap();
@@ -58,7 +57,7 @@ fn bg_windows_parent_returns_before_detached_command_and_records_its_exit() {
     let launch_log = log.clone();
     let launch_script = script.clone();
     let launcher = std::thread::spawn(move || {
-        let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+        let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
             .args(["bg", launch_log.to_str().unwrap(), "--", "cmd", "/C"])
             .arg(launch_script)
             .env("TUIC_SESSION", "windows-caller")
@@ -99,7 +98,7 @@ fn bg_windows_without_managed_session_runs_nothing() {
     let marker = root.join("bg-windows-ran.txt");
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::remove_file(&log);
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args([
             "bg",
             log.to_str().unwrap(),
@@ -120,7 +119,7 @@ fn bg_windows_without_managed_session_runs_nothing() {
 fn bg_windows_creates_missing_log_directories() {
     let root = test_root().join(format!("bg-windows-new-parent-{}", std::process::id()));
     let log = root.join("nested/job.log");
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args([
             "bg",
             log.to_str().unwrap(),
@@ -155,7 +154,7 @@ fn bg_windows_refuses_an_uncreatable_log_before_running_command() {
     std::fs::write(&parent_file, "not a directory").unwrap();
     let log = parent_file.join("job.log");
     let command = format!("echo ran > \"{}\"", marker.display());
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args(["bg", log.to_str().unwrap(), "--", "cmd", "/C", &command])
         .current_dir(&root)
         .env("TUIC_SESSION", "windows-caller")

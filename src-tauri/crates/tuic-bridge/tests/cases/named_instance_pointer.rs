@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -59,7 +59,7 @@ fn instance_flag_connects_to_the_published_socket_and_names_it() {
 
     // A TMPDIR with no tuic-mcp-*.sock: the derived name cannot be reached.
     let empty_tmp = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic-bridge"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic-bridge"))
         .args(["--instance", id])
         .env_remove("TUIC_SOCKET")
         .env_remove("TUIC_APP_INSTANCE")

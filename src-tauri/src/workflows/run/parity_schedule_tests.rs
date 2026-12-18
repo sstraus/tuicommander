@@ -8,6 +8,7 @@ use crate::workflows::{
 use run::{neutral_execution::NeutralStatus, neutral_runtime::NeutralHost};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tuic_ipc::paths::CanonicalPath as _;
 
 // Catches: scheduled starts remain unbound, text never reaches the mediated
 // adapter, condition bypasses exact approval, or a repeated wake/reopen starts twice.
@@ -18,7 +19,7 @@ async fn scheduled_text_reaches_model_condition_and_exact_local_approval_without
     let (project_dir, runtime) = run::neutral_model_adapter_tests::fixture("{\"next\":7}", false);
     let project = project_dir
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();

@@ -33,6 +33,8 @@ mod lifecycle;
 mod native_wait;
 #[cfg(test)]
 mod native_wait_tests;
+#[cfg(test)]
+mod ordering_seams;
 mod screen;
 pub(crate) mod startup_dialog;
 
@@ -2682,6 +2684,10 @@ impl ChunkProcessor {
                         payload,
                         line,
                     } => match verb.as_str() {
+                        // A report cannot open a turn that hooks close: Claude
+                        // reports `working` while a background shell runs after
+                        // its Stop hook, at an idle composer (#3582-533d).
+                        "program-status" if payload == "busy" && silence.lock().hook_turns => {}
                         "claude-hook" if agent_type.as_deref() == Some("claude") => {
                             if let Some(activity) = self
                                 .claude_hooks
@@ -2692,7 +2698,7 @@ impl ChunkProcessor {
                                     .extend(tuic_state_awaiting_event(activity, line as i64));
                             }
                         }
-                        "state"
+                        "state" | "program-status"
                             if agent_type.as_deref() == Some("claude")
                                 && payload == "busy"
                                 && self.claude_hooks.awaiting() =>
@@ -2716,7 +2722,7 @@ impl ChunkProcessor {
                                 }
                             }
                         }
-                        "state"
+                        "state" | "program-status"
                             if agent_type.as_deref() == Some("grok")
                                 && self.grok_hooks.active() =>
                         {
@@ -2841,11 +2847,16 @@ impl ChunkProcessor {
                                 None => {}
                             }
                         }
-                        "state" if !terminal_output && agent_type.as_deref() == Some("ego") => {
+                        "state" | "program-status"
+                            if !terminal_output && agent_type.as_deref() == Some("ego") =>
+                        {
                             // Ego has no installed hook. A nested agent's legacy
                             // prompt must not take over ego's native PTY lifecycle.
                         }
-                        "state" => {
+                        "state" | "program-status" => {
+                            if verb == "state" && matches!(payload.as_str(), "busy" | "prompt") {
+                                silence.lock().hook_turns = true;
+                            }
                             if agent_type.as_deref() == Some("codex") {
                                 // A Codex child's prompt is not a lead turn (#2635-8052).
                                 if payload == "prompt" && self.codex_tools.take_child_prompt() {
@@ -4781,10 +4792,16 @@ pub(crate) fn spawn_reader_thread(
                     sync_timeout_flush = true;
                     effective_dirty = true;
                 }
-                let still_active = g.is_sync_update_active();
-                drop(g);
+                // Publish under the vt lock, as the reader does: stored after
+                // release, this could overwrite the reader's report of an update
+                // it opened in between, and nothing would end that one.
                 if let Some(f) = ticker_sync_active.as_ref() {
-                    f.store(still_active, Ordering::Relaxed);
+                    f.store(g.is_sync_update_active(), Ordering::Relaxed);
+                }
+                drop(g);
+                #[cfg(test)]
+                if sync_timeout_flush {
+                    ordering_seams::reach(ordering_seams::Point::SyncTimeoutFlushed, &ticker_sid);
                 }
             }
             if !effective_dirty {
@@ -5117,9 +5134,6 @@ pub(crate) fn spawn_reader_thread(
                     }
                 }
             }
-            running.store(false, Ordering::Relaxed);
-            frame_dirty.wake();
-
             if try_shell_transition(&state, &session_id, SHELL_BUSY, SHELL_IDLE, false) {
                 emit_shell_state(&state, &session_id, "idle");
                 // EOF bypass: should_transition_idle was not called, so force-clear
@@ -5147,6 +5161,12 @@ pub(crate) fn spawn_reader_thread(
                 &session_id,
                 &state,
             );
+            // Stop the ticker only once the EOF remainder is on the grid: its
+            // final frame is the last one this session sends.
+            running.store(false, Ordering::Relaxed);
+            frame_dirty.wake();
+            #[cfg(test)]
+            ordering_seams::reach(ordering_seams::Point::ReaderStopped, &session_id);
             // The remainder goes through the assembler, not straight out: it may
             // close a line the last read left partial. Then drain unconditionally
             // — teardown has no later tick to flush the batch.

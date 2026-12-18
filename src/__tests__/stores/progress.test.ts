@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+// A list pins its resolved local origin (null). Ordinary flow and read updates use project routing (undefined).
 const invokeMock = vi.fn();
 const toastAdd = vi.fn();
 const nativeSend = vi.fn();
@@ -71,10 +72,14 @@ describe("progressStore", () => {
 		expect(invokeMock).toHaveBeenCalledTimes(1);
 		await store.loadOlder();
 		expect(store.state.projects["/repo"].entries.map((item) => item.id)).toEqual([3, 2, 1]);
-		expect(invokeMock).toHaveBeenCalledWith("progress_list", {
-			project: "/repo",
-			input: { includeActivity: false, blockedOnly: false, limit: 100, cursor: 2 },
-		});
+		expect(invokeMock).toHaveBeenCalledWith(
+			"progress_list",
+			{
+				project: "/repo",
+				input: { includeActivity: false, blockedOnly: false, limit: 100, cursor: 2 },
+			},
+			null,
+		);
 	});
 
 	// Catches: a deletion finishing in A advancing the epoch and stranding B's pending page.
@@ -172,10 +177,14 @@ describe("progressStore", () => {
 		expect(store.state.projects["/repo"].error).toBe("Offline");
 		invokeMock.mockResolvedValue({ ...list([entry(2, 200, "blocked")]), nextCursor: null });
 		await store.loadOlder();
-		expect(invokeMock).toHaveBeenLastCalledWith("progress_list", {
-			project: "/repo",
-			input: { includeActivity: false, blockedOnly: true, ptyId: "pty-b", limit: 100, cursor: 3 },
-		});
+		expect(invokeMock).toHaveBeenLastCalledWith(
+			"progress_list",
+			{
+				project: "/repo",
+				input: { includeActivity: false, blockedOnly: true, ptyId: "pty-b", limit: 100, cursor: 3 },
+			},
+			null,
+		);
 		expect(store.state.projects["/repo"].entries.map((item) => item.id)).toEqual([3, 2]);
 		expect(store.state.projects["/repo"].error).toBeNull();
 		const calls = invokeMock.mock.calls.length;
@@ -189,17 +198,25 @@ describe("progressStore", () => {
 		const store = createProgressStore();
 		store.open();
 		await vi.waitFor(() =>
-			expect(invokeMock).toHaveBeenCalledWith("progress_list", {
-				project: "/repo",
-				input: { includeActivity: false, blockedOnly: false, ptyId: "pty-a", limit: 100 },
-			}),
+			expect(invokeMock).toHaveBeenCalledWith(
+				"progress_list",
+				{
+					project: "/repo",
+					input: { includeActivity: false, blockedOnly: false, ptyId: "pty-a", limit: 100 },
+				},
+				null,
+			),
 		);
 		store.selectPty("pty-b");
 		await vi.waitFor(() =>
-			expect(invokeMock).toHaveBeenCalledWith("progress_list", {
-				project: "/repo",
-				input: { includeActivity: false, blockedOnly: false, ptyId: "pty-b", limit: 100 },
-			}),
+			expect(invokeMock).toHaveBeenCalledWith(
+				"progress_list",
+				{
+					project: "/repo",
+					input: { includeActivity: false, blockedOnly: false, ptyId: "pty-b", limit: 100 },
+				},
+				null,
+			),
 		);
 		expect(store.selectedPtyId()).toBe("pty-b");
 	});
@@ -231,9 +248,9 @@ describe("progressStore", () => {
 		store.selectPty("pty-b");
 		store.selectPty(null);
 		await store.close();
-		expect(invokeMock).toHaveBeenCalledWith("progress_mark_viewed", { project: "/repo", ptyId: "pty-a" });
-		expect(invokeMock).toHaveBeenCalledWith("progress_mark_viewed", { project: "/repo", ptyId: "pty-b" });
-		expect(invokeMock).toHaveBeenCalledWith("progress_mark_viewed", { project: "/repo" });
+		expect(invokeMock).toHaveBeenCalledWith("progress_mark_viewed", { project: "/repo", ptyId: "pty-a" }, undefined);
+		expect(invokeMock).toHaveBeenCalledWith("progress_mark_viewed", { project: "/repo", ptyId: "pty-b" }, undefined);
+		expect(invokeMock).toHaveBeenCalledWith("progress_mark_viewed", { project: "/repo" }, undefined);
 	});
 
 	it("uses each PTY's own divider when switching scopes", async () => {
@@ -273,7 +290,7 @@ describe("progressStore", () => {
 		expect(store.state.projects["/repo"].dividerMs).toBe(150);
 
 		await store.close();
-		expect(invokeMock).toHaveBeenCalledWith("progress_mark_viewed", { project: "/repo", ptyId: "pty-a" });
+		expect(invokeMock).toHaveBeenCalledWith("progress_mark_viewed", { project: "/repo", ptyId: "pty-a" }, undefined);
 		expect(store.state.projects["/repo"].dividerMs).toBeUndefined();
 	});
 
@@ -287,10 +304,14 @@ describe("progressStore", () => {
 		store.open();
 		await vi.waitFor(() => expect(store.state.projects["/repo"].entries).toHaveLength(1));
 		expect(invokeMock).toHaveBeenCalledTimes(1);
-		expect(invokeMock).toHaveBeenCalledWith("progress_list", {
-			project: "/repo",
-			input: { includeActivity: false, blockedOnly: false, ptyId: "pty-a", limit: 100 },
-		});
+		expect(invokeMock).toHaveBeenCalledWith(
+			"progress_list",
+			{
+				project: "/repo",
+				input: { includeActivity: false, blockedOnly: false, ptyId: "pty-a", limit: 100 },
+			},
+			null,
+		);
 	});
 
 	it("carries the blocked-only filter into the query", async () => {
@@ -303,10 +324,14 @@ describe("progressStore", () => {
 		invokeMock.mockClear();
 		store.setBlockedOnly(true);
 		await vi.waitFor(() =>
-			expect(invokeMock).toHaveBeenCalledWith("progress_list", {
-				project: "/repo",
-				input: { includeActivity: false, blockedOnly: true, ptyId: "pty-a", limit: 100 },
-			}),
+			expect(invokeMock).toHaveBeenCalledWith(
+				"progress_list",
+				{
+					project: "/repo",
+					input: { includeActivity: false, blockedOnly: true, ptyId: "pty-a", limit: 100 },
+				},
+				null,
+			),
 		);
 	});
 
@@ -358,12 +383,18 @@ describe("progressStore", () => {
 		store.open();
 		store.setView("flow");
 		await vi.waitFor(() =>
-			expect(invokeMock).toHaveBeenCalledWith("progress_flow", { project: "/repo", input: { ptyId: "pty-a" } }),
+			expect(invokeMock).toHaveBeenCalledWith(
+				"progress_flow",
+				{ project: "/repo", input: { ptyId: "pty-a" } },
+				undefined,
+			),
 		);
 		await vi.waitFor(() => expect(store.state.flows["/repo"]?.data).toEqual(flow));
 
 		store.selectPty(null);
-		await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("progress_flow", { project: "/repo", input: {} }));
+		await vi.waitFor(() =>
+			expect(invokeMock).toHaveBeenCalledWith("progress_flow", { project: "/repo", input: {} }, undefined),
+		);
 	});
 
 	// A Flow scoped to a terminal also draws its parent and children. A child's

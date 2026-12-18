@@ -1,7 +1,6 @@
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::mdkb_client::{MdkbClient, MdkbPing};
@@ -37,7 +36,7 @@ impl MdkbDaemon {
     pub fn new() -> Self {
         let binary_path = resolve_binary("mdkb").map(PathBuf::from);
         let cached_version = binary_path.as_ref().and_then(|bin| {
-            let output = std::process::Command::new(bin)
+            let output = tuic_ipc::process::background_command(bin)
                 .arg("--version")
                 .output()
                 .ok()?;
@@ -141,7 +140,7 @@ impl MdkbDaemon {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("mdkb binary not found on PATH"))?;
 
-        Command::new(bin)
+        tuic_ipc::process::background_tokio_command(bin)
             .args(["serve", "--daemon", "--detach"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -156,7 +155,7 @@ impl MdkbDaemon {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("mdkb binary not found on PATH"))?;
 
-        let status = Command::new(bin)
+        let status = tuic_ipc::process::background_tokio_command(bin)
             .args(["daemon", "restart"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

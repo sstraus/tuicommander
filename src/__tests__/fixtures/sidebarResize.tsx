@@ -11,7 +11,7 @@ import "../../global.css";
 // Component-browser fixture: backend calls are isolated by the HTML adapter.
 const query = new URLSearchParams(location.search);
 const path = "/sidebar-resize-fixture";
-const branch = "fix/2718";
+const branch = query.get("branch") || "fix/2718";
 const calls = { add: 0, remove: 0, select: 0 };
 repositoriesStore.add({ path, displayName: "SIDEBAR RESIZE CHECK", initials: "SC" });
 const terminal = terminalsStore.add({
@@ -24,22 +24,40 @@ const terminal = terminalsStore.add({
 repositoriesStore.setWorkspace(path, "main", { terminals: [terminal] });
 repositoriesStore.setWorkspace(path, branch, {
 	worktreePath: "/sidebar-resize-worktree",
+	cleanupKept: query.get("held") === "keep",
 	additions: query.get("badges") === "1" ? 12345 : 0,
 	deletions: query.get("badges") === "1" ? 12345 : 0,
+	terminals: query.get("terminals") === "1" ? [terminal] : [],
+	...(query.get("merged") === "1"
+		? {
+				lifecycleStatus: {
+					dirtyFiles: 0,
+					commitStatus: "merged" as const,
+					removalSafety: "safe" as const,
+					...(query.get("held") === "blocked"
+						? { cleanupDecision: { eligible: false, reason: "safety-blocked" as const, detail: "Checkout must stay" } }
+						: {}),
+				},
+			}
+		: {}),
 });
 for (let i = 0; i < 30; i++) repositoriesStore.setWorkspace(path, `other/${i}`);
 repositoriesStore.setActive(path);
+if (query.get("active") === "1") repositoriesStore.setActiveWorkspace(path, branch);
 settingsStore.setTabTreeEnabled(true);
-uiStore.setSidebarWidth(300);
-uiStore.cycleSidebarDensityMode();
-if (query.get("density") === "rich") uiStore.cycleSidebarDensityMode();
+uiStore.setRepoFilterActiveOnly(false);
+uiStore.setRepoFilterHarnessOnly(false);
+uiStore.setSidebarWidth(Number(query.get("width")) || 300);
+while (uiStore.state.sidebarDensityMode !== (query.get("density") === "rich" ? "rich" : "compact")) {
+	uiStore.cycleSidebarDensityMode();
+}
 if (query.get("badges") === "1") {
 	githubStore.updateRepoData(path, [
 		{
 			branch,
 			number: 123,
 			title: "Sidebar resize",
-			state: "OPEN",
+			state: query.get("merged") === "1" ? "MERGED" : "OPEN",
 			is_draft: false,
 			url: "https://example.invalid/pull/123",
 			additions: 12345,

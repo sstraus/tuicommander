@@ -1,13 +1,29 @@
-import { createEffect, on, onMount, untrack } from "solid-js";
+import { createEffect, on, onCleanup, onMount, untrack } from "solid-js";
 import { initPlugins } from "../plugins";
+import { startCustomMods } from "../plugins/customMods";
 import { pluginRegistry } from "../plugins/pluginRegistry";
 import { appLogger } from "../stores/appLogger";
 import { repositoriesStore } from "../stores/repositories";
 import { terminalsStore } from "../stores/terminals";
+import { isTauri } from "../transport";
 
 /** Initializes plugins and forwards active-repository changes to plugin state observers. */
 export function usePluginRuntime(): void {
+	let disposed = false;
+	let stopMods: (() => void) | undefined;
+	onCleanup(() => {
+		disposed = true;
+		stopMods?.();
+	});
 	onMount(() => {
+		if (isTauri()) {
+			void startCustomMods()
+				.then((stop) => {
+					if (disposed) stop();
+					else stopMods = stop;
+				})
+				.catch((error) => appLogger.error("plugin", "Custom mod initialization failed", String(error)));
+		}
 		initPlugins().catch((error) =>
 			appLogger.error(
 				"plugin",

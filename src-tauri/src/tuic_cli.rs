@@ -279,7 +279,7 @@ fn resolve_sidecar_path() -> Result<String, String> {
 /// Run `<path> --version` and return its trimmed stdout (e.g. "tuic 1.1.0").
 /// Returns None if the binary can't be executed or exits non-zero.
 fn cli_version(path: &str) -> Option<String> {
-    let output = std::process::Command::new(path)
+    let output = tuic_ipc::process::background_command(path)
         .arg("--version")
         .output()
         .ok()?;
@@ -352,7 +352,7 @@ pub(crate) fn copy_with_elevation(src: &str, dst: &str) -> Result<(), String> {
         let script = format!(
             "do shell script \"mkdir -p '{parent}' && cp -f '{src}' '{staged}' && chmod 755 '{staged}' && mv -f '{staged}' '{dst}'\" with administrator privileges"
         );
-        let status = std::process::Command::new("osascript")
+        let status = tuic_ipc::process::background_command("osascript")
             .arg("-e")
             .arg(&script)
             .status()
@@ -367,11 +367,11 @@ pub(crate) fn copy_with_elevation(src: &str, dst: &str) -> Result<(), String> {
     {
         let staged = format!("{dst}.update.{}", uuid::Uuid::new_v4());
         let script = "cp -- \"$1\" \"$2\" && chmod 755 \"$2\" && mv -f -- \"$2\" \"$3\"";
-        let status = std::process::Command::new("pkexec")
+        let status = tuic_ipc::process::background_command("pkexec")
             .args(["sh", "-c", script, "sh", src, &staged, dst])
             .status()
             .or_else(|_| {
-                std::process::Command::new("sudo")
+                tuic_ipc::process::background_command("sudo")
                     .args(["sh", "-c", script, "sh", src, &staged, dst])
                     .status()
             })
@@ -401,7 +401,7 @@ pub(crate) fn remove_with_elevation(path: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let script = format!("do shell script \"rm -f '{path}'\" with administrator privileges");
-        let status = std::process::Command::new("osascript")
+        let status = tuic_ipc::process::background_command("osascript")
             .arg("-e")
             .arg(&script)
             .status()
@@ -414,11 +414,11 @@ pub(crate) fn remove_with_elevation(path: &str) -> Result<(), String> {
 
     #[cfg(target_os = "linux")]
     {
-        let status = std::process::Command::new("pkexec")
+        let status = tuic_ipc::process::background_command("pkexec")
             .args(["rm", "-f", path])
             .status()
             .or_else(|_| {
-                std::process::Command::new("sudo")
+                tuic_ipc::process::background_command("sudo")
                     .args(["rm", "-f", path])
                     .status()
             })

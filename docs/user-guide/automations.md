@@ -1,6 +1,6 @@
 # Automations
 
-The backend Once runtime starts on desktop and headless hosts. It records
+The backend automation runtime starts on desktop and headless hosts. It records
 precheck decisions before launching the saved agent profile with the literal
 prompt. Precheck output is saved in history. It is not added to the prompt unless
 the definition opts in with `precheck.inject_output: true`.
@@ -73,6 +73,13 @@ Errors stay visible and failed saves retain the draft. **Refresh** retries a
 failed list load. Escape closes the dialog and Tab stays inside it.
 
 ## Needs-you and failure notices
+
+Desktop and phone **Needs you** notices show the last successful run as secondary
+metadata, with compact **Retry** and **Dismiss** actions. Retry uses Run Now.
+Dismiss hides only the displayed run's current attention state; it does not delete
+the run or its history, pause the automation, or hide later failures. A status
+change on the same run makes it eligible for attention again, and a newer run
+supersedes it. Other open clients refresh after a successful dismissal.
 
 An agent-created run that ends `unknown` (for example the agent went idle after a provider error) sends the creator one `automation_run_unknown` message with `run_id`, `session_id` (the session to resume) and `last_error` (the last output line mentioning an error).
 
@@ -208,3 +215,91 @@ the host-local zone returned by schedule preview, not the browser zone. A saved
 zone outside the list remains selected until you choose another zone.
 
 In the definitions list, upcoming times use the schedule’s time zone. The last run distinguishes skipped and failed runs from successful runs that do not send a completion notification. Output is saved with the run; channels are shown only when notification delivery is confirmed. **Open run** opens the saved run without executing it again.
+
+## Bot and Workflow targets
+
+To change the workflow itself, ask a project agent to [propose draft edits](../guides/workflow-engagement.md#conversational-drafts). Review the routes and warnings before saving. Saving a draft does not publish it, change the selected revision or start a run.
+
+The target picker reuses this panel for Agent, Bot and published Workflow runs.
+Old definitions without a target remain Agent definitions. Bot targets use the
+bot's saved session configuration; Workflow targets use the selected publication
+revision, JSON inputs and optional JSON subject. These targets require an existing
+workspace and cannot close a terminal on completion. Workflow prechecks cannot
+inject text into structured inputs. All targets use the same admission, precheck,
+schedule, duration limit and run history. The Bot menu opens a filtered view of
+this panel. Opening a definition keeps the bot filter.
+
+The editor checks workflow inputs and the optional subject separately. Fix each JSON error in its own field. If TUIC temporarily cannot read the bot turn or workflow run, the automation stays open until TUIC can confirm the outcome.
+
+The local webhook `POST /agent/webhook/automation:<id>` starts an enabled saved
+definition. The body does not replace its saved inputs.
+
+Saved Workflow start and cancellation retain Owner backend provenance, as
+existing local workflow triggers do. The saved definition still owns the
+publication and structured inputs; webhook data cannot choose a caller. Failures appear in the shared Needs-you queue; Retry uses Run Now.
+
+### Remote HTTPS webhooks (2.1.6)
+
+Remote ingress is off for every definition until explicitly enabled. It reuses
+an existing HTTPS-enabled remote-access listener; it opens no port and does not
+enable Remote Access. The local `/agent/webhook/automation:<id>` is unchanged.
+There is no new UI setting: use the existing Automations API, IPC, MCP or CLI.
+
+- `{"action":"webhook","id":"my-hook"}` inspects `enabled` and `last_sequence`.
+- `{"action":"webhook","id":"my-hook","enabled":true}` enables the hook and
+  returns its generated `secret` once. Repeating this action rotates the secret
+  and resets the sequence. Keep the secret in the sender's secret configuration.
+- `{"action":"webhook","id":"my-hook","enabled":false}` disables the hook.
+  Deleting the Automation also removes its webhook credential and sequence.
+
+Deliver UTF-8 bytes to `POST /automations/webhooks/{id}` over direct HTTPS.
+This one endpoint uses its webhook signature instead of the app password; it
+cannot change the saved definition or select another target. The regular
+configuration API still requires the app's normal access. A paused Automation
+refuses deliveries even when its webhook is enabled.
+
+Send `X-TUIC-Sequence`, a positive signed-64-bit integer that strictly increases
+for this hook, and `X-TUIC-Signature`, standard Base64 of HMAC-SHA256 using the
+returned secret's UTF-8 bytes. Sign these exact UTF-8 bytes, without a final newline:
+
+```text
+<decoded automation id>\n<sequence header>\n<request body>
+```
+
+For example, the sender can calculate the header with Python's standard library
+(`body` is the exact byte string it will send, and `sequence` is a string):
+
+```python
+import base64, hashlib, hmac
+message = automation_id.encode() + b"\n" + sequence.encode() + b"\n" + body
+signature = base64.b64encode(hmac.digest(secret.encode(), message, hashlib.sha256)).decode()
+```
+
+The persisted high-water sequence rejects equal or older deliveries, including
+across restarts. Serialize deliveries from one sender: an out-of-order lower
+sequence is rejected, not queued. A valid signature consumes its sequence before
+dispatch, including an overlap skip, launch failure or unavailable executor;
+retrying the same request never starts it again. Decide whether to send a new
+sequence from the saved run history, rather than automatically retrying uncertain
+outcomes. No event queue, retry worker or time-window cache is added.
+
+The returned run is the ordinary Automation run snapshot. HTTP refusals are
+`426` for non-HTTPS (forwarded headers are not trusted), `404` for an unknown or
+disabled hook, `403` for a paused Automation, `401` for an invalid signature or
+sequence, `409` for a consumed sequence, and `503` for unavailable dispatch.
+Existing request body and response-time limits apply.
+
+Agent and Bot prompts append the escaped payload inside an explicitly untrusted
+data block, after the saved task. Control characters except LF and TAB become
+U+FFFD replacement characters, preventing terminal escapes or CR from breaking
+the managed agent's bracketed paste. The payload is retained in the run's trigger
+snapshot under the existing history policy. It never replaces the saved prompt,
+run configuration, repository or target. As with the local webhook, Workflow
+saved structured inputs remain unchanged: the remote body is not mapped to
+Workflow inputs.
+
+The checks prevent concrete failures only: signatures prevent unauthorized
+starts/body substitution; the high-water sequence prevents repeated starts from
+captured deliveries; HTTPS prevents credential/data disclosure in transit;
+escaping and data framing keep payload text out of the instruction channel.
+Framing is not a guarantee of model obedience.

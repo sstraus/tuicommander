@@ -106,7 +106,7 @@ async fn resetting_tcp_peer_reserves_its_port_and_resets_connections() {
 /// relocated platform binary unless it is re-signed (verified exit -9).
 #[cfg(target_os = "macos")]
 fn sign_relocated_binary(executable: &std::path::Path) {
-    let signed = std::process::Command::new("/usr/bin/codesign")
+    let signed = tuic_ipc::process::background_command("/usr/bin/codesign")
         .args(["--force", "--sign", "-"])
         .arg(executable)
         .output()
@@ -161,16 +161,12 @@ pub(crate) fn fake_ssh_processes(marker: &std::path::Path) -> Vec<i32> {
         .trim()
         .parse()
         .unwrap();
-    let output = std::process::Command::new("pgrep")
-        .args(["-P", &parent.to_string()])
-        .output()
-        .expect("list fake SSH child PIDs");
+    // Natively, not via `pgrep -P`: sandboxed hosts cannot run pgrep (it needs
+    // the sysmond service), which failed every caller of this helper there.
+    let children =
+        tuic_core::process_info::children(parent as u32).expect("list fake SSH child PIDs");
     let mut pids = vec![parent];
-    pids.extend(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|line| line.parse::<i32>().unwrap()),
-    );
+    pids.extend(children.into_iter().map(|pid| pid as i32));
     pids
 }
 
@@ -580,11 +576,9 @@ impl ForegroundIdentityProbe {
         use std::sync::{Arc, atomic::AtomicBool};
 
         let scratch = tempfile::tempdir_in(test_temp_root()).unwrap();
-        let executable = scratch.path().join(name);
-        std::fs::copy("/bin/cat", &executable).unwrap();
-        // Signing the scratch copy makes it a local identity probe.
-        #[cfg(target_os = "macos")]
-        sign_relocated_binary(&executable);
+        // A compiled probe, not a copy of /bin/cat: the sandbox SIGKILLs a
+        // relocated Apple platform binary. It blocks on its PTY stdin like cat.
+        let executable = tuic_test_support::install_identity_probe(scratch.path(), name);
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -741,6 +735,8 @@ pub(crate) fn mcp_argument_constraint<'a>(
 
 #[cfg(test)]
 mod temp_root_tests {
+    use tuic_ipc::paths::CanonicalPath as _;
+
     #[test]
     fn bare_test_binary_keeps_tempfile_dirs_inside_test_root() {
         // Fixtures live under this process's own test root, never in the
@@ -757,7 +753,7 @@ mod temp_root_tests {
             (Some(inside.as_path()), inside.as_path()),
             (None, default_base.as_path()),
         ] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let mut child = tuic_ipc::process::background_command(std::env::current_exe().unwrap());
             child
                 .args([
                     "--exact",
@@ -788,15 +784,15 @@ mod temp_root_tests {
         let Some(expected) = std::env::var_os("TUIC_TEST_TMP_EXPECTED_ROOT") else {
             return;
         };
-        let expected = std::path::PathBuf::from(expected).canonicalize().unwrap();
+        let expected = std::path::PathBuf::from(expected).canonical_path().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let actual = dir.path().canonicalize().unwrap();
+        let actual = dir.path().canonical_path().unwrap();
         assert!(
             actual.starts_with(&expected),
             "{} escaped the test root",
             actual.display()
         );
-        let std_temp = std::env::temp_dir().canonicalize().unwrap();
+        let std_temp = std::env::temp_dir().canonical_path().unwrap();
         assert!(
             std_temp.starts_with(&expected),
             "{} escaped the test root",

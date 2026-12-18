@@ -34,10 +34,12 @@ pub(super) struct NotificationSoundRequest {
 
 /// `POST /system/notification-sound` — mirror of `play_notification_sound`.
 /// The command returns nothing, so this answers the `null` IPC resolves to.
+/// Sound files are desktop-only: an HTTP client cannot name a host path to
+/// play, so this route always plays the built-in tone.
 pub(super) async fn play_notification_sound_http(
     Json(body): Json<NotificationSoundRequest>,
 ) -> impl IntoResponse {
-    crate::notification_sound::play_notification_sound(body.sound, body.volume, body.device);
+    crate::notification_sound::play_notification_sound(body.sound, body.volume, body.device, None);
     Json(serde_json::Value::Null)
 }
 

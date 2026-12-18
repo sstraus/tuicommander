@@ -30,11 +30,16 @@ Before loading plans, the dialog checks whether the running backend has native s
 
 "Won't fix" cancels a story without delivering its output. It never satisfies a dependency or releases a dependent story for work. The Rust service marks a story **abandoned** when it or any dependency path reaches a cancelled story; the dialog renders that label. A human can remove a direct cancelled prerequisite from a Backlog story; this changes that story's requirements and makes it Ready only when every remaining prerequisite is Done. A separate Blocked story is never automatically unblocked. A plan remains Active while an unfinished dependent remains. A nonempty plan becomes Done when every story is either Done or Won't fix; an empty plan stays Draft. The service supplies the cancellation count and **All cancelled** flag to the dialog.
 
-When the existing readiness check reports no imported host routing policy, Plans and Stories hides workflow Start controls and shows a neutral sentence. Routing policy controls arrive in a later version. Hosts with a policy retain the existing start flow.
+Select a story and use **Run delivery workflow** in its **Delivery workflow**
+section. The backend installs the delivery workflow on first use and owns the
+story snapshot and run link. The section lists that story's runs; **Refresh**
+reloads them. A run waiting for resume after restart offers **Resume**, which
+reuses its existing run key rather than starting another run. Errors remain
+visible in the section.
 
-Select a Ready, unclaimed story and choose **Start story workflow**. Select an immutable published workflow revision, then choose **Start published workflow**. Unpublished drafts cannot be selected. Start errors appear in the dialog. This dialog has no plan workflow start button. Published plan workflows can start through the owning daemon API with a plan target.
-
-Select **Run history** for the selected plan to inspect persisted workflow runs. A run shows its status, story and attempt counts, and ordered events. Use **Load more events** to continue beyond the first page. The timeline follows run change notifications while the dialog is open; **Refresh** reloads the list of runs. Manual story work does not require a run. Graph runs also show their pinned node activations, decisions with evidence, repair counts and pause reasons/targets. Expand **Event details** for the complete recorded payload. Use **Pause run** or **Cancel run** for an active graph. For recovery, answer any pending input, select the execution and activation, write an explicit **Resolution**, then choose **Resume run**. The backend refuses unresolved effects or invalid recovery targets. Legacy runs can be inspected and cancelled, but the UI cannot resume them.
+Use **Workflows** in the dialog header or **Edit in Designer** in the delivery
+section to open the Workflows space. Definitions, publication and run inspection
+live there; they are not a second plan-level Run history tab in this dialog.
 
 Use `tuic story '<JSON action>' --project /absolute/project` to call the story service. For example:
 
@@ -107,37 +112,21 @@ Actor identity is tracking only and never restricts an action. Localhost remains
 
 A workflow plan reaches Done after all stories are approved and their integration checks are current. Moving the canonical branch or committing new work returns the plan to Active until those checks are recertified. Manual plans continue to finish through approval.
 
-The graph runtime is being delivered in stages. The first stage stores replayable graph positions and requires explicit pause destinations and final checks for executable definitions, but does not automatically run the Designer's graph. Existing pre-contract runs remain available for inspection and cancellation; resuming one requires starting a new run instead. New record-only runs retain the existing explicit command controls during rollout. Fork/all-Join settings and automatic execution are not yet Designer capabilities.
+## Workflow Designer and runs
 
-The daemon executor now owns recovery and duration timers under an OS run-database lock. Reads never recover live work, and a non-owner daemon refuses run mutations. Graph resume uses `resume_graph {execution_id,activation_id,resolution}` with an explicit pending activation; status-only resume cannot bypass graph position. Graph start controls, Agent effects and delivery policy remain unavailable until their later slices.
+The Designer edits the neutral workflow definition. Its graph layout is derived
+from the definition; it is not saved node coordinates. Catalog activities and
+control nodes expose their declared outcome ports, and connections update the
+selected source/port mapping.
 
-## Workflow graph rollout
+In **Preview & runs**, **Start run…** starts the latest published revision with
+typed inputs, an optional subject and explicit run limits. Unpublished edits do
+not change that run. **Dry run…** prepares intents without starting execution.
+The run view shows retained status, returned values and event details.
 
-The internal daemon executor follows published serial Agent, Judge, Loop, Pause, Notify and exclusive Join nodes. Each Agent step uses a run profile: the workflow agent profile you choose in Settings > Agents; without that choice, one named `sol` (implementation, coordination, planning) or `sonnet` (review, validation) when saved, otherwise the only saved profile or the only agent default. A chosen name saved for two agents stops the run: rename one. The chosen profile is used also when it passes a permission-skipping flag such as `--dangerously-bypass-approvals-and-sandbox`. Before each such launch, a repository progress notice names the profile and its effective mode: the detected permission-skipping option, or the agent's own permission settings. When several agents have a default and no workflow agent profile is chosen, the run stops and asks you to choose one. The Start dialog names a missing profile before the run starts and disables Start. Failed effects pause the run with a repository progress notice; Run history shows the cause, and Resume run offers the pending activation once the cause is fixed. Manual pause time does not consume active duration. Resume resolves the pinned target without resetting repair limits.
-
-The Designer refuses new publications containing unsupported Gate or plan create/dispatch/coordinator nodes. Keep those graphs as drafts. Existing built-in publications remain readable; public graph start controls and full Resolve plan execution are still in development. A completed graph does not approve or merge a story by itself.
-
-### Designer canvas and presets
-
-The node palette uses one column with a separate handle slot and space beside the scrollbar. Run command and Decision load backend defaults and support click-add only; their handle slots stay empty. Drag other palette items by their six-dot handle and release them on the canvas: the node lands where you release it. The handle works with a mouse, a pen or touch. **Add <item>** is the click and keyboard path; it places the node below the graph. Move a node with its six-dot handle: drag it, or focus the handle and press the arrow keys (16 px; Shift moves 64 px). Positions are part of the saved draft (`layout`) and execution ignores them.
-
-Author presets are Planner, Research, Prompt draft, Mockup, Implement and Validate. A preset is a role and a starting prompt on the Agent node. It never sets a profile, model or effort, so the pinned host role route stays the authority. **Author preset** in the inspector changes only the role and prompt of an existing Agent; its route and tools stay as they are. **For each** and **Splitter** add the For each or Fork node, read-only Validate bodies and the matching all-Join, already linked. Connect the all-Join outcomes yourself.
-
-The inspector lists the outgoing links of the selected node. Change the outcome of a link or remove it there. Two links from one node cannot share an outcome.
-
-### Workflow story policy (slice D)
-
-The daemon runs pinned deterministic checks before accepting an independent reviewer approval. Native approval history preserves the reviewer actor and revision; the run retains the reviewed artifact and check receipts. A workflow implementer cannot approve its story after exit or claim release. Integration remains an explicit operator action.
-
-### Workflow plan dispatch (slice E)
-
-The owning daemon executes pinned plan coordinator and Create Stories visits through the existing proposal effects. Disjoint story children share a bounded project wave; overlapping or unknown scopes wait. A dependency starts only after its accepted revision has a current explicit Git integration receipt. Done alone and WontFix never release it. Approved children wait for an operator merge. The final plan Judge runs the pinned canonical checks and binds verification to the current plan fingerprint. Failed checks route through a bounded replan with a fresh coordinator attempt. Public start/history controls and parallel graph branches follow in later slices.
-
-### Incidents and next steps
-
-Select a plan, open **Run history**, and select a run. **Incidents and next steps** shows recorded failures, interruptions, unanswered input, and the next operator action. Each entry identifies its run and, where available, story, attempt, node, session and task. Report summaries and input questions come from workflow reports. Active bound attempts can also show session exit codes, awaiting-input state, pending initial-prompt delivery failures and failed, cancelled or input-required task records. A working session alone is not classified as stuck.
-
-Suggestions do not run commands or retry work. Use the existing input form or **Resume run** when ready. A timed-out initial prompt remains in the existing delivery queue: inspect the session before sending it again. **Refresh incidents** reloads transient session/task evidence; run changes refresh the section automatically. Report outcomes persist with the run, while session/task evidence exists only while retained. A paused run without retained cause says so. Agents not bound to the selected native run are outside this view.
+See the [Workflow Designer](../frontend/workflow-designer.md) for graph editing,
+parallel controls, publication and run inspection, and
+[Workflow definitions](../backend/workflows.md) for runtime contracts.
 
 ## Notes through the API and CLI
 
@@ -247,6 +236,8 @@ Provider usage shows known tokens and exact recorded money with its currency and
 Automatic detection selects Wiz for marked projects even when native plans are
 unfinished. Expand backend details to choose **Use TUIC native** for retained
 native records, or **Use automatic selection** to return to the connector.
+On phones, filters and header actions wrap to fit the screen. Each phase selector sits below its story title. Backend details open in an inset bottom sheet. Tap outside it or
+choose **Close** to return to the story without changing the backend.
 Do not change backends during an active or paused workflow run. The current
 neutral run engine does not pin story backend identity; use the explicit native
 override before continuing an existing native run.

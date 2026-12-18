@@ -92,7 +92,7 @@ impl LinkStore {
 /// The spelling of a repository that identifies it: symlinks resolved, and a
 /// trailing separator dropped when the path no longer exists.
 fn repo_identity(path: &str) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| {
+    tuic_ipc::paths::canonicalize_verbatim(path).unwrap_or_else(|_| {
         std::path::PathBuf::from(path.trim_end_matches(['/', '\\']).to_string())
     })
 }

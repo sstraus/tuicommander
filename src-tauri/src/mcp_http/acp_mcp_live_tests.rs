@@ -1,6 +1,8 @@
 //! Live checks of the `tuicommander` MCP host against a real ego binary.
 
 use serde_json::json;
+#[cfg(unix)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 use super::super::tests::test_state;
 use super::install;
@@ -25,7 +27,7 @@ async fn ego_calls_a_tuic_tool_over_mcp_message() {
 
     let ego = std::env::var("TUIC_EGO_BIN").expect("TUIC_EGO_BIN names a real ego binary");
     let root = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).expect("root");
-    let workspace = root.path().canonicalize().expect("workspace");
+    let workspace = root.path().canonical_path().expect("workspace");
     let state = test_state();
     install(&state);
     let connection = state

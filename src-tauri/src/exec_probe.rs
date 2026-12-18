@@ -9,7 +9,7 @@
 use std::path::Path;
 #[cfg(feature = "desktop")]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// Longest a probe waits: a process still alive after this was started by the kernel.
@@ -47,7 +47,7 @@ fn classify(status: std::process::ExitStatus) -> Probe {
 }
 
 pub(crate) fn probe(path: &Path, args: &[&str]) -> Probe {
-    let Ok(mut child) = Command::new(path)
+    let Ok(mut child) = tuic_ipc::process::background_command(path)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

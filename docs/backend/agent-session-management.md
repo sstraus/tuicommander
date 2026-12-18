@@ -1,10 +1,42 @@
 # Agent Session Management
 
+## Backend-owned Bot sessions (2.1.6)
+
+Bots are separate from the PTY discovery rules below. One active Orchestrator and
+one active Architect may exist. Their main sessions use the ego ACP harness and
+are owned by `bots/runtime.rs`, not a terminal tab or an open conversation view.
+The persisted launch snapshot retains workspace, executable, arguments,
+environment, model and engagement-contract content/version. Startup resumes that
+binding; the maintenance loop retries disconnected sessions every 30 seconds.
+A changed override does not rewrite a retained session's snapshot.
+
+Pause refuses new work, including inbox wakes and automatic rotation, with a
+bot-attributed Needs-you reason. Stop-children includes contracted descendants
+even after an intermediate parent exits, without stopping the main bot. Confirmed
+delete drains committed events, stops connections and retains history for 30 days.
+
+Rotation waits for idle and carries at most 24,000 UTF-8 bytes of recent retained
+conversation text, excluding tool output. The binding chain and dated divider
+stitch readable history without reopening or rewriting harness transcripts.
+Unread cursors belong to retained bot history. A persistence or stream failure
+stops the connection and records a Needs-you reason instead of accepting more work.
+
+Crew attribution follows retained bot bindings and contracted descendants. A
+retained worker without a live process or terminal completion is **lost**, not
+automatically resumed. Workflow runs retain their initiating session identity and
+are projected from the workflow ledger. These identities do not turn Bots into
+PTY `AgentType` values or introduce another worker scheduler.
+
+See [Bots](../user-guide/bots.md), [engagement contracts](engagement-contracts.md)
+and [persistence](persistence.md) for user controls, launch instructions and retention.
+
 These rules moved here from `AGENTS.md` to keep that file inside the
 32,768-byte project-instruction budget. They stay binding for every agent;
 `AGENTS.md` keeps a summary and a link to this page.
 
 ## Agent Session Management
+
+Windows discovery ignores `conhost.exe` and `OpenConsole.exe` before it follows a single child from the shell. A saved console host command from an older version cannot resume an agent. Start the agent again to record its command. On Windows, restore adds `&` before a quoted executable for PowerShell and pwsh only. The stored command does not include that shell operator.
 
 ### Automatic delivery to managed Codex terminals
 

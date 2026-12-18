@@ -304,6 +304,8 @@ pub(super) struct PostPrReviewRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SpawnAgentRequest {
+    #[serde(flatten)]
+    pub(crate) handoff: crate::bots::handoff::Handoff,
     pub scope: Option<String>,
     pub rows: Option<u16>,
     pub cols: Option<u16>,

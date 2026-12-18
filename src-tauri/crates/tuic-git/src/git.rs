@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use tuic_ipc::paths::CanonicalPath as _;
 
 use crate::git_cli::git_cmd;
 use crate::git_reads::git_reads;
@@ -57,15 +58,17 @@ pub fn canonical_repo_root(repo_path: &Path) -> PathBuf {
             }
             Err(_) => git_dir.clone(),
         };
-        let common_git_dir = common_git_dir.canonicalize().unwrap_or(common_git_dir);
+        let common_git_dir = common_git_dir
+            .canonicalize_verbatim()
+            .unwrap_or(common_git_dir);
         if let Some(parent) = common_git_dir.parent() {
             return parent
-                .canonicalize()
+                .canonicalize_verbatim()
                 .unwrap_or_else(|_| parent.to_path_buf());
         }
     }
     repo_path
-        .canonicalize()
+        .canonicalize_verbatim()
         .unwrap_or_else(|_| repo_path.to_path_buf())
 }
 
@@ -119,7 +122,7 @@ fn common_git_dir(git_dir: &Path) -> PathBuf {
             } else {
                 git_dir.join(rel)
             };
-            common.canonicalize().unwrap_or(common)
+            common.canonicalize_verbatim().unwrap_or(common)
         }
         Err(_) => git_dir.to_path_buf(),
     }
@@ -226,7 +229,7 @@ impl DiffStats {
 }
 
 /// Changed file information (for diff browser)
-#[derive(Clone, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ChangedFile {
     pub path: String,
     pub status: String,
@@ -1762,7 +1765,7 @@ use single_flight_test_only::{Flight, enter_flight};
 /// Returns an error message if any path escapes.
 fn validate_paths_within_repo(repo_path: &Path, files: &[String]) -> Result<(), String> {
     let canonical_repo = repo_path
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve repo path: {e}"))?;
     for file in files {
         // Reject absolute paths — all file args must be relative to repo root
@@ -1775,7 +1778,7 @@ fn validate_paths_within_repo(repo_path: &Path, files: &[String]) -> Result<(), 
         let full = repo_path.join(file);
         // For files that don't exist yet (e.g. deleted), canonicalize will fail.
         // In that case, do a manual check: normalize the joined path and verify prefix.
-        match full.canonicalize() {
+        match full.canonicalize_verbatim() {
             Ok(canonical) => {
                 if !canonical.starts_with(&canonical_repo) {
                     return Err(format!(
@@ -2238,10 +2241,11 @@ mod tests {
     fn blocking_reads_expose_real_commits_branches_and_diff_counts_1451() {
         let (_temp, repo) = empty_fixture_repo();
         assert!(
-            repo.as_path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.as_path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         std::fs::write(repo.join("tracked.txt"), "before\n").unwrap();
         git_in(&repo, &["add", "tracked.txt"]);
@@ -2303,9 +2307,11 @@ mod tests {
     fn changed_file_counts_preserve_scope_and_rename_paths_1499() {
         let (_temp, repo) = empty_fixture_repo();
         assert!(
-            repo.canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         let original = "old name.txt";
         let renamed = "new name.txt";
@@ -2590,7 +2596,7 @@ mod tests {
 
     /// Run `git` in `dir`, panicking with stderr when it fails.
     fn git_in(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .current_dir(dir)
             .args(args)
             .output()
@@ -2608,7 +2614,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         // Canonicalized because `/var` is a symlink to `/private/var` on macOS
         // and `validate_paths_within_repo` compares canonical prefixes.
-        let path = dir.path().canonicalize().expect("canonicalize tempdir");
+        let path = dir.path().canonical_path().expect("canonicalize tempdir");
         git_in(&path, &["init", "-q", "-b", "main"]);
         git_in(&path, &["config", "user.email", "test@test.com"]);
         git_in(&path, &["config", "user.name", "Test"]);
@@ -2651,7 +2657,7 @@ mod tests {
             stream.push_str(&format!("M 100644 :{blob_mark} log.txt\n"));
         }
 
-        let mut child = std::process::Command::new("git")
+        let mut child = tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["fast-import", "--quiet"])
             .stdin(std::process::Stdio::piped())
@@ -2757,7 +2763,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("main");
         std::fs::create_dir_all(root.join(".git")).expect("mkdir .git");
-        assert_eq!(canonical_repo_root(&root), root.canonicalize().unwrap());
+        // Production keeps the verbatim Windows spelling here (story 3581-da01).
+        assert_eq!(
+            canonical_repo_root(&root),
+            root.canonicalize_verbatim().unwrap()
+        );
     }
 
     #[test]
@@ -2782,7 +2792,11 @@ mod tests {
 
         // Both the main repo and its linked worktree canonicalize to the same root.
         assert_eq!(canonical_repo_root(&wt), canonical_repo_root(&main));
-        assert_eq!(canonical_repo_root(&main), main.canonicalize().unwrap());
+        // Production keeps the verbatim Windows spelling here (story 3581-da01).
+        assert_eq!(
+            canonical_repo_root(&main),
+            main.canonicalize_verbatim().unwrap()
+        );
     }
 
     #[test]
@@ -3208,12 +3222,11 @@ mod tests {
     /// resolve via `common_git_dir` (would return None on pre-fix code).
     #[test]
     fn worktree_common_dir_resolves_remote_and_default_branch() {
-        use std::process::Command;
         let dir = tempfile::tempdir().expect("tempdir");
         let main = dir.path().join("main");
         std::fs::create_dir(&main).unwrap();
         let git = |cwd: &std::path::Path, args: &[&str]| {
-            let out = Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .current_dir(cwd)
                 .args(args)
                 .env("GIT_AUTHOR_NAME", "T")
@@ -3286,7 +3299,7 @@ mod tests {
         // sit inside a repository. In a `git archive` export git printed its
         // usage instead and the test failed (#772-f7c2).
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().canonicalize().expect("canonicalize tempdir");
+        let root = dir.path().canonical_path().expect("canonicalize tempdir");
         let repo = root.join("repo");
         std::fs::create_dir(&repo).expect("create repo dir");
         git_in(&repo, &["init", "-q", "-b", "main"]);
@@ -3829,7 +3842,7 @@ mod tests {
     fn repo_with_diverged_branches(count: usize) -> (tempfile::TempDir, PathBuf) {
         let (dir, path) = setup_test_repo_with_commit();
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .current_dir(&path)
                 .args(args)
                 .output()
@@ -3898,7 +3911,7 @@ mod tests {
     #[test]
     fn merged_branches_report_failure_to_the_caller() {
         let (_dir, path) = setup_test_repo_with_commit();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "-M", "main"])
             .output()
@@ -3981,7 +3994,7 @@ mod tests {
     fn repo_info_status_reports_unmerged_paths_as_conflict() {
         let (_dir, path) = setup_test_repo_with_commit();
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .current_dir(&path)
                 .args(args)
                 .output()
@@ -4026,7 +4039,7 @@ mod tests {
     async fn unstage_files_removes_from_index() {
         let (_dir, path) = setup_test_repo_with_commit();
         std::fs::write(path.join("staged.txt"), "content").expect("write");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["add", "staged.txt"])
             .output()
@@ -4107,7 +4120,7 @@ mod tests {
     async fn git_commit_creates_commit_and_returns_hash() {
         let (_dir, path) = setup_test_repo_with_commit();
         std::fs::write(path.join("commit_test.txt"), "data").expect("write");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["add", "commit_test.txt"])
             .output()
@@ -4692,14 +4705,14 @@ filename test.txt
     fn get_merged_branches_excludes_branch_at_same_sha_as_main() {
         let (_dir, path) = setup_test_repo_with_commit();
         // Rename to "main" for predictability
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "-M", "main"])
             .output()
             .expect("rename to main");
 
         // Create a new branch at the same commit (no new commits)
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "new-worktree-branch"])
             .output()
@@ -4718,35 +4731,35 @@ filename test.txt
     #[test]
     fn get_merged_branches_includes_truly_merged_branch() {
         let (_dir, path) = setup_test_repo_with_commit();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "-M", "main"])
             .output()
             .expect("rename to main");
 
         // Create a feature branch, add a commit, then merge it back
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["checkout", "-b", "feat-merged"])
             .output()
             .expect("checkout -b");
         std::fs::write(path.join("feature.txt"), "feature").expect("write");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["add", "feature.txt"])
             .output()
             .expect("add");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["commit", "-m", "feat"])
             .output()
             .expect("commit");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["checkout", "main"])
             .output()
             .expect("checkout main");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["merge", "--no-ff", "feat-merged", "-m", "merge feat"])
             .output()
@@ -5260,13 +5273,13 @@ filename test.txt
         let (_dir, path) = setup_test_repo_with_commit();
         let path_str = path.to_string_lossy().to_string();
         // Ensure we're on main
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "-M", "main"])
             .output()
             .expect("rename to main");
         // Create a branch to delete at same commit as main (fully merged)
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "to-delete"])
             .output()
@@ -5287,30 +5300,30 @@ filename test.txt
     fn test_delete_branch_force() {
         let (_dir, path) = setup_test_repo_with_commit();
         let path_str = path.to_string_lossy().to_string();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "-M", "main"])
             .output()
             .expect("rename to main");
         // Create a branch with unmerged commits
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["checkout", "-b", "unmerged-branch"])
             .output()
             .expect("checkout -b");
         std::fs::write(path.join("unmerged.txt"), "data").expect("write");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["add", "unmerged.txt"])
             .output()
             .expect("add");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["commit", "-m", "unmerged commit"])
             .output()
             .expect("commit");
         // Switch back to main so we can delete the unmerged branch
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["checkout", "main"])
             .output()
@@ -5338,7 +5351,7 @@ filename test.txt
         let (dir, path) = setup_test_repo_with_commit();
         let repo = path.to_string_lossy();
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
+            let output = tuic_ipc::process::background_command("git")
                 .current_dir(&path)
                 .args(args)
                 .output()
@@ -5354,7 +5367,7 @@ filename test.txt
                 .to_owned()
         };
         let branch_exists = |name: &str| {
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .current_dir(&path)
                 .args(["show-ref", "--verify", &format!("refs/heads/{name}")])
                 .output()
@@ -5408,7 +5421,7 @@ filename test.txt
     fn test_delete_branch_refuses_main() {
         let (_dir, path) = setup_test_repo_with_commit();
         let path_str = path.to_string_lossy().to_string();
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "-M", "main"])
             .output()
@@ -5428,7 +5441,7 @@ filename test.txt
         let (_dir, path) = setup_test_repo_with_commit();
         let path_str = path.to_string_lossy().to_string();
         // Rename to something non-main so is_main_branch check doesn't fire first
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["branch", "-M", "feature-branch"])
             .output()
@@ -5477,7 +5490,7 @@ filename test.txt
 
         // Create and switch between several branches to populate reflog
         for name in &["branch-a", "branch-b", "branch-c", "branch-d"] {
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .current_dir(&path)
                 .args(["checkout", "-b", name])
                 .output()
@@ -5485,13 +5498,13 @@ filename test.txt
         }
 
         // Switch back to the initial branch (master or main) to ensure some checkouts happened
-        let out = std::process::Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["checkout", "master"])
             .output()
             .expect("checkout master/main");
         if !out.status.success() {
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .current_dir(&path)
                 .args(["checkout", "main"])
                 .output()
@@ -5563,12 +5576,12 @@ filename test.txt
         let (_dir, path) = setup_test_repo_with_commit();
         // Write a multi-line file and commit it
         std::fs::write(path.join("multi.txt"), "line1\nline2\nline3\n").expect("write");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["add", "multi.txt"])
             .output()
             .expect("add");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["commit", "-m", "add multi"])
             .output()
@@ -5578,7 +5591,7 @@ filename test.txt
         std::fs::write(path.join("multi.txt"), "line1\nMODIFIED\nline3\n").expect("modify");
 
         // Build a patch that represents this change (get it from git diff)
-        let diff_out = std::process::Command::new("git")
+        let diff_out = tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["diff", "--color=never", "--", "multi.txt"])
             .output()
@@ -5603,12 +5616,12 @@ filename test.txt
     async fn apply_reverse_patch_unstages_cached_hunk() {
         let (_dir, path) = setup_test_repo_with_commit();
         std::fs::write(path.join("staged.txt"), "original\n").expect("write");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["add", "staged.txt"])
             .output()
             .expect("add");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["commit", "-m", "add staged"])
             .output()
@@ -5616,14 +5629,14 @@ filename test.txt
 
         // Modify and stage the change
         std::fs::write(path.join("staged.txt"), "modified\n").expect("modify");
-        std::process::Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["add", "staged.txt"])
             .output()
             .expect("stage");
 
         // Get the staged diff
-        let diff_out = std::process::Command::new("git")
+        let diff_out = tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["diff", "--cached", "--color=never", "--", "staged.txt"])
             .output()
@@ -5645,7 +5658,7 @@ filename test.txt
         );
 
         // Verify: staged diff should now be empty (unstaged)
-        let verify = std::process::Command::new("git")
+        let verify = tuic_ipc::process::background_command("git")
             .current_dir(&path)
             .args(["diff", "--cached", "--name-only"])
             .output()
@@ -5911,10 +5924,10 @@ pub fn get_file_diff_blocking(
 
             // Security: prevent path traversal (e.g. "../../etc/passwd")
             let canonical_repo = repo_path
-                .canonicalize()
+                .canonicalize_verbatim()
                 .map_err(|e| format!("Failed to resolve repo path: {e}"))?;
             let canonical_file = full_path
-                .canonicalize()
+                .canonicalize_verbatim()
                 .map_err(|e| format!("Failed to resolve file path: {e}"))?;
             if !canonical_file.starts_with(&canonical_repo) {
                 return Err("Access denied: file is outside repository".to_string());
@@ -6128,10 +6141,10 @@ pub fn git_apply_reverse_patch_blocking(
         }
 
         use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
         let git_bin = tuic_core::cli::resolve_cli("git");
-        let mut child = Command::new(&git_bin)
+        let mut child = tuic_ipc::process::background_command(&git_bin)
             .current_dir(&repo_path)
             .arg("--no-optional-locks")
             .args(&args)

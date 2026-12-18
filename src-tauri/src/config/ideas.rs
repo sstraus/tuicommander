@@ -2,6 +2,8 @@
 use super::{ConfigFile, NOTES_FILE, apply_typed_json_merge_delta, json_merge_delta};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// Ideas carry the registered UI key, not the filesystem's canonical spelling.
 /// Keep filesystem identity separate so existing canonical rows and symlink aliases
@@ -21,7 +23,7 @@ impl RepositoryIdentities {
     }
 
     fn filesystem_key(path: &str) -> String {
-        let canonical = std::fs::canonicalize(path);
+        let canonical = tuic_ipc::paths::canonicalize_verbatim(path);
         let spelling = canonical
             .as_ref()
             .map(|path| path.to_string_lossy())
@@ -225,7 +227,7 @@ mod tests {
             tuic_core::path_spelling::portable_spelling(&repo.path().to_string_lossy());
         let canonical = repo
             .path()
-            .canonicalize()
+            .canonical_path()
             .unwrap()
             .to_string_lossy()
             .into_owned();

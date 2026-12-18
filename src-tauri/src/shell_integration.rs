@@ -1250,7 +1250,6 @@ mod tests {
             render_integration,
         };
         use std::path::{Path, PathBuf};
-        use std::process::Command;
 
         /// Stand-in for the agent binary: prints the argument list the wrapper
         /// built, and nothing else.
@@ -1341,8 +1340,8 @@ mod tests {
                     std::os::unix::fs::symlink(REAL_ECHO, &staging).unwrap();
                     std::fs::rename(staging, real.join(agent)).unwrap();
                 }
-                let executable = std::fs::canonicalize(shim.join(agent)).unwrap();
-                let output = Command::new(executable)
+                let executable = tuic_ipc::paths::canonical_path(shim.join(agent)).unwrap();
+                let output = tuic_ipc::process::background_command(executable)
                     .args(["--version", "argument with spaces"])
                     .env("PATH", &path)
                     .env_remove("TUIC_AGENT_INSTRUCTIONS_DIR")
@@ -1420,7 +1419,7 @@ mod tests {
                 super::super::render_integration_for_platform(BASH_INTEGRATION, true),
             )
             .unwrap();
-            let output = Command::new("bash")
+            let output = tuic_ipc::process::background_command("bash")
                 .args(["--noprofile", "--norc", "-c"])
                 .arg(format!("source '{}'; claude --resume abc; claude --settings custom; claude remote-control", script.display()))
                 .env("PATH", format!("{}:/usr/bin:/bin", agent_bin_dir().display()))
@@ -1466,7 +1465,7 @@ mod tests {
                 LAUNCH_SHELLS.contains(&shell),
                 "{shell} is not in the launch matrix"
             );
-            let probe = Command::new(shell)
+            let probe = tuic_ipc::process::background_command(shell)
                 .args(rc_free_flags(shell))
                 .arg("-c")
                 .arg("exit 0")
@@ -1509,7 +1508,7 @@ mod tests {
                 None => format!("{}:{}", shim.display(), bin_dir.display()),
             };
 
-            let mut cmd = Command::new(shell);
+            let mut cmd = tuic_ipc::process::background_command(shell);
             cmd.args(rc_free_flags(shell))
                 .arg("-c")
                 .arg(format!("source '{}'\n{invocation}", script.display()))
@@ -1678,7 +1677,7 @@ mod tests {
                 shim_dir().display(),
                 root.path().display()
             );
-            let output = Command::new(shim_dir().join("claude"))
+            let output = tuic_ipc::process::background_command(shim_dir().join("claude"))
                 .arg("--resume")
                 .arg("safe-id")
                 .env("PATH", path)
@@ -1844,7 +1843,7 @@ printf 'SESSION=%s\nATTACHMENTS=%s\nINSTRUCTIONS=%s\nISOLATED=%s\nHOSTED=%s\n' "
             if terminal {
                 ego_probe_in_pty(&shim.join("ego"), args, &env)
             } else {
-                let output = Command::new(shim.join("ego"))
+                let output = tuic_ipc::process::background_command(shim.join("ego"))
                     .args(args)
                     .envs(env)
                     .stdin(std::process::Stdio::null())

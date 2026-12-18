@@ -1,6 +1,7 @@
 use super::*;
 use crate::automations::{model::AutomationDefinition, run::RunTrigger, store::RunOwner};
 use std::cell::{Cell, RefCell};
+use tuic_ipc::paths::CanonicalPath as _;
 
 mod critic;
 
@@ -27,6 +28,7 @@ impl CompletionEffects for Effects {
     fn observe(&self, _: &AutomationRun) -> Observation {
         let o = self.observation.borrow();
         Observation {
+            native_status: o.native_status,
             task: o.task,
             task_unknown_exit: o.task_unknown_exit,
             live: o.live,
@@ -276,7 +278,7 @@ fn native_recovers_durable_progress_and_snapshots_without_receiving_its_event() 
     ));
     let project = dir
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -516,7 +518,7 @@ impl DeferredClose {
         ));
         let project = dir
             .path()
-            .canonicalize()
+            .canonical_path()
             .unwrap()
             .to_string_lossy()
             .into_owned();

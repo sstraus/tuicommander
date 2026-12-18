@@ -50,7 +50,13 @@ fn apply_defaults(definition: &mut Value, repository: Option<String>) -> Result<
     }
     // Agent type is not account/model profile identity. Neither PTY nor ACP
     // caller metadata currently records the saved run-configuration name.
-    if !fields.contains_key("run_config") {
+    if !fields.contains_key("run_config")
+        && fields
+            .get("target")
+            .and_then(|value| value.get("type"))
+            .and_then(Value::as_str)
+            .is_none_or(|kind| kind == "agent")
+    {
         return Err(PROFILE_REQUIRED.into());
     }
 

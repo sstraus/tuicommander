@@ -347,6 +347,8 @@ export const ComposePanel: Component<ComposePanelProps> = (props) => {
 			const related = e.relatedTarget as Node | null;
 			const panel = editorView()?.dom?.closest(`.${s.panel}`);
 			if (related && panel?.contains(related)) return;
+			// The user chose a terminal: its keys belong to the PTY, not to Compose.
+			if (related instanceof Element && related.closest("[data-terminal-container]")) return;
 			requestAnimationFrame(() => {
 				if (props.isOpen()) editorView()?.focus();
 			});

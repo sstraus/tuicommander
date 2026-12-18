@@ -59,22 +59,16 @@ describe("touch stylesheet contract (#1329-a31a)", () => {
 		expect(value).toBe("pan-x pan-y pinch-zoom");
 	});
 
-	// Catches: the swipe-revealed tray (replaces the always-visible touch actions)
-	// staying hidden or non-interactive once the row is swiped open, and the legacy
-	// hover actions leaking into the touch row next to it.
-	it("sidebar branch actions are visible and hit-testable once the row is swiped open on a touch device", () => {
+	// Catches: the hover action bar leaking into a touch row (its actions live in the
+	// long-press menu), and a long press on the row selecting its text or raising the
+	// native callout instead of the row menu.
+	it("a touch sidebar branch row hides the hover bar and blocks selection on long press", () => {
 		addCss(css("components/Sidebar/Sidebar.module.css"));
 		document.body.innerHTML =
-			'<div class="sidebar" data-density="compact"><div class="branchSwipeRow branchSwipeOpen" data-touch="true">' +
-			'<div class="branchActions"></div><div class="branchSwipeActions"><button class="branchMoreBtn"></button></div>' +
-			"</div></div>";
-		const tray = getComputedStyle(document.querySelector(".branchSwipeActions") as HTMLElement);
-		expect(tray.display).toBe("flex");
-		expect(["", "1"]).toContain(tray.opacity);
-		expect(["", "auto"]).toContain(tray.pointerEvents);
-		const button = getComputedStyle(document.querySelector(".branchMoreBtn") as HTMLElement);
-		expect(button.display).toBe("flex");
+			'<div class="sidebar" data-density="compact"><div class="branchRow" data-touch="true">' +
+			'<div class="branchItem"><div class="branchActions"></div></div></div></div>';
 		expect(getComputedStyle(document.querySelector(".branchActions") as HTMLElement).display).toBe("none");
+		expect(getComputedStyle(document.querySelector(".branchItem") as HTMLElement).userSelect).toBe("none");
 	});
 
 	// Catches: a + button with a long-press agent list left pannable, so a finger

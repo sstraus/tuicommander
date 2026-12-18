@@ -6,7 +6,7 @@ use super::*;
 #[test]
 fn codex_hook_command_transports_recorded_payload_and_inert_outside_tuic() {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let output = scratch.path().join("native-frames");
@@ -18,7 +18,7 @@ fn codex_hook_command_transports_recorded_payload_and_inert_outside_tuic() {
         .2;
     // Only redirect the existing tty destination to capture producer bytes.
     let command = command.replace(tty_resolve(), &format!("__t='{}'", output.display()));
-    let mut child = Command::new("sh")
+    let mut child = tuic_ipc::process::background_command("sh")
         .args(["-c", &command])
         .env("TUIC_SESSION", "own-tab")
         // The tty fallback: never post to the TUIC that runs this test.
@@ -40,7 +40,7 @@ fn codex_hook_command_transports_recorded_payload_and_inert_outside_tuic() {
         format!("\x1b]7770;codex-session=own-tab:{expected}\x1b\\\x1b]7770;state=busy\x1b\\")
     );
     std::fs::remove_file(&output).unwrap();
-    let status = Command::new("sh")
+    let status = tuic_ipc::process::background_command("sh")
         .args(["-c", &command])
         .env_remove("TUIC_SESSION")
         .stdin(Stdio::null())
@@ -56,7 +56,7 @@ fn codex_hook_command_transports_recorded_payload_and_inert_outside_tuic() {
 fn codex_installed_tool_commands_preserve_native_receipts_without_permission_hooks() {
     use base64::Engine;
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let output = scratch.path().join("tool-frames");
@@ -74,7 +74,7 @@ fn codex_installed_tool_commands_preserve_native_receipts_without_permission_hoo
             .expect("native tool edge must be installed")
             .2
             .replace(tty_resolve(), &format!("__t='{}'", output.display()));
-        let mut child = Command::new("sh")
+        let mut child = tuic_ipc::process::background_command("sh")
             .args(["-c", &command])
             .env("TUIC_SESSION", "own-tab")
             // The tty fallback: never post to the TUIC that runs this test.
@@ -98,7 +98,7 @@ fn codex_installed_tool_commands_preserve_native_receipts_without_permission_hoo
         );
         std::fs::remove_file(&output).unwrap();
         assert!(
-            Command::new("sh")
+            tuic_ipc::process::background_command("sh")
                 .args(["-c", &command])
                 .env_remove("TUIC_SESSION")
                 .stdin(Stdio::null())

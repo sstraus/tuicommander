@@ -214,6 +214,8 @@ export interface AcpAttachmentSnapshot {
  * a stream and finds out by being handed a gap.
  */
 export interface AcpConnectionSnapshot {
+	/** Content-addressed engagement version pinned for this launched process. */
+	contractVersion?: string;
 	connectionId: AcpConnectionId;
 	generation: number;
 	state: AcpConnectionState;

@@ -60,7 +60,7 @@
     "rules": [
       "[[],\".branchIdentity > .branchIconToggle\",[\"padding: 0\",\"height: calc(var(--font-sm) * 1.35)\"]]",
       "[[],\".subagentFold\",[\"height: auto\",\"padding: 0 4px\"]]",
-      "[[],\".sidebar[data-density=\\\"rich\\\"] .branchActions > button\",[\"height: calc(var(--font-sm) * 1.4)\",\"min-height: 0\",\"padding: 0 5px\"]]"
+      "[[],\".sidebar[data-density=\\\"rich\\\"] .branchActions .branchActionControls > button\",[\"height: calc(var(--font-sm) * 1.4)\",\"min-height: 0\",\"padding: 0 5px\"]]"
     ]
   },
   {

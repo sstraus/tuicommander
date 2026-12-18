@@ -7,9 +7,12 @@ import { conversationLabel, SessionSettingsDialog } from "../../components/AICha
 import { SetupChecklist } from "../../components/AIChatPanel/SetupChecklist";
 import { Transcript } from "../../components/AIChatPanel/Transcript";
 import { type AcpChat, createAcpChat } from "../../components/AIChatPanel/useAcpChat";
+import { AutomationsHost } from "../../components/AutomationsDialog/AutomationsHost";
+import { BotWorkspace } from "../../components/Bots/BotWorkspace";
 import { Button } from "../../components/ui";
 import { ContentRenderer } from "../../components/ui/ContentRenderer";
 import { Select } from "../../components/ui/Select";
+import { t } from "../../i18n";
 import { acpStore } from "../../stores/acp";
 import { acpTranscript } from "../../stores/acpTranscript";
 import { appLogger } from "../../stores/appLogger";
@@ -21,12 +24,39 @@ import { resolveFileLink } from "../../utils/openFileLink";
 import { mobileChatReadingStyle } from "../mobileFontSize";
 import styles from "./MobileChatScreen.module.css";
 
-export function MobileChatScreen(props: {
+interface MobileChatScreenProps {
 	retainChat?: (create: (active: () => boolean) => AcpChat) => AcpChat;
 	recoveryRevision?: number;
 	onOpenFile?: (candidate: string, cwd: string) => void;
 	onOpenTerminal?: (id: string) => boolean;
-}) {
+}
+
+export function MobileChatScreen(props: MobileChatScreenProps) {
+	const [linkedBot, setLinkedBot] = createSignal(new URLSearchParams(location.search).get("bot"));
+	const returnToChat = () => {
+		const url = new URL(location.href);
+		url.searchParams.delete("bot");
+		history.replaceState(null, "", url);
+		setLinkedBot(null);
+	};
+	return (
+		<Show when={linkedBot()} fallback={<SessionChatScreen {...props} />}>
+			{(botId) => (
+				<div class={styles.screen}>
+					<AutomationsHost />
+					<div class={styles.header}>
+						<Button onClick={returnToChat}>{t("bots.backToChat", "Back to AI Chat")}</Button>
+					</div>
+					<div class={styles.reading}>
+						<BotWorkspace botId={botId()} onDeleted={returnToChat} />
+					</div>
+				</div>
+			)}
+		</Show>
+	);
+}
+
+function SessionChatScreen(props: MobileChatScreenProps) {
 	const linkedRepository = new URLSearchParams(location.search).get("repo");
 	const linkedSession = new URLSearchParams(location.search).get("session");
 	const linkedRequest = new URLSearchParams(location.search).get("request");

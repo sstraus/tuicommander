@@ -225,18 +225,36 @@ impl ToolSearchIndex {
                     .to_lowercase();
                 // An upstream tool `<server>__<tool>` answers to its server's name.
                 let server = tool_name.split_once("__").map(|(server, _)| server);
+                // A whole multi-action tool (`story`) answers to its actions as a
+                // per-action entry does: `story_list_stories` or `list stories`.
+                let actions: Vec<&str> = match e.action.as_deref() {
+                    Some(action) => vec![action],
+                    None => e.definition["inputSchema"]["properties"]["action"]["enum"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect(),
+                };
                 let tool = usize::from(
                     words.contains(&tool_name)
-                        || server.is_some_and(|server| words.iter().any(|w| w == server)),
+                        || server.is_some_and(|server| words.iter().any(|w| w == server))
+                        || actions.iter().any(|action| {
+                            words.contains(&format!("{tool_name}_{}", action.to_lowercase()))
+                        }),
                 );
-                let action = e.action.as_deref().map_or(0, |action| {
-                    let parts: Vec<String> = action.split('_').map(str::to_lowercase).collect();
-                    if parts.iter().all(|part| words.contains(part)) {
-                        parts.len()
-                    } else {
-                        0
-                    }
-                });
+                let action = actions
+                    .iter()
+                    .map(|action| {
+                        let parts: Vec<String> = action.split('_').map(str::to_lowercase).collect();
+                        if parts.iter().all(|part| words.contains(part)) {
+                            parts.len()
+                        } else {
+                            0
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
                 tool + action
             };
             let ranked: Vec<&ToolEntry> = self

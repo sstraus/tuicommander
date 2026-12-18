@@ -90,29 +90,29 @@ pub fn dirty_worktree_with(repo: &Path, branch: &str, commit: bool) -> PathBuf {
 pub fn setup_test_repo_with_commit() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_path_buf();
-    std::process::Command::new("git")
+    tuic_ipc::process::background_command("git")
         .current_dir(&path)
         .args(["init"])
         .output()
         .expect("git init");
-    std::process::Command::new("git")
+    tuic_ipc::process::background_command("git")
         .current_dir(&path)
         .args(["config", "user.email", "test@test.com"])
         .output()
         .expect("config email");
-    std::process::Command::new("git")
+    tuic_ipc::process::background_command("git")
         .current_dir(&path)
         .args(["config", "user.name", "Test"])
         .output()
         .expect("config name");
     // Create an initial file and commit
     std::fs::write(path.join("initial.txt"), "hello").expect("write initial");
-    std::process::Command::new("git")
+    tuic_ipc::process::background_command("git")
         .current_dir(&path)
         .args(["add", "initial.txt"])
         .output()
         .expect("add");
-    std::process::Command::new("git")
+    tuic_ipc::process::background_command("git")
         .current_dir(&path)
         .args(["commit", "-m", "initial"])
         .output()

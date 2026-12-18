@@ -12,7 +12,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let base = tuic_ipc::paths::canonical_path(dir.path()).unwrap();
         let (project, config, settings, install) = (
             base.join("project"),
             base.join("claude"),
@@ -391,6 +391,6 @@ fn repository_owned_node_is_rejected_even_though_runtime_is_not_approval_identit
     std::fs::write(&external_node, "not executed").unwrap();
     assert_eq!(
         trusted_node(&external_node, &f.project).unwrap(),
-        std::fs::canonicalize(external_node).unwrap()
+        tuic_ipc::paths::canonical_path(external_node).unwrap()
     );
 }

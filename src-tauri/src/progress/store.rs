@@ -422,22 +422,26 @@ impl ProgressStore {
         )
     }
 
-    /// Projects with journal entries, ordered by their most recent entry.
     /// The newest entries of every project, default kinds only (or one kind),
     /// each marked unread against its project's last view.
     pub fn recent(&self, input: &ProgressRecentInput) -> Result<Vec<ProgressRecentEntry>, String> {
-        let kinds: Vec<ProgressKind> = match input.kind {
-            Some(kind) => vec![kind],
-            None => ProgressKind::ALL
+        let selection = if input.inbox {
+            // A targeted message is peer mail. A discussion question is the user's
+            // own prompt; its answer is already a separate journal entry.
+            "(e.kind IN ('done','answer') OR (e.kind = 'message' AND e.target_pty_id IS NULL)
+                OR (e.kind = 'blocked' AND c.binary_question = 1 AND c.answered = 1))"
+                .to_owned()
+        } else if let Some(kind) = input.kind {
+            format!("e.kind = '{}'", kind.as_str())
+        } else {
+            let kinds = ProgressKind::ALL
                 .into_iter()
                 .filter(|kind| !ProgressKind::ACTIVITY.contains(kind))
-                .collect(),
+                .map(|kind| format!("'{}'", kind.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("e.kind IN ({kinds})")
         };
-        let kinds = kinds
-            .iter()
-            .map(|kind| format!("'{}'", kind.as_str()))
-            .collect::<Vec<_>>()
-            .join(",");
         let limit = input
             .limit
             .unwrap_or(MAX_PAGE_LIMIT)
@@ -448,15 +452,21 @@ impl ProgressStore {
                 "SELECT e.id, e.project, e.created_at_ms, e.kind, e.text, e.step, e.agent_name, e.pty_id,
                         e.created_at_ms > COALESCE(v.last_viewed_ms, 0)
                    FROM entries e LEFT JOIN project_views v ON v.project = e.project
-                  WHERE e.kind IN ({kinds})
+                  LEFT JOIN reply_context c ON c.entry_id = e.id
+                  WHERE {selection}
                     AND (?1 = 0 OR e.created_at_ms > COALESCE(v.last_viewed_ms, 0))
+                    AND e.id < ?3
                   ORDER BY e.id DESC
                   LIMIT ?2"
             ))
             .map_err(db_error("prepare the recent list"))?;
         let rows = statement
             .query_map(
-                params![i64::from(input.unread_only.unwrap_or(false)), limit],
+                params![
+                    i64::from(input.unread_only.unwrap_or(false)),
+                    limit,
+                    input.cursor.unwrap_or(i64::MAX)
+                ],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -491,7 +501,24 @@ impl ProgressStore {
                 target_pty_id: None,
                 target_name: None,
             };
-            Self::enrich_reply_context(&conn, &mut entry)?;
+            if input.inbox && entry.kind == ProgressKind::Blocked {
+                let answer: Option<bool> = conn
+                    .query_row(
+                        "SELECT json_extract(payload, '$.answer') FROM progress_replies
+                          WHERE entry_id = ?1 AND json_type(payload, '$.answer') IN ('true','false')",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_error("read the question result"))?;
+                if let Some(answer) = answer {
+                    let choice = if answer { "Yes" } else { "No" };
+                    entry.text = format!("{choice}: {}", entry.text);
+                }
+                entry.kind = ProgressKind::Question;
+            } else if !input.inbox {
+                Self::enrich_reply_context(&conn, &mut entry)?;
+            }
             recent.push(ProgressRecentEntry { entry, unread });
         }
         Ok(recent)

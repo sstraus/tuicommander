@@ -1,5 +1,7 @@
 //! Platform-neutral helpers shared by Rust tests.
 
+#[cfg(not(windows))]
+use tuic_ipc::paths::CanonicalPath as _;
 fn checkout_root() -> std::path::PathBuf {
     // A cached test-support crate may have been compiled in another worktree.
     // Find the checkout running this test, not its build path.
@@ -31,7 +33,7 @@ fn install_test_temp_root() {
     // On Windows, canonicalize adds a verbatim prefix. Keep the runner's native
     // spelling for paths passed to Git in GIT_CONFIG_GLOBAL and GIT_TEMPLATE_DIR.
     #[cfg(not(windows))]
-    let root = root.canonicalize().unwrap_or(root);
+    let root = root.canonical_path().unwrap_or(root);
     // Freeze the checkout selected at process start: tests may change cwd.
     // SAFETY: this constructor runs before libtest creates worker threads.
     unsafe { std::env::set_var("TUIC_TEST_TMP_ROOT", &root) };
@@ -261,8 +263,8 @@ pub fn git_ceiling_directories(
     // the canonical parent: when `root` itself is a symlink, git compares
     // against where it really lives. A root that does not exist (yet) is
     // resolved lexically first, and has no physical entry if that fails too.
-    let physical_parent = std::fs::canonicalize(root)
-        .or_else(|_| std::fs::canonicalize(&lexical))
+    let physical_parent = tuic_ipc::paths::canonical_path(root)
+        .or_else(|_| tuic_ipc::paths::canonical_path(&lexical))
         .ok()
         .and_then(|real| real.parent().map(std::path::Path::to_path_buf));
     reject_list_separator(std::iter::once(&lexical_parent).chain(physical_parent.as_ref()))?;
@@ -285,7 +287,7 @@ pub fn git_ceiling_with_dir(
     existing: Option<&std::ffi::OsStr>,
 ) -> Result<std::ffi::OsString, String> {
     let lexical = lexically_normal(dir)?;
-    let canonical = std::fs::canonicalize(&lexical).ok();
+    let canonical = tuic_ipc::paths::canonical_path(&lexical).ok();
     reject_list_separator(std::iter::once(&lexical).chain(canonical.as_ref()))?;
     Ok(append_ceiling_entries(
         existing,
@@ -418,12 +420,20 @@ pub fn test_temp_root() -> std::path::PathBuf {
 }
 
 /// Fixture location for tests whose subject distinguishes persistent paths from
-/// temporary roots. Each caller must own a TempDir here so teardown removes it.
-/// This is separate from TMPDIR, not a classifier bypass (story 2160).
+/// temporary roots (orphan cleanup, stale-registration repair). Each caller must own a
+/// TempDir here so teardown removes it.
+///
+/// It lives below the per-run test root, NOT in the checkout: the agent sandbox denies
+/// `git init`'s `.git/config` write anywhere under the checkout, and a path under
+/// `$TMPDIR` is a recognised temporary root. `tuic_core::temp_paths::is_persistent_test_fixture`
+/// (feature `test-support`) exempts exactly this directory from the classifier, so the
+/// code under test sees a persistent path while the fixture stays hermetic (story 2160).
 pub fn non_temporary_fixture_root() -> std::path::PathBuf {
-    let root = checkout_root().join(".tmp/orphan-persistent-fixtures");
+    let root = test_temp_root().join("persistent-fixtures");
     std::fs::create_dir_all(&root).expect("create non-temporary fixture root");
-    root
+    // Git reports worktree paths physically; a fixture spelled through `/tmp` or `/var`
+    // (symlinks on macOS) would never compare equal to what the code under test returns.
+    tuic_ipc::paths::canonical_path(&root).unwrap_or(root)
 }
 
 /// The longest socket path Rust's std binds or connects: one byte for the NUL
@@ -980,7 +990,7 @@ pub fn fake_ssh_script(name: &str, posix: &str, windows: &str) -> std::path::Pat
     }
     std::fs::rename(&staging, &path).expect("install fake ssh script");
 
-    let _ = std::process::Command::new(&path)
+    let _ = tuic_ipc::process::background_command(&path)
         .env(WARMUP_VAR, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1040,6 +1050,66 @@ pub fn host_absolute(unix: &str) -> String {
     }
 }
 
+/// The identity probe `build.rs` compiled from `src/identity_probe_main.rs`.
+/// Install a copy with [`install_identity_probe`] rather than exec'ing this
+/// path, so the process carries the name the test needs.
+pub fn identity_probe_bin() -> &'static std::path::Path {
+    std::path::Path::new(env!("TUIC_IDENTITY_PROBE_BIN"))
+}
+
+/// Install the identity probe as `dir/name` (mode 0755 on Unix) and return
+/// that path. The started process then reports `dir/name` as its executable
+/// (macOS `proc_pidpath`, Linux `/proc/<pid>/exe`), so it stands in for any
+/// program a test needs to see in the foreground: `claude`, `bash`,
+/// `tuic-remote`, a `claude/versions/2.1.5` layout, or `ps` itself.
+///
+/// Personalities (see `src/identity_probe_main.rs`): no arguments copies stdin
+/// to stdout until EOF, staying alive like `cat` while its stdin is open;
+/// `--print <words…>` prints the words and exits 0; installed as `ps` (or run
+/// with `--ps`) it answers `-p <pid> -o comm=` natively.
+///
+/// Why not copy `/bin/cat` or `/bin/sleep`: a relocated Apple platform binary
+/// is SIGKILLed on exec in the agent sandbox ("Killed: 9"), and symlinks,
+/// scripts and `exec -a` report the wrong identity. No `codesign` step is
+/// needed either: the probe is this checkout's own build output, and the
+/// linker's ad-hoc signature (Apple Silicon) is part of the file's bytes, so
+/// it survives the copy.
+///
+/// The copy is staged and renamed into place, so re-installing over a probe
+/// that is still running never rewrites an executing file's pages in place
+/// (macOS kills a process whose signed pages change under it).
+pub fn install_identity_probe(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    static INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let destination = dir.join(name);
+    let parent = destination
+        .parent()
+        .expect("an install path below dir has a parent");
+    std::fs::create_dir_all(parent)
+        .unwrap_or_else(|error| panic!("create {}: {error}", parent.display()));
+    let staging = parent.join(format!(
+        ".tuic-identity-probe.{}.{}",
+        std::process::id(),
+        INSTALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::copy(identity_probe_bin(), &staging).unwrap_or_else(|error| {
+        panic!(
+            "copy the identity probe {} to {}: {error}",
+            identity_probe_bin().display(),
+            staging.display()
+        )
+    });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|error| panic!("chmod {}: {error}", staging.display()));
+    }
+    std::fs::rename(&staging, &destination)
+        .unwrap_or_else(|error| panic!("install {}: {error}", destination.display()));
+    destination
+}
+
 /// HTTP request bytes captured by an IPC test server.
 pub struct HttpRequest {
     pub request_line: String,
@@ -1088,7 +1158,7 @@ pub fn read_http_request(reader: &mut impl std::io::Read) -> std::io::Result<Htt
 #[cfg(test)]
 mod tests {
     fn git_config_get(cwd: &std::path::Path, key: &str) -> Option<String> {
-        let out = std::process::Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .args(["config", "--get", key])
             .current_dir(cwd)
             .output()
@@ -1103,7 +1173,7 @@ mod tests {
         let dir = tempfile::tempdir_in(super::test_temp_root()).expect("temp dir");
         // Its own repo: the temp root sits inside this checkout, whose local
         // config would otherwise answer.
-        let init = std::process::Command::new("git")
+        let init = tuic_ipc::process::background_command("git")
             .args(["init", "-q"])
             .current_dir(dir.path())
             .status()
@@ -1138,7 +1208,7 @@ mod tests {
             let report = dir.path().join("config-path");
             let unrelated = dir.path().join("gitconfig.unrelated");
             std::fs::write(&unrelated, "preserve this config").unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "tests::gitconfig_exit_probe_child",
@@ -1225,7 +1295,7 @@ mod tests {
     fn child_constructor_preserves_parent_git_config_metadata() {
         let path = std::path::PathBuf::from(std::env::var_os("GIT_CONFIG_GLOBAL").unwrap());
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
             .args(["--exact", HOSTILE_CHILD, "--nocapture"])
             .env(HOSTILE_MARKER, "1")
             .output()
@@ -1263,21 +1333,22 @@ mod tests {
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).expect("home");
         std::fs::copy(&hostile, home.join(".gitconfig")).expect("hostile ~/.gitconfig");
-        let out = std::process::Command::new(std::env::current_exe().expect("current exe"))
-            .args(["--exact", HOSTILE_CHILD, "--nocapture", "--test-threads=1"])
-            .env(HOSTILE_MARKER, "1")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &home)
-            .env("GIT_CONFIG_GLOBAL", &hostile)
-            .env("GIT_CONFIG_SYSTEM", &hostile)
-            .env("GIT_CONFIG", &hostile)
-            .env("GIT_CONFIG_PARAMETERS", "'merge.ff=only'")
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "pull.rebase")
-            .env("GIT_CONFIG_VALUE_0", "true")
-            .env_remove("GIT_CONFIG_NOSYSTEM")
-            .output()
-            .expect("re-exec the test binary");
+        let out =
+            tuic_ipc::process::background_command(std::env::current_exe().expect("current exe"))
+                .args(["--exact", HOSTILE_CHILD, "--nocapture", "--test-threads=1"])
+                .env(HOSTILE_MARKER, "1")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", &hostile)
+                .env("GIT_CONFIG_SYSTEM", &hostile)
+                .env("GIT_CONFIG", &hostile)
+                .env("GIT_CONFIG_PARAMETERS", "'merge.ff=only'")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "pull.rebase")
+                .env("GIT_CONFIG_VALUE_0", "true")
+                .env_remove("GIT_CONFIG_NOSYSTEM")
+                .output()
+                .expect("re-exec the test binary");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success() && stdout.contains("1 passed"),
@@ -1292,6 +1363,7 @@ mod ceiling_tests {
     use super::git_ceiling_directories;
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
+    use tuic_ipc::paths::CanonicalPath as _;
 
     const SEP: &str = if cfg!(windows) { ";" } else { ":" };
 
@@ -1306,7 +1378,7 @@ mod ceiling_tests {
 
     /// A `git` in `cwd` with the given ceiling (`None`: no ceiling at all).
     fn toplevel(cwd: &Path, ceiling: Option<&OsStr>) -> Result<PathBuf, String> {
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = tuic_ipc::process::background_command("git");
         cmd.args(["rev-parse", "--show-toplevel"]).current_dir(cwd);
         match ceiling {
             Some(value) => cmd.env("GIT_CEILING_DIRECTORIES", value),
@@ -1324,9 +1396,9 @@ mod ceiling_tests {
     #[test]
     fn ceiling_lists_the_parent_lexically_and_canonically() {
         let dir = tempfile::tempdir_in(super::test_temp_root()).unwrap();
-        let real = dir.path().canonicalize().unwrap().join("real");
+        let real = dir.path().canonical_path().unwrap().join("real");
         std::fs::create_dir_all(real.join("root")).unwrap();
-        let link = dir.path().canonicalize().unwrap().join("link");
+        let link = dir.path().canonical_path().unwrap().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         let value = git_ceiling_directories(&link.join("root"), None).unwrap();
@@ -1344,7 +1416,7 @@ mod ceiling_tests {
     #[test]
     fn ceiling_keeps_an_existing_value_and_adds_each_entry_once() {
         let dir = tempfile::tempdir_in(super::test_temp_root()).unwrap();
-        let parent = dir.path().canonicalize().unwrap();
+        let parent = dir.path().canonical_path().unwrap();
         let root = parent.join("root");
         std::fs::create_dir_all(&root).unwrap();
         let outer = format!("{SEP}/stricter/outer");
@@ -1369,11 +1441,11 @@ mod ceiling_tests {
     #[test]
     fn ceiling_stops_git_from_finding_a_repository_above_the_root() {
         let dir = tempfile::tempdir_in(super::test_temp_root()).unwrap();
-        let outer = dir.path().canonicalize().unwrap().join("outer");
+        let outer = dir.path().canonical_path().unwrap().join("outer");
         let root = outer.join("sub/root");
         let scratch = root.join("x");
         std::fs::create_dir_all(&scratch).unwrap();
-        let init = std::process::Command::new("git")
+        let init = tuic_ipc::process::background_command("git")
             .args(["init", "-q", "--template="])
             .current_dir(&outer)
             .status()
@@ -1382,7 +1454,7 @@ mod ceiling_tests {
 
         // Git prints `C:/...` where `canonicalize` gave a verbatim `\\?\C:\...` path.
         assert_eq!(
-            toplevel(&scratch, None).map(|top| top.canonicalize().unwrap()),
+            toplevel(&scratch, None).map(|top| top.canonical_path().unwrap()),
             Ok(outer.clone()),
             "control: without a ceiling git climbs to the outer repository"
         );
@@ -1392,15 +1464,16 @@ mod ceiling_tests {
         // A fixture repo below the root is still found.
         let fixture = root.join("fixture");
         std::fs::create_dir_all(fixture.join("deep")).unwrap();
-        let init = std::process::Command::new("git")
+        let init = tuic_ipc::process::background_command("git")
             .args(["init", "-q", "--template="])
             .current_dir(&fixture)
             .status()
             .unwrap();
         assert!(init.success());
         assert_eq!(
-            toplevel(&fixture.join("deep"), Some(&ceiling)).map(|top| top.canonicalize().unwrap()),
-            Ok(fixture.canonicalize().unwrap())
+            toplevel(&fixture.join("deep"), Some(&ceiling))
+                .map(|top| top.canonical_path().unwrap()),
+            Ok(fixture.canonical_path().unwrap())
         );
     }
 
@@ -1414,7 +1487,7 @@ mod ceiling_tests {
         let err = toplevel(dir.path(), inherited.as_deref())
             .expect_err("git found a repository above the test root");
         assert!(err.contains("not a git repository"), "{err}");
-        let parent = super::test_temp_root().canonicalize().unwrap();
+        let parent = super::test_temp_root().canonical_path().unwrap();
         let parent = parent.parent().unwrap();
         assert!(
             entries(inherited.as_deref().expect("constructor sets a ceiling"))
@@ -1435,7 +1508,7 @@ mod ceiling_tests {
     #[test]
     fn ceiling_with_dir_lists_the_dir_itself_once() {
         let dir = tempfile::tempdir_in(super::test_temp_root()).unwrap();
-        let real = dir.path().canonicalize().unwrap();
+        let real = dir.path().canonical_path().unwrap();
         let value = super::git_ceiling_with_dir(&real, None).unwrap();
         assert_eq!(entries(&value), vec![real.clone()]);
         assert_eq!(

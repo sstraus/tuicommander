@@ -1,9 +1,9 @@
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn offline_response(method: &str, protocol_version: &str) -> serde_json::Value {
     let socket_dir = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_tuic-bridge"))
+    let mut bridge = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic-bridge"))
         .env("TUIC_SOCKET", socket_dir.path().join("missing.sock"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

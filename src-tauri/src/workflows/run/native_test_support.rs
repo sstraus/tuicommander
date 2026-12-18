@@ -256,6 +256,7 @@ impl Fixture {
             .start_neutral_for_caller(
                 &workflows,
                 &NeutralStartRequest {
+                    handoff: Default::default(),
                     publication: PublicationRef {
                         project: project.clone(),
                         id: publication.id,

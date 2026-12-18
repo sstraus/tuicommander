@@ -1,0 +1,23 @@
+{
+  "running": {
+    "sessionUpdate": "state_update",
+    "state": "running",
+    "background": []
+  },
+  "reply": {
+    "sessionUpdate": "agent_message",
+    "messageId": "01a262c0-151e-74a4-9df3-7de50617368d",
+    "content": [
+      {
+        "type": "text",
+        "text": "BOT_LIVE_ALPHA"
+      }
+    ]
+  },
+  "idle": {
+    "sessionUpdate": "state_update",
+    "state": "idle",
+    "stopReason": "end_turn",
+    "background": []
+  }
+}

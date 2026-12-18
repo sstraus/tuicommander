@@ -1,4 +1,6 @@
 //! One installed provider composes native services and configured activity families.
+#[cfg(test)]
+use tuic_ipc::paths::CanonicalPath as _;
 mod admission;
 mod families;
 pub(super) mod gitlab_poll;
@@ -75,7 +77,7 @@ impl NativeHost {
         checks: Vec<crate::workflows::CheckDefinition>,
     ) -> Result<(), String> {
         crate::workflows::store::validate_checks(&checks)?;
-        let project = project.canonicalize().map_err(|e| e.to_string())?;
+        let project = project.canonical_path().map_err(|e| e.to_string())?;
         self.checks.write().insert(project, checks);
         Ok(())
     }

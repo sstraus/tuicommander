@@ -90,7 +90,7 @@ fn design_launch_reaps_child_after_runtime_shutdown() {
     for path in [&bridge, &browser] {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
         .args(["--exact", TEST, "--nocapture"])
         .env(ROLE, root)
         .env("HOME", root)

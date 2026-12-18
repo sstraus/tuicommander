@@ -229,6 +229,14 @@ pub(crate) fn resolve(request: &ResumeRequest) -> ResumeResolution {
     let mut args = flags;
     args.extend(argv.iter().skip(prefix + 1).cloned());
     let binary = unquote(&argv[prefix]);
+    // Older builds saved the console helper and its handle instead of the agent.
+    #[cfg(windows)]
+    if crate::pty::windows_console_host(&binary) {
+        return ResumeResolution {
+            cmd: None,
+            verified: false,
+        };
+    }
     let args = prepare_shell_launch_args(agent, &binary, &args);
     let mut command: Vec<String> = env
         .iter()
@@ -240,6 +248,28 @@ pub(crate) fn resolve(request: &ResumeRequest) -> ResumeResolution {
     ResumeResolution {
         cmd: Some(command.join(" ")),
         verified,
+    }
+}
+
+/// PowerShell parses a quoted executable as a string unless invoked with `&`.
+#[cfg(any(windows, test))]
+pub(crate) fn for_shell(shell: &str, command: String) -> String {
+    if !command.starts_with(['\'', '"']) {
+        return command;
+    }
+    let parts = crate::windows_launch::split_shell_command(shell);
+    let program = parts[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(
+        program.as_str(),
+        "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh"
+    ) {
+        format!("& {command}")
+    } else {
+        command
     }
 }
 

@@ -17,6 +17,7 @@ import { initMouseDrag } from "../../hooks/useMouseDrag";
 import { t } from "../../i18n";
 import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
+import { handTo } from "../../stores/handTo";
 import { registerModal } from "../../stores/modalStack";
 import { repositoriesStore } from "../../stores/repositories";
 import { type StoriesTarget, storiesUi } from "../../stores/storiesUi";
@@ -30,7 +31,7 @@ import { handleOpenUrl } from "../../utils/openUrl";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
-import { PanelWindowControls } from "../ui/PanelWindowControls";
+import { IconClose, PanelWindowControls } from "../ui/PanelWindowControls";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { Select } from "../ui/Select";
 import { SplitResizer } from "../ui/SplitResizer";
@@ -1102,6 +1103,11 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 												>
 													{t("stories.backend.automatic", "Use automatic selection")}
 												</Button>
+												<Show when={props.mobile}>
+													<Button variant="ghost" size="compact" type="button" onClick={closeBackendDetails}>
+														{t("common.close", "Close")}
+													</Button>
+												</Show>
 											</div>
 											<Show when={status().availability === "approval_required" && status().installation}>
 												<p>
@@ -1127,15 +1133,32 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 						</Button>
 					</div>
 					<div class={s.windowControls}>
-						<PanelWindowControls
-							panelId="stories"
-							mode={mode()}
-							onInlineClose={props.onClose}
-							closeLabel={t("stories.close", "Close Plans and Stories")}
-							closeButtonRef={(button) => {
-								closeButton = button;
-							}}
-						/>
+						<Show
+							when={props.mobile}
+							fallback={
+								<PanelWindowControls
+									panelId="stories"
+									mode={mode()}
+									onInlineClose={props.onClose}
+									closeLabel={t("stories.close", "Close Plans and Stories")}
+									closeButtonRef={(button) => {
+										closeButton = button;
+									}}
+								/>
+							}
+						>
+							<Button
+								variant="ghost"
+								shape="icon"
+								aria-label={t("stories.close", "Close Plans and Stories")}
+								onClick={props.onClose}
+								ref={(button) => {
+									closeButton = button;
+								}}
+							>
+								<IconClose />
+							</Button>
+						</Show>
 					</div>
 				</header>
 				<Show when={error()}>
@@ -1515,7 +1538,15 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 										<nav class={s.items}>
 											<For each={listedStories()}>
 												{(story) => (
-													<div class={s.storyListRow}>
+													<div
+														class={s.storyListRow}
+														onContextMenu={(event) =>
+															handTo.showMenu(
+																{ path: props.project, work_item: { source: "story", id: story.id } },
+																event,
+															)
+														}
+													>
 														<button
 															data-control-layout="row"
 															type="button"

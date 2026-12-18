@@ -29,6 +29,29 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+impl crate::config::DictationConfig {
+    /// The speech gates this configuration asks for.
+    pub fn gates(&self) -> transcribe::VoiceGates {
+        transcribe::VoiceGates {
+            rms_threshold: self.rms_threshold,
+            no_speech_threshold: self.no_speech_threshold,
+        }
+    }
+
+    /// The level replies are brought to.
+    pub fn loudness(&self) -> loudness::Loudness {
+        loudness::Loudness {
+            // A hand-edited config may hold anything: keep the documented range.
+            volume_db: if self.speech_volume_db.is_finite() {
+                self.speech_volume_db.clamp(-30.0, -12.0)
+            } else {
+                crate::config::default_speech_volume_db()
+            },
+            levelling: self.speech_levelling,
+        }
+    }
+}
+
 pub struct CaptureStopRequest {
     pub at: Instant,
     pub source: &'static str,

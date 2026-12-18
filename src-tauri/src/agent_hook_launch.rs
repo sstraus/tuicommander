@@ -330,11 +330,45 @@ pub(crate) fn launch_args_for(
         return args.to_vec();
     }
     let result = augment_launch(agent_type, binary_path, args, config_dir);
-    let mut result = if child {
+    let result = if child {
         crate::launch_instructions::args_for(agent_type, result, config_dir, true)
     } else {
         crate::launch_instructions::args(agent_type, result, config_dir)
     };
+    finish_launch_args(agent_type, binary_path, result, config_dir, attachment_dir)
+}
+
+/// Engagement launches use the same hooks and instruction flags, but an immutable
+/// session-local file rather than the mutable shared marker file.
+pub(crate) fn launch_args_with_contract(
+    agent_type: &str,
+    binary_path: &str,
+    args: &[String],
+    config_dir: &Path,
+    attachment_dir: &Path,
+    instructions: &crate::launch_instructions::ContractInstructions,
+) -> Result<Vec<String>, String> {
+    if is_claude_subcommand(agent_type, binary_path, args) {
+        return Err("Cannot inject an engagement contract into a non-session subcommand".into());
+    }
+    let result = augment_launch(agent_type, binary_path, args, config_dir);
+    let result = instructions.args(agent_type, result)?;
+    Ok(finish_launch_args(
+        agent_type,
+        binary_path,
+        result,
+        config_dir,
+        attachment_dir,
+    ))
+}
+
+fn finish_launch_args(
+    agent_type: &str,
+    binary_path: &str,
+    mut result: Vec<String>,
+    config_dir: &Path,
+    attachment_dir: &Path,
+) -> Vec<String> {
     let flag = match agent_type {
         "agy" => Some("--add-dir"),
         "ego" => Some("--read-only-dir"),
@@ -1494,7 +1528,7 @@ mod tests {
         assert!(commands[2].contains("7770;state=prompt"));
 
         for command in commands {
-            let status = std::process::Command::new("/bin/sh")
+            let status = tuic_ipc::process::background_command("/bin/sh")
                 .arg("-c")
                 .arg(command)
                 .status()

@@ -1,3 +1,4 @@
+use tuic_ipc::paths::CanonicalPath as _;
 #[test]
 fn worktree_remove_success_omits_absent_warning() {
     let clean = worktree_remove_success_response(None, "ancestry");
@@ -176,10 +177,11 @@ async fn branch_delete_accepts_archived_tip() {
 async fn branch_delete_reports_the_suffixed_archive_holding_the_tip_1489() {
     let (_temp, repo, base) = branch_delete_fixture();
     assert!(
-        repo.as_path()
-            .canonicalize()
-            .unwrap()
-            .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+        repo.as_path().canonical_path().unwrap().starts_with(
+            tuic_test_support::test_temp_root()
+                .canonical_path()
+                .unwrap()
+        )
     );
     let git = |args: &[&str]| crate::git_cli::git_cmd(&repo).args(args).run().unwrap();
     git(&["checkout", "-b", "reused"]);
@@ -1131,7 +1133,7 @@ async fn story_tool_persists_update_and_workflow_refuses_the_story_action() {
         .create_plan(crate::stories::NewPlan {
             project: project
                 .path()
-                .canonicalize()
+                .canonical_path()
                 .unwrap()
                 .to_string_lossy()
                 .into(),
@@ -1259,7 +1261,7 @@ async fn progress_persists_before_emitting_and_each_report_is_its_own_entry() {
     )
     .unwrap();
 
-    let owner = project.path().canonicalize().unwrap();
+    let owner = project.path().canonical_path().unwrap();
     let owner = owner.to_string_lossy().to_string();
     let stored = crate::progress::ProgressStore::open()
         .unwrap()
@@ -1512,7 +1514,7 @@ async fn progress_mcp_attributes_the_registered_peer_and_its_project() {
     )
     .await;
     assert!(receipt["id"].is_i64(), "unexpected receipt {receipt}");
-    let owner = project.path().canonicalize().unwrap();
+    let owner = project.path().canonical_path().unwrap();
     let stored = crate::progress::ProgressStore::open()
         .unwrap()
         .list(&owner.to_string_lossy(), &Default::default())
@@ -2601,7 +2603,7 @@ fn register_git_repo(root: &std::path::Path, name: &str) -> String {
     let dir = root.join(name);
     std::fs::create_dir(&dir).unwrap();
     crate::git_cli::git_cmd(&dir).args(["init"]).run().unwrap();
-    let path = dir.canonicalize().unwrap();
+    let path = dir.canonical_path().unwrap();
     let path = tuic_core::path_spelling::portable_spelling(&path.to_string_lossy());
     crate::config::register_repository(&crate::git::get_repo_info_impl(&path)).unwrap();
     path
@@ -2814,7 +2816,9 @@ async fn managed_child_progress_refuses_done_and_blocked_without_user_events() {
         .await;
         let error = result["error"].as_str().unwrap_or_default();
         assert!(
-            error.contains(&format!("agent action=send to={parent}")),
+            error.contains("agent action=send to=parent")
+                && error.contains("tool_name=agent_send")
+                && error.contains(parent),
             "missing parent guidance: {result}"
         );
         assert!(
@@ -2825,7 +2829,7 @@ async fn managed_child_progress_refuses_done_and_blocked_without_user_events() {
     let stored = crate::progress::ProgressStore::open()
         .unwrap()
         .list(
-            &project.path().canonicalize().unwrap().to_string_lossy(),
+            &project.path().canonical_path().unwrap().to_string_lossy(),
             &Default::default(),
         )
         .unwrap();
@@ -2870,7 +2874,7 @@ async fn contextual_progress_reply_from_mcp_preserves_exact_acp_author() {
     assert!(reported.get("error").is_none(), "{reported}");
     let owner = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -2928,7 +2932,7 @@ async fn contextual_progress_question_is_explicit_and_validated() {
     assert!(prose.get("error").is_none(), "{prose}");
     let owner = project
         .path()
-        .canonicalize()
+        .canonical_path()
         .unwrap()
         .to_string_lossy()
         .into_owned();

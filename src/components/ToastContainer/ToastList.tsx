@@ -48,7 +48,7 @@ export const ToastList: Component<ToastListProps> = (props) => {
 		return [
 			...(repoAction ? [repoAction] : []),
 			...(toast.secondaryAction ? [toast.secondaryAction] : []),
-			...(toast.action ? [toast.action] : []),
+			...(toast.action && (toast.action.available?.() ?? true) ? [toast.action] : []),
 		];
 	}
 

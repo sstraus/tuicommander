@@ -193,6 +193,8 @@ fn item(task_id: &str, task_name: &str, question: &Value) -> AttentionItem {
         connection_id: None,
         plan_id: None,
         story: None,
+        target: None,
+        bot: None,
     }
 }
 
@@ -213,6 +215,8 @@ fn outside_item(request: &Value) -> AttentionItem {
         connection_id: None,
         plan_id: None,
         story: None,
+        target: None,
+        bot: None,
     }
 }
 

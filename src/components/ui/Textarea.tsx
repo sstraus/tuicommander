@@ -26,18 +26,26 @@ export function Textarea(props: TextareaProps) {
 		const node = element;
 		node.addEventListener("input", resize);
 		let width = node.getBoundingClientRect().width;
+		let resizeFrame = 0;
 		const observer = new ResizeObserver(() => {
 			const next = node.getBoundingClientRect().width;
 			// Height changes are ours; only width changes require a wrapping recalculation.
 			if (next !== width) {
 				width = next;
-				resize();
+				// Mutating the observed height during delivery can leave another resize undelivered.
+				if (!resizeFrame) {
+					resizeFrame = requestAnimationFrame(() => {
+						resizeFrame = 0;
+						resize();
+					});
+				}
 			}
 		});
 		observer.observe(node);
 		onCleanup(() => {
 			node.removeEventListener("input", resize);
 			observer.disconnect();
+			cancelAnimationFrame(resizeFrame);
 			node.style.removeProperty("height");
 		});
 	});

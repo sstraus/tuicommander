@@ -112,7 +112,9 @@ export default function MobileApp() {
 
 	const [streamError, setStreamError] = createSignal<string | null>(null);
 	let retryOutput: (() => void) | undefined;
-	const linkedChat = new URLSearchParams(location.search).has("session") && !sessionIdFromUrl();
+	const linkedChat =
+		(new URLSearchParams(location.search).has("session") || new URLSearchParams(location.search).has("bot")) &&
+		!sessionIdFromUrl();
 	const [activeTab, setActiveTab] = createSignal<TabId>(linkedChat ? "chat" : "sessions");
 	const [chatFileLink, setChatFileLink] = createSignal<{ candidate: string; cwd: string } | null>(null);
 	const [recoveryRevision, setRecoveryRevision] = createSignal(0);
@@ -235,7 +237,12 @@ export default function MobileApp() {
 					<>
 						<TopBar isConnected={error() === null} onOpenSettings={() => setActiveTab("settings")} />
 						{updateBanner()}
-						<NeedsYou sessions={sessions()} onNavigate={navigateToSession} />
+						<NeedsYou
+							sessions={sessions()}
+							onNavigate={navigateToSession}
+							onProgress={() => setActiveTab("progress")}
+							onSettings={() => setActiveTab("settings")}
+						/>
 						<main class={styles.content}>
 							<div hidden={error() !== null || loading()} class={styles.views}>
 								<Switch>

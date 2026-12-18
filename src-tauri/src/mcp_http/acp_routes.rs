@@ -1353,7 +1353,7 @@ mod tests {
         let root: String = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             std::path::PathBuf::from(root),
-            std::fs::canonicalize(dir.path()).unwrap()
+            tuic_ipc::paths::canonical_path(dir.path()).unwrap()
         );
 
         state.config.write().ai_chat_workspace = "relative".to_string();

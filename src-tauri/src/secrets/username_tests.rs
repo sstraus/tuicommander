@@ -81,7 +81,7 @@ fn replacement_and_removal_update_form_masking() {
 async fn username_child_environment_remains_injected_without_output_masking() {
     let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
     let argv = vec![
-        std::fs::canonicalize(std::env::current_exe().unwrap())
+        tuic_ipc::paths::canonical_path(std::env::current_exe().unwrap())
             .unwrap()
             .to_string_lossy()
             .into_owned(),
@@ -90,7 +90,7 @@ async fn username_child_environment_remains_injected_without_output_masking() {
         "--ignored".into(),
         "--nocapture".into(),
     ];
-    let cwd = std::fs::canonicalize(crate::test_support::test_temp_root()).unwrap();
+    let cwd = tuic_ipc::paths::canonical_path(crate::test_support::test_temp_root()).unwrap();
     let form = state
         .secrets
         .open(

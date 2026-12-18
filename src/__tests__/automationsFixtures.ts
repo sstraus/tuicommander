@@ -17,7 +17,9 @@ export const definition: AutomationDefinition = {
 };
 export function fakeAdapter(overrides: Partial<AutomationAdapter> = {}): AutomationAdapter {
 	return {
+		targets: async () => [{ key: "agent", label: "Agent", target: { type: "agent" }, repository: null }],
 		templates: async () => [],
+		activityAlerts: async () => [],
 		profiles: async () => ["claude:unattended", "Claude Max", "Claude Team"],
 		template: async () => {
 			throw new Error("Unexpected template request");
@@ -28,6 +30,7 @@ export function fakeAdapter(overrides: Partial<AutomationAdapter> = {}): Automat
 		setEnabled: async () => {},
 		remove: async () => {},
 		runNow: async () => ({ status: "skipped_concurrency", reason: "All slots are busy" }),
+		dismissFailure: async () => {},
 		history: async () => [],
 		summary: async () => ({ total: 0, by_status: {} }),
 		preview: async (cron, timezone) => ({

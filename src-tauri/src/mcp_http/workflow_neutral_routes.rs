@@ -68,7 +68,7 @@ mod tests {
         let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
         let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let path = project.path().canonicalize().unwrap();
+        let path = project.path().canonical_path().unwrap();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         for verified in [false, true] {
             let mut request=Request::builder().method("POST").uri(format!("/workflows/neutral/action?path={}",path.display())).header("content-type","application/json").body(Body::from(serde_json::json!({"action":"replay_trigger","binding_id":"binding","resource":"resource","generation":"generation","replay_id":"replay"}).to_string())).unwrap();
@@ -139,7 +139,7 @@ mod tests {
         let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
         let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let path = project.path().canonicalize().unwrap();
+        let path = project.path().canonical_path().unwrap();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let definition = serde_json::json!({"control":{"nodes":{"start":{"type":"start"},"end":{"type":"end","outcome":"done"}},"edges":{"start":{"next":"end"}}},"inputs":{"fields":{}},"outputs":{"fields":{}},"outcomes":["done"],"subject":null,"instances":[],"input_bindings":{},"conditions":{},"collections":{},"loops":{},"forks":{},"output_bindings":{},"subflows":[]});
         let (status, draft) = post_neutral(
@@ -202,7 +202,7 @@ mod tests {
         let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
         let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let path = project.path().canonicalize().unwrap();
+        let path = project.path().canonical_path().unwrap();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let (status, value) =
             post_neutral(&state, &path, serde_json::json!({"action":"list_runs"})).await;

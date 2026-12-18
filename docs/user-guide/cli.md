@@ -483,3 +483,7 @@ stops that group/tree, waits for its child to exit, writes `124` to `<log>.exit`
 records `background deadline exceeded` in the log and sends the normal
 `BG DONE exit=124` wake. Other jobs and the caller remain running. Commands that
 deliberately detach into a different Unix group are outside this group boundary.
+
+### Read a bot request
+
+`tuic request R-12` prints the current retained request receipt, including its text and source context, without changing its state. It uses the selected TUICommander instance and fails with a nonzero exit if the request cannot be read. Workers handed a request reference use this command before starting work.

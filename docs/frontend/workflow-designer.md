@@ -3,6 +3,22 @@
 The Designer edits project-owned neutral drafts. It is not a second workflow
 runtime and does not infer execution authority from subjects, references or labels.
 
+## AI-first target
+
+Approved December 13, 2026. This section describes the target; the workspaces below document the current product.
+
+**New workflow** starts with a request, not a component picker. Show a short proposal and only the decisions the agent cannot safely infer. For example, ask whether to submit a review or wait for approval, not which connector field carries the PR number. Previewing a proposal, saving a draft and activating it are distinct actions. Accept changes in natural language globally or in the context of a selected node. Show what changed before applying a revision.
+
+| View | What the user can do |
+|---|---|
+| Graph (default) | See all declared paths before a run. Follow active nodes, distinguish waiting from failure, inspect a step or ask for a change. Show parallel completion counts and loop iterations, not a guessed overall percentage. |
+| Details (optional) | Inspect the selected operation, bindings and any script. The definition pinned to a run is read-only. Agent edits use the same draft store as the Designer. |
+| Execution | Inspect ordered events, results, errors and unresolved decisions. Select an occurrence to locate its node and source. Return to following the live run without losing the selection's revision. |
+
+Keep one revision, run and selected occurrence across views. Do not mix draft source with a published run. The backend supplies the topology and observed state. Dynamic bodies need an explicit scope; never present an observed trace as a complete graph. Report actual decisions where paths converge. After reconnect, restore highlights from committed history, not the visible event page.
+
+Before replacing the current authoring flow, demonstrate form-free creation and revision, a PR review with parallel checks, an issue awaiting clarification and a bounded multi-agent loop. Verify that changing a draft leaves an existing run intact and that rejecting a proposal has no external effect.
+
 ## Workspaces
 
 - **Header:** one row holds the **Drafts** menu (drafts with revision and

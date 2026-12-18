@@ -269,7 +269,9 @@ impl Actor<'_> {
                 let root = self.root.ok_or_else(|| {
                     McpError::new("browser_denied", "no repository for this caller")
                 })?;
-                let files = contain_uploads(&paths, root, |p| std::fs::canonicalize(p).ok())?;
+                let files = contain_uploads(&paths, root, |p| {
+                    tuic_ipc::paths::canonicalize_verbatim(p).ok()
+                })?;
                 let params = SetFileInputFilesParams::builder()
                     .files(files)
                     .backend_node_id(BackendNodeId::new(b))

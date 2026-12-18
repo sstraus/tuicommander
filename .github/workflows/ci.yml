@@ -14,7 +14,7 @@ on:
     branches:
       - main
       - 'release/**'
-  # Seeds the native target caches on the default branch (docs/guides/ci-native-rust.md).
+  # Seeds bounded compiler stores on the default branch (docs/guides/ci-native-rust.md).
   schedule:
     - cron: '0 3 * * 0'
 
@@ -36,14 +36,12 @@ concurrency:
 # See docs/guides/ci.md.
 env:
   SCCACHE_IDLE_TIMEOUT: "0"
-  # One bounded local compiler store inside each Rust archive, not thousands
-  # of branch-scoped GHA objects competing with the target artifacts.
+  # One bounded local compiler store per lane, not thousands of branch-scoped
+  # GHA objects. The compiler seed is separate from the nextest test archive.
   SCCACHE_GHA_ENABLED: "false"
   # Keep the compiler store outside the source checkout (tests inspect repos).
   SCCACHE_DIR: ${{ github.workspace }}-sccache
-  SCCACHE_CACHE_SIZE: "256M"
-  # DEFERRED (2026-12-06) — release/nightly/remote-daemon keep their own cache
-  # policies outside this CI change; measure their usage in the public proof.
+  SCCACHE_CACHE_SIZE: "500M"
   RUST_VERSION: "1.99.1"
   # Archive producers and partition runners must use one nextest.
   NEXTEST_VERSION: "0.9.140"
@@ -80,7 +78,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Scan pnpm install through Socket Firewall
         run: sfw pnpm install --frozen-lockfile
@@ -93,16 +90,60 @@ jobs:
         run: cd src-tauri && sfw cargo fetch
 
   gitlink:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     timeout-minutes: 5
     name: Plugins pin is pushed
     runs-on: ubuntu-22.04
     steps:
       # No submodule checkout: an unpushed pin would fail that step before this check ran.
       - uses: actions/checkout@v6
+
+      - name: Restore successful job evidence
+        id: reuse
+        uses: ./.github/actions/job-evidence
+        with:
+          job: gitlink
+          workflow: .github/workflows/ci.yml
+          dimension: ''
+          selection: full
+          payloads: '[]'
+          force: ${{ inputs.full_selection == true }}
+
       - run: scripts/check-gitlink-reachable.sh
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
       - run: TMPDIR="$RUNNER_TEMP" scripts/test-check-gitlink-reachable.sh
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+
+      - name: Prepare successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: gitlink
+          workflow: .github/workflows/ci.yml
+          dimension: ''
+          selection: full
+          payloads: '[]'
+
+      - name: Save successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
 
   frontend-checks:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     timeout-minutes: 20
     name: Frontend checks
     runs-on: ubuntu-22.04
@@ -114,59 +155,114 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Restore successful job evidence
+        id: reuse
+        uses: ./.github/actions/job-evidence
+        with:
+          job: frontend-checks
+          workflow: .github/workflows/ci.yml
+          dimension: ubuntu-22.04
+          selection: full
+          payloads: '[]'
+          force: ${{ inputs.full_selection == true }}
+
       - uses: pnpm/action-setup@v4
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
 
       - name: Setup Node.js
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: pnpm install --frozen-lockfile
 
+      - name: Progressive job evidence contracts
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        run: |
+          bash scripts/with-test-tmp.sh python3 scripts/ci/tests/test_job_evidence.py
+          bash scripts/with-test-tmp.sh python3 scripts/ci/tests/test_compiler_cache.py
+
       - name: Release body size workflow contracts
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: python3 .github/workflows/tests/test-release-body-limit.py
 
       - name: Remote daemon release workflow contracts
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: python3 .github/workflows/tests/test-remote-daemon-release.py
 
       - name: Discord changelog workflow contracts
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: python3 .github/workflows/tests/test-discord-changelog.py
 
       - name: Nightly cleanup rerun workflow contracts
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: python3 .github/workflows/tests/test-nightly-release-cleanup.py
 
       - name: Linux desktop release workflow contracts
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: |
           python3 .github/workflows/tests/test-linux-desktop-release.py
           node --test .github/workflows/tests/test-website-downloads.mjs
 
       - name: Test shard workflow contracts
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: |
           python3 .github/workflows/tests/test-frontend-shards.py
           python3 .github/workflows/tests/test-native-test-inventory.py
 
       - name: Shell tests
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: make test-shell
 
       - name: Typecheck
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: pnpm exec tsc --noEmit
 
       # Same command as `make check`: import cycles, HOME-relative Gits paths
       # and hard-coded temp dirs, each with its self-test.
       - name: Source policy
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: pnpm check:source
 
       - name: Third-party notices (JavaScript)
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: |
           node scripts/third-party-notices.mjs --self-test
           node scripts/third-party-notices.mjs --check --only js
+
+      - name: Prepare successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: frontend-checks
+          workflow: .github/workflows/ci.yml
+          dimension: ubuntu-22.04
+          selection: full
+          payloads: '[]'
+
+      - name: Save successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
 
   # The isolated suite took 1134-1141s on hosted Linux, versus 327s locally,
   # and later exceeded 20 minutes while still progressing. Partition the full
   # suite across runners, not extra workers competing on the same four vCPUs.
   frontend-tests:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     timeout-minutes: 20
     name: Frontend tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-22.04
@@ -179,18 +275,32 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Restore successful job evidence
+        id: reuse
+        uses: ./.github/actions/job-evidence
+        with:
+          job: frontend-tests
+          workflow: .github/workflows/ci.yml
+          dimension: ubuntu-22.04-${{ matrix.shard }}
+          selection: ${{ env.TUIC_RELEASE_TEST_SELECTION == 'true' && 'release' || 'full' }}
+          payloads: '[]'
+          force: ${{ inputs.full_selection == true }}
+
       - uses: pnpm/action-setup@v4
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
 
       - name: Setup Node.js
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install dependencies
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: pnpm install --frozen-lockfile
 
       - name: Runner resources
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: |
           node -e 'const os = require("node:os"); console.log({node: process.version, cpus: os.cpus().length, parallelism: os.availableParallelism(), memoryGiB: os.totalmem() / 2 ** 30})'
 
@@ -200,8 +310,30 @@ jobs:
       # already passed in the master validation of its wave. The shard jobs and the
       # required gate still run, so the check names and results do not change.
       - name: Tests
-        if: ${{ env.TUIC_RELEASE_TEST_SELECTION != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' && (env.TUIC_RELEASE_TEST_SELECTION != 'true') }}
         run: bash scripts/with-test-tmp.sh pnpm exec vitest run --reporter=default --shard=${{ matrix.shard }}/4
+
+      - name: Prepare successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: frontend-tests
+          workflow: .github/workflows/ci.yml
+          dimension: ubuntu-22.04-${{ matrix.shard }}
+          selection: ${{ env.TUIC_RELEASE_TEST_SELECTION == 'true' && 'release' || 'full' }}
+          payloads: '[]'
+
+      - name: Save successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
 
   # Preserve the existing required check name. A failed/cancelled/skipped shard
   # must fail this gate, not cause it to be skipped and accepted as successful.
@@ -220,6 +352,10 @@ jobs:
 
   # Always runs: clippy + tests on Linux (fastest, catches most issues)
   rust:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     timeout-minutes: 80
     name: Rust (Linux-x64)
     runs-on: ubuntu-22.04
@@ -232,12 +368,25 @@ jobs:
           # at all: "couldn't read src/../../plugins/plan/manifest.json".
           submodules: recursive
 
+      - name: Restore successful job evidence
+        id: reuse
+        uses: ./.github/actions/job-evidence
+        with:
+          job: rust
+          workflow: .github/workflows/ci.yml
+          dimension: ubuntu-22.04
+          selection: ${{ env.TUIC_RELEASE_TEST_SELECTION == 'true' && 'release' || 'full' }}
+          payloads: '[]'
+          force: ${{ inputs.full_selection == true }}
+
       - name: Install Linux dependencies
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev mold
 
       - uses: actions/setup-python@v5
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         with:
           python-version: '3.12'
 
@@ -246,6 +395,7 @@ jobs:
       # rather than apt so every leg gets the same version: Ubuntu 22.04
       # packages meson 0.61, which is older than the abseil wrap expects.
       - name: Install meson and ninja
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: python -m pip install --upgrade meson ninja
 
       # shell_integration.rs launches the claude/codex wrappers in bash, zsh
@@ -254,33 +404,33 @@ jobs:
       # passed without ever running. The script installs all three and fails
       # if any cannot be launched rc-free (fish needs >= 3.3 for --no-config).
       - name: Install launch-matrix shells
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: scripts/install-launch-shells.sh
 
       - name: Install Rust ${{ env.RUST_VERSION }}
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
 
       - name: Setup sccache
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: mozilla-actions/sccache-action@v0.0.10
 
-      # Saved by trusted default-branch runs only; see the Rust cache note in rust-cross.
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - name: Restore bounded compiler seed
+        id: compiler
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: ./.github/actions/compiler-cache
         with:
-          prefix-key: v1-local-sccache-rust
-          # Candidate/PR caches cannot warm sibling candidates. Keep one writer
-          # scope; all branches can restore these default-branch archives.
-          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-          workspaces: './src-tauri -> target'
-          cache-directories: ${{ env.SCCACHE_DIR }}
-          cache-on-failure: true
+          slot: ci-linux
 
       - name: Install nextest
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: taiki-e/install-action@nextest
 
       - name: Create dist stub for include_dir
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         # Both shells, because the SPA fallback serves mobile.html for /mobile/*
         # and index.html for everything else. A stub carrying index.html alone
         # 404s every mobile deep link, which fails a test a real `vite build`
@@ -288,19 +438,23 @@ jobs:
         run: mkdir -p dist && for f in index mobile; do echo '<html></html>' > "dist/$f.html"; done
 
       - name: Create sidecar stub for Tauri build.rs
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: |
           target=$(rustc --print host-tuple)
           touch "src-tauri/binaries/tuic-bridge-${target}"
           touch "src-tauri/binaries/tuic-${target}"
 
       - name: Third-party notices (Rust)
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: node scripts/third-party-notices.mjs --check --only rust
 
       - name: Desktop frontend embedding
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         shell: bash
         run: bash scripts/check-desktop-embedding.sh
 
       - name: Clippy
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         working-directory: src-tauri
         env:
           RUSTC_WRAPPER: "sccache"
@@ -321,6 +475,7 @@ jobs:
       # one-shot dispatch, the desktop watcher event). Headless coverage stays in
       # the Remote daemon job, which builds without the desktop feature.
       - name: Tests
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         working-directory: src-tauri
         env:
           CARGO_BUILD_JOBS: "1"
@@ -338,10 +493,10 @@ jobs:
           if [[ "$TUIC_RELEASE_TEST_SELECTION" == true ]]; then select=(-E "$(cat .config/nextest-release-filter.txt)"); fi
           bash ../scripts/with-test-tmp.sh cargo nextest run --workspace --features dictation,test-fixtures,ipc-mock-test --profile ci "${select[@]}"
 
-
       # This check invokes nextest and compiled Rust tests. Keep it out of the
       # frontend shell-test discovery, whose job installs neither prerequisite.
       - name: Nextest fixture setup scope
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: |
           bash scripts/with-test-tmp.sh bash scripts/check-fixture-build-profile.sh
           bash scripts/with-test-tmp.sh python3 scripts/check-fixture-build-graph.py
@@ -350,6 +505,7 @@ jobs:
       # nextest does not run doctests — run them separately so doc examples stay
       # covered. Linux-only: doctests are platform-independent logic.
       - name: Doctests
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         working-directory: src-tauri
         env:
           RUSTC_WRAPPER: "sccache"
@@ -361,11 +517,45 @@ jobs:
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
         run: bash ../scripts/with-test-tmp.sh cargo test --doc --workspace --features dictation
 
+      - name: Prepare successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: rust
+          workflow: .github/workflows/ci.yml
+          dimension: ubuntu-22.04
+          selection: ${{ env.TUIC_RELEASE_TEST_SELECTION == 'true' && 'release' || 'full' }}
+          payloads: '[]'
+
+      - name: Save successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
+
+      - name: Save bounded default branch compiler seed
+        if: ${{ !cancelled() && steps.reuse.outputs.restored != 'true' && steps.compiler.outputs.hit != 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/compiler-cache
+        with:
+          operation: save
+          slot: ci-linux
+
   # Verify tuic-remote compiles without the desktop feature (catches missing cfg
   # gates) AND run the headless test suite. The `#[cfg(not(feature = "desktop"))]`
   # tests — headless router refusals and the named-instance CLI contract — exist
   # only in this configuration, so nothing else in CI ever executes them.
   check-remote:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     timeout-minutes: 45
     name: Remote daemon (no-default-features)
     runs-on: ubuntu-22.04
@@ -375,44 +565,58 @@ jobs:
           # See the rust job: include_str! reaches into the `plugins` submodule.
           submodules: recursive
 
+      - name: Restore successful job evidence
+        id: reuse
+        uses: ./.github/actions/job-evidence
+        with:
+          job: check-remote
+          workflow: .github/workflows/ci.yml
+          dimension: ubuntu-22.04
+          selection: full
+          payloads: '[]'
+          force: ${{ inputs.full_selection == true }}
+
       - name: Install Linux dependencies
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev mold
 
       - name: Install launch-matrix shells
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         run: scripts/install-launch-shells.sh
 
       # The Ego settings fixture replay imports tomllib (Python 3.11+); 22.04 ships 3.10.
       - uses: actions/setup-python@v5
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         with:
           python-version: '3.12'
 
       - name: Install Rust ${{ env.RUST_VERSION }}
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
-      # Local sccache store, carried inside the Rust cache archive (3400); the GHA
+      # Local sccache store, restored from the default-branch seed (3400); the GHA
       # backend measured 4 hits in 1777 requests here (run 47536246755).
       - name: Setup sccache
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: mozilla-actions/sccache-action@v0.0.10
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - name: Restore bounded compiler seed
+        id: compiler
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: ./.github/actions/compiler-cache
         with:
-          prefix-key: v1-local-sccache-rust
-          # Candidate/PR caches cannot warm sibling candidates. Keep one writer
-          # scope; all branches can restore these default-branch archives.
-          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-          workspaces: './src-tauri -> target'
-          cache-directories: ${{ env.SCCACHE_DIR }}
-          cache-on-failure: true
+          slot: ci-headless
 
       - name: Install nextest
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: taiki-e/install-action@nextest
 
       - name: Check tuic-remote
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         working-directory: src-tauri
         env:
           RUSTC_WRAPPER: "sccache"
@@ -425,6 +629,7 @@ jobs:
       # --workspace selects desktop-only members independently of feature gates.
       # Dictation remains covered by the desktop workspace jobs.
       - name: Headless tests
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         working-directory: src-tauri
         env:
           RUSTC_WRAPPER: "sccache"
@@ -433,6 +638,36 @@ jobs:
           CMAKE_CXX_FLAGS: '-fPIC'
           RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
         run: bash ../scripts/with-test-tmp.sh cargo nextest run --no-default-features --workspace --exclude tuic-dictation --profile ci
+
+      - name: Prepare successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: check-remote
+          workflow: .github/workflows/ci.yml
+          dimension: ubuntu-22.04
+          selection: full
+          payloads: '[]'
+
+      - name: Save successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
+
+      - name: Save bounded default branch compiler seed
+        if: ${{ !cancelled() && steps.reuse.outputs.restored != 'true' && steps.compiler.outputs.hit != 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/compiler-cache
+        with:
+          operation: save
+          slot: ci-headless
 
   # macOS and Windows build once and test in parallel:
   # - `checks` lanes run the compile checks and Clippy.
@@ -447,6 +682,10 @@ jobs:
   # - Windows: this compile check is CPU-only; releases add --features vulkan.
   #   CUDA support is optional (add Jimver/cuda-toolkit + --features cuda if needed).
   rust-cross:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     timeout-minutes: ${{ matrix.timeout }}
     name: Rust (${{ matrix.label }})
     # Runs on pull_request too, not just push. Gating it on push meant macOS and
@@ -473,7 +712,7 @@ jobs:
             timeout: 75
 
     runs-on: ${{ matrix.platform }}
-    # Local sccache store inside the Rust cache archive (3400). The GHA backend
+    # One bounded compiler seed per lane (3400). The old GHA object backend
     # measured 0.14% (macOS) and 1.88% (Windows) hits in run 47536246755.
     env:
       RUSTC_WRAPPER: sccache
@@ -503,8 +742,26 @@ jobs:
       # (STL1000) in yvals_core.h, so bindgen's libclang parse of the
       # webrtc-audio-processing headers fails. bindgen only reads declarations:
       # use MSVC's documented opt-out for that check.
+
+      - name: Measure Windows archive disks before restore
+        if: always() && matrix.platform == 'windows-latest' && matrix.lane == 'tests'
+        continue-on-error: true
+        shell: pwsh
+        run: Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,FileSystem,Size,FreeSpace | ConvertTo-Json -Compress
+
+      - name: Restore successful job evidence
+        id: reuse
+        uses: ./.github/actions/job-evidence
+        with:
+          job: rust-cross
+          workflow: .github/workflows/ci.yml
+          dimension: ${{ matrix.platform }}-${{ matrix.lane }}
+          selection: full
+          payloads: ${{ matrix.lane == 'tests' && format('[{0}]', toJSON(format('{0}/nextest-archive', runner.temp))) || '[]' }}
+          force: ${{ inputs.full_selection == true }}
+
       - name: Let bindgen parse the VS 18 STL (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
         shell: bash
         run: echo "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> "$GITHUB_ENV"
 
@@ -515,11 +772,12 @@ jobs:
       # hashtablez_sampler_force_weak_definition.cc resolves one character past
       # 260 from the meson build dir under a normal target path.
       - name: Short CARGO_TARGET_DIR (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
         shell: bash
         run: echo "CARGO_TARGET_DIR=C:/t" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         with:
           python-version: '3.12'
 
@@ -528,44 +786,36 @@ jobs:
       # rather than apt/brew/choco so every leg gets the same version: Ubuntu
       # 22.04 packages meson 0.61, which is older than the abseil wrap expects.
       - name: Install meson and ninja
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         shell: bash
         run: python -m pip install --upgrade meson ninja
 
       - name: Install Rust ${{ env.RUST_VERSION }}
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy
 
       - name: Setup sccache
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: mozilla-actions/sccache-action@v0.0.10
 
-      # Only a trusted default-branch run saves the target cache (a push to main
-      # or the weekly schedule). Every branch gets its own copy of a 1-3 GB
-      # target dir otherwise, which filled the 10 GB repository quota and evicted
-      # the seed (docs/guides/ci-native-rust.md). Every other ref restores it. A miss still
-      # builds everything and skips no check or test.
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - name: Restore bounded compiler seed
+        id: compiler
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        uses: ./.github/actions/compiler-cache
         with:
-          prefix-key: v1-local-sccache-rust
-          # Candidate/PR caches cannot warm sibling candidates. Keep one writer
-          # scope; all branches can restore these default-branch archives.
-          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-          workspaces: './src-tauri -> target'
-          key: ${{ matrix.lane }}
-          # On Windows the real target dir is CARGO_TARGET_DIR=C:/t (MAX_PATH workaround).
-          # rust-cache's `workspaces` input joins target with root, so it can't point at
-          # an absolute path — use `cache-directories` instead.
-          cache-directories: |
-            ${{ env.SCCACHE_DIR }}
-            ${{ matrix.platform == 'windows-latest' && 'C:/t' || '' }}
-          # Retain compilation artifacts even when a build fails.
-          # sccache cannot cache linked test/binary targets; retain C:/t too.
-          cache-on-failure: true
+          slot: ci-${{ matrix.lane }}
+
+      - name: Measure Windows archive disks after restore
+        if: always() && matrix.platform == 'windows-latest' && matrix.lane == 'tests'
+        continue-on-error: true
+        shell: pwsh
+        run: Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,FileSystem,Size,FreeSpace | ConvertTo-Json -Compress
 
       - name: Install nextest
-        if: matrix.lane == 'tests'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.lane == 'tests') }}
         uses: taiki-e/install-action@v2
         with:
           tool: nextest@${{ env.NEXTEST_VERSION }}
@@ -577,7 +827,7 @@ jobs:
       # used previously". Drop the stale CMake config so whisper-rs-sys
       # reconfigures against the current toolchain.
       - name: Clear stale CMake cache (Windows)
-        if: matrix.platform == 'windows-latest'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
         shell: pwsh
         run: |
           if (Test-Path C:/t) {
@@ -587,6 +837,7 @@ jobs:
           }
 
       - name: Create dist stub for include_dir
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         shell: bash
         # Both shells, because the SPA fallback serves mobile.html for /mobile/*
         # and index.html for everything else. A stub carrying index.html alone
@@ -595,6 +846,7 @@ jobs:
         run: mkdir -p dist && for f in index mobile; do echo '<html></html>' > "dist/$f.html"; done
 
       - name: Create sidecar stub for Tauri build.rs
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         shell: bash
         run: |
           target=$(rustc --print host-tuple)
@@ -607,18 +859,18 @@ jobs:
           fi
 
       - name: Desktop frontend embedding
-        if: matrix.lane == 'checks'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.lane == 'checks') }}
         shell: bash
         run: bash scripts/check-desktop-embedding.sh
 
       - name: Windows library compile check
-        if: matrix.lane == 'checks' && matrix.platform == 'windows-latest'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.lane == 'checks' && matrix.platform == 'windows-latest') }}
         # Reject platform-only source errors early in the checks lane.
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --target x86_64-pc-windows-msvc
 
       # test-fixtures stays off here, see the Linux Clippy step.
       - name: Clippy
-        if: matrix.lane == 'checks'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.lane == 'checks') }}
         working-directory: src-tauri
         # bm25 is a vendored third-party patch (patches/bm25): not ours to lint.
         run: cargo clippy --workspace --exclude bm25 --all-targets --features dictation -- -D warnings
@@ -629,7 +881,7 @@ jobs:
       # The archive holds the test binaries and the fixture executables; the
       # relay is built once here too, so a partition never needs a toolchain.
       - name: Build test archive
-        if: matrix.lane == 'tests'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.lane == 'tests') }}
         shell: bash
         working-directory: src-tauri
         env:
@@ -671,7 +923,13 @@ jobs:
           if command -v cygpath > /dev/null; then relay=$(cygpath -u "$relay"); fi
           test -x "$relay"
           tar -cf "$out/relay.tar" -C "$(dirname "$relay")" "$(basename "$relay")"
-          git rev-parse HEAD > "$out/commit"
+          printf '%s\n' "${{ steps.reuse.outputs.key }}" > "$out/input-key"
+
+      - name: Measure Windows archive disks after compilation
+        if: ${{ always() && matrix.platform == 'windows-latest' && matrix.lane == 'tests' }}
+        continue-on-error: true
+        shell: pwsh
+        run: Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,FileSystem,Size,FreeSpace | ConvertTo-Json -Compress
 
       - uses: actions/upload-artifact@v4
         if: matrix.lane == 'tests'
@@ -683,7 +941,41 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+      - name: Prepare successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: rust-cross
+          workflow: .github/workflows/ci.yml
+          dimension: ${{ matrix.platform }}-${{ matrix.lane }}
+          selection: full
+          payloads: ${{ matrix.lane == 'tests' && format('[{0}]', toJSON(format('{0}/nextest-archive', runner.temp))) || '[]' }}
+
+      - name: Save successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
+
+      - name: Save bounded default branch compiler seed
+        if: ${{ !cancelled() && steps.reuse.outputs.restored != 'true' && steps.compiler.outputs.hit != 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/compiler-cache
+        with:
+          operation: save
+          slot: ci-${{ matrix.lane }}
+
   rust-native-tests:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     timeout-minutes: 45
     name: Native tests (${{ matrix.label }} ${{ matrix.partition }}/4)
     needs: rust-cross
@@ -708,25 +1000,42 @@ jobs:
 
       - uses: actions/checkout@v6
         with:
+          # Evidence verifies producer commits locally after credentials are removed.
+          fetch-depth: 0
           submodules: recursive
           persist-credentials: false
 
       # The launch matrix is #[cfg(unix)], so only the macOS leg needs it.
+
+      - name: Restore successful job evidence
+        id: reuse
+        uses: ./.github/actions/job-evidence
+        with:
+          job: rust-native-tests
+          workflow: .github/workflows/ci.yml
+          dimension: ${{ matrix.platform }}-${{ matrix.partition }}
+          selection: ${{ env.TUIC_RELEASE_TEST_SELECTION == 'true' && 'release' || 'full' }}
+          payloads: ${{ format('[{0}]', toJSON(format('{0}/inventory', runner.temp))) }}
+          force: ${{ inputs.full_selection == true }}
+
       - name: Install launch-matrix shells
-        if: matrix.platform == 'macos-latest'
+        if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'macos-latest') }}
         run: scripts/install-launch-shells.sh
 
       - uses: taiki-e/install-action@v2
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         with:
           tool: nextest@${{ env.NEXTEST_VERSION }}
           fallback: none
 
       - uses: actions/download-artifact@v4
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         with:
           name: nextest-${{ matrix.platform }}
           path: ${{ runner.temp }}/nextest-archive
 
       - name: Run archived partition
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         shell: bash
         working-directory: src-tauri
         env:
@@ -736,7 +1045,8 @@ jobs:
           native() { if command -v cygpath > /dev/null; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
           exe=""; if [[ "$RUNNER_OS" == "Windows" ]]; then exe=".exe"; fi
           out="$tmp/nextest-archive"
-          test "$(cat "$out/commit")" = "$(git rev-parse HEAD)"
+          expected=$(python3 ../scripts/ci/job_evidence.py key --job rust-cross --workflow .github/workflows/ci.yml --dimension "${{ matrix.platform }}-tests")
+          test "$(cat "$out/input-key")" = "$expected"
           tar -xf "$out/relay.tar" -C "$out"
           test -x "$out/tuic-relay$exe"
           TUIC_RELAY_BIN="$(native "$out/tuic-relay$exe")"
@@ -780,6 +1090,28 @@ jobs:
           path: ${{ runner.temp }}/inventory/
           overwrite: true
           if-no-files-found: error
+
+      - name: Prepare successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: rust-native-tests
+          workflow: .github/workflows/ci.yml
+          dimension: ${{ matrix.platform }}-${{ matrix.partition }}
+          selection: ${{ env.TUIC_RELEASE_TEST_SELECTION == 'true' && 'release' || 'full' }}
+          payloads: ${{ format('[{0}]', toJSON(format('{0}/inventory', runner.temp))) }}
+
+      - name: Save successful job evidence
+        if: success() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
 
   # Required check names stay Rust (macOS-ARM) and Rust (Windows-x64). A failed,
   # cancelled or skipped lane or partition fails both: attribution is in the

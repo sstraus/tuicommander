@@ -317,7 +317,7 @@ const KNOWN_CAPABILITIES: &[&str] = &[
 
 /// One plain directory name: no separator, no `.`/`..`, no root or drive prefix.
 fn is_single_path_segment(id: &str) -> bool {
-    if id.contains(['/', '\\']) {
+    if id.starts_with("custom:") || id.contains(['/', '\\']) {
         return false;
     }
     let mut components = std::path::Path::new(id).components();
@@ -1103,8 +1103,8 @@ impl Drop for PreparedTarget {
 fn ensure_source_is_not_target(src_dir: &Path, manifest: &PluginManifest) -> Result<(), String> {
     let target = plugins_dir().join(&manifest.id);
     match (
-        std::fs::canonicalize(src_dir),
-        std::fs::canonicalize(&target),
+        tuic_ipc::paths::canonicalize_verbatim(src_dir),
+        tuic_ipc::paths::canonicalize_verbatim(&target),
     ) {
         (Ok(src), Ok(dst)) if src == dst => Err(format!(
             "\"{}\" is already installed from this folder; choose a different source",

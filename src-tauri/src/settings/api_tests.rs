@@ -330,7 +330,7 @@ async fn mcp_write_publishes_value_free_settings_change() {
     let (_dir, _guard, state) = super::accounts_tests::isolated();
     let get =
         json!({"action":"get","target":{"kind":"instance"},"store":"prompts","paths":["/prompts"]});
-    let initial = api::execute(&state, get, Caller::native()).await;
+    let initial = api::execute(&state, get.clone(), Caller::native()).await;
     let mut events = state.event_bus.subscribe();
     let result = api::execute(&state, json!({"action":"patch","target":{"kind":"instance"},"store":"prompts",
         "expectedRevision":initial["revision"],"operations":[{"op":"create","path":"/prompts","id":"refresh-fixture",
@@ -353,6 +353,15 @@ async fn mcp_write_publishes_value_free_settings_change() {
         events.try_recv().is_err(),
         "one commit must publish one hint"
     );
+    // The host-wide cursor can advance between the MCP write and the native read.
+    let refreshed = api::execute(&state, get, Caller::native()).await;
+    let cursor = refreshed["generation"].as_u64().unwrap();
+    assert!(
+        cursor > initial["generation"].as_u64().unwrap(),
+        "stale read cursor"
+    );
+    assert!(cursor >= result["generation"].as_u64().unwrap());
+    assert!(events.try_recv().is_err(), "a read must not publish a hint");
 }
 
 // Catches: vault-only writes reusing a metadata revision and never invalidating credential badges.

@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -60,7 +60,7 @@ fn named_instance_bridge_reaches_its_socket_and_override_wins() {
             }
             seen
         });
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tuic-bridge"));
+        let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic-bridge"));
         command
             .env_remove("TUIC_SOCKET")
             .env_remove("TUIC_APP_INSTANCE")

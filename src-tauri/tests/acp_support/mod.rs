@@ -17,6 +17,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use tuic_ipc::paths::CanonicalPath as _;
 
 use std::sync::Arc;
 
@@ -70,7 +71,7 @@ impl Fixture {
     pub fn root(&self) -> PathBuf {
         self.root
             .path()
-            .canonicalize()
+            .canonical_path()
             .expect("canonical fixture root")
     }
 

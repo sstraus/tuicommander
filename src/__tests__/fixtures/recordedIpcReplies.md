@@ -21,10 +21,3 @@ upstreams, automations, or ego executable. The recorder disabled dictation.
 Home/workspace paths are normalized to `/test-home`. Launch instruction text
 was omitted from the defaults response; tests that assert its content must
 register a scenario reply. The rest of the response fields are retained.
-
-`story-api/native-create-plan.json` separately records POST `/stories/action`
-responses for `backend_status`, empty `list_plans`, and `create_plan` (HTTP 200,
-title `Recorded plan`, source `plan.md`) from a disposable repository on the
-same instance. Only the project path and generated ID were normalized. The
-link-plan test overrides the recorded file source to exercise the link form;
-the write reply is not a shared default.

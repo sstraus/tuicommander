@@ -41,6 +41,7 @@ const AGENT_ROLE_ACTIONS: &[&str] = &[
     "register",
     "list_peers",
     "send",
+    "question",
     "inbox",
     "wait",
     "help",
@@ -169,6 +170,8 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
     (
         "spawn",
         &[
+            "work_item",
+            "engagement_note",
             "prompt",
             "pty_description",
             "cwd",
@@ -188,6 +191,7 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
         ],
     ),
     ("list_run_configs", &[]),
+    ("question", &["question"]),
     (
         "register",
         &["tuic_session", "replaces", "name", "path", "orchestrator"],
@@ -218,6 +222,7 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
     ("subscribe", &["subscription_id", "filter", "limit"]),
     ("ack", &["subscription_id", "cursor"]),
     ("unsubscribe", &["subscription_id"]),
+    ("question", &["question"]),
     ("task_get", &["task_id"]),
     ("task_cancel", &["task_id"]),
 ];
@@ -226,11 +231,11 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
 pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     (
         "",
-        "Managed peers and mail. send to=orchestrator message=<text> reaches your registered coordinator; no list_peers needed. help: full guide. Managed PTYs auto-bind from TUIC_SESSION; a headerless external caller calls register without tuic_session. There is no separate swarm action. Every worker must report task output or blockers with send. Lifecycle notifications carry state only. Read session output only for missing results. Wait: do NOT poll in a loop; waits cap at 300s.",
+        "Managed mail; no swarm action. send to=orchestrator message=<text>: registered coordinator, no discovery. help: full guide. PTYs auto-bind from TUIC_SESSION; headerless callers register without tuic_session. Every worker must report task output or blockers with send. Lifecycle is state only; output for missing results only. Wait: do NOT poll in a loop; waits cap at 300s.",
     ),
     (
         "launch",
-        "launch: loopback or authenticated, durable/idempotent; registered parent_session_id, stable idempotency_key/name, explicit keep_open, workspace={existing_path}|{repo_path,branch,base_ref?}, spawn={prompt,...}. Read by launch_id; identical retry reuses resources, conflicting key errors. Uncertain creation: inspect handle, never respawn. Delivered=argv/PTY handoff, not acceptance; ready needs native Ready-screen evidence. Model/account/brief policy: caller-owned.",
+        "launch: loopback/authenticated, durable/idempotent. Requires registered parent_session_id, stable key/name, explicit keep_open, workspace={existing_path}|{repo_path,branch,base_ref?}, spawn={prompt,...}. Read launch_id; identical retry reuses, conflicting key errors. Uncertain: inspect, never respawn. Delivered=argv/PTY handoff, not acceptance; ready needs native Ready-screen. Caller owns model/account/brief.",
     ),
     (
         "spawn",
@@ -250,19 +255,23 @@ pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "register",
-        "register: optional stable UUID (default MCP-scoped); reconnect with a NEW UUID must pass replaces or strand mail. Live-PTY identity cannot be superseded: check mail_stranded/identity_warning. Without a terminal use wait/inbox (subscribed ACP can wake idle ego). orchestrator=true/false sets/removes role; omission preserves it, spawning a child never infers it. mail_wake=managed_pty_lifecycle identifies reachable PTY wake; Codex reports mail_wake=none even with a terminal.",
+        "register: stable UUID, default MCP-scoped; NEW UUID needs replaces or strands mail. Live-PTY identity cannot be superseded; inspect mail_stranded/identity_warning. No terminal: wait/inbox; subscribed ACP wakes idle ego. orchestrator=true/false sets/removes role, omission preserves; spawn never infers it. mail_wake=managed_pty_lifecycle means PTY wake; Codex=none even with PTY.",
     ),
     (
         "list_peers",
         "list_peers: local/remote peers; optional to/path/connection_id/compact, absent fields omitted; is_caller=true marks your own row.",
     ),
     (
+        "question",
+        "question: registered Bot posts optional non-blocking text; answer by normal mail, not action authorization or ACP permission.",
+    ),
+    (
         "send",
-        "send: optional report={state:ready|waiting|blocked|failed|dropped|progress,wait_for?:boss|review|dependency,question?:{id,text,options?:[{id,label}],recommended_option_id?}}. waiting requires wait_for; question only waiting/boss. ready means waiting_on_review; progress alone has no stage override. to/message required; orchestrator (parent chain, else unique role in your path; missing/ambiguous errors), UUID, PTY, alias/name or connection/peer_id. Unknown recipients return `candidates`; retry with one. Normal is the default; urgent when the recipient must change course before its next step. Normal mail keeps the payload in the inbox and may submit a payload-free idle wake. urgency=urgent and urgency=interrupt share forced steering: send Esc to a safe working Claude/ego, waits up to 5 s for idle, then submits the full message as one input; an idle recipient skips Esc. Dialogs/approvals and drafts block it. Codex mail stays inbox-only unless an active reader takes it; it never wakes or steers the PTY. Unsupported agents or timeout stay inbox-only without a queued fallback. Inspect urgent_delivered, urgent_fallback_reason, interrupt_delivered, interrupt_fallback_reason and delivery_path; interrupt_payload_and_inbox proves input written, not model action. Interrupts may leave partial work or children running. Active waiters own delivery.",
+        "send: requires to/message. to=parent (spawner), orchestrator (parent chain else unique role in path; missing/ambiguous errors), UUID, PTY, alias/name, connection/peer_id. Unknown: retry returned candidates. Optional report={state:ready|waiting|blocked|failed|dropped|progress,wait_for?:boss|review|dependency,question?:{id,text,options?:[{id,label}],recommended_option_id?}}; waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress alone never overrides stage. Normal: inbox, optional payload-free idle wake. urgent/interrupt: course change before next step; Esc safe working Claude/ego, wait <=5s idle, submit full message once; already idle skips Esc. Dialogs/approvals/drafts block. Codex never wakes/steers PTY, inbox or active reader only. Unsupported/timeout: inbox only, no queue fallback. Inspect {urgent,interrupt}_{delivered,fallback_reason}, delivery_path; interrupt_payload_and_inbox proves input, not model action. Partial work/children may survive. Active waiters own delivery.",
     ),
     (
         "inbox",
-        "inbox: FIFO up to 100, omitted since resumes server cursor, since=0 deliberately replays; follow has_more. Byte-budget chunks (envelope included): concatenate/parse, same action/token; expire after 300s/eviction. Cursor advances only on final chunk; fresh read after error; missed_count reports unread eviction.",
+        "inbox: FIFO <=100; omitted since resumes cursor, since=0 replays; follow has_more. Byte-budget includes envelope; concatenate/parse chunks, same action/token; expires 300s/eviction. Cursor advances on final chunk only; error: fresh read. missed_count=unread eviction.",
     ),
     (
         "wait",
@@ -270,7 +279,7 @@ pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "subscribe",
-        "subscribe: independent durable subscription_id, immutable actionable|all|exit|failure filter; actionable excludes routine lifecycle, never peer mail. Subscription inbox/wait: limit 1..100, no byte_budget/continuation or since; reads do NOT acknowledge; an unacked batch replays unchanged; ACK before following has_more. Matching mail/retention loss alone wakes wait.",
+        "subscribe: durable independent subscription_id; immutable actionable|all|exit|failure filter. actionable excludes routine lifecycle, not peer mail. Subscription inbox/wait: limit 1..100; no byte_budget/continuation/since. Reads never ACK; unacked batch replays unchanged. ACK before has_more. Only matching mail/retention loss wakes wait.",
     ),
     (
         "ack",

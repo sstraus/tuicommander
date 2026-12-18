@@ -59,7 +59,7 @@ pub(super) async fn handle_remote_update(
 
 /// The spelling under which `repo add` stores a repository path.
 fn registered_spelling(path: &str) -> std::io::Result<String> {
-    let canonical = std::fs::canonicalize(path)?;
+    let canonical = tuic_ipc::paths::canonicalize_verbatim(path)?;
     Ok(tuic_core::path_spelling::portable_spelling(
         &canonical.to_string_lossy(),
     ))
@@ -1178,7 +1178,7 @@ pub(super) async fn handle_progress(
     // before journal writes, notifications or blocked-state changes can occur.
     if let Some(parent) = resolve_mcp_parent_session(state, mcp_session_id) {
         return serde_json::json!({"error": format!(
-            "Managed children must not call progress; report to your parent with agent action=send to={parent} message=<RESULT or BLOCKED report>."
+            "Managed children must not call progress; report to your parent ({parent}) with agent action=send to=parent message=<RESULT or BLOCKED report> (through call_tool: tool_name=agent_send arguments={{to:\"parent\",message:...}})."
         )});
     }
     let input = match super::mcp_progress_input::McpProgressInput::deserialize(args) {

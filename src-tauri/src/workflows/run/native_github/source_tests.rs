@@ -52,6 +52,7 @@ async fn review_publication_source_generation_replacement_refuses() {
         .unwrap()
         .remove(0);
     let start = NeutralStartRequest {
+        handoff: Default::default(),
         publication: PublicationRef {
             project: run.publication.project.clone(),
             id: run.publication.id.clone(),

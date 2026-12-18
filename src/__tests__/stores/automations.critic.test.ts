@@ -19,7 +19,9 @@ it.each([false, true])("setting enabled=%s does not overwrite newer fields saved
 		precheck: null,
 	};
 	const adapter: AutomationAdapter = {
+		targets: async () => [{ key: "agent", label: "Agent", target: { type: "agent" }, repository: null }],
 		templates: async () => [],
+		activityAlerts: async () => [],
 		profiles: async () => [],
 		template: async () => {
 			throw new Error("Unexpected template request");
@@ -45,6 +47,7 @@ it.each([false, true])("setting enabled=%s does not overwrite newer fields saved
 		}),
 		remove: async () => {},
 		runNow: async () => ({ status: "reserved", reason: null }),
+		dismissFailure: async () => {},
 		summary: async () => ({ total: 0, by_status: {} }),
 		history: async () => [],
 		preview: async (cron, timezone) => ({ cron, timezone, occurrences: [] }),

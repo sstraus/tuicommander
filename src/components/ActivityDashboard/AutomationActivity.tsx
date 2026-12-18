@@ -65,7 +65,7 @@ export function AutomationActivity(props: {
 							</Show>
 							<div class={layout.continueRow}>
 								<Button size="compact" onClick={() => open(run.id)}>
-									{t("activity.continueHere", "Continue here")}
+									{t("activity.openRun", "Open run")}
 								</Button>
 							</div>
 						</article>

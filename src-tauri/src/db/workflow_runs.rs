@@ -178,5 +178,13 @@ WHERE active = 0
             base_generation TEXT NOT NULL, head TEXT NOT NULL, effect_digest TEXT NOT NULL,
             PRIMARY KEY(project,binding_id,resource,base_generation,head)
         )"],
+        &["CREATE TABLE native_worker_allocations (
+            run TEXT NOT NULL REFERENCES neutral_workflow_runs(id) ON DELETE CASCADE,
+            owner TEXT NOT NULL, branch TEXT NOT NULL, receipt TEXT,
+            PRIMARY KEY(run, owner));
+          CREATE TABLE native_worker_merges (
+            run TEXT NOT NULL REFERENCES neutral_workflow_runs(id) ON DELETE CASCADE,
+            effect TEXT NOT NULL, attempt TEXT NOT NULL, receipt TEXT,
+            PRIMARY KEY(run, effect), UNIQUE(run, attempt));"],
     ],
 };

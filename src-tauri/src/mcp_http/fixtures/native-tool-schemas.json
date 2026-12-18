@@ -12,6 +12,8 @@
           "enum": [
             "profiles",
             "list",
+            "targets",
+            "webhook",
             "get",
             "create",
             "update",
@@ -19,8 +21,10 @@
             "resume",
             "delete",
             "run_now",
+            "dismiss_failure",
             "run",
             "list_runs",
+            "activity_alerts",
             "summary",
             "preview",
             "preview_definition",
@@ -48,6 +52,10 @@
         },
         "enabled": {
           "type": "boolean"
+        },
+        "run_id": {
+          "description": "Saved run id shown in Needs You",
+          "type": "string"
         },
         "limit": {
           "type": "integer",
@@ -170,9 +178,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "name",
-            "prompt",
-            "run_config"
+            "name"
           ],
           "properties": {
             "id": {
@@ -185,7 +191,8 @@
               "type": "string"
             },
             "run_config": {
-              "type": "string"
+              "type": "string",
+              "description": "Required only for an Agent target"
             },
             "repository": {
               "type": "string"
@@ -312,8 +319,86 @@
                   }
                 }
               ]
+            },
+            "target": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "type"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "agent"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "id"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "bot"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "publication"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "workflow"
+                    },
+                    "publication": {
+                      "type": "object",
+                      "required": [
+                        "project",
+                        "id",
+                        "revision"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "project": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      }
+                    },
+                    "inputs": {
+                      "type": "object"
+                    },
+                    "subject": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              ]
             }
           }
+        },
+        "bot_id": {
+          "type": "string"
         }
       }
     },
@@ -431,6 +516,7 @@
           "type": "string",
           "enum": [
             "register",
+            "needs_you",
             "unregister",
             "begin",
             "activity",
@@ -625,7 +711,7 @@
       "properties": {
         "connection_id": {
           "type": "string",
-          "description": "Remote connection qualifier (session list/output/submit; agent list_peers/send). Addresses also accept connection/id; local/id is the desktop hub."
+          "description": "Remote qualifier; addresses accept connection/id or local/id (desktop hub)."
         },
         "compact": {
           "type": "boolean",
@@ -643,7 +729,7 @@
         },
         "action": {
           "type": "string",
-          "description": "One of: launch, spawn, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, help",
+          "description": "One of: launch, spawn, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, question, help",
           "enum": [
             "launch",
             "spawn",
@@ -658,6 +744,7 @@
             "unsubscribe",
             "task_get",
             "task_cancel",
+            "question",
             "help"
           ]
         },
@@ -665,11 +752,11 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "description": "launch: stable retry key scoped to parent; do not change after a lost reply."
+          "description": "launch: parent-scoped retry key; reuse after lost reply."
         },
         "launch_id": {
           "type": "string",
-          "description": "launch: read only a durable receipt by handle; omit all creation fields."
+          "description": "launch: read receipt; omit creation fields."
         },
         "task_id": {
           "type": "string",
@@ -721,69 +808,93 @@
         },
         "spawn": {
           "type": "object",
-          "description": "launch: spawn options (prompt, agent_type, binary_path, args, model, env). cwd/name/keep_open belong to the transaction and are rejected here.",
+          "description": "launch: spawn options; cwd/name/keep_open belong to the transaction, not here.",
           "properties": {
             "prompt": {
               "type": "string",
-              "description": "Task prompt for the agent (action=spawn)"
+              "description": "Task prompt for the agent"
             },
             "pty_description": {
               "type": [
                 "string",
                 "null"
               ],
-              "description": "Short task description shown above the terminal (action=spawn)"
+              "description": "Short task description shown above the terminal"
             },
             "model": {
               "type": "string",
-              "description": "Structured model flag; preserved when args is also set (action=spawn)"
+              "description": "Structured model flag; preserved when args is also set"
             },
             "env": {
               "type": "object",
               "additionalProperties": {
                 "type": "string"
               },
-              "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected (action=spawn)"
+              "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected"
             },
             "print_mode": {
               "type": "boolean",
-              "description": "false (default): visible tab, observable via inbox; true: headless, no tab (action=spawn)"
+              "description": "false (default): visible tab, observable via inbox; true: headless, no tab"
             },
             "output_format": {
               "type": "string",
-              "description": "Output format, e.g. 'json' (action=spawn)"
+              "description": "Output format, e.g. 'json'"
             },
             "agent_type": {
               "type": "string",
-              "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive (action=spawn)"
+              "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"
             },
             "binary_path": {
               "type": "string",
-              "description": "Override agent binary path (action=spawn)"
+              "description": "Override agent binary path"
             },
             "args": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen (action=spawn)."
+              "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen."
             },
             "rows": {
               "type": "integer",
-              "description": "Terminal rows (action=spawn)",
+              "description": "Terminal rows",
               "minimum": 1,
               "maximum": 500
             },
             "cols": {
               "type": "integer",
-              "description": "Terminal cols (action=spawn)",
+              "description": "Terminal cols",
               "minimum": 1,
               "maximum": 500
+            },
+            "work_item": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "story",
+                    "plan",
+                    "issue",
+                    "pr",
+                    "request"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "engagement_note": {
+              "type": "string",
+              "maxLength": 4000
             }
           },
-          "required": [
-            "prompt"
-          ],
           "not": {
             "anyOf": [
               {
@@ -817,7 +928,19 @@
                 ]
               }
             ]
-          }
+          },
+          "anyOf": [
+            {
+              "required": [
+                "prompt"
+              ]
+            },
+            {
+              "required": [
+                "work_item"
+              ]
+            }
+          ]
         },
         "timeout_ms": {
           "type": "integer",
@@ -827,80 +950,80 @@
         },
         "prompt": {
           "type": "string",
-          "description": "Task prompt for the agent (action=spawn)"
+          "description": "Task prompt for the agent"
         },
         "pty_description": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Short task description shown above the terminal (action=spawn)"
+          "description": "Short task description shown above the terminal"
         },
         "cwd": {
           "type": "string",
-          "description": "Working directory (action=spawn)"
+          "description": "Working directory"
         },
         "model": {
           "type": "string",
-          "description": "Structured model flag; preserved when args is also set (action=spawn)"
+          "description": "Structured model flag; preserved when args is also set"
         },
         "scope": {
           "type": "string",
-          "description": "Task-secret scope from secret put. Fails if missing/expired; values enter child env only (action=spawn)."
+          "description": "Task-secret scope from secret put. Fails if missing/expired; values enter child env only."
         },
         "env": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected (action=spawn)"
+          "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected"
         },
         "print_mode": {
           "type": "boolean",
-          "description": "false (default): visible tab, observable via inbox; true: headless, no tab (action=spawn)"
+          "description": "false (default): visible tab, observable via inbox; true: headless, no tab"
         },
         "output_format": {
           "type": "string",
-          "description": "Output format, e.g. 'json' (action=spawn)"
+          "description": "Output format, e.g. 'json'"
         },
         "agent_type": {
           "type": "string",
-          "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive (action=spawn)"
+          "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"
         },
         "binary_path": {
           "type": "string",
-          "description": "Override agent binary path (action=spawn)"
+          "description": "Override agent binary path"
         },
         "args": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen (action=spawn)."
+          "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen."
         },
         "rows": {
           "type": "integer",
-          "description": "Terminal rows (action=spawn)",
+          "description": "Terminal rows",
           "minimum": 1,
           "maximum": 500
         },
         "cols": {
           "type": "integer",
-          "description": "Terminal cols (action=spawn)",
+          "description": "Terminal cols",
           "minimum": 1,
           "maximum": 500
         },
         "tuic_session": {
           "type": "string",
-          "description": "Optional stable UUID (action=register). Managed PTYs auto-bind; a headerless caller omits it for an MCP-scoped UUID."
+          "description": "register: stable UUID; managed PTYs auto-bind. Headerless: omit for MCP-scoped UUID."
         },
         "replaces": {
           "type": "string",
-          "description": "Prior tuic_session this registration supersedes (action=register). Required to inherit the old inbox under a new UUID; identity is never guessed. Ignored while that identity owns a live PTY (reports mail_stranded)."
+          "description": "Prior tuic_session to supersede: required to inherit inbox under a new UUID, never guessed. Ignored for a live PTY (mail_stranded)."
         },
         "name": {
           "type": "string",
-          "description": "Non-empty peer/session display name (optional for spawn/register; default 'agent')"
+          "description": "Non-empty display name; spawn/register default 'agent'."
         },
         "path": {
           "type": "string",
@@ -912,7 +1035,7 @@
         },
         "to": {
           "type": "string",
-          "description": "Recipient (action=send, required): tuic_session UUID, PTY id, alias, unique short PTY-id prefix, unique display name, or the workflow-worker address from the launch brief"
+          "description": "send recipient: parent, UUID, PTY id, alias, unique PTY prefix/name, or brief's worker address."
         },
         "message": {
           "type": "string",
@@ -924,7 +1047,7 @@
           "required": [
             "state"
           ],
-          "description": "Optional typed report on send. message remains required. waiting requires wait_for. A question is allowed only when waiting on boss. ready means waiting_on_review; progress alone never changes stage.",
+          "description": "Optional report; message required. waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress never overrides stage. work_item={source:story|plan|issue|pr|request,id} identifies crew work.",
           "properties": {
             "state": {
               "type": "string",
@@ -996,6 +1119,29 @@
                   "type": "string"
                 }
               }
+            },
+            "work_item": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source",
+                "id"
+              ],
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "story",
+                    "plan",
+                    "issue",
+                    "pr",
+                    "request"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                }
+              }
             }
           }
         },
@@ -1021,7 +1167,7 @@
         },
         "keep_open": {
           "type": "boolean",
-          "description": "launch: required explicit child lifetime; spawn: keep this child open; send: set or clear the recipient child's keep-open flag."
+          "description": "launch: required lifetime. spawn: keep child open. send: set recipient keep-open."
         },
         "limit": {
           "type": "integer",
@@ -1034,7 +1180,7 @@
           "minLength": 1,
           "maxLength": 64,
           "pattern": "^[A-Za-z0-9_-]+$",
-          "description": "Independent durable reader (subscribe, inbox, wait, ack, unsubscribe). Reuse the same peer identity and id on reconnect."
+          "description": "Durable reader id for subscribe/inbox/wait/ack/unsubscribe; reuse peer identity and id on reconnect."
         },
         "filter": {
           "type": "string",
@@ -1055,13 +1201,45 @@
         },
         "since": {
           "type": "integer",
-          "description": "Logical unix-millis cursor (action=inbox|wait). OMIT IT to resume from your last read; since=0 replays the whole inbox. Every wait/inbox reply carries next_since, even on timeout"
+          "description": "Unix-millis cursor: omit to resume, since=0 replays all. inbox/wait return next_since even on timeout."
+        },
+        "question": {
+          "type": "string"
+        },
+        "work_item": {
+          "description": "Source identifier; the worker reads the current item at startup.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "story",
+                "plan",
+                "issue",
+                "pr",
+                "request"
+              ]
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "id"
+          ]
+        },
+        "engagement_note": {
+          "description": "Separate engagement note, at most 4000 Unicode characters.",
+          "type": "string",
+          "maxLength": 4000
         }
       },
       "required": [
         "action"
       ],
-      "description": " Action-specific requirements (checked by the server before dispatch): [{\"if\":{\"properties\":{\"action\":{\"enum\":[\"send\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"to\",\"message\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"task_get\",\"task_cancel\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"task_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"subscribe\",\"ack\",\"unsubscribe\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"subscription_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"ack\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"cursor\"]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"launch\"}},\"required\":[\"action\"]},\"then\":{\"oneOf\":[{\"properties\":{\"action\":{},\"launch_id\":{}},\"required\":[\"launch_id\"],\"additionalProperties\":false},{\"properties\":{\"action\":{},\"idempotency_key\":{\"pattern\":\"\\\\S\"},\"parent_session_id\":{},\"name\":{\"pattern\":\"^\\\\S(?:[\\\\s\\\\S]*\\\\S)?$\"},\"keep_open\":{},\"workspace\":{},\"spawn\":{}},\"required\":[\"idempotency_key\",\"parent_session_id\",\"name\",\"keep_open\",\"workspace\",\"spawn\"],\"additionalProperties\":false}]}}]"
+      "description": " Action-specific requirements (checked by the server before dispatch): [{\"if\":{\"properties\":{\"action\":{\"enum\":[\"send\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"to\",\"message\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"subscribe\",\"ack\",\"unsubscribe\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"subscription_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"ack\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"cursor\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"task_get\",\"task_cancel\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"task_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"question\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"question\"]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"launch\"}},\"required\":[\"action\"]},\"then\":{\"oneOf\":[{\"properties\":{\"action\":{},\"launch_id\":{}},\"required\":[\"launch_id\"],\"additionalProperties\":false},{\"properties\":{\"action\":{},\"idempotency_key\":{\"pattern\":\"\\\\S\"},\"parent_session_id\":{},\"name\":{\"pattern\":\"^\\\\S(?:[\\\\s\\\\S]*\\\\S)?$\"},\"keep_open\":{},\"workspace\":{},\"spawn\":{}},\"required\":[\"idempotency_key\",\"parent_session_id\",\"name\",\"keep_open\",\"workspace\",\"spawn\"],\"additionalProperties\":false}]}}]"
     },
     "remote": {
       "title": "RemoteAction",
@@ -2090,6 +2268,27 @@
         "action"
       ],
       "description": " Action-specific requirements (checked by the server before dispatch): [{\"if\":{\"properties\":{\"action\":{\"enum\":[\"design_start\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"session_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"design_stop\",\"design_reload\",\"design_navigate\",\"design_screenshot\",\"design_errors\",\"design_eval\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"repo_path\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"design_navigate\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"url\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"design_eval\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"script\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"tab\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"id\",\"title\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"toast\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"title\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"screenshot\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"id\"]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"tab\"}},\"required\":[\"action\"]},\"then\":{\"oneOf\":[{\"required\":[\"html\"]},{\"required\":[\"url\"]}]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"confirm\"}},\"required\":[\"action\"]},\"then\":{\"anyOf\":[{\"required\":[\"title\"]},{\"required\":[\"proposalId\"]}]}}]"
+    },
+    "custom": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "guide",
+            "list",
+            "logs",
+            "reload"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
     },
     "plugin_dev_guide": {
       "type": "object",
@@ -3378,6 +3577,8 @@
           "enum": [
             "profiles",
             "list",
+            "targets",
+            "webhook",
             "get",
             "create",
             "update",
@@ -3385,8 +3586,10 @@
             "resume",
             "delete",
             "run_now",
+            "dismiss_failure",
             "run",
             "list_runs",
+            "activity_alerts",
             "summary",
             "preview",
             "preview_definition",
@@ -3414,6 +3617,10 @@
         },
         "enabled": {
           "type": "boolean"
+        },
+        "run_id": {
+          "description": "Saved run id shown in Needs You",
+          "type": "string"
         },
         "limit": {
           "type": "integer",
@@ -3536,9 +3743,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "name",
-            "prompt",
-            "run_config"
+            "name"
           ],
           "properties": {
             "id": {
@@ -3551,7 +3756,8 @@
               "type": "string"
             },
             "run_config": {
-              "type": "string"
+              "type": "string",
+              "description": "Required only for an Agent target"
             },
             "repository": {
               "type": "string"
@@ -3678,8 +3884,86 @@
                   }
                 }
               ]
+            },
+            "target": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "type"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "agent"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "id"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "bot"
+                    },
+                    "id": {
+                      "type": "string"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "publication"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "workflow"
+                    },
+                    "publication": {
+                      "type": "object",
+                      "required": [
+                        "project",
+                        "id",
+                        "revision"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "project": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "type": "string"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      }
+                    },
+                    "inputs": {
+                      "type": "object"
+                    },
+                    "subject": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              ]
             }
           }
+        },
+        "bot_id": {
+          "type": "string"
         }
       }
     },
@@ -3797,6 +4081,7 @@
           "type": "string",
           "enum": [
             "register",
+            "needs_you",
             "unregister",
             "begin",
             "activity",
@@ -4131,7 +4416,7 @@
       "properties": {
         "connection_id": {
           "type": "string",
-          "description": "Remote connection qualifier (session list/output/submit; agent list_peers/send). Addresses also accept connection/id; local/id is the desktop hub."
+          "description": "Remote qualifier; addresses accept connection/id or local/id (desktop hub)."
         },
         "compact": {
           "type": "boolean",
@@ -4149,7 +4434,7 @@
         },
         "action": {
           "type": "string",
-          "description": "One of: launch, spawn, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, help",
+          "description": "One of: launch, spawn, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, question, help",
           "enum": [
             "launch",
             "spawn",
@@ -4164,6 +4449,7 @@
             "unsubscribe",
             "task_get",
             "task_cancel",
+            "question",
             "help"
           ]
         },
@@ -4171,11 +4457,11 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "description": "launch: stable retry key scoped to parent; do not change after a lost reply."
+          "description": "launch: parent-scoped retry key; reuse after lost reply."
         },
         "launch_id": {
           "type": "string",
-          "description": "launch: read only a durable receipt by handle; omit all creation fields."
+          "description": "launch: read receipt; omit creation fields."
         },
         "task_id": {
           "type": "string",
@@ -4227,69 +4513,93 @@
         },
         "spawn": {
           "type": "object",
-          "description": "launch: spawn options (prompt, agent_type, binary_path, args, model, env). cwd/name/keep_open belong to the transaction and are rejected here.",
+          "description": "launch: spawn options; cwd/name/keep_open belong to the transaction, not here.",
           "properties": {
             "prompt": {
               "type": "string",
-              "description": "Task prompt for the agent (action=spawn)"
+              "description": "Task prompt for the agent"
             },
             "pty_description": {
               "type": [
                 "string",
                 "null"
               ],
-              "description": "Short task description shown above the terminal (action=spawn)"
+              "description": "Short task description shown above the terminal"
             },
             "model": {
               "type": "string",
-              "description": "Structured model flag; preserved when args is also set (action=spawn)"
+              "description": "Structured model flag; preserved when args is also set"
             },
             "env": {
               "type": "object",
               "additionalProperties": {
                 "type": "string"
               },
-              "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected (action=spawn)"
+              "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected"
             },
             "print_mode": {
               "type": "boolean",
-              "description": "false (default): visible tab, observable via inbox; true: headless, no tab (action=spawn)"
+              "description": "false (default): visible tab, observable via inbox; true: headless, no tab"
             },
             "output_format": {
               "type": "string",
-              "description": "Output format, e.g. 'json' (action=spawn)"
+              "description": "Output format, e.g. 'json'"
             },
             "agent_type": {
               "type": "string",
-              "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive (action=spawn)"
+              "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"
             },
             "binary_path": {
               "type": "string",
-              "description": "Override agent binary path (action=spawn)"
+              "description": "Override agent binary path"
             },
             "args": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen (action=spawn)."
+              "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen."
             },
             "rows": {
               "type": "integer",
-              "description": "Terminal rows (action=spawn)",
+              "description": "Terminal rows",
               "minimum": 1,
               "maximum": 500
             },
             "cols": {
               "type": "integer",
-              "description": "Terminal cols (action=spawn)",
+              "description": "Terminal cols",
               "minimum": 1,
               "maximum": 500
+            },
+            "work_item": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "story",
+                    "plan",
+                    "issue",
+                    "pr",
+                    "request"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "engagement_note": {
+              "type": "string",
+              "maxLength": 4000
             }
           },
-          "required": [
-            "prompt"
-          ],
           "not": {
             "anyOf": [
               {
@@ -4323,7 +4633,19 @@
                 ]
               }
             ]
-          }
+          },
+          "anyOf": [
+            {
+              "required": [
+                "prompt"
+              ]
+            },
+            {
+              "required": [
+                "work_item"
+              ]
+            }
+          ]
         },
         "timeout_ms": {
           "type": "integer",
@@ -4333,80 +4655,80 @@
         },
         "prompt": {
           "type": "string",
-          "description": "Task prompt for the agent (action=spawn)"
+          "description": "Task prompt for the agent"
         },
         "pty_description": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Short task description shown above the terminal (action=spawn)"
+          "description": "Short task description shown above the terminal"
         },
         "cwd": {
           "type": "string",
-          "description": "Working directory (action=spawn)"
+          "description": "Working directory"
         },
         "model": {
           "type": "string",
-          "description": "Structured model flag; preserved when args is also set (action=spawn)"
+          "description": "Structured model flag; preserved when args is also set"
         },
         "scope": {
           "type": "string",
-          "description": "Task-secret scope from secret put. Fails if missing/expired; values enter child env only (action=spawn)."
+          "description": "Task-secret scope from secret put. Fails if missing/expired; values enter child env only."
         },
         "env": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected (action=spawn)"
+          "description": "Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected"
         },
         "print_mode": {
           "type": "boolean",
-          "description": "false (default): visible tab, observable via inbox; true: headless, no tab (action=spawn)"
+          "description": "false (default): visible tab, observable via inbox; true: headless, no tab"
         },
         "output_format": {
           "type": "string",
-          "description": "Output format, e.g. 'json' (action=spawn)"
+          "description": "Output format, e.g. 'json'"
         },
         "agent_type": {
           "type": "string",
-          "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive (action=spawn)"
+          "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"
         },
         "binary_path": {
           "type": "string",
-          "description": "Override agent binary path (action=spawn)"
+          "description": "Override agent binary path"
         },
         "args": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen (action=spawn)."
+          "description": "Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen."
         },
         "rows": {
           "type": "integer",
-          "description": "Terminal rows (action=spawn)",
+          "description": "Terminal rows",
           "minimum": 1,
           "maximum": 500
         },
         "cols": {
           "type": "integer",
-          "description": "Terminal cols (action=spawn)",
+          "description": "Terminal cols",
           "minimum": 1,
           "maximum": 500
         },
         "tuic_session": {
           "type": "string",
-          "description": "Optional stable UUID (action=register). Managed PTYs auto-bind; a headerless caller omits it for an MCP-scoped UUID."
+          "description": "register: stable UUID; managed PTYs auto-bind. Headerless: omit for MCP-scoped UUID."
         },
         "replaces": {
           "type": "string",
-          "description": "Prior tuic_session this registration supersedes (action=register). Required to inherit the old inbox under a new UUID; identity is never guessed. Ignored while that identity owns a live PTY (reports mail_stranded)."
+          "description": "Prior tuic_session to supersede: required to inherit inbox under a new UUID, never guessed. Ignored for a live PTY (mail_stranded)."
         },
         "name": {
           "type": "string",
-          "description": "Non-empty peer/session display name (optional for spawn/register; default 'agent')"
+          "description": "Non-empty display name; spawn/register default 'agent'."
         },
         "path": {
           "type": "string",
@@ -4418,7 +4740,7 @@
         },
         "to": {
           "type": "string",
-          "description": "Recipient (action=send, required): tuic_session UUID, PTY id, alias, unique short PTY-id prefix, unique display name, or the workflow-worker address from the launch brief"
+          "description": "send recipient: parent, UUID, PTY id, alias, unique PTY prefix/name, or brief's worker address."
         },
         "message": {
           "type": "string",
@@ -4430,7 +4752,7 @@
           "required": [
             "state"
           ],
-          "description": "Optional typed report on send. message remains required. waiting requires wait_for. A question is allowed only when waiting on boss. ready means waiting_on_review; progress alone never changes stage.",
+          "description": "Optional report; message required. waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress never overrides stage. work_item={source:story|plan|issue|pr|request,id} identifies crew work.",
           "properties": {
             "state": {
               "type": "string",
@@ -4502,6 +4824,29 @@
                   "type": "string"
                 }
               }
+            },
+            "work_item": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source",
+                "id"
+              ],
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "story",
+                    "plan",
+                    "issue",
+                    "pr",
+                    "request"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                }
+              }
             }
           }
         },
@@ -4527,7 +4872,7 @@
         },
         "keep_open": {
           "type": "boolean",
-          "description": "launch: required explicit child lifetime; spawn: keep this child open; send: set or clear the recipient child's keep-open flag."
+          "description": "launch: required lifetime. spawn: keep child open. send: set recipient keep-open."
         },
         "limit": {
           "type": "integer",
@@ -4540,7 +4885,7 @@
           "minLength": 1,
           "maxLength": 64,
           "pattern": "^[A-Za-z0-9_-]+$",
-          "description": "Independent durable reader (subscribe, inbox, wait, ack, unsubscribe). Reuse the same peer identity and id on reconnect."
+          "description": "Durable reader id for subscribe/inbox/wait/ack/unsubscribe; reuse peer identity and id on reconnect."
         },
         "filter": {
           "type": "string",
@@ -4561,7 +4906,39 @@
         },
         "since": {
           "type": "integer",
-          "description": "Logical unix-millis cursor (action=inbox|wait). OMIT IT to resume from your last read; since=0 replays the whole inbox. Every wait/inbox reply carries next_since, even on timeout"
+          "description": "Unix-millis cursor: omit to resume, since=0 replays all. inbox/wait return next_since even on timeout."
+        },
+        "question": {
+          "type": "string"
+        },
+        "work_item": {
+          "description": "Source identifier; the worker reads the current item at startup.",
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "story",
+                "plan",
+                "issue",
+                "pr",
+                "request"
+              ]
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "id"
+          ]
+        },
+        "engagement_note": {
+          "description": "Separate engagement note, at most 4000 Unicode characters.",
+          "type": "string",
+          "maxLength": 4000
         }
       },
       "required": [
@@ -4585,26 +4962,6 @@
             "required": [
               "to",
               "message"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "action": {
-                "enum": [
-                  "task_get",
-                  "task_cancel"
-                ]
-              }
-            },
-            "required": [
-              "action"
-            ]
-          },
-          "then": {
-            "required": [
-              "task_id"
             ]
           }
         },
@@ -4645,6 +5002,45 @@
           "then": {
             "required": [
               "cursor"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "enum": [
+                  "task_get",
+                  "task_cancel"
+                ]
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "task_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "enum": [
+                  "question"
+                ]
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "question"
             ]
           }
         },
@@ -6581,6 +6977,46 @@
               ]
             },
             {
+              "description": "Omit save_digest to propose; repeat with the returned digest to save an inactive draft.",
+              "type": "object",
+              "properties": {
+                "base": {
+                  "$ref": "#/$defs/Base"
+                },
+                "edits": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Edit"
+                  },
+                  "default": []
+                },
+                "target_operations": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "$ref": "#/$defs/DescriptorId"
+                  }
+                },
+                "save_digest": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "action": {
+                  "type": "string",
+                  "const": "author"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "base"
+              ]
+            },
+            {
               "type": "object",
               "properties": {
                 "definition": {
@@ -7225,6 +7661,16 @@
         "TriggerBindingDraft": {
           "type": "object",
           "properties": {
+            "standing_grant": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StandingGrant"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "id": {
               "type": "string"
             },
@@ -7274,16 +7720,6 @@
             },
             "limits": {
               "$ref": "#/$defs/NeutralLimits"
-            },
-            "standing_grant": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/StandingGrant"
-                },
-                {
-                  "type": "null"
-                }
-              ]
             }
           },
           "additionalProperties": false,
@@ -7298,6 +7734,27 @@
             "ignored_actors",
             "mapping",
             "limits"
+          ]
+        },
+        "StandingGrant": {
+          "description": "Explicit owner opt-in; no wildcard actions and no Git transfer authority.",
+          "type": "object",
+          "properties": {
+            "repository": {
+              "type": "string"
+            },
+            "actions": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "repository",
+            "actions"
           ]
         },
         "PublicationRef": {
@@ -8330,6 +8787,191 @@
             "required"
           ]
         },
+        "Base": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "definition": {
+                  "$ref": "#/$defs/NeutralDefinition"
+                },
+                "editor": {
+                  "$ref": "#/$defs/EditorMetadata",
+                  "default": {
+                    "labels": {},
+                    "presets": {}
+                  }
+                },
+                "kind": {
+                  "type": "string",
+                  "const": "definition"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "name",
+                "definition"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string",
+                  "const": "template"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "key",
+                "name"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "expected_revision": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "kind": {
+                  "type": "string",
+                  "const": "draft"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "expected_revision"
+              ]
+            }
+          ]
+        },
+        "Edit": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "node": {
+                  "type": "string"
+                },
+                "port": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "op": {
+                  "type": "string",
+                  "const": "route"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "op",
+                "node",
+                "port",
+                "target"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "value": true,
+                "op": {
+                  "type": "string",
+                  "const": "input_default"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "op",
+                "field",
+                "value"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "node": {
+                  "type": "string"
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "profile": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "effort": {
+                  "type": "string"
+                },
+                "op": {
+                  "type": "string",
+                  "const": "model"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "op",
+                "node",
+                "profile",
+                "model",
+                "effort"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "node": {
+                  "type": "string"
+                },
+                "branch": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "text": {
+                  "type": "string"
+                },
+                "op": {
+                  "type": "string",
+                  "const": "add_instruction"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "op",
+                "node",
+                "text"
+              ]
+            }
+          ]
+        },
         "ActivityDescriptor": {
           "type": "object",
           "properties": {
@@ -9059,6 +9701,39 @@
         "NeutralStartRequest": {
           "type": "object",
           "properties": {
+            "work_item": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "story",
+                    "plan",
+                    "issue",
+                    "pr",
+                    "request"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "source",
+                "id"
+              ]
+            },
+            "engagement_note": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 4000
+            },
             "publication": {
               "$ref": "#/$defs/PublicationRef"
             },
@@ -9330,27 +10005,6 @@
           "additionalProperties": false,
           "required": [
             "base"
-          ]
-        },
-        "StandingGrant": {
-          "description": "Explicit owner opt-in; no wildcard actions and no Git transfer authority.",
-          "type": "object",
-          "properties": {
-            "repository": {
-              "type": "string"
-            },
-            "actions": {
-              "type": "array",
-              "uniqueItems": true,
-              "items": {
-                "type": "string"
-              }
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "repository",
-            "actions"
           ]
         }
       },
@@ -9749,6 +10403,27 @@
           }
         }
       ]
+    },
+    "custom": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "guide",
+            "list",
+            "logs",
+            "reload"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
     },
     "plugin_dev_guide": {
       "type": "object",

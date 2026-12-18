@@ -523,7 +523,7 @@ async fn run_again_is_refused_while_the_original_process_group_survives() {
         .database_path()
         .with_extension("processes")
         .join(name);
-    let mut survivor = std::process::Command::new("sleep")
+    let mut survivor = tuic_ipc::process::background_command("sleep")
         .arg("30")
         .process_group(0)
         .spawn()
@@ -608,7 +608,9 @@ async fn a_stale_process_record_neither_blocks_a_rerun_nor_outlives_the_effect()
         .with_extension("processes")
         .join(name);
     // A process that ran and was reaped: its group id is gone.
-    let mut done = std::process::Command::new("true").spawn().unwrap();
+    let mut done = tuic_ipc::process::background_command("true")
+        .spawn()
+        .unwrap();
     let dead = done.id();
     done.wait().unwrap();
     std::fs::create_dir_all(record.parent().unwrap()).unwrap();

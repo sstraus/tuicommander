@@ -312,8 +312,10 @@ async fn execute_request(
     if record.stage == "reserved" {
         match &request.workspace {
             Workspace::Existing(existing) => {
-                let path = std::fs::canonicalize(crate::cli::expand_tilde(&existing.existing_path))
-                    .map_err(|e| format!("existing workspace: {e}"))?;
+                let path = tuic_ipc::paths::canonicalize_verbatim(crate::cli::expand_tilde(
+                    &existing.existing_path,
+                ))
+                .map_err(|e| format!("existing workspace: {e}"))?;
                 // Verify the selected directory is a Git checkout, not a guessed
                 // fallback cwd. No process changes cwd and no branch is switched.
                 if tuic_git::git::resolve_git_dir(&path).is_none() {

@@ -34,3 +34,49 @@ button.item[data-control-layout="row"] {
 button.item[data-control-layout="row"]:hover { background: var(--bg-highlight); }
 button.item[data-control-layout="row"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .actions { display: flex; gap: 8px; padding: 0 16px 8px; }
+
+.nativeActions { padding: 0 16px 8px; }
+
+.questionActions { display: flex; flex-direction: column; gap: 8px; padding: 0 16px 8px; }
+
+.heading {
+  margin: 8px 16px 4px;
+  color: var(--fg-muted);
+  font-size: var(--font-xs);
+}
+.message {
+  margin: 8px 16px;
+  color: var(--fg-muted);
+  font-size: var(--font-sm);
+}
+.unread {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-muted);
+  font-size: var(--font-xs);
+}
+.unreadDot {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--unseen);
+}
+.entryHeading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.entryHeading strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

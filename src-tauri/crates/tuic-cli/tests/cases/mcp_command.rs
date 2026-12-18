@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -107,7 +107,7 @@ fn run_with_stub_delay(
         }
         requests
     });
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tuic"));
+    let mut command = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"));
     command
         .args(args)
         .env("TUIC_SOCKET", &path)
@@ -165,7 +165,7 @@ fn agent_stats_uses_the_equivalent_single_request_http_route() {
         .unwrap();
         (health, stats)
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args(["agent", "stats", "--json"])
         .env("TUIC_SOCKET", &path)
         .output()
@@ -361,7 +361,7 @@ fn ls_still_times_out_against_a_server_that_never_replies() {
         request
     });
     let start = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args(["ls", "--json"])
         .env("TUIC_SOCKET", &path)
         .output()
@@ -394,7 +394,7 @@ fn mcp_init_prints_the_initialize_instructions_for_the_caller_session() {
         }
         requests
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+    let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
         .args(["mcp", "init"])
         .env("TUIC_SOCKET", &path)
         .env("TUIC_SESSION", "peer-1")
@@ -628,7 +628,7 @@ fn mcp_rejects_bad_input_before_connecting() {
         vec!["mcp", "agent", "{}", "extra"],
         vec!["mcp"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_tuic"))
+        let output = tuic_ipc::process::background_command(env!("CARGO_BIN_EXE_tuic"))
             .args(args)
             .env("TUIC_SOCKET", &nonexistent)
             .output()

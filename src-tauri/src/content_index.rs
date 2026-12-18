@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
+use tuic_ipc::paths::CanonicalPath as _;
 
 mod overlay;
 pub(crate) use overlay::release_index;
@@ -460,7 +461,7 @@ impl ContentIndex {
         prior_binaries: HashMap<String, FileStamp>,
     ) -> Self {
         let canonical = repo_root
-            .canonicalize()
+            .canonicalize_verbatim()
             .unwrap_or_else(|_| repo_root.clone());
 
         let mut entries = Vec::new();

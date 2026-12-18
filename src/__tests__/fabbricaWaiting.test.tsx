@@ -98,7 +98,7 @@ it("fabbrica_without_consent_asks_to_connect", async () => {
 	snapshot = { items: [], health: [], warnings: [], fabbrica: { state: "connect", console: CONSOLE } };
 	render(() => <AgentsSection onShowPrDetail={() => {}} />);
 	const section = await screen.findByRole("region", { name: "Agents" });
-	expect(section).toHaveTextContent("Connect Fabbrica");
+	await waitFor(() => expect(section).toHaveTextContent("Connect Fabbrica"));
 });
 
 // Catches: a stale item stays after the answer — the section keeps

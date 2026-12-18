@@ -191,12 +191,13 @@ impl EventListener for TermEventCollector {
                     line,
                 });
             }
-            // One state path: a Program Status report becomes the OSC 7770
-            // state marker it is equivalent to, with the same rank and guards.
+            // One state path: a Program Status report takes the OSC 7770
+            // state arm, with the same rank and guards. Its own verb keeps its
+            // provenance: a report busy cannot reopen a hook-closed turn.
             Event::ProgramStatus { report, line } => {
                 if let Some(state) = crate::program_status::root_state(&report) {
                     self.events.lock().push(TermEvent::Tuic {
-                        verb: "state".to_string(),
+                        verb: "program-status".to_string(),
                         payload: state.to_string(),
                         line,
                     });
@@ -3571,7 +3572,11 @@ mod tests {
             for record in fixture("claude-2.1.322-osc7501-reports-3173.tcap") {
                 grid.process(&record.data);
                 states.extend(grid.drain_events().into_iter().filter_map(|e| match e {
-                    TermEvent::Tuic { verb, payload, .. } if verb == "state" => Some(payload),
+                    TermEvent::Tuic { verb, payload, .. }
+                        if verb == "state" || verb == "program-status" =>
+                    {
+                        Some(payload)
+                    }
                     _ => None,
                 }));
             }
@@ -3590,7 +3595,11 @@ mod tests {
             for record in fixture("codex-0.169-stop-hook-continuation-3160.tcap") {
                 grid.process(&record.data);
                 states.extend(grid.drain_events().into_iter().filter_map(|e| match e {
-                    TermEvent::Tuic { verb, payload, .. } if verb == "state" => Some(payload),
+                    TermEvent::Tuic { verb, payload, .. }
+                        if verb == "state" || verb == "program-status" =>
+                    {
+                        Some(payload)
+                    }
                     _ => None,
                 }));
             }

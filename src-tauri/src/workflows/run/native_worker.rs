@@ -8,6 +8,7 @@ use crate::state::AppState;
 use crate::workflows::data_reference::DataReference;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
+use tuic_ipc::paths::CanonicalPath as _;
 
 pub(super) const HANDLER: &str = "native.agent.worker";
 pub(super) const STOP_HANDLER: &str = "native.agent.worker.stop";
@@ -44,6 +45,7 @@ pub(super) struct Request {
     pub name: String,
     pub idle_ms: i64,
     pub overall_ms: i64,
+    pub stop_on_report: bool,
 }
 
 impl Request {
@@ -82,6 +84,11 @@ impl Request {
             },
             idle_ms: duration("idle_ms")?,
             overall_ms: duration("overall_ms")?,
+            stop_on_report: match inputs.get("stop_on_report") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                _ => return Err("worker stop_on_report must be boolean".into()),
+            },
         })
     }
 
@@ -91,7 +98,7 @@ impl Request {
             return Err("worker workspace must be absolute".into());
         }
         let path = path
-            .canonicalize()
+            .canonicalize_verbatim()
             .map_err(|e| format!("worker workspace: {e}"))?;
         if crate::git::resolve_git_dir(&path).is_none() {
             return Err("worker workspace is not an existing Git checkout root".into());
@@ -102,7 +109,7 @@ impl Request {
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             )?;
             Path::new(&raw)
-                .canonicalize()
+                .canonicalize_verbatim()
                 .map_err(|e| format!("worker Git identity: {e}"))
         };
         if common(&path)? != common(project)? {
@@ -245,6 +252,7 @@ pub(super) async fn observe(
     };
     let output = |report: Option<&launch::WorkerReport>| {
         json!({
+            "workspace": {"reference":"workspace", "id":request.workspace_id},
             "attempt":attempt, "session_id":receipt.session_id,"tuic_session":receipt.tuic_session,"report":report
         })
     };
@@ -263,7 +271,13 @@ pub(super) async fn observe(
         Ok::<_, String>(completed(outcome, receipt, stopped))
     };
     if cancel {
-        stop(state, &receipt).await?;
+        if request.stop_on_report {
+            launch::stop_worker(state, &effect.key.fence.run, attempt)
+                .await?
+                .ok_or("worker process-exit proof absent")?;
+        } else {
+            stop(state, &receipt).await?;
+        }
         if let Some(EffectObservation {
             outcome: EffectOutcome::Completed { result },
             ..
@@ -294,7 +308,12 @@ pub(super) async fn observe(
     }
     if let Some(report) = &receipt.report {
         launch::worker_receipt(state, attempt, now, true).await?;
-        return report_outcome(report, !receipt.live);
+        if request.stop_on_report {
+            launch::stop_worker(state, &effect.key.fence.run, attempt)
+                .await?
+                .ok_or("worker process-exit proof absent")?;
+        }
+        return report_outcome(report, request.stop_on_report || !receipt.live);
     }
     if receipt.not_started {
         launch::worker_receipt(state, attempt, now, true).await?;
@@ -325,9 +344,20 @@ pub(super) async fn observe(
             .await?
             .ok_or("worker launch receipt unavailable")?;
         if let Some(report) = &sealed.report {
-            return report_outcome(report, !sealed.live);
+            if request.stop_on_report {
+                launch::stop_worker(state, &effect.key.fence.run, attempt)
+                    .await?
+                    .ok_or("worker process-exit proof absent")?;
+            }
+            return report_outcome(report, request.stop_on_report || !sealed.live);
         }
-        stop(state, &sealed).await?;
+        if request.stop_on_report {
+            launch::stop_worker(state, &effect.key.fence.run, attempt)
+                .await?
+                .ok_or("worker process-exit proof absent")?;
+        } else {
+            stop(state, &sealed).await?;
+        }
         return Ok(completed(outcome, output(None), true));
     }
     if !receipt.live {

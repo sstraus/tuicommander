@@ -42,7 +42,7 @@ mod tests {
     // launcher caller has returned, instead of preserving and reaping it.
     #[test]
     fn launch_returns_while_child_lives_then_reaps_after_exit() {
-        let mut command = Command::new("/bin/sh");
+        let mut command = tuic_ipc::process::background_command("/bin/sh");
         command.args(["-c", "kill -STOP $$; exit 7"]);
         let pid = spawn_reaped(command).unwrap() as libc::pid_t;
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -78,7 +78,9 @@ mod tests {
     #[test]
     fn launch_returns_missing_executable_error() {
         assert_eq!(
-            spawn_reaped(Command::new("")).unwrap_err().kind(),
+            spawn_reaped(tuic_ipc::process::background_command(""))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotFound
         );
     }

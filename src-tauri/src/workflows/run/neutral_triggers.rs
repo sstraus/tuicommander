@@ -344,6 +344,7 @@ pub(super) fn trigger_request(
         handlers,
     )?;
     Ok(NeutralStartRequest {
+        handoff: Default::default(),
         publication: binding.draft.publication.clone(),
         request_id: String::new(),
         inputs: preview.inputs,

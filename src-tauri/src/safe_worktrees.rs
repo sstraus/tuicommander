@@ -1,6 +1,7 @@
 //! Repository-scoped preview and confirmed batch over the single-worktree removal flow.
 
 use std::{path::Path, sync::Arc};
+use tuic_ipc::paths::CanonicalPath as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -107,13 +108,13 @@ fn inspect(
     let preview = wt::inspect_worktree_removal(state, repo, id);
     let checkout = Path::new(&workspace.path);
     let checkout = checkout
-        .canonicalize()
+        .canonicalize_verbatim()
         .unwrap_or_else(|_| checkout.to_path_buf());
-    let acp_open = state
-        .acp
-        .checkout_session_paths()
-        .into_iter()
-        .any(|cwd| cwd.canonicalize().unwrap_or(cwd).starts_with(&checkout));
+    let acp_open = state.acp.checkout_session_paths().into_iter().any(|cwd| {
+        cwd.canonicalize_verbatim()
+            .unwrap_or(cwd)
+            .starts_with(&checkout)
+    });
     let merged = preview.lifecycle.commit_status == wt::WorkspaceCommitStatus::Merged;
     let blocker = if merged && acp_open {
         Some("An agent conversation is open in this checkout".into())
@@ -266,7 +267,8 @@ pub(crate) async fn run(
 }
 
 fn is_main(repo: &Path, checkout: &str) -> bool {
-    Path::new(checkout) == repo || std::fs::canonicalize(checkout).is_ok_and(|path| path == repo)
+    Path::new(checkout) == repo
+        || tuic_ipc::paths::canonicalize_verbatim(checkout).is_ok_and(|path| path == repo)
 }
 
 #[cfg(feature = "desktop")]
@@ -332,7 +334,11 @@ pub(crate) mod tests {
         let _config = crate::config::set_config_dir_override(config.path().to_path_buf());
         let repo = setup_test_repo();
         let root = repo.path();
-        let path = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let path = root
+            .canonical_path()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let git = |args: &[&str]| git_cmd(root).args(args.iter().copied()).run().unwrap();
         git(&["branch", "-M", "main"]);
         let mut checkouts = std::collections::BTreeMap::new();
@@ -355,7 +361,10 @@ pub(crate) mod tests {
         std::fs::write(checkouts["dirty"].join("untracked.txt"), "not committed").unwrap();
         policy::keep(
             &path,
-            &checkouts["kept"].canonicalize().unwrap().to_string_lossy(),
+            &checkouts["kept"]
+                .canonical_path()
+                .unwrap()
+                .to_string_lossy(),
             None,
             60_000,
             true,
@@ -438,7 +447,7 @@ pub(crate) mod tests {
         git(&["merge", "--no-edit", "safe"]);
         let path = repo
             .path()
-            .canonicalize()
+            .canonical_path()
             .unwrap()
             .to_string_lossy()
             .into_owned();

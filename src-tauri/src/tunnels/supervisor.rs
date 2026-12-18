@@ -7,7 +7,6 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::process::Command;
 
 use super::agent::discover_agent_socket;
 use super::backoff::BackoffCalculator;
@@ -222,7 +221,7 @@ async fn supervision_loop(
         let env = build_ssh_env(agent_socket.as_deref());
 
         // Build command — skip argv[0] ("ssh") from args since we set the binary separately.
-        let mut cmd = Command::new(&ssh_binary);
+        let mut cmd = tuic_ipc::process::background_tokio_command(&ssh_binary);
         cmd.args(&args[1..])
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(std::process::Stdio::null())
@@ -573,12 +572,14 @@ async fn graceful_kill(child: &mut tokio::process::Child) {
         // at shutdown, which is a hang rather than a leak. An `ssh` with a
         // `ProxyCommand` has exactly that shape.
         if let Some(id) = child.id() {
-            let _ = tokio::process::Command::new(crate::fs::system32_exe("taskkill.exe"))
-                .args(["/PID", &id.to_string(), "/T", "/F"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
+            let _ = tuic_ipc::process::background_tokio_command(crate::fs::system32_exe(
+                "taskkill.exe",
+            ))
+            .args(["/PID", &id.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
         }
         let _ = child.kill().await;
         let _ = child.wait().await;

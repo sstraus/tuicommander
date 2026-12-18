@@ -51,6 +51,7 @@ pub(crate) fn draft(
         .find(|item| item.id == template_id)
         .ok_or("Unknown automation template")?;
     let definition = AutomationDefinition {
+        target: Default::default(),
         id: uuid::Uuid::new_v4().to_string(),
         name: template.name.into(),
         prompt: template.prompt.into(),

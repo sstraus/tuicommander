@@ -175,16 +175,15 @@ fn mcp_automation_tool_is_discoverable_with_all_definition_actions() {
         .find(|tool| tool["name"] == "automations")
         .unwrap();
     let definition = &tool["inputSchema"]["properties"]["definition"];
-    assert_eq!(
-        definition["required"],
-        json!(["name", "prompt", "run_config"])
-    );
+    assert_eq!(definition["required"], json!(["name"]));
     assert_eq!(definition["properties"]["in_secs"]["minimum"], 1);
     assert_eq!(
         tool["inputSchema"]["properties"]["action"]["enum"],
         json!([
             "profiles",
             "list",
+            "targets",
+            "webhook",
             "get",
             "create",
             "update",
@@ -192,8 +191,10 @@ fn mcp_automation_tool_is_discoverable_with_all_definition_actions() {
             "resume",
             "delete",
             "run_now",
+            "dismiss_failure",
             "run",
             "list_runs",
+            "activity_alerts",
             "summary",
             "preview",
             "preview_definition",

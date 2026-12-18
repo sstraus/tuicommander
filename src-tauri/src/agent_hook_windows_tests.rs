@@ -88,7 +88,7 @@ fn windows_hook_reaches_a_cli_path_with_spaces_and_unicode_intact() {
             vec!["agent-state", "codex-session", "prompt"],
         ),
     ] {
-        let status = std::process::Command::new("sh")
+        let status = tuic_ipc::process::background_command("sh")
             .args(["-c", &command])
             .status()
             .unwrap();

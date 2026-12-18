@@ -1,5 +1,5 @@
 //! A separate test process owns the immutable production credential-source selector.
-use std::{fs, process::Command, sync::atomic::Ordering};
+use std::{fs, sync::atomic::Ordering};
 use tuic_core::{
     app_instance,
     credentials::{self, Credential},
@@ -81,7 +81,7 @@ fn credential_file_is_fail_closed_read_once_and_process_local() {
         credentials::select_credential_file(&path).unwrap_err(),
         "Credential source is already selected"
     );
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = tuic_ipc::process::background_command(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "credential_file_is_fail_closed_read_once_and_process_local",

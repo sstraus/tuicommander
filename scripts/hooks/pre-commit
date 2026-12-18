@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
-# pre-commit — three gates, independent of each other:
+# pre-commit — four gates, independent of each other:
 #   1. Makefile `TUIC_APP_INSTANCE` scope (see below; no bypass but --no-verify)
+#   W. actionlint on GitHub workflows when a staged file is under .github/workflows/
+#      (bypass: TUIC_SKIP_ACTIONLINT_GATE=1; skipped with a notice when actionlint is absent)
 #   F. landing's cargo fmt / biome check on staged Rust and TS (bypass: TUIC_SKIP_FORMAT_GATE=1)
 #   2. the agent-state fixture gate (bypass: TUIC_SKIP_FIXTURE_GATE=1)
 #
@@ -68,6 +70,21 @@ if git diff --cached --name-only --diff-filter=ACMR | grep -qx 'Makefile'; then
   if ! bash scripts/check-make-dev-builds-sibling.sh; then
     printf '\n\033[1;31m✗ pre-commit blocked:\033[0m `make dev` must build the sibling tuic-remote\n\n' >&2
     exit 1
+  fi
+fi
+
+# Gate W: a workflow GitHub rejects (a duplicate `workflow_dispatch` landed three
+# times after 2.1.4) only fails on the hosted run. All workflows are linted
+# together because reusable-workflow calls are checked across files.
+if [ "${TUIC_SKIP_ACTIONLINT_GATE:-}" != "1" ] &&
+   git diff --cached --name-only --diff-filter=ACMR -- '.github/workflows/' | grep -Eq '\.ya?ml$'; then
+  if command -v actionlint >/dev/null; then
+    if ! actionlint .github/workflows/*.yml; then
+      printf '\n\033[1;31m✗ pre-commit blocked:\033[0m actionlint rejects .github/workflows\n\n' >&2
+      exit 1
+    fi
+  else
+    printf 'pre-commit: actionlint not installed; workflow check skipped\n' >&2
   fi
 fi
 

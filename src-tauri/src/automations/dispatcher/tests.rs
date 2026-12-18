@@ -77,15 +77,19 @@ impl DispatchEffects for Effects {
             Err("agent spawn refused".into())
         } else {
             Ok(LaunchBinding {
+                target_binding: None,
                 session_id: "owned-session".into(),
                 task_id: "owned-task".into(),
             })
         }
     }
 
-    fn stop(&self, binding: &LaunchBinding) -> Result<(), String> {
+    fn stop(
+        &self,
+        binding: &LaunchBinding,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
         self.stopped.lock().push(binding.session_id.clone());
-        Ok(())
+        std::future::ready(Ok(()))
     }
 }
 

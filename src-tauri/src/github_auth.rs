@@ -818,9 +818,8 @@ impl GhCliSource {
 fn run_gh_auth_token() -> Result<String, GhCliProblem> {
     #[cfg(test)]
     GH_CLI_SPAWNS.fetch_add(1, Ordering::Relaxed);
-    let mut cmd = std::process::Command::new(crate::agent::resolve_cli("gh"));
+    let mut cmd = tuic_ipc::process::background_command(crate::agent::resolve_cli("gh"));
     cmd.args(["auth", "token", "--hostname", "github.com"]);
-    crate::cli::apply_no_window(&mut cmd);
     token_from_cli_command(cmd, GH_CLI_TIMEOUT)
 }
 
@@ -1659,7 +1658,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hung_gh_is_abandoned_at_its_bound() {
-        let mut cmd = std::process::Command::new("sleep");
+        let mut cmd = tuic_ipc::process::background_command("sleep");
         cmd.arg("120");
         let started = std::time::Instant::now();
         let read = token_from_cli_command(cmd, std::time::Duration::from_millis(300));
@@ -1674,23 +1673,23 @@ mod tests {
     #[test]
     fn gh_exit_status_and_presence_decide_the_token() {
         let bound = std::time::Duration::from_secs(30);
-        let mut echo = std::process::Command::new("echo");
+        let mut echo = tuic_ipc::process::background_command("echo");
         echo.arg("gho_from_stub");
         assert_eq!(
             token_from_cli_command(echo, bound),
             Ok("gho_from_stub".into())
         );
         assert_eq!(
-            token_from_cli_command(std::process::Command::new("false"), bound),
+            token_from_cli_command(tuic_ipc::process::background_command("false"), bound),
             Err(GhCliProblem::NotLoggedIn)
         );
         assert_eq!(
-            token_from_cli_command(std::process::Command::new("true"), bound),
+            token_from_cli_command(tuic_ipc::process::background_command("true"), bound),
             Err(GhCliProblem::NoToken)
         );
         assert_eq!(
             token_from_cli_command(
-                std::process::Command::new("/nonexistent/tuic-3165/gh"),
+                tuic_ipc::process::background_command("/nonexistent/tuic-3165/gh"),
                 bound
             ),
             Err(GhCliProblem::NotFound)

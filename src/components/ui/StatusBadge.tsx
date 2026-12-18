@@ -20,6 +20,7 @@ export interface StatusBadgeProps {
 	variant?: BadgeVariant;
 	title?: string;
 	onClick?: () => void;
+	onContextMenu?: (event: MouseEvent) => void;
 }
 
 const VARIANT_MAP: Record<string, string> = {
@@ -44,6 +45,7 @@ export const StatusBadge: Component<StatusBadgeProps> = (props) => {
 			data-variant={variant()}
 			title={props.title}
 			onClick={props.onClick}
+			onContextMenu={props.onContextMenu}
 			style={{ cursor: props.onClick ? "pointer" : "default" }}
 		>
 			{props.label}
@@ -85,6 +87,7 @@ export interface PrBadgeProps {
 	title: string;
 	readiness: PrReadinessKind;
 	onClick?: () => void;
+	onContextMenu?: (event: MouseEvent) => void;
 }
 
 export const PrBadge: Component<PrBadgeProps> = (props) => {
@@ -105,7 +108,15 @@ export const PrBadge: Component<PrBadgeProps> = (props) => {
 
 	const titleText = () => (props.onClick ? `${props.title} (click to open)` : props.title);
 
-	return <StatusBadge label={`PR #${props.number}`} variant={variant()} title={titleText()} onClick={props.onClick} />;
+	return (
+		<StatusBadge
+			label={`PR #${props.number}`}
+			variant={variant()}
+			title={titleText()}
+			onClick={props.onClick}
+			onContextMenu={props.onContextMenu}
+		/>
+	);
 };
 
 /** CI status badge */

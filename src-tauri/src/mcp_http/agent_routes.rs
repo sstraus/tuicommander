@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "desktop")]
 use tauri::Emitter;
+#[cfg(all(test, unix))]
+use tuic_ipc::paths::CanonicalPath as _;
 use uuid::Uuid;
 
 use super::guards::CallerAuthority;
@@ -27,11 +29,7 @@ pub(super) async fn boss_attention(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AttentionQuery>,
 ) -> Response {
-    match tokio::task::spawn_blocking(move || {
-        crate::boss_attention::snapshot(&state, query.local_only)
-    })
-    .await
-    {
+    match crate::boss_attention::load(state, query.local_only).await {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -275,6 +273,17 @@ pub(super) async fn spawn_agent_session(
             .into_response();
     }
 
+    let prompt = match body.handoff.prompt(&body.prompt, None) {
+        Ok(prompt) => prompt,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":error})),
+            )
+                .into_response();
+        }
+    };
+
     // Determine binary path
     let binary_path = if let Some(ref path) = body.binary_path {
         let p = std::path::Path::new(path);
@@ -389,7 +398,7 @@ pub(super) async fn spawn_agent_session(
     let spawn_secrets = Arc::clone(&scoped_environment);
     let spawn_binary_path = binary_path.clone();
     let spawn_args = body.args.clone();
-    let spawn_prompt = body.prompt.clone();
+    let spawn_prompt = prompt;
     let spawn_model = body.model.clone();
     let spawn_output_format = body.output_format.clone();
     let spawn_print_mode = body.print_mode;
@@ -624,7 +633,7 @@ mod tests {
             },
         )
         .unwrap();
-        let cwd = scratch.path().canonicalize().unwrap();
+        let cwd = scratch.path().canonical_path().unwrap();
         let mut hook: serde_json::Value = serde_json::from_str(include_str!(
             "../fixtures/chat_view/codex/http-user-prompt-submit.json"
         ))
@@ -651,7 +660,7 @@ mod tests {
         std::fs::copy("/bin/cat", &probe).unwrap();
         #[cfg(target_os = "macos")]
         {
-            let signed = std::process::Command::new("/usr/bin/codesign")
+            let signed = tuic_ipc::process::background_command("/usr/bin/codesign")
                 .args(["--force", "--sign", "-"])
                 .arg(&probe)
                 .output()
@@ -838,6 +847,7 @@ mod tests {
 
     fn spawn_request() -> SpawnAgentRequest {
         SpawnAgentRequest {
+            handoff: Default::default(),
             scope: None,
             rows: Some(24),
             cols: Some(80),

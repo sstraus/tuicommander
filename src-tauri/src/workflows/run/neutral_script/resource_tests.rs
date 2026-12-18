@@ -99,7 +99,7 @@ fn mutation_resolution_api_refuses_live_original_process_and_keeps_claim() {
             run.deadline_ms,
         )
         .unwrap();
-    let mut child = std::process::Command::new("sleep")
+    let mut child = tuic_ipc::process::background_command("sleep")
         .arg("30")
         .process_group(0)
         .spawn()

@@ -956,6 +956,7 @@ fn spawn_pty_launch_with_emitter(
                 }
                 #[cfg(windows)]
                 {
+                    let command = crate::session_resume::for_shell(&shell, command);
                     let name = shell.to_ascii_lowercase();
                     if name.contains("powershell") || name.contains("pwsh") {
                         cmd.arg("-NoExit");

@@ -47,9 +47,10 @@ pub(crate) struct AcpMcpHost {
     wake: Waker,
 }
 
-/// Given a peer id, start a turn in its conversation if nothing is running.
+/// Given a peer id and what its conversation looked like before the unread
+/// check, start a turn there if nothing is running and no turn moved since.
 type WakeResult = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
-type Waker = Arc<dyn Fn(String) -> WakeResult + Send + Sync>;
+type Waker = Arc<dyn Fn(String, Option<crate::acp::AcpWakeTicket>) -> WakeResult + Send + Sync>;
 
 /// How long a burst of mail is gathered before an idle ego is woken, so ten
 /// messages cost one turn rather than ten.
@@ -69,14 +70,17 @@ type Subscriptions = Arc<Mutex<HashSet<String>>>;
 impl AcpMcpHost {
     pub(crate) fn new(state: &Arc<AppState>) -> Self {
         let weak = Arc::downgrade(state);
-        let wake: Waker = Arc::new(move |peer: String| {
+        let wake: Waker = Arc::new(move |peer: String, ticket| {
             let state = weak.upgrade();
             Box::pin(async move {
                 let Some(state) = state else { return false };
-                match state
-                    .acp
-                    .wake_idle_peer(&peer, crate::pty::PEER_MAIL_WAKE)
-                    .await
+                match crate::bots::runtime::BotRuntime::wake_idle_peer(
+                    &state,
+                    &peer,
+                    ticket,
+                    crate::pty::PEER_MAIL_WAKE,
+                )
+                .await
                 {
                     Ok(Some(turn)) => {
                         tracing::info!(source = "acp_mcp", tuic_session = %peer,
@@ -158,7 +162,7 @@ impl AcpMcpHost {
         let wake = peer_id.map(|peer| {
             let wake = Arc::clone(&self.wake);
             let peer = peer.to_owned();
-            Box::new(move || wake(peer.clone())) as Box<dyn Fn() -> WakeResult + Send>
+            Box::new(move |ticket| wake(peer.clone(), ticket)) as ForwarderWake
         });
         let forwarder = tokio::spawn(forward(
             Arc::downgrade(&state),
@@ -575,6 +579,9 @@ fn touches_workspace(event: &crate::state::AppEvent) -> bool {
     )
 }
 
+/// The forwarder's wake for its own peer.
+type ForwarderWake = Box<dyn Fn(Option<crate::acp::AcpWakeTicket>) -> WakeResult + Send>;
+
 /// Everything one MCP connection listens to.
 struct Feeds {
     tools: broadcast::Receiver<()>,
@@ -599,7 +606,7 @@ async fn forward(
     mut feeds: Feeds,
     subscriptions: Subscriptions,
     notify: McpNotify,
-    wake: Option<Box<dyn Fn() -> WakeResult + Send>>,
+    wake: Option<ForwarderWake>,
 ) {
     use broadcast::error::RecvError;
     let updated = |uri: &str| {
@@ -722,6 +729,9 @@ async fn forward(
                 let Some(state) = state.upgrade() else { return };
                 let uris: Vec<_> = subscriptions.lock().iter().filter(|uri| subscription_id(uri).is_some()).cloned().collect();
                 woken_subscriptions.retain(|uri, _| uris.contains(uri));
+                // Taken before the unread check: a turn that moves after it
+                // may read this mail, and the actor then refuses the wake.
+                let ticket = feeds.peer.as_deref().and_then(|peer| state.acp.wake_ticket(peer));
                 let mut unread = false;
                 let mut candidates = Vec::new();
                 let mut inbox_candidate = None;
@@ -743,7 +753,7 @@ async fn forward(
                         }
                     }
                 }
-                if unread && let Some(wake) = &wake && wake().await {
+                if unread && let Some(wake) = &wake && wake(ticket).await {
                     // An attempted wake can be skipped while ego is busy. Only
                     // an accepted turn consumes this frozen batch's wake.
                     woken_subscriptions.extend(candidates);
@@ -1176,7 +1186,7 @@ mod tests {
         let host = AcpMcpHost {
             wake: {
                 let woken = Arc::clone(&woken);
-                Arc::new(move |peer| {
+                Arc::new(move |peer, _| {
                     woken.lock().push(peer);
                     Box::pin(async { true })
                 })
@@ -1504,6 +1514,7 @@ mod tests {
             // the actor runs: the manager snapshot still says idle for both
             // wakes. On v2 a prompt sent during work joins the running turn,
             // so a wake that slipped past the idle check would join it.
+            let ticket = Some(state.acp.wake_ticket(PEER).expect("the live conversation"));
             let (owner, first_wake, second_wake) = tokio::join!(
                 biased;
                 state.acp.prompt(
@@ -1511,8 +1522,10 @@ mod tests {
                     session.session_id.clone(),
                     vec![acp::ContentBlock::Text(acp::TextContent::new("owner turn"))],
                 ),
-                state.acp.wake_idle_peer(PEER, crate::pty::PEER_MAIL_WAKE),
-                state.acp.wake_idle_peer(PEER, crate::pty::PEER_MAIL_WAKE),
+                state
+                    .acp
+                    .wake_idle_peer(ticket.clone(), crate::pty::PEER_MAIL_WAKE),
+                state.acp.wake_idle_peer(ticket, crate::pty::PEER_MAIL_WAKE),
             );
             owner.unwrap();
             assert_eq!(
@@ -1554,6 +1567,9 @@ mod tests {
             .unwrap();
         state.push_agent_inbox(PEER, mail("reply", "reply during owner turn"));
         tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
+        // A forwarder that found this reply unread during the owner turn, and
+        // whose wake reaches the actor only after that turn settled.
+        let late_wake = Some(state.acp.wake_ticket(PEER).expect("the live conversation"));
         if read_before_retirement {
             // Use the real consuming inbox boundary, not a hand-set read cursor.
             host.message(
@@ -1573,6 +1589,17 @@ mod tests {
             .list_sessions(connection.connection_id, Default::default())
             .await
             .unwrap();
+        if read_before_retirement {
+            assert_eq!(
+                state
+                    .acp
+                    .wake_idle_peer(late_wake, crate::pty::PEER_MAIL_WAKE)
+                    .await
+                    .unwrap(),
+                None,
+                "the settled turn may have read the mail this wake was decided on"
+            );
+        }
         let prompt_count = || {
             state
                 .acp
@@ -1723,7 +1750,7 @@ mod tests {
             connections: Mutex::default(),
             wake: {
                 let woken = woken.clone();
-                Arc::new(move |peer| {
+                Arc::new(move |peer, _| {
                     woken.lock().push(peer);
                     Box::pin(async { true })
                 })
@@ -1818,7 +1845,7 @@ mod tests {
                 let busy = busy.clone();
                 let attempts = attempts.clone();
                 let accepted = accepted.clone();
-                Arc::new(move |_| {
+                Arc::new(move |_, _| {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     let idle = !busy.load(Ordering::SeqCst);
                     if idle {
@@ -1874,3 +1901,7 @@ mod transport_tests;
 #[cfg(all(test, unix))]
 #[path = "acp_mcp_live_tests.rs"]
 mod live_tests;
+
+#[cfg(test)]
+#[path = "acp_mcp/bot_lifecycle_tests.rs"]
+mod bot_lifecycle_tests;

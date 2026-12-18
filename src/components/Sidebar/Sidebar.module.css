@@ -218,11 +218,6 @@
   color: var(--fg-secondary);
 }
 
-.richPillClean {
-  background: color-mix(in srgb, var(--error) 20%, transparent);
-  color: var(--error);
-}
-
 /* Agent state in words: Working, Needs input, Error. */
 /* State pill beside the title; its text shares the title's first baseline. */
 .agentStatePill {
@@ -1601,6 +1596,12 @@ button[data-control-layout="row"].branchTabItem.active::before {
   transition: max-width 0.15s ease, opacity 0.15s ease;
 }
 
+.branchActionControls {
+  display: flex;
+  flex-shrink: 0;
+  gap: inherit;
+}
+
 @media (hover: hover) {
   /* Preserve the in-flow compact controls' 22px height plus row padding when
      their action layer is positioned over the row. */
@@ -1625,7 +1626,7 @@ button[data-control-layout="row"].branchTabItem.active::before {
   }
 }
 
-/* Touch actions live in the swipe tray instead of crowding the row. */
+/* Touch rows open their actions with a long press instead of crowding the row. */
 @media (hover: none) {
   .branchActions { display: none; }
 
@@ -2740,57 +2741,22 @@ button[data-control-layout="row"].branchTabItem.active::before {
 }
 
 
-.branchSwipeRow {
-  display: contents;
-  position: relative;
-  --swipe-width: 152px;
-}
-.branchSwipeRow:has(.branchSwipeDelete) { --swipe-width: 208px; }
-.branchSwipeRow[data-touch="true"] {
-  display: block;
-  overflow: hidden;
-  border-radius: var(--radius-md);
-  touch-action: pan-y;
-}
-.branchSwipeRow[data-touch="true"] .branchActions { display: none; }
-.branchSwipeRow > .branchItem { transition: background 0.1s, transform 0.15s ease; }
-/* Both layers contribute their natural shared-control height to the open tray. */
-.branchSwipeRow.branchSwipeOpen { display: grid; }
-.branchSwipeOpen > .branchItem { grid-area: 1 / 1; transform: translateX(calc(-1 * var(--swipe-width))); }
-.branchSwipeOpen > .branchSwipeActions { position: relative; inset: auto; grid-area: 1 / 1; justify-self: end; }
-.branchSwipeOpen > .branchItem:not(.active) { background: var(--bg-secondary); }
-.branchSwipeActions {
-  display: flex;
-  position: absolute;
-  inset: 0 0 0 auto;
-  width: var(--swipe-width);
-  gap: 0;
-}
-.sidebar[data-density] .branchSwipeActions > button {
-  display: flex;
-  flex: 1;
-
-
-}
-.branchSwipeActions > .branchMoreBtn {
-  background: var(--bg-tertiary);
-  color: var(--fg-primary);
-  font-size: var(--font-sm);
-}
-.branchSwipeActions > .branchSwipeDelete {
-  background: var(--error);
-  color: var(--text-on-error);
+/* The row wrapper carries the touch state; it takes no layout of its own. */
+.branchRow { display: contents; }
+/* Touch rows open their actions with a long press (row menu), not the hover bar. */
+.branchRow[data-touch="true"] .branchActions { display: none; }
+/* A long press opens the row menu: no text selection or native callout. */
+.branchRow[data-touch="true"] > .branchItem {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 @media (hover: none) {
-  .branchSwipeRow {
-    display: block;
-    overflow: hidden;
-    border-radius: var(--radius-md);
-    touch-action: pan-y;
+  .branchRow > .branchItem {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
   }
-}
-@media (prefers-reduced-motion: reduce) {
-  .branchSwipeRow > .branchItem { transition: none; }
 }
 
 /* A working agent's intent: at most two lines, no reserved blank space. */
@@ -2815,32 +2781,72 @@ button[data-control-layout="row"].branchTabItem.active::before {
   gap: 3px;
 }
 
+/* One merged status/action slot: the row hover, not the badge, reveals the bar.
+   Held worktrees keep their status to the left of the non-destructive controls. */
+.sidebar[data-density="rich"] .branchActionsMerged {
+  position: static;
+  display: flex;
+  align-items: center;
+  max-width: none;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.sidebar[data-density="rich"] .branchActionsMerged > .branchActionControls {
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .sidebar[data-density="rich"] .branchItem:hover .branchActionsMerged > .branchActionControls,
+  .sidebar[data-density="rich"] .branchItem:focus-within .branchActionsMerged > .branchActionControls {
+    max-width: none;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .sidebar[data-density="rich"] .branchItem:hover .branchActionsMerged:has(.branchCleanBtn) > .richPillMerged,
+  .sidebar[data-density="rich"] .branchItem:focus-within .branchActionsMerged:has(.branchCleanBtn) > .richPillMerged {
+    display: none;
+  }
+}
+
 /* The actions sit on the name line over the row's own background; the age and the
    unmerged mark step aside so nothing shows half covered. The facts stay usable. */
 @media (hover: hover) {
-  .sidebar[data-density="rich"] .branchItem:is(:hover, :focus-within):has(> .branchActions) :is(.branchAge, .branchUnmergedMarker) {
+  .sidebar[data-density="rich"] .branchItem:hover:has(> .branchActions) .branchAge,
+  .sidebar[data-density="rich"] .branchItem:hover:has(> .branchActions) .branchUnmergedMarker,
+  .sidebar[data-density="rich"] .branchItem:focus-within:has(> .branchActions) .branchAge,
+  .sidebar[data-density="rich"] .branchItem:focus-within:has(> .branchActions) .branchUnmergedMarker {
     visibility: hidden;
   }
 }
 
-.sidebar[data-density="rich"] .branchActions > .branchRemoveBtn {
+.sidebar[data-density="rich"] .branchActions .branchRemoveBtn {
   background: color-mix(in srgb, var(--error) 30%, transparent);
   color: color-mix(in srgb, var(--error) 40%, var(--fg-primary));
 }
 
-.sidebar[data-density="rich"] .branchActions > .branchRemoveBtn:hover {
+.sidebar[data-density="rich"] .branchActions .branchRemoveBtn:hover {
   background: var(--error);
   color: var(--text-on-error);
 }
 
-.sidebar[data-density="rich"] .branchActions > button {
+.sidebar[data-density="rich"] .branchActions .branchActionControls > button {
   height: calc(var(--font-sm) * 1.4);
   min-height: 0;
   padding: 0 5px;
   font-size: var(--font-sm);
   line-height: 1;
 }
-.sidebar[data-density="rich"] .branchShortcut {
+
+/* Clean replaces the Merged badge on hover, so it takes the badge's text size. */
+.sidebar[data-density="rich"] .branchActions .branchActionControls > .branchCleanBtn {
+  font-size: var(--font-2xs);
+}
+.sidebar[data-density="rich"] .branchItem > .branchShortcut {
   position: absolute;
   top: 3px;
   right: var(--row-pad-x);
@@ -2848,20 +2854,11 @@ button[data-control-layout="row"].branchTabItem.active::before {
 
 /* While the quick switcher shows its hint, the hint replaces the facts under it
    instead of fading them out. */
-.sidebar[data-density="rich"] .branchShortcut[data-hint]:not([style*="none"]) ~ :is(.branchRichMeta, .mergedSummary),
+.sidebar[data-density="rich"] .branchShortcut[data-hint]:not([style*="none"]) ~ .branchRichMeta,
 .sidebar[data-density="rich"] .branchItem:has(> .branchShortcut[data-hint]:not([style*="none"])) :is(.branchAge, .branchUnmergedMarker) {
   visibility: hidden;
 }
 
-
-.mergedSummary {
-	font-size: var(--font-2xs);
-	display: flex;
-	align-items: center;
-	gap: 3px;
-	flex-shrink: 0;
-	white-space: nowrap;
-}
 
 .mergedCleanup {
 	background: transparent;

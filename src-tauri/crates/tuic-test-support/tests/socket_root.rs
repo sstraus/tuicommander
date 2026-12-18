@@ -112,7 +112,7 @@ fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn run_child(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> String {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut child = tuic_ipc::process::background_command(std::env::current_exe().unwrap());
     child
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(CHILD, "1");
@@ -415,7 +415,7 @@ fn child_in_dir_outside_one_test_per_process() {
 #[test]
 fn in_dir_refuses_a_process_that_runs_tests_in_parallel() {
     let _env = serialize();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut child = tuic_ipc::process::background_command(std::env::current_exe().unwrap());
     child
         .args([
             "--exact",

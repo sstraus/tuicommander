@@ -1,3 +1,4 @@
+use tuic_ipc::paths::CanonicalPath as _;
 // How a test process picks its scratch roots when nothing (no wrapper, no
 // nextest setup script) chose them first: the bare `cargo test` path.
 
@@ -6,7 +7,7 @@ use std::path::PathBuf;
 const CHILD: &str = "TUIC_TEMP_ROOTS_CHILD";
 
 fn run_child(test: &str, configure: impl FnOnce(&mut std::process::Command)) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut child = tuic_ipc::process::background_command(std::env::current_exe().unwrap());
     child.args(["--exact", test, "--nocapture"]).env(CHILD, "1");
     for key in [
         "TUIC_TEST_TMP_ROOT",
@@ -68,7 +69,7 @@ fn default_root_is_outside_the_checkout() {
     let checkout = running_checkout();
     if std::env::var_os("TUIC_TEST_TMP_BASE").is_none() {
         assert!(
-            !root.canonicalize().unwrap().starts_with(&checkout),
+            !root.canonical_path().unwrap().starts_with(&checkout),
             "{} is inside the checkout {}",
             root.display(),
             checkout.display()
@@ -144,13 +145,13 @@ fn child_sees_the_per_checkout_default() {
 // A relocated nextest archive can keep the compile-time source path. Ask Git
 // where this process is running, independently of the test support resolver.
 fn running_checkout() -> PathBuf {
-    let output = std::process::Command::new("git")
+    let output = tuic_ipc::process::background_command("git")
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
-        .canonicalize()
+        .canonical_path()
         .unwrap()
 }
 
@@ -158,7 +159,7 @@ fn running_checkout() -> PathBuf {
 #[test]
 fn shell_lib_hashes_the_checkout_like_tuic_test_support() {
     let checkout = running_checkout();
-    let output = std::process::Command::new("sh")
+    let output = tuic_ipc::process::background_command("sh")
         .arg("-c")
         .arg(". \"$1/scripts/test-tmp-lib.sh\" && tuic_checkout_hash \"$1\"")
         .arg("sh")

@@ -16,6 +16,9 @@ on:
 
 env:
   SCCACHE_IDLE_TIMEOUT: "0"
+  SCCACHE_GHA_ENABLED: "false"
+  SCCACHE_DIR: ${{ github.workspace }}-sccache
+  SCCACHE_CACHE_SIZE: "500M"
   RUST_VERSION: "1.99.1"
 
 jobs:
@@ -61,15 +64,15 @@ jobs:
 
       - name: Restore identical candidate package inputs
         id: reuse
-        if: ${{ !inputs.nightly }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.label }}
+          EVIDENCE_SELECTION: ${{ inputs.nightly && format('nightly-{0}', github.run_id) || 'release' }}
         run: bash scripts/reuse-candidate-packages.sh
 
       - name: Patch nightly version
-        if: inputs.nightly
+        if: inputs.nightly && steps.reuse.outputs.restored != 'true'
         shell: bash
         run: bash scripts/patch-nightly-version.sh
 
@@ -87,7 +90,7 @@ jobs:
         uses: jakoch/install-vulkan-sdk-action@655818d26aa39d663e587b5620dd26519358981f # v1.5.4
         with:
           vulkan_version: 1.4.309.0
-          cache: true
+          cache: false
           stripdown: true
 
       # The SDK action downloads x64 binaries; Ubuntu 22.04 has no glslc package.
@@ -168,7 +171,6 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Install Rust ${{ env.RUST_VERSION }}
         if: ${{ steps.reuse.outputs.restored != 'true' }}
@@ -180,20 +182,13 @@ jobs:
         if: ${{ steps.reuse.outputs.restored != 'true' }}
         uses: mozilla-actions/sccache-action@v0.0.10
 
-      - name: Rust cache
+      - name: Restore bounded compiler seed
+        id: compiler
         if: ${{ steps.reuse.outputs.restored != 'true' }}
-        uses: swatinem/rust-cache@v2
+        uses: ./.github/actions/compiler-cache
         with:
-          workspaces: './src-tauri -> target'
-          cache-on-failure: true
-          cache-directories: ${{ matrix.platform == 'windows-latest' && 'C:/t' || '' }}
+          slot: desktop
 
-      # A restored Windows build cache (C:/t) may hold a CMakeCache.txt from an
-      # older VS generator (e.g. VS 17 2022). When the runner image moves to a
-      # newer VS (18 2026), CMake aborts: "generator does not match the generator
-      # used previously". Drop the stale CMake config so whisper-rs-sys
-      # reconfigures against the current toolchain (sccache still caches the
-      # actual compiles, so the rebuild cost is minimal).
       - name: Clear stale CMake cache (Windows)
         if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
         shell: pwsh
@@ -268,7 +263,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ inputs.nightly && github.token || '' }}
           # sccache
-          SCCACHE_GHA_ENABLED: "true"
+          SCCACHE_GHA_ENABLED: "false"
           RUSTC_WRAPPER: "sccache"
           CARGO_INCREMENTAL: "0"
           CMAKE_C_COMPILER_LAUNCHER: "sccache"
@@ -327,7 +322,7 @@ jobs:
         run: bash scripts/check-linux-desktop-packages.sh src-tauri/target/release "${{ matrix.label }}"
 
       - name: Stage newly built candidate packages
-        if: ${{ !inputs.nightly && steps.reuse.outputs.restored != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' }}
         shell: bash
         env:
           ARTIFACT_PATHS: ${{ steps.package.outputs.artifactPaths }}
@@ -348,15 +343,6 @@ jobs:
           if [[ "$PLATFORM" == Linux-* ]]; then
             cp "src-tauri/target/release/bundle/SHA256SUMS-$PLATFORM.txt" "$stage/"
           fi
-
-      - uses: actions/upload-artifact@v6
-        if: ${{ !inputs.nightly }}
-        with:
-          name: ${{ steps.reuse.outputs.artifact }}
-          path: ${{ runner.temp }}/candidate-assets/
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
 
       - name: Attach packages to the candidate draft
         if: ${{ !inputs.nightly }}
@@ -382,3 +368,31 @@ jobs:
         run: |
           security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
           rm -f "$APPLE_API_KEY_PATH" 2>/dev/null || true
+
+      - name: Prepare successful desktop evidence
+        uses: ./.github/actions/job-evidence
+        with:
+          operation: save
+          job: desktop
+          workflow: .github/workflows/desktop-packages.yml
+          dimension: ${{ matrix.label }}
+          selection: ${{ inputs.nightly && format('nightly-{0}', github.run_id) || 'release' }}
+          payloads: ${{ format('[{0}]', toJSON(format('{0}/candidate-assets', runner.temp))) }}
+
+      - name: Save successful desktop evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: ${{ steps.reuse.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 14
+
+      - name: Save bounded default branch compiler seed
+        if: ${{ !cancelled() && steps.reuse.outputs.restored != 'true' && steps.compiler.outputs.hit != 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/compiler-cache
+        with:
+          operation: save
+          slot: desktop

@@ -291,7 +291,7 @@ fn snapshot(paths: &Paths, state: &AppState) -> Result<Snapshot, Error> {
 pub(crate) async fn change(state: &Arc<AppState>, change: Change) -> Result<Value, Error> {
     let result = change_owner(paths()?, change).await;
     if result.is_ok() {
-        crate::settings::api::publish_change(state, "telegram", true);
+        crate::settings_changes::publish_change(state, "telegram", true);
     }
     result
 }

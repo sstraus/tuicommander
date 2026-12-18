@@ -16,7 +16,7 @@ struct Bound {
 
 impl Bound {
     fn project(&self) -> PathBuf {
-        std::fs::canonicalize(self.dir.path()).unwrap()
+        tuic_ipc::paths::canonical_path(self.dir.path()).unwrap()
     }
     fn store_file(&self) -> PathBuf {
         self.project().join(".tuic-reference-stories.json")
@@ -34,7 +34,7 @@ fn bind(command: &str, args: &[String]) -> Bound {
         config.path().to_path_buf(),
     ));
     let dir = scratch();
-    let project = std::fs::canonicalize(dir.path()).unwrap();
+    let project = tuic_ipc::paths::canonical_path(dir.path()).unwrap();
     std::fs::write(
         config.path().join(SETTINGS_FILE),
         json!({ project.to_string_lossy(): { "command": command, "args": args } }).to_string(),
@@ -366,11 +366,12 @@ fn automatic_wiz_marker_selects_connector_without_deleting_native_plans() {
 fn actual_approved_wiz_selection_reads_connector_with_open_native_plan() {
     let entry = std::env::var("TUIC_TEST_WIZ_CONNECTOR").expect("explicit installed entry");
     let installation =
-        std::fs::canonicalize(Path::new(&entry).parent().unwrap().parent().unwrap()).unwrap();
+        tuic_ipc::paths::canonical_path(Path::new(&entry).parent().unwrap().parent().unwrap())
+            .unwrap();
     let bound = bind("unused", &[]);
     let project = bound.project();
     // A real repository boundary prevents the connector walking up to this checkout.
-    let git = std::process::Command::new("git")
+    let git = tuic_ipc::process::background_command("git")
         .args(["init", "-q"])
         .current_dir(&project)
         .output()
@@ -655,7 +656,7 @@ fn actual_wiz_process_preserves_individual_edit_capability_mapping() {
     let bound = bind("node", &[entry]);
     let project = bound.project();
     let run = |program: &str, args: &[&str]| {
-        let output = std::process::Command::new(program)
+        let output = tuic_ipc::process::background_command(program)
             .args(args)
             .current_dir(&project)
             .env("HOME", &project)

@@ -318,6 +318,7 @@ fn event_type_name(event: &AppEvent) -> &str {
         AppEvent::SessionSuspended { .. } => "session-suspended",
         AppEvent::TermAliasAssigned { .. } => "term-alias-assigned",
         AppEvent::PluginChanged { .. } => "plugin-changed",
+        AppEvent::CustomModsChanged(_) => crate::custom_mods::CHANGED,
         AppEvent::UpstreamStatusChanged { .. } => "upstream-status-changed",
         AppEvent::McpOAuthStart { .. } => "mcp-oauth-start",
         AppEvent::McpToast { .. } => "mcp-toast",
@@ -486,6 +487,7 @@ fn event_payload(event: &AppEvent) -> serde_json::Value {
         AppEvent::TermAliasAssigned { session_id, alias } => {
             serde_json::json!({ "session_id": session_id, "alias": alias })
         }
+        AppEvent::CustomModsChanged(change) => serde_json::json!(change),
         AppEvent::PluginChanged { plugin_ids } => {
             serde_json::json!({ "plugin_ids": plugin_ids })
         }

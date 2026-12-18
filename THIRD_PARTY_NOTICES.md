@@ -38,6 +38,7 @@ authors and communities behind each project.
 | dashmap | 6.2.1 | MIT |
 | deunicode | 1.6.2 | BSD-3-Clause |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
+| dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | flate2 | 1.1.10 | MIT OR Apache-2.0 |
 | futures | 0.3.33 | MIT OR Apache-2.0 |
 | futures-util | 0.3.33 | MIT OR Apache-2.0 |
@@ -91,6 +92,7 @@ authors and communities behind each project.
 | serde_json | 1.0.151 | MIT OR Apache-2.0 |
 | serde_yaml | 0.9.34+deprecated | MIT OR Apache-2.0 |
 | sha2 | 0.11.0 | MIT OR Apache-2.0 |
+| similar | 2.7.0 | Apache-2.0 |
 | snow | 0.10.0 | Apache-2.0 OR MIT |
 | sourcemap | 9.3.2 | BSD-3-Clause |
 | ssh2-config | 0.8.2 | MIT |
@@ -244,7 +246,7 @@ Counts below collapse equivalent SPDX expressions (`MIT OR Apache-2.0` ≡ `Apac
 |---------|-------|
 | MIT OR Apache-2.0 | 86 |
 | MIT | 71 |
-| Apache-2.0 | 8 |
+| Apache-2.0 | 9 |
 | Unlicense OR MIT | 7 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 4 |
 | BSD-3-Clause | 4 |
@@ -253,6 +255,7 @@ Counts below collapse equivalent SPDX expressions (`MIT OR Apache-2.0` ≡ `Apac
 | Apache-2.0 OR ISC OR MIT | 1 |
 | BSD-2-Clause | 1 |
 | CC0-1.0 | 1 |
+| CC0-1.0 OR MIT-0 OR Apache-2.0 | 1 |
 | MIT OR Apache-2.0 AND Apache-2.0 | 1 |
 | MIT OR BSD-3-Clause | 1 |
 | MPL-2.0 | 1 |

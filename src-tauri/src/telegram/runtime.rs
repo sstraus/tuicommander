@@ -163,6 +163,13 @@ impl Runtime {
         }
         match input {
             Input::Register {} => unreachable!(),
+            Input::NeedsYou {} => crate::boss_attention::load(self.state.clone(), false)
+                .await
+                .map(|snapshot| json!(snapshot))
+                .map_err(|error| {
+                    tracing::warn!(source="telegram", %error, "Cannot read Needs you");
+                    Error::State
+                }),
             Input::Unregister {} => {
                 if self.registered_peer() != Some(caller) {
                     return Err(Error::NotRegistered);

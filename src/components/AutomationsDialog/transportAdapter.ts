@@ -2,10 +2,12 @@ import { invoke } from "../../invoke";
 import { rpc } from "../../transport";
 import type {
 	AutomationAction,
+	AutomationActivityAlert,
 	AutomationAdapter,
 	AutomationDefinition,
 	AutomationListItem,
 	AutomationRun,
+	AutomationTargetChoice,
 	AutomationTemplate,
 	DefinitionSchedulePreview,
 	RunReceipt,
@@ -21,6 +23,8 @@ export function createAutomationAdapter(connectionId?: string): AutomationAdapte
 			: invoke<T>("automation_action", { input });
 	}
 	return {
+		targets: () => call<AutomationTargetChoice[]>({ action: "targets" }),
+		activityAlerts: () => call<AutomationActivityAlert[]>({ action: "activity_alerts" }),
 		profiles: () => call<string[]>({ action: "profiles" }),
 		templates: () => call<AutomationTemplate[]>({ action: "templates" }),
 		template: (template_id, repository, run_config, timezone) =>
@@ -31,12 +35,13 @@ export function createAutomationAdapter(connectionId?: string): AutomationAdapte
 				run_config,
 				timezone: timezone || null,
 			}),
-		list: () => call<AutomationListItem[]>({ action: "list" }),
+		list: (bot_id) => call<AutomationListItem[]>({ action: "list", bot_id }),
 		run: (id) => call<AutomationRun>({ action: "run", id }),
 		save: (definition, create) => call<AutomationDefinition>({ action: create ? "create" : "update", definition }),
 		setEnabled: (id, enabled) => call<void>({ action: enabled ? "resume" : "pause", id }),
 		remove: (id) => call<void>({ action: "delete", id }),
 		runNow: (id) => call<RunReceipt>({ action: "run_now", id }),
+		dismissFailure: (run_id) => call<void>({ action: "dismiss_failure", run_id }),
 		history: (id, offset = 0, limit = 50, groupFailures = false) =>
 			call<AutomationRun[]>({
 				action: "list_runs",

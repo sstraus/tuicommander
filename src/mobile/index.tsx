@@ -2,6 +2,7 @@
 import { ErrorBoundary, render } from "solid-js/web";
 import { CrashScreen } from "../components/CrashScreen/CrashScreen";
 import { appLogger } from "../stores/appLogger";
+import { logWindowError } from "../utils/logWindowError";
 import MobileApp from "./MobileApp";
 import { installResumeDiagnostics } from "./resumeDiagnostics";
 import "./mobile.css";
@@ -9,13 +10,7 @@ import "./mobile.css";
 installResumeDiagnostics();
 
 // Global error handlers
-window.addEventListener("error", (event) => {
-	appLogger.error("app", `Uncaught: ${event.message}`, {
-		filename: event.filename,
-		lineno: event.lineno,
-		colno: event.colno,
-	});
-});
+window.addEventListener("error", logWindowError);
 
 window.addEventListener("unhandledrejection", (event) => {
 	const reason = event.reason instanceof Error ? event.reason.message : String(event.reason);

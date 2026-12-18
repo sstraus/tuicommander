@@ -67,6 +67,7 @@ impl NativeHost {
                     &effect,
                     &runtime,
                     bound.context.workspace_path().into(),
+                    &state.workflow_runtime.factory_credentials,
                 )
                 .await?;
             Self::model_observation(&bound, &effect, output)
@@ -102,6 +103,7 @@ impl NativeHost {
                     &effect,
                     &runtime,
                     bound.context.workspace_path().into(),
+                    &state.workflow_runtime.factory_credentials,
                 )
                 .await?;
             Self::model_observation(&bound, &effect, output)

@@ -163,13 +163,14 @@ mod ego_account_tests {
         let session = "0198c7f4-9c1f-7a2b-8c3d-4e5f60718293";
         let directory = home.path().join("sessions").join(session);
         std::fs::create_dir_all(&directory).unwrap();
-        let mut child =
-            std::process::Command::new(crate::test_support::env_readable_system_binary("bash"))
-                .args(["-c", "read -r line"])
-                .env("EGO_HOME", home.path())
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
+        let mut child = tuic_ipc::process::background_command(
+            crate::test_support::env_readable_system_binary("bash"),
+        )
+        .args(["-c", "read -r line"])
+        .env("EGO_HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
         // The shell blocks on its owned stdin; no timing sleeps or live ego data.
         let pid = child.id();
         let lease = directory.join("lease");

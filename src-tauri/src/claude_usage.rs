@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(feature = "desktop")]
 use tauri::State;
+use tuic_ipc::paths::CanonicalPath as _;
 
 // ---------------------------------------------------------------------------
 // API types (from Anthropic OAuth usage endpoint)
@@ -1551,7 +1552,7 @@ fn session_stats_from_dir_blocking(
     {
         *SESSION_FILE_STATS.scan_thread.lock() = Some(std::thread::current().id());
     }
-    let projects_root = match projects_dir.canonicalize() {
+    let projects_root = match projects_dir.canonicalize_verbatim() {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(SessionStats::default());
@@ -2279,7 +2280,7 @@ mod tests {
 
     async fn wait_for_usage_event(state: &crate::AppState, path: &Path) {
         // Production watches the canonical projects root, so event paths use it too.
-        let path = path.canonicalize().unwrap();
+        let path = path.canonical_path().unwrap();
         // Setup only: the next assertion is about incremental parsing, not the
         // operating system's watcher delivery latency under machine load.
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -2394,7 +2395,7 @@ mod tests {
         SESSION_FILE_STATS.with(|stats| assert_eq!(stats.get(), 1));
         // Recorded in Windows CI 40150611058 and 40331854991: a project
         // directory Modify(Any) does not mean every transcript changed.
-        let canonical_project = project.canonicalize().unwrap();
+        let canonical_project = project.canonical_path().unwrap();
         {
             let scan = state.claude_usage_scan.lock();
             scan.events.lock().record(

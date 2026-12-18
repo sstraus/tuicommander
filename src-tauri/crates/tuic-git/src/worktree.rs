@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// Represents a git worktree
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,7 +27,7 @@ static NEXT_WARM_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 fn warm_key(path: &Path) -> String {
     let parent = path.parent().unwrap_or(path);
-    std::fs::canonicalize(parent)
+    tuic_ipc::paths::canonicalize_verbatim(parent)
         .unwrap_or_else(|_| parent.to_path_buf())
         .join(path.file_name().unwrap_or_default())
         .to_string_lossy()
@@ -836,12 +837,12 @@ fn initialized_main_submodule(base_repo: &Path, destination: &Path) -> bool {
         Ok(module_gitdir),
         Ok(base_gitdir),
     ) = (
-        Path::new(&module_root).canonicalize(),
-        destination.canonicalize(),
-        Path::new(&superproject_root).canonicalize(),
-        base_repo.canonicalize(),
-        Path::new(&module_gitdir).canonicalize(),
-        Path::new(&base_gitdir).canonicalize(),
+        Path::new(&module_root).canonicalize_verbatim(),
+        destination.canonicalize_verbatim(),
+        Path::new(&superproject_root).canonicalize_verbatim(),
+        base_repo.canonicalize_verbatim(),
+        Path::new(&module_gitdir).canonicalize_verbatim(),
+        Path::new(&base_gitdir).canonicalize_verbatim(),
     )
     else {
         return false;
@@ -1179,6 +1180,63 @@ pub fn workspace_commits_outside_default(
     let tip = rev_at(Path::new(&workspace.path), "HEAD")?;
     let count = commits_outside_integration(repo, &tip, &bases)?;
     Ok((describe_bases(&bases), count))
+}
+
+/// Read-only archive review, using exactly the integration refs of the checklist count.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WorkspaceOutsideCommit {
+    pub hash: String,
+    pub subject: String,
+    pub author_date: String,
+    pub pushed: Option<bool>,
+}
+
+pub fn workspace_outside_commit_summaries(
+    repo: &Path,
+    workspace_id: &str,
+) -> Result<Vec<WorkspaceOutsideCommit>, String> {
+    let workspace = resolve_removable_workspace(repo, workspace_id)?;
+    let default = get_remote_default_branch(&repo.to_string_lossy())?;
+    let bases = integration_bases(repo, &default);
+    if bases.is_empty() {
+        return Err(format!("default branch '{default}' was not found"));
+    }
+    let tip = rev_at(Path::new(&workspace.path), "HEAD")?;
+    if is_ancestor(repo, &tip, "HEAD")? {
+        return Ok(Vec::new());
+    }
+    let unpushed = git_cmd(repo)
+        .args(["rev-list", &tip, "--not", "--remotes"])
+        .run()
+        .ok()
+        .map(|out| {
+            out.stdout
+                .lines()
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        });
+    let mut args = vec!["log", "-n", "20", "--format=%H%x00%s%x00%aI", &tip, "--not"];
+    args.extend(bases.iter().map(String::as_str));
+    let output = git_cmd(repo)
+        .args(args)
+        .run()
+        .map_err(|error| error.to_string())?;
+    output
+        .stdout
+        .lines()
+        .map(|line| {
+            let fields = line.split('\0').collect::<Vec<_>>();
+            if fields.len() != 3 {
+                return Err("Cannot read archive commit summary".into());
+            }
+            Ok(WorkspaceOutsideCommit {
+                hash: fields[0].into(),
+                subject: fields[1].into(),
+                author_date: fields[2].into(),
+                pushed: unpushed.as_ref().map(|hashes| !hashes.contains(fields[0])),
+            })
+        })
+        .collect()
 }
 
 /// Strict trunk reachability for batch cleanup. The main checkout's current HEAD
@@ -5220,7 +5278,7 @@ fn checkout_lease(admin: &Path, exclusive: bool) -> Result<std::fs::File, String
 
 /// Acquire before starting a terminal/attachment and hold until it closes.
 pub fn claim_checkout_use(cwd: &Path) -> Result<Option<std::fs::File>, String> {
-    let cwd = cwd.canonicalize().map_err(|error| {
+    let cwd = cwd.canonicalize_verbatim().map_err(|error| {
         format!(
             "Working directory {} is unavailable: {error}",
             cwd.display()
@@ -5252,7 +5310,9 @@ pub fn safe_checkout_stamp(repo: &Path, path: &str, fingerprint: &str) -> Result
         .ok_or("Missing linked worktree registration")?;
     let mut stamp = Sha256::new();
     for path in [repo, Path::new(path), admin.as_path()] {
-        let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+        let canonical = path
+            .canonicalize_verbatim()
+            .map_err(|error| error.to_string())?;
         stamp.update(canonical.as_os_str().as_encoded_bytes());
         stamp.update([0]);
     }
@@ -5410,7 +5470,8 @@ pub(crate) fn checkout_inventory(
             .cmp(&is_archived_checkout(Path::new(&b.path)))
             .then_with(|| a.path.cmp(&b.path))
     });
-    let pool = archive_pool.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let pool = archive_pool
+        .map(|p| tuic_ipc::paths::canonicalize_verbatim(p).unwrap_or_else(|_| p.to_path_buf()));
     for entry in entries {
         // Bare metadata is a registration anchor, not an unavailable checkout.
         if entry.bare {
@@ -5419,7 +5480,7 @@ pub(crate) fn checkout_inventory(
         let path = Path::new(&entry.path);
         let parent = path
             .parent()
-            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+            .map(|p| tuic_ipc::paths::canonicalize_verbatim(p).unwrap_or_else(|_| p.to_path_buf()));
         // Archive writes beside the checkout, which may be external or belong
         // to an earlier storage setting. Its durable completion marker proves
         // ownership; the __archived basename alone does not.
@@ -5708,10 +5769,10 @@ pub fn validate_branch_worktree_path(repo_path: &str, worktree_path: &str) -> Re
         return Err("worktree_path must be an absolute path".into());
     }
     let canonical = path
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|error| format!("resolve worktree: {error}"))?;
     let repo = Path::new(repo_path)
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|error| format!("resolve repository: {error}"))?;
     if canonical == repo {
         return Err("worktree must be an isolated branch checkout".into());
@@ -5719,7 +5780,7 @@ pub fn validate_branch_worktree_path(repo_path: &str, worktree_path: &str) -> Re
     let registered = get_worktree_paths_raw(repo_path)?;
     if !registered.values().any(|worktree| {
         Path::new(&worktree.path)
-            .canonicalize()
+            .canonicalize_verbatim()
             .is_ok_and(|registered| registered == canonical)
     }) {
         return Err("worktree is not a registered branch checkout".into());
@@ -6344,7 +6405,7 @@ fn move_registered_checkout(
         .map_err(|error| format!("Cannot inspect submodules before archive: {error}"))?;
     // A module repository inside the checkout (an embedded clone) moves with it and
     // needs no repair; only gitdirs outside it hold the old path.
-    let checkout = std::fs::canonicalize(old)
+    let checkout = tuic_ipc::paths::canonicalize_verbatim(old)
         .map_err(|error| format!("Cannot resolve checkout before archive: {error}"))?;
     let mut module_gitdirs = Vec::new();
     for line in submodules.stdout.lines() {
@@ -6359,7 +6420,8 @@ fn move_registered_checkout(
             .map_or(description, |(path, _)| path);
         let gitdir = rev_at(&old.join(relative), "--absolute-git-dir")?;
         // Both sides canonical: git prints `C:/…` where canonicalize gives `\\?\C:\…`.
-        let inside = std::fs::canonicalize(&gitdir).is_ok_and(|dir| dir.starts_with(&checkout));
+        let inside = tuic_ipc::paths::canonicalize_verbatim(&gitdir)
+            .is_ok_and(|dir| dir.starts_with(&checkout));
         if !inside {
             module_gitdirs.push((relative.to_string(), gitdir));
         }
@@ -6455,10 +6517,14 @@ pub fn retire_archived_branch(
         .args(["worktree", "list", "--porcelain"])
         .run()
         .map_err(|error| format!("Cannot list branch checkouts: {error}"))?;
-    let archived = std::fs::canonicalize(archived_path).map_err(|error| error.to_string())?;
+    let archived =
+        tuic_ipc::paths::canonicalize_verbatim(archived_path).map_err(|error| error.to_string())?;
     if parse_worktree_entries(&listed.stdout).iter().any(|entry| {
         entry.branch.as_deref() == Some(branch)
-            && std::fs::canonicalize(&entry.path).ok().as_deref() != Some(archived.as_path())
+            && tuic_ipc::paths::canonicalize_verbatim(&entry.path)
+                .ok()
+                .as_deref()
+                != Some(archived.as_path())
     }) {
         return Err(format!("'{branch}' is checked out elsewhere"));
     }
@@ -6611,7 +6677,8 @@ fn archive_worktree_at_impl(
         let unmerged_commits = unmerged_commit_count(base_repo, &tip).filter(|count| *count > 0);
         let record = ArchiveRecord {
             archived_at: clock()?,
-            path: std::fs::canonicalize(&archive_dest).map_err(|error| error.to_string())?,
+            path: tuic_ipc::paths::canonicalize_verbatim(&archive_dest)
+                .map_err(|error| error.to_string())?,
             branch: workspace.branch.clone(),
             tip,
             reason: unmerged_commits.map(|_| "recycled with unmerged commits".to_string()),
@@ -6794,7 +6861,8 @@ pub fn sweep_archived_worktrees(
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .ok_or("archive time is not recorded; keep legacy archive")?;
-            let canonical = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+            let canonical =
+                tuic_ipc::paths::canonicalize_verbatim(path).map_err(|error| error.to_string())?;
             if canonical != record.path
                 || !is_archived_checkout(&canonical)
                 || std::fs::read_to_string(admin.join("tuic-allocation"))
@@ -6869,7 +6937,7 @@ pub fn sweep_archived_worktrees(
 /// These are the user's own scripts — `pnpm install`, `cargo build`, a cleanup
 /// hook — so the deadline is not there to bound how long a build may take. It is
 /// there for the script that will never finish: one reading a stdin it can never
-/// be given (`apply_no_window` leaves no window to type into, which is what
+/// be given (`background_command` leaves no window to type into, which is what
 /// issue #7 reported), or waiting on a lock nobody will release. Fifteen minutes
 /// sits above any plausible cold-cache install-and-build, so no real setup dies
 /// on it.
@@ -6952,7 +7020,7 @@ fn run_shell_script(
         ("sh", "-c")
     };
 
-    let mut cmd = std::process::Command::new(shell);
+    let mut cmd = tuic_ipc::process::background_command(shell);
     cmd.arg(flag).arg(script).current_dir(cwd);
     let path = tuic_core::cli::enriched_path();
     #[cfg(windows)]
@@ -6973,7 +7041,6 @@ fn run_shell_script(
     #[cfg(windows)]
     let path = windows_hook_path(&path);
     cmd.env("PATH", path);
-    tuic_core::cli::apply_no_window(&mut cmd);
     #[cfg(test)]
     let invocation = format!(
         "argv={:?} {:?}; cwd={:?}",
@@ -7054,7 +7121,7 @@ mod tests {
         base_branch_of, dirty_worktree_with, setup_test_repo, worktree_with,
     };
     use std::fs;
-    use std::process::Command;
+
     use tempfile::TempDir;
     use tuic_test_support::{fail_with_stderr_script, print_file_script, touch_script};
 
@@ -7343,13 +7410,13 @@ mod tests {
             let missing_spelling = tuic_core::path_spelling::portable_spelling(
                 &root
                     .path()
-                    .canonicalize()
+                    .canonical_path()
                     .unwrap()
                     .join("missing")
                     .to_string_lossy(),
             );
             let live_spelling = tuic_core::path_spelling::portable_spelling(
-                &live.canonicalize().unwrap().to_string_lossy(),
+                &live.canonical_path().unwrap().to_string_lossy(),
             );
             for from in [&base, &live] {
                 for (backend, reader) in [
@@ -7477,7 +7544,7 @@ mod tests {
                 row.path
                     == tuic_core::path_spelling::portable_spelling(
                         &checkout
-                            .canonicalize()
+                            .canonical_path()
                             .unwrap_or(checkout.clone())
                             .to_string_lossy(),
                     )
@@ -7519,8 +7586,8 @@ mod tests {
         let inventory = GixGitReads::new().worktree_inventory(&alias, None).unwrap();
         let row = &inventory.worktree_paths["feature"];
         assert_eq!(
-            Path::new(&row.path).canonicalize().unwrap(),
-            linked.canonicalize().unwrap()
+            Path::new(&row.path).canonical_path().unwrap(),
+            linked.canonical_path().unwrap()
         );
         assert_eq!(
             resolve_removable_workspace(&alias, "feature").unwrap(),
@@ -7651,9 +7718,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             Path::new(&sidebar.worktree_paths["duplicate"].path)
-                .canonicalize()
+                .canonical_path()
                 .unwrap(),
-            live.canonicalize().unwrap()
+            live.canonical_path().unwrap()
         );
         assert_eq!(
             resolve_removable_workspace(repo.path(), "duplicate").unwrap(),
@@ -8628,10 +8695,11 @@ mod tests {
     fn non_stale_creation_failure_preserves_git_error_1437() {
         let repo = setup_test_repo();
         assert!(
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         let config = WorktreeConfig {
             task_name: "invalid-base".into(),
@@ -8655,10 +8723,11 @@ mod tests {
     fn stale_cleanup_removes_directory_and_contents_1437() {
         let repo = setup_test_repo();
         assert!(
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         let stale = repo.path().join("stale/nested");
         fs::create_dir_all(&stale).unwrap();
@@ -8673,10 +8742,11 @@ mod tests {
     fn clean_submodule_has_no_unpushed_commits_1437() {
         let (_temp, repo, _) = workspace_fixture();
         assert!(
-            repo.as_path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.as_path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         add_populated_submodule(&repo);
         let path = add_worktree(&repo, "zero-unpushed");
@@ -8702,10 +8772,11 @@ mod tests {
     fn unsafe_submodule_declarations_cannot_escape_admin_root_1437() {
         let repo = setup_test_repo();
         assert!(
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         let admin = repo.path().join(".git");
         for (name, path) in [("../outside", "module"), ("module", "../outside")] {
@@ -9540,7 +9611,7 @@ mod tests {
             .expect("Failed to create worktree");
 
         // Lock the worktree simulating an active agent
-        Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(repo.path())
             .args([
                 "worktree",
@@ -9584,7 +9655,7 @@ mod tests {
             .expect("Failed to create worktree");
 
         // Lock the worktree
-        Command::new("git")
+        tuic_ipc::process::background_command("git")
             .current_dir(repo.path())
             .args([
                 "worktree",
@@ -11313,7 +11384,7 @@ branch refs/heads/feat
     #[tokio::test]
     async fn detect_orphan_worktrees_runs_as_async_command() {
         let repo = TempDir::new().expect("temp repo");
-        let status = Command::new("git")
+        let status = tuic_ipc::process::background_command("git")
             .args(["init", "--quiet"])
             .arg(repo.path())
             .status()
@@ -11414,12 +11485,12 @@ branch refs/heads/feat
         let resolved_beta =
             super::resolve_workspace(repo.path(), "feat-beta").expect("beta resolves");
         assert_eq!(
-            std::fs::canonicalize(&resolved_alpha.path).expect("canonical alpha"),
-            std::fs::canonicalize(&alpha).expect("canonical alpha dir"),
+            tuic_ipc::paths::canonical_path(&resolved_alpha.path).expect("canonical alpha"),
+            tuic_ipc::paths::canonical_path(&alpha).expect("canonical alpha dir"),
         );
         assert_eq!(
-            std::fs::canonicalize(&resolved_beta.path).expect("canonical beta"),
-            std::fs::canonicalize(&beta).expect("canonical beta dir"),
+            tuic_ipc::paths::canonical_path(&resolved_beta.path).expect("canonical beta"),
+            tuic_ipc::paths::canonical_path(&beta).expect("canonical beta dir"),
         );
         assert_ne!(
             resolved_alpha.path, resolved_beta.path,
@@ -11462,8 +11533,8 @@ branch refs/heads/feat
         let still_there =
             super::resolve_workspace(repo.path(), "feat-survivor").expect("sibling resolves");
         assert_eq!(
-            std::fs::canonicalize(&still_there.path).expect("canonical"),
-            std::fs::canonicalize(&survivor).expect("canonical"),
+            tuic_ipc::paths::canonical_path(&still_there.path).expect("canonical"),
+            tuic_ipc::paths::canonical_path(&survivor).expect("canonical"),
         );
         assert!(
             super::resolve_workspace(repo.path(), "feat-doomed").is_err(),
@@ -12163,10 +12234,11 @@ branch refs/heads/feat
         assert!(clone.starts_with("feat-auth--"), "{clone}");
         let repo = setup_test_repo();
         assert!(
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         for generated in [name, clone] {
             git_cmd(repo.path())
@@ -12182,10 +12254,11 @@ branch refs/heads/feat
     fn fetch_remote_refreshes_the_requested_tracking_ref_1450() {
         let (_temp, repo, _) = workspace_fixture();
         assert!(
-            repo.as_path()
-                .canonicalize()
-                .unwrap()
-                .starts_with(tuic_test_support::test_temp_root().canonicalize().unwrap())
+            repo.as_path().canonical_path().unwrap().starts_with(
+                tuic_test_support::test_temp_root()
+                    .canonical_path()
+                    .unwrap()
+            )
         );
         git_cmd(&repo).args(["branch", "-M", "main"]).run().unwrap();
         let origin = add_origin(&repo);
@@ -12393,27 +12466,14 @@ branch refs/heads/feat
     /// count would report "2 before, 2 after" as unchanged even if one child
     /// had been reaped and a different one leaked in the same window.
     ///
-    /// Unix-only, like its caller: `ps` and the zombie state are both POSIX,
-    /// and without the gate this is dead code the Windows job warns about.
+    /// Unix-only, like its caller: the zombie state is POSIX, and without the
+    /// gate this is dead code the Windows job warns about. Read natively
+    /// (`tuic_core::process_info`), never by exec'ing `ps`: sandboxed hosts
+    /// refuse to run the setuid `ps`, which used to fail this test there.
     #[cfg(unix)]
     fn own_zombie_pids() -> Vec<u32> {
-        let ps = Command::new("ps")
-            .args(["-o", "pid=,ppid=,stat=", "-ax"])
-            .output()
-            .expect("ps");
-        let table = String::from_utf8_lossy(&ps.stdout);
-        let mine = std::process::id().to_string();
-        table
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                let pid = fields.next()?;
-                if fields.next()? != mine {
-                    return None;
-                }
-                fields.next()?.starts_with('Z').then(|| pid.parse().ok())?
-            })
-            .collect()
+        tuic_core::process_info::zombie_children(std::process::id())
+            .expect("list this process's zombie children")
     }
 
     /// End-to-end companion to `test_fetch_local_branch_with_slash_is_noop`:
@@ -12906,8 +12966,8 @@ branch refs/heads/feat
                 .is_symlink()
         );
         assert_eq!(
-            fs::canonicalize(created.path.join("stories/active.md")).unwrap(),
-            fs::canonicalize(repo.join("stories/active.md")).unwrap()
+            tuic_ipc::paths::canonical_path(created.path.join("stories/active.md")).unwrap(),
+            tuic_ipc::paths::canonical_path(repo.join("stories/active.md")).unwrap()
         );
     }
 
@@ -14012,13 +14072,13 @@ branch refs/heads/feat
         .unwrap();
         let reported = rev_at(&destination, "--absolute-git-dir").unwrap();
         #[cfg(unix)]
-        let expected = format!("{}/.git", repo.canonicalize().unwrap().display());
+        let expected = format!("{}/.git", repo.canonical_path().unwrap().display());
         #[cfg(windows)]
         let expected = format!("{}/.git", repo.display().to_string().replace('\\', "/"));
         assert_eq!(reported, expected);
         assert_eq!(
-            Path::new(&reported).canonicalize().unwrap(),
-            repo.join(".git").canonicalize().unwrap()
+            Path::new(&reported).canonical_path().unwrap(),
+            repo.join(".git").canonical_path().unwrap()
         );
 
         let error = preserve_submodule_refs(&repo, &path, "modules/local").unwrap_err();
@@ -16518,7 +16578,7 @@ branch refs/heads/feat
         #[cfg(unix)]
         let expected = format!(
             "{}/literal-1295",
-            _temp.path().canonicalize().unwrap().display()
+            _temp.path().canonical_path().unwrap().display()
         );
         #[cfg(windows)]
         let expected = format!(
@@ -16527,8 +16587,10 @@ branch refs/heads/feat
         );
         assert_eq!(query.worktree_paths, vec![expected]);
         assert_eq!(
-            Path::new(&query.worktree_paths[0]).canonicalize().unwrap(),
-            wt.canonicalize().unwrap()
+            Path::new(&query.worktree_paths[0])
+                .canonical_path()
+                .unwrap(),
+            wt.canonical_path().unwrap()
         );
         git_cmd(&repo)
             .args(["update-ref", &query.archive_ref, &query.tip])
@@ -16596,7 +16658,7 @@ branch refs/heads/feat
             #[cfg(unix)]
             let expected = format!(
                 "{}/{branch}",
-                _temp.path().canonicalize().unwrap().display()
+                _temp.path().canonical_path().unwrap().display()
             );
             #[cfg(windows)]
             let expected = format!(
@@ -16605,8 +16667,10 @@ branch refs/heads/feat
             );
             assert_eq!(query.worktree_paths, vec![expected]);
             assert_eq!(
-                Path::new(&query.worktree_paths[0]).canonicalize().unwrap(),
-                own.canonicalize().unwrap()
+                Path::new(&query.worktree_paths[0])
+                    .canonical_path()
+                    .unwrap(),
+                own.canonical_path().unwrap()
             );
         }
     }
@@ -18113,7 +18177,7 @@ branch refs/heads/feat
                 continue;
             }
             let mut command = if shell {
-                let mut command = std::process::Command::new("cmd");
+                let mut command = tuic_ipc::process::background_command("cmd");
                 command.args(["/C", "git fetch --prune origin"]);
                 command
             } else {
@@ -18122,7 +18186,7 @@ branch refs/heads/feat
                 } else {
                     git.clone()
                 };
-                let mut command = std::process::Command::new(program);
+                let mut command = tuic_ipc::process::background_command(program);
                 if mode == "no-optional-locks" {
                     command.arg("--no-optional-locks");
                 }
@@ -18130,7 +18194,6 @@ branch refs/heads/feat
                 command
             };
             command.current_dir(&worktree).env("PATH", &path);
-            tuic_core::cli::apply_no_window(&mut command);
             let invocation = format!(
                 "argv={:?} {:?}; cwd={:?}",
                 command.get_program(),
@@ -19038,7 +19101,10 @@ pub fn detect_orphan_worktrees_blocking(repo_path: String) -> Result<Vec<String>
     let mut orphans = Vec::new();
     let temp_roots = tuic_core::temp_paths::recognized_temp_roots();
     for path in parse_orphan_worktrees(&out.stdout) {
-        if tuic_core::temp_paths::is_under_temp_roots(Path::new(&path), &temp_roots) {
+        let candidate = Path::new(&path);
+        if tuic_core::temp_paths::is_under_temp_roots(candidate, &temp_roots)
+            && !tuic_core::temp_paths::is_persistent_test_fixture(candidate)
+        {
             continue;
         }
         // Detached describes HEAD, not branch lifetime. A non-default branch

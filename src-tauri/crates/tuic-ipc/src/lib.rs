@@ -3,6 +3,8 @@
 pub mod app_instance;
 pub mod hook_clock;
 pub mod http;
+pub mod paths;
+pub mod process;
 
 /// Backend deadlines shared with the CLI and stdio bridge.
 pub const SECRET_FORM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);

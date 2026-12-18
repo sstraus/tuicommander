@@ -1,6 +1,6 @@
 # Git Worktrees
 
-TUICommander uses git worktrees to give each branch an isolated working directory.
+TUICommander uses Git worktrees to give each branch an isolated working directory. History and diffs support both SHA-1 and SHA-256 repositories. CI checks and pull request reviews use the full commit ID.
 
 ## What Are Worktrees?
 
@@ -191,6 +191,8 @@ A local merge uses `--no-edit` for a clean fast-forward or merge commit. If conf
 
 ### Uncommitted work in the worktree
 
+The **Archive workspace** dialog lets you expand each failed check to review uncommitted files, commits outside the integration refs, and open sessions. Expand a file for a read-only inline diff, or a commit for its changed files and diffs. **Open in Git panel** closes the dialog and selects that workspace; **Go to tab** focuses an available session. Lists show up to 50 files and 20 commits, with an explicit remainder. Passing and unavailable checks stay plain rows. Archive/Delete decisions and their backend recheck are unchanged.
+
 Before manual removal, the confirmation distinguishes a branch with no commits of its own from one whose commits were merged. It names live terminal sessions and counts uncommitted and untracked files. Confirming still allows removal; review the warnings before proceeding. Automatic PR-close deletion keeps a worktree with live sessions or local changes and logs why it was skipped.
 
 Both **Archive** and **Delete** remove the worktree, so one-click cleanup asks before merging when the worktree is not known to be clean or has a live terminal session. The confirmation names the sessions and what happens to the files: archived files travel to `__archived/`, deleted files do not come back. If the check itself cannot run, cleanup stops. Post-merge cleanup uses the same review before moving or deleting the checkout.
@@ -247,6 +249,8 @@ Right-click a terminal tab → **Move to Worktree** to move it to a different wo
 Also available via **Command Palette** — type "move to worktree" to see available targets for the active terminal.
 
 ## Removing Worktrees
+
+If another tool removes a worktree or deletes its directory, the sidebar refreshes automatically. A missing directory can still have a Git registration. Check worktree diagnostics before you remove that registration.
 
 - **Sidebar `×` button** on a non-main branch — Removes worktree and branch entry
 - **Right-click → Delete Worktree** — Context menu option

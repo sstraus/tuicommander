@@ -91,7 +91,7 @@ export function createSessionCopyItems(
 			);
 		}
 	};
-	const valueMenuItems = (): ContextMenuItem[] => {
+	const valueMenuItems = (kind?: "alias"): ContextMenuItem[] => {
 		const id = terminalId();
 		const term = menuTerminal();
 		const sessionId = term?.sessionId;
@@ -108,7 +108,7 @@ export function createSessionCopyItems(
 			void copyId(kind, value);
 		};
 		return [
-			...(sessionId
+			...(sessionId && !kind
 				? [
 						{
 							label: t("tabBar.session", "Session: {session}", { session: sessionId }),
@@ -117,10 +117,10 @@ export function createSessionCopyItems(
 						},
 					]
 				: []),
-			...(alias
+			...(alias && kind === "alias"
 				? [
 						{
-							label: t("tabBar.alias", "Alias: {alias}", { alias }),
+							label: t("tabBar.copyAliasValue", "Copy alias: {alias}", { alias }),
 							title: alias,
 							action: () => copyDisplayed("alias", alias),
 						},

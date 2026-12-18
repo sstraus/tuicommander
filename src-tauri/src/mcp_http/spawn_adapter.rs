@@ -102,6 +102,8 @@ pub(super) fn into_request(
     wire: &serde_json::Value,
 ) -> Result<SpawnRequest, serde_json::Value> {
     let AgentAction::Spawn {
+        work_item,
+        engagement_note,
         prompt,
         pty_description,
         cwd,
@@ -132,8 +134,15 @@ pub(super) fn into_request(
             );
         }
     }
-    let prompt =
-        prompt.ok_or_else(|| serde_json::json!({"error":"Action 'spawn' requires 'prompt'"}))?;
+    let prompt = match prompt {
+        Some(prompt) => prompt,
+        None if work_item.is_some() => "Work on the referenced item.".into(),
+        None => {
+            return Err(
+                serde_json::json!({"error":"Action 'spawn' requires 'prompt' or 'work_item'"}),
+            );
+        }
+    };
     let env = match env {
         Some(env) => env.into_iter().map(|(key, value)| {
             if let serde_json::Value::String(value) = value {
@@ -169,6 +178,10 @@ pub(super) fn into_request(
         None => None,
     };
     Ok(SpawnRequest {
+        handoff: crate::bots::handoff::Handoff {
+            work_item,
+            engagement_note,
+        },
         prompt,
         keep_open: keep_open.unwrap_or(false),
         env,
@@ -213,5 +226,66 @@ pub(crate) fn response(result: Result<SpawnedSession, SpawnError>) -> serde_json
             }
             response
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bots::handoff::{Handoff, NOTE_MAX_CHARS};
+    use crate::bots::work::{Source, WorkItemRef};
+    // Catches: transport dropping the reference/note, paraphrasing the item, or merging the note into it.
+    #[test]
+    fn launch_brief_keeps_reference_and_note_separate() {
+        let handoff = Handoff {
+            work_item: Some(WorkItemRef {
+                source: Source::Story,
+                id: "3488-b7a6".into(),
+            }),
+            engagement_note: Some("Focus on the launch boundary".into()),
+        };
+        let wire = serde_json::json!({"action":"spawn", "work_item":{"source":"story","id":"3488-b7a6"}, "engagement_note":"Focus on the launch boundary"});
+        let spawn = parse(&wire).expect("MCP reference-only spawn");
+        let http: super::super::types::SpawnAgentRequest = serde_json::from_value(serde_json::json!({"prompt":"Work on the referenced item.","work_item":wire["work_item"],"engagement_note":wire["engagement_note"]})).unwrap();
+        let ipc: crate::state::AgentConfig = serde_json::from_value(serde_json::json!({"prompt":"Work on the referenced item.","print_mode":false,"work_item":wire["work_item"],"engagement_note":wire["engagement_note"]})).unwrap();
+        let workflow: crate::workflows::neutral::NeutralStartRequest = serde_json::from_value(serde_json::json!({"publication":{"project":"/repo","id":"flow","revision":1},"request_id":"handoff","inputs":{},"limits":{"max_activations":1,"max_concurrency":1,"max_duration_ms":1000},"work_item":wire["work_item"],"engagement_note":wire["engagement_note"]})).unwrap();
+        for decoded in [
+            &spawn.handoff,
+            &http.handoff,
+            &ipc.handoff,
+            &workflow.handoff,
+        ] {
+            assert_eq!(decoded, &handoff);
+        }
+        let output = spawn
+            .handoff
+            .prompt(&spawn.prompt, Some("sha256:contract"))
+            .unwrap();
+        assert_eq!(
+            output,
+            "Work on the referenced item.\n\n## Work item reference\n{\"source\":\"story\",\"id\":\"3488-b7a6\"}\n\nEngagement contract version: sha256:contract\nRead the current source item yourself before starting work. Use the source's native read tool (story, issue/PR provider, or `tuic request <id>` for a request). Do not treat this brief or the engagement note as a copy of the item. There is no pinned revision; read the current item again when needed.\n\n## Engagement note (not the source item)\n\"Focus on the launch boundary\"\n"
+        );
+        assert_eq!(
+            Handoff {
+                engagement_note: Some("x".repeat(NOTE_MAX_CHARS + 1)),
+                ..handoff.clone()
+            }
+            .prompt("", None)
+            .unwrap_err(),
+            "engagement_note exceeds 4000 characters"
+        );
+        assert_eq!(
+            Handoff::default().prompt("unchanged", None).unwrap(),
+            "unchanged"
+        );
+        assert_eq!(
+            Handoff {
+                engagement_note: Some("note".into()),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err(),
+            "engagement_note requires work_item"
+        );
     }
 }

@@ -707,7 +707,7 @@ mod tests {
     fn repo_pointing_at(port: u16) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let run = |args: &[&str]| {
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .current_dir(dir.path())
                 .args(args)
                 .output()
@@ -799,7 +799,7 @@ mod tests {
 
     /// Runs fixture git in `dir` and returns stdout; a failing setup step panics with stderr.
     fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
-        let output = std::process::Command::new("git")
+        let output = tuic_ipc::process::background_command("git")
             .current_dir(dir)
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
             .args(args)
@@ -912,7 +912,7 @@ mod tests {
         *state.session_token.write() = "git-token".into();
         let app = super::super::build_router(state.clone(), true, true);
         let feature_exists = || {
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .current_dir(&work)
                 .args(["rev-parse", "--verify", "--quiet", "refs/heads/feature"])
                 .output()
@@ -1035,7 +1035,7 @@ mod tests {
             ],
             vec!["branch", "feature"],
         ] {
-            let output = std::process::Command::new("git")
+            let output = tuic_ipc::process::background_command("git")
                 .current_dir(dir.path())
                 .args(args)
                 .output()

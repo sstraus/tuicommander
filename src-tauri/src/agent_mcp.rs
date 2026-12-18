@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// MCP config lookup result
 #[derive(Clone, Serialize)]
@@ -715,7 +716,7 @@ fn write_text_file_if_unchanged(
 ) -> Result<(), String> {
     use std::io::Write;
     let target = if path.is_symlink() {
-        path.canonicalize()
+        path.canonicalize_verbatim()
             .map_err(|e| format!("Failed to resolve {}: {e}", path.display()))?
     } else {
         path.to_path_buf()
@@ -1627,7 +1628,7 @@ fn custom_command_should_be_kept(command: &str, bridge_path: &str) -> bool {
 fn bridge_location_is_stable(exe: &std::path::Path) -> bool {
     let temp = std::env::temp_dir();
     if exe.starts_with(&temp)
-        || exe.starts_with(temp.canonicalize().unwrap_or(temp))
+        || exe.starts_with(temp.canonicalize_verbatim().unwrap_or(temp))
         || exe.starts_with("/Volumes")
     {
         return false;
@@ -1745,7 +1746,7 @@ fn startup_mcp_config_specs(
         .iter()
         .map(|(_, spec)| {
             spec.config_path
-                .canonicalize()
+                .canonicalize_verbatim()
                 .unwrap_or_else(|_| spec.config_path.clone())
         })
         .collect();
@@ -1765,9 +1766,11 @@ fn startup_mcp_config_specs(
                 "Cannot migrate relative CLAUDE_CONFIG_DIR at startup; use an absolute launch profile path");
             continue;
         }
-        let root = root.canonicalize().unwrap_or(root);
+        let root = root.canonicalize_verbatim().unwrap_or(root);
         let path = root.join(".claude.json");
-        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let key = path
+            .canonicalize_verbatim()
+            .unwrap_or_else(|_| path.clone());
         if seen.insert(key)
             && let Some(mut spec) = get_mcp_config_spec("claude")
         {
@@ -2259,7 +2262,7 @@ mod tests {
     fn startup_root_selection_deduplicates_environment_and_run_profiles() {
         let dir = TempDir::new().unwrap();
         // Windows canonicalization adds a verbatim prefix to each selected spec.
-        let canonical_root = dir.path().canonicalize().unwrap();
+        let canonical_root = dir.path().canonical_path().unwrap();
         let root = dir.path().to_str().unwrap();
         let config: crate::config::AgentsConfig = serde_json::from_value(serde_json::json!({
             "agents": {"claude": {
@@ -4058,7 +4061,7 @@ mod tests {
         }
         let before = snapshot(dir.path());
 
-        let output = std::process::Command::new(exe)
+        let output = tuic_ipc::process::background_command(exe)
             .arg("--exact")
             .arg("agent_mcp::tests::startup_entry_point_child")
             .env("HOME", dir.path())
@@ -4116,7 +4119,7 @@ mod tests {
         disable_claude: bool,
         claude_config_dir: Option<&std::path::Path>,
     ) {
-        let mut command = std::process::Command::new(exe);
+        let mut command = tuic_ipc::process::background_command(exe);
         command
             .args(["--exact", "agent_mcp::tests::secondary_launch_child"])
             .current_dir(cwd)
@@ -4190,7 +4193,7 @@ mod tests {
             std::fs::write(path, original).unwrap();
         }
         for enabled in [false, true] {
-            let output = std::process::Command::new(&exe)
+            let output = tuic_ipc::process::background_command(&exe)
                 .args([
                     "--exact",
                     "agent_mcp::tests::remote_boot_agent_config_child",
@@ -4393,7 +4396,7 @@ mod tests {
 
     #[test]
     fn secondary_launch_leaves_agent_config_unchanged() {
-        let common_dir = std::process::Command::new("git")
+        let common_dir = tuic_ipc::process::background_command("git")
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
             .output()
             .unwrap();
@@ -4468,10 +4471,13 @@ mod tests {
                 );
                 // Compare filesystem identities, not a normal Windows path
                 // against canonicalize's verbatim path spelling.
-                let command = command.canonicalize().unwrap();
+                let command = command.canonical_path().unwrap();
                 assert!(
-                    command
-                        .starts_with(home.join("tuic-config/mcp-bridge").canonicalize().unwrap()),
+                    command.starts_with(
+                        home.join("tuic-config/mcp-bridge")
+                            .canonical_path()
+                            .unwrap()
+                    ),
                     "{name}"
                 );
                 assert_eq!(

@@ -27,6 +27,7 @@ pub(super) fn progress_rows(
             kind: Some(kind),
             unread_only: None,
             limit: Some(PROGRESS_ROWS),
+            ..Default::default()
         })?;
         for recent in entries {
             let entry = recent.entry;

@@ -255,8 +255,8 @@ fn is_tuic_attachment_grant(directory: &str) -> bool {
         return false;
     };
     let config = crate::config::config_dir();
-    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
-        == std::fs::canonicalize(&config).unwrap_or(config)
+    tuic_ipc::paths::canonicalize_verbatim(root).unwrap_or_else(|_| root.to_path_buf())
+        == tuic_ipc::paths::canonicalize_verbatim(&config).unwrap_or(config)
         && path
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with("pty-"))
@@ -610,7 +610,7 @@ fn discover_codex_session_at(
 /// exact string match rather than matching everything.
 fn normalize_cwd(cwd: &str) -> PathBuf {
     let path = PathBuf::from(cwd);
-    std::fs::canonicalize(&path).unwrap_or(path)
+    tuic_ipc::paths::canonicalize_verbatim(&path).unwrap_or(path)
 }
 
 /// Read the working directory Codex recorded in a rollout file.
@@ -1978,7 +1978,7 @@ mod tests {
     fn test_grok_chat_history_binds_registered_native_child_of_npm_launcher() {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
         struct Launcher(std::process::Child);
         impl Drop for Launcher {
@@ -1989,7 +1989,7 @@ mod tests {
             }
         }
         let mut launcher = Launcher(
-            Command::new("sh")
+            tuic_ipc::process::background_command("sh")
                 .args(["-c", "sleep 600 & first=$!; sleep 600 & second=$!; printf '%s %s\\n' \"$first\" \"$second\"; wait"])
                 .process_group(0)
                 .stdout(Stdio::piped())

@@ -113,6 +113,13 @@ export const aiChatTabs = {
 			titles,
 		});
 	},
+	/** Open `session` as a background tab; the active tab stays selected. */
+	append(root: string, session: string): void {
+		const current = byRoot()[root];
+		const ids = current?.ids ?? [];
+		if (ids.includes(session)) return;
+		save(root, { ...current, ids: [...ids, session], active: current?.active ?? "" });
+	},
 	replace(root: string, session: string): void {
 		save(root, { ids: [session], active: session });
 	},

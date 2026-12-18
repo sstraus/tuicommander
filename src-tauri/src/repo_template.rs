@@ -1,5 +1,6 @@
 //! Repository-owned Markdown templates (`.tuic-start-work.md`, `.tuic-child-contract.md`).
 
+use tuic_ipc::paths::CanonicalPath as _;
 /// The template text, or `None` when the repository has no such file.
 pub(crate) fn read(repo_path: &str, file: &str) -> Result<Option<String>, String> {
     let path = std::path::Path::new(repo_path).join(file);
@@ -12,10 +13,10 @@ pub(crate) fn read(repo_path: &str, file: &str) -> Result<Option<String>, String
     // an owner click, so unlike files the owner opens it must not follow a link
     // out of the repository (a link to a credential file would leave the machine).
     let canonical_repo = std::path::Path::new(repo_path)
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve repo path: {e}"))?;
     let canonical = path
-        .canonicalize()
+        .canonicalize_verbatim()
         .map_err(|e| format!("Failed to resolve file path: {e}"))?;
     if !canonical.starts_with(&canonical_repo) {
         return Err(format!(

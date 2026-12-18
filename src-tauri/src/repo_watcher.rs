@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager};
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// Classification of a filesystem event path for per-category debounce.
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -205,7 +206,7 @@ fn linked_worktree_roots(git_dir: &Path) -> Vec<PathBuf> {
         // Canonicalized because these roots are prefix-matched against event
         // paths, and the backends report resolved paths (on macOS FSEvents
         // reports `/private/var/…` for a `/var/…` worktree).
-        .map(|root| root.canonicalize().unwrap_or(root))
+        .map(|root| root.canonicalize_verbatim().unwrap_or(root))
         .collect()
 }
 
@@ -1199,7 +1200,7 @@ pub(crate) fn start_watching(repo_path: &str, state: &Arc<AppState>) -> Result<(
     #[allow(unused_mut)]
     let mut monitoring_watch_complete = watch_failures == 0
         && git_dir == repo.join(".git")
-        && std::fs::canonicalize(&repo).ok().as_ref() == Some(&repo);
+        && tuic_ipc::paths::canonicalize_verbatim(&repo).ok().as_ref() == Some(&repo);
 
     #[cfg(not(target_os = "linux"))]
     if watch_failures > 0 {
@@ -1919,12 +1920,11 @@ mod tests {
     /// project directory byte-identical.
     #[test]
     fn progress_store_writes_never_touch_the_repository() {
-        use std::process::Command;
         let config = tempfile::tempdir().unwrap();
         let _config_guard = crate::config::set_config_dir_override(config.path().to_path_buf());
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().to_path_buf();
-        let out = Command::new("git")
+        let out = tuic_ipc::process::background_command("git")
             .args(["init", "-b", "main"])
             .current_dir(&repo)
             .output()
@@ -2355,12 +2355,11 @@ mod tests {
     /// rows for worktrees that no longer exist.
     #[test]
     fn test_real_worktree_add_remove_moves_fingerprint() {
-        use std::process::Command;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str], cwd: &Path| {
-            let out = Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .args(args)
                 .current_dir(cwd)
                 .output()
@@ -2414,12 +2413,11 @@ mod tests {
     /// showing the file that is no longer staged.
     #[test]
     fn test_real_fingerprint_moves_across_stage_commit_conflict_and_clean() {
-        use std::process::Command;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let run = |args: &[&str]| {
-            Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .args(args)
                 .current_dir(&repo)
                 .output()
@@ -2514,12 +2512,11 @@ mod tests {
     /// sidebar diff badge only caught up when the user selected the branch.
     #[tokio::test]
     async fn test_edit_in_linked_worktree_emits_repo_changed() {
-        use std::process::Command;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str], cwd: &Path| {
-            let out = Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .args(args)
                 .current_dir(cwd)
                 .output()
@@ -2587,16 +2584,15 @@ mod tests {
     /// the commit finishes; skip those and wait for the commit notification.
     #[tokio::test]
     async fn a_commit_reports_git_state_not_working_tree_even_after_preceding_edits() {
-        use std::process::Command;
         let dir = tempfile::tempdir().unwrap();
         // Canonicalize: on macOS the temp dir is `/var/...`, a symlink to
         // `/private/var/...`, and FSEvents reports the resolved path. Watching
         // the unresolved one makes `classify_path` strip_prefix fail for every
         // event, so the whole repo reads as noise and nothing is ever emitted.
-        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let repo = dir.path().canonical_path().unwrap().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .args(args)
                 .current_dir(&repo)
                 .output()
@@ -2724,9 +2720,10 @@ mod tests {
         std::fs::create_dir_all(&admin).unwrap();
         std::fs::create_dir(&checkout).unwrap();
         std::fs::write(admin.join("gitdir"), "../../sibling/.git\n").unwrap();
+        // Production keeps the verbatim Windows spelling here (story 3581-da01).
         assert_eq!(
             linked_worktree_roots(dir.path()),
-            vec![checkout.canonicalize().unwrap()]
+            vec![checkout.canonicalize_verbatim().unwrap()]
         );
         std::fs::remove_dir(&checkout).unwrap();
         assert_eq!(linked_worktree_roots(dir.path()), [] as [PathBuf; 0]);
@@ -2746,12 +2743,11 @@ mod tests {
     /// and check it disappears again once the worktree is removed.
     #[test]
     fn test_linked_worktree_roots_resolves_real_worktree() {
-        use std::process::Command;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str], cwd: &Path| {
-            let out = Command::new("git")
+            let out = tuic_ipc::process::background_command("git")
                 .args(args)
                 .current_dir(cwd)
                 .output()
@@ -2780,9 +2776,10 @@ mod tests {
             &["worktree", "add", "-b", "feat", wt.to_str().unwrap()],
             &repo,
         );
+        // Production keeps the verbatim Windows spelling here (story 3581-da01).
         assert_eq!(
             linked_worktree_roots(&git_dir),
-            vec![wt.canonicalize().unwrap()],
+            vec![wt.canonicalize_verbatim().unwrap()],
             "the worktree's working-tree root must be watchable"
         );
 
@@ -2966,14 +2963,14 @@ mod tests {
         std::fs::create_dir_all(repo.join("seed")).unwrap();
         std::fs::create_dir_all(staged.join("d/e/f")).unwrap();
         assert!(
-            std::process::Command::new("git")
+            tuic_ipc::process::background_command("git")
                 .args(["init", "-q"])
                 .current_dir(&repo)
                 .status()
                 .unwrap()
                 .success()
         );
-        let repo = std::fs::canonicalize(&repo).unwrap();
+        let repo = tuic_ipc::paths::canonical_path(&repo).unwrap();
         let repo_path = repo.to_string_lossy().into_owned();
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         // A cold repo debounces working-tree emits for 15 s; a hot one for 1.5 s.
@@ -2987,7 +2984,7 @@ mod tests {
         let copy_in = || {
             // `cp -r` creates the directory and fills it before our watch lands.
             assert!(
-                std::process::Command::new("cp")
+                tuic_ipc::process::background_command("cp")
                     .args(["-r"])
                     .arg(staged.join("d"))
                     .arg(&repo)

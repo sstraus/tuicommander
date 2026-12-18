@@ -1,7 +1,7 @@
 import { createStore, reconcile } from "solid-js/store";
 import { invoke } from "../invoke";
 import { randomUuid } from "../utils/randomId";
-import type { ProgressEntry } from "./progress";
+import { type ProgressEntry, progressStore } from "./progress";
 
 export interface ProgressReplyReceipt {
 	entryId: number;
@@ -56,6 +56,7 @@ export function createProgressRepliesStore() {
 				const receipt = await (entry.originConnectionId === undefined
 					? invoke<ProgressReplyReceipt>("progress_reply", args)
 					: invoke<ProgressReplyReceipt>("progress_reply", args, entry.originConnectionId));
+				if (answer !== undefined) progressStore.refreshInbox();
 				update(key, id, {
 					pending: false,
 					draft: "",

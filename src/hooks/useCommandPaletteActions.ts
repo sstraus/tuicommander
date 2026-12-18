@@ -1,10 +1,11 @@
-import { type Accessor, createMemo, onCleanup } from "solid-js";
+import { type Accessor, createEffect, createMemo, onCleanup } from "solid-js";
 import { type ActionEntry, getActionEntries } from "../actions/actionRegistry";
 import { t } from "../i18n";
 import { appLogger } from "../stores/appLogger";
 import { commandPaletteStore } from "../stores/commandPalette";
 import { contextMenuActionsStore } from "../stores/contextMenuActionsStore";
 import { designModeBrowsers, designModeStore } from "../stores/designMode";
+import { handTo } from "../stores/handTo";
 import { pluginStore } from "../stores/pluginStore";
 import { promptLibraryStore, type SavedPrompt } from "../stores/promptLibrary";
 import { repositoriesStore } from "../stores/repositories";
@@ -29,6 +30,10 @@ interface CommandPaletteActionOptions {
 /** Builds the command palette's static registry plus reactive repository, plugin, terminal, and prompt actions. */
 export function useCommandPaletteActions(options: CommandPaletteActionOptions): Accessor<ActionEntry[]> {
 	onCleanup(designModeStore.subscribe());
+	createEffect(() => {
+		const path = repositoriesStore.state.activeRepoPath;
+		if (path && commandPaletteStore.state.isOpen) void handTo.load(path);
+	});
 	return createMemo(() => {
 		const entries = getActionEntries(options.shortcutHandlers);
 		if (isTauri()) {
@@ -40,6 +45,21 @@ export function useCommandPaletteActions(options: CommandPaletteActionOptions): 
 				execute: options.reviewSafeWorktrees,
 			});
 		}
+		const path = repositoriesStore.state.activeRepoPath;
+		const activeRepo = path ? repositoriesStore.state.repositories[path] : undefined;
+		const workspace = activeRepo?.activeWorkspaceId ? activeRepo.workspaces[activeRepo.activeWorkspaceId] : undefined;
+		const branch = workspace?.branchName;
+		if (path && branch)
+			for (const target of handTo.state.targets[path] ?? []) {
+				if (target.disabled) continue;
+				entries.push({
+					id: `hand-to:${target.id}`,
+					label: `Hand ${branch} to ${target.label}`,
+					category: "Bots",
+					keybinding: "",
+					execute: () => void handTo.hand({ path: workspace?.worktreePath ?? path, branch }, target.id),
+				});
+			}
 		const repos = Object.values(repositoriesStore.state.repositories);
 
 		for (const repo of repos) {

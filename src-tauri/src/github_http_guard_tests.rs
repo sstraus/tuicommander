@@ -20,7 +20,7 @@ mod tests {
                         .lines()
                         .filter(|line| !line.trim_start().starts_with("//"))
                         .map(|line| {
-                            ["resolve_cli(\"gh\")", "Command::new(\"gh\")", "gh_token::"]
+                            ["resolve_cli(\"gh\")", "_command(\"gh\")", "gh_token::"]
                                 .iter()
                                 .map(|pattern| line.matches(pattern).count())
                                 .sum::<usize>()

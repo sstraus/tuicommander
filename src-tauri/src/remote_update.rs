@@ -358,7 +358,7 @@ async fn upload_inner(
         ));
     }
 
-    let executable = std::fs::canonicalize(&runtime.executable).map_err(|_| {
+    let executable = tuic_ipc::paths::canonicalize_verbatim(&runtime.executable).map_err(|_| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not locate daemon executable",

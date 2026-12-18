@@ -31,6 +31,7 @@ export function AutomationsDialog(props: { onClose: () => void; adapter?: Automa
 				!store.draft() &&
 				!focusProfile() &&
 				!automationsUi.requestedRun() &&
+				!automationsUi.requestedRuns() &&
 				!automationsUi.requestedDefinition()
 			)
 				choose(first.definition);
@@ -54,6 +55,12 @@ export function AutomationsDialog(props: { onClose: () => void; adapter?: Automa
 		if (id) {
 			setTab("definitions");
 			void store.openRun(id);
+		}
+	});
+	createEffect(() => {
+		if (automationsUi.requestedRuns()) {
+			setTab("runs");
+			void store.loadRuns();
 		}
 	});
 	createEffect(() => {
@@ -156,6 +163,9 @@ export function AutomationsDialog(props: { onClose: () => void; adapter?: Automa
 						<Button type="button" disabled={store.busy() || store.loading()} onClick={() => void store.refresh()}>
 							{t("automations.refresh", "Refresh")}
 						</Button>
+						<Show when={automationsUi.botFilter()}>
+							<span>{t("automations.botFilter", "Filtered to this bot")}</span>
+						</Show>
 						<Input
 							ref={searchInput}
 							aria-label={t("automations.search", "Search automations")}

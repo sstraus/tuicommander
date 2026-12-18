@@ -27,7 +27,7 @@ fn err_json(status: StatusCode, msg: &str) -> Response {
 pub(crate) fn save_profile(state: &AppState, mut profile: TunnelProfile) -> Result<String, String> {
     profile.validate()?;
     ProfileStore::save(&state.data_dir, &profile).map_err(|e| e.to_string())?;
-    crate::settings::api::publish_change(state, "tunnels", true);
+    crate::settings_changes::publish_change(state, "tunnels", true);
     Ok(profile.id)
 }
 
@@ -35,7 +35,7 @@ pub(crate) fn delete_profile(state: &AppState, id: &str) -> Result<bool, String>
     state.tunnel_manager.stop_if_running(id);
     let removed = ProfileStore::delete(&state.data_dir, None, id).map_err(|e| e.to_string())?;
     if removed {
-        crate::settings::api::publish_change(state, "tunnels", true);
+        crate::settings_changes::publish_change(state, "tunnels", true);
     }
     Ok(removed)
 }
@@ -617,7 +617,7 @@ async fn run_probe(
     let Ok(_permit) = gate.permits.acquire().await else {
         return HostAuth::Unreachable;
     };
-    let mut command = tokio::process::Command::new(binary);
+    let mut command = tuic_ipc::process::background_tokio_command(binary);
     command
         .args(probe_args(&host.host, host.probe_port(), policy))
         .kill_on_drop(true)
@@ -698,7 +698,7 @@ fn detect_agent_type() -> String {
 pub(crate) async fn ssh_agent_info() -> Result<SshAgentInfo, String> {
     let agent_type = detect_agent_type();
 
-    let output = tokio::process::Command::new("ssh-add")
+    let output = tuic_ipc::process::background_tokio_command("ssh-add")
         .arg("-l")
         .output()
         .await

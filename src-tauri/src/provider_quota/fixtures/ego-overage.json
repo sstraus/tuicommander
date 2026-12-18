@@ -1,0 +1,39 @@
+{
+  "rate_limits": [
+    {
+      "provider": "anthropic",
+      "connection": "fixture_account",
+      "credential": "sha256:7734936bea4c342534f69bbf8c9a0d81a94e96880d9b527b1c60830ce0bac9de",
+      "windows": [
+        {
+          "name": "five_hour",
+          "used_percentage": 16,
+          "resets_at": 1797036881,
+          "window_seconds": 18000
+        },
+        {
+          "name": "seven_day",
+          "used_percentage": 68,
+          "resets_at": 1797173621,
+          "window_seconds": 604800
+        },
+        {
+          "name": "overage",
+          "used_percentage": 0,
+          "resets_at": 1798761221,
+          "window_seconds": null
+        }
+      ],
+      "plan": null,
+      "credits": null,
+      "observed_at": 4000000000000,
+      "source": "passive"
+    }
+  ],
+  "errors": [],
+  "_recording": {
+    "recorded_at": "2026-12-11",
+    "producer": "ego 0.5.2 auth --account 2 usage anthropic --json",
+    "provenance": "Captured from the real ego executable with an isolated synthetic auth/quota home. The token is invalid; fresh passive cache prevents provider requests. Values recreate the questioned screenshot, not a live Account 2 response."
+  }
+}
