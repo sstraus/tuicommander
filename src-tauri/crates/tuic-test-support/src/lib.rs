@@ -411,19 +411,64 @@ pub fn test_base() -> std::path::PathBuf {
 /// default `scripts/test-tmp-lib.sh` gives the shell entry points, and outside
 /// the checkout, so `find_repo_root` from a fixture never walks up into it.
 pub fn test_temp_root() -> std::path::PathBuf {
-    let root = non_empty_env("TUIC_TEST_TMP_ROOT")
-        .unwrap_or_else(|| test_base().join(format!("tuic-co-{}", checkout_hash())));
+    let root = test_temp_root_path();
     std::fs::create_dir_all(&root).expect("create test temp root");
     root
 }
 
+/// [`test_temp_root`]'s path alone: nothing is created, so it cannot fail or touch the disk.
+fn test_temp_root_path() -> std::path::PathBuf {
+    non_empty_env("TUIC_TEST_TMP_ROOT")
+        .unwrap_or_else(|| test_base().join(format!("tuic-co-{}", checkout_hash())))
+}
+
 /// Fixture location for tests whose subject distinguishes persistent paths from
-/// temporary roots. Each caller must own a TempDir here so teardown removes it.
-/// This is separate from TMPDIR, not a classifier bypass (story 2160).
+/// temporary roots (orphan cleanup, stale-registration repair). Each caller must own a
+/// TempDir here so teardown removes it.
+///
+/// It lives below the per-run test root, NOT in the checkout: the agent sandbox denies
+/// `git init`'s `.git/config` write anywhere under the checkout, and a path under
+/// `$TMPDIR` is a recognised temporary root. `tuic_core::temp_paths::is_persistent_test_fixture`
+/// (feature `test-support`) exempts exactly this directory from the classifier, so the
+/// code under test sees a persistent path while the fixture stays hermetic (story 2160).
 pub fn non_temporary_fixture_root() -> std::path::PathBuf {
-    let root = checkout_root().join(".tmp/orphan-persistent-fixtures");
+    let root = non_temporary_fixture_root_path();
     std::fs::create_dir_all(&root).expect("create non-temporary fixture root");
-    root
+    // Git reports worktree paths physically; a fixture spelled through `/tmp` or `/var`
+    // (symlinks on macOS) would never compare equal to what the code under test returns.
+    // On Windows `canonicalize` yields a verbatim `\\?\C:\...` path, which Git for Windows
+    // rejects as a `git worktree add` destination, so it is respelled the way production
+    // spells paths it hands to git (`tuic_core::path_spelling::portable_spelling`).
+    portable_fixture_path(root.canonicalize().unwrap_or(root))
+}
+
+/// `path` without a Windows verbatim prefix and with `/` separators. A no-op off Windows
+/// and for a path that is not valid UTF-8. Mirrors `tuic_core::path_spelling`, which this
+/// crate cannot depend on (`tuic-core` depends on it for its own tests).
+fn portable_fixture_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    match path.to_str() {
+        Some(text) => std::path::PathBuf::from(windows_portable_spelling(text)),
+        None => path,
+    }
+}
+
+/// `\\?\UNC\host\share` is `\\host\share` written verbatim, so that prefix cannot simply be
+/// cut off.
+fn windows_portable_spelling(path: &str) -> String {
+    let simplified = match path.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_string(),
+    };
+    simplified.replace('\\', "/")
+}
+
+/// [`non_temporary_fixture_root`]'s location, computed without creating or resolving
+/// anything. This is what a classifier injects as its fixture root.
+pub fn non_temporary_fixture_root_path() -> std::path::PathBuf {
+    test_temp_root_path().join("persistent-fixtures")
 }
 
 /// The longest socket path Rust's std binds or connects: one byte for the NUL
@@ -1087,6 +1132,28 @@ pub fn read_http_request(reader: &mut impl std::io::Read) -> std::io::Result<Htt
 
 #[cfg(test)]
 mod tests {
+    // Catches: a Windows verbatim fixture path (`\\?\C:\...`) reaching `git worktree add`, which Git
+    // for Windows rejects (orphan fixtures panicked at `expect("git worktree add")`).
+    #[test]
+    fn windows_fixture_paths_lose_the_verbatim_prefix() {
+        assert_eq!(
+            super::windows_portable_spelling(r"\\?\C:\Users\x\tuic-tests\persistent-fixtures"),
+            "C:/Users/x/tuic-tests/persistent-fixtures"
+        );
+        assert_eq!(
+            super::windows_portable_spelling(r"\\?\UNC\host\share\fixtures"),
+            "//host/share/fixtures"
+        );
+        assert_eq!(
+            super::windows_portable_spelling(r"C:\plain\path"),
+            "C:/plain/path"
+        );
+        assert_eq!(
+            super::windows_portable_spelling("/already/posix"),
+            "/already/posix"
+        );
+    }
+
     fn git_config_get(cwd: &std::path::Path, key: &str) -> Option<String> {
         let out = std::process::Command::new("git")
             .args(["config", "--get", key])

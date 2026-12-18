@@ -64,6 +64,9 @@ fn resolved(path: &Path) -> PathBuf {
 /// Match components, not string prefixes, in both registered and resolved forms.
 /// A symlink out of a scratch directory is still a temporary registration.
 pub fn is_under_temp_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
     let lexical = normalized(path);
     let canonical = resolved(path);
     roots.iter().filter(|root| root.is_absolute()).any(|root| {
@@ -73,6 +76,37 @@ pub fn is_under_temp_roots(path: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
+/// Roots of *persistent* test fixtures that sit under a temp root but must classify as
+/// persistent.
+///
+/// Tests of orphan cleanup and registration repair need a checkout the classifier treats
+/// as persistent, but the only writable scratch an agent sandbox offers is under
+/// `$TMPDIR`, which is a recognised temp root. The fixture root
+/// (`tuic_test_support::non_temporary_fixture_root_path`, below the per-run test root,
+/// never in the checkout) is therefore exempted. Computed once and never created or
+/// resolved here. Empty unless the `test-support` feature is on, which the app and
+/// `tuic-git` enable for their test builds, so production classification is exactly
+/// [`recognized_temp_roots`].
+#[cfg(feature = "test-support")]
+pub fn persistent_fixture_roots() -> &'static [PathBuf] {
+    static ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| vec![tuic_test_support::non_temporary_fixture_root_path()])
+}
+
+#[cfg(not(feature = "test-support"))]
+pub fn persistent_fixture_roots() -> &'static [PathBuf] {
+    &[]
+}
+
+/// The classifier with both root lists injected, so a loop computes them once.
+pub fn is_temporary_path_in(
+    path: &Path,
+    temp_roots: &[PathBuf],
+    fixture_roots: &[PathBuf],
+) -> bool {
+    is_under_temp_roots(path, temp_roots) && !is_under_temp_roots(path, fixture_roots)
+}
+
 pub fn is_temporary_path(path: &Path) -> bool {
-    is_under_temp_roots(path, &recognized_temp_roots())
+    is_temporary_path_in(path, &recognized_temp_roots(), persistent_fixture_roots())
 }
