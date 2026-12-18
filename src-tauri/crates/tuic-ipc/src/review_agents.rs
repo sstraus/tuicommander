@@ -23,7 +23,14 @@ fn git_executable() -> PathBuf {
 
 /// Resolve linked worktrees to the same repository, without trusting path prefixes.
 pub fn repository_key(path: &Path) -> Option<PathBuf> {
-    let output = std::process::Command::new(git_executable())
+    let mut cmd = std::process::Command::new(git_executable());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
         .args(["-C"])
         .arg(path)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])

@@ -3,7 +3,7 @@
 //! `Timeout` or `Locked`, never in a stored value.
 use super::provider::{ProviderError, SecretProvider, SecretRef};
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -37,7 +37,7 @@ impl CommandOpRunner {
 
 impl OpRunner for CommandOpRunner {
     fn read(&self, reference: &str, account: Option<&str>) -> Result<OpOutput, ProviderError> {
-        let mut command = Command::new(&self.program);
+        let mut command = crate::cli::background_command(&self.program);
         command
             .args(&self.prefix_args)
             .args(["read", "--no-newline"]);

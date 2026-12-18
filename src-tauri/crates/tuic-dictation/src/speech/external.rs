@@ -187,6 +187,7 @@ impl Speech for ExternalSpeech {
             .stdin(stdin)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        tuic_core::cli::apply_no_window(&mut command);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

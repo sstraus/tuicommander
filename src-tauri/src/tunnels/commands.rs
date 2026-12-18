@@ -618,6 +618,7 @@ async fn run_probe(
         return HostAuth::Unreachable;
     };
     let mut command = tokio::process::Command::new(binary);
+    crate::cli::apply_no_window(command.as_std_mut());
     command
         .args(probe_args(&host.host, host.probe_port(), policy))
         .kill_on_drop(true)
@@ -698,7 +699,9 @@ fn detect_agent_type() -> String {
 pub(crate) async fn ssh_agent_info() -> Result<SshAgentInfo, String> {
     let agent_type = detect_agent_type();
 
-    let output = tokio::process::Command::new("ssh-add")
+    let mut command = tokio::process::Command::new("ssh-add");
+    crate::cli::apply_no_window(command.as_std_mut());
+    let output = command
         .arg("-l")
         .output()
         .await

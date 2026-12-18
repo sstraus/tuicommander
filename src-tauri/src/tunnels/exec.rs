@@ -99,6 +99,7 @@ async fn run_process(
     let env = build_ssh_env(agent_socket.as_deref());
 
     let mut command = Command::new(binary);
+    crate::cli::apply_no_window(command.as_std_mut());
     command
         .args(args)
         .envs(

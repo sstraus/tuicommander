@@ -230,7 +230,10 @@ async fn launch_with_discovery(
     if endpoint.is_empty() {
         return Err("This instance has no bound local IPC endpoint".into());
     }
-    let output = tokio::process::Command::new(bridge)
+    let mut command = tokio::process::Command::new(bridge);
+    // The bridge is a console binary; its `reg add` child inherits the hidden console.
+    crate::cli::apply_no_window(command.as_std_mut());
+    let output = command
         .arg("--design-install")
         .arg(&profile)
         .arg(repo)

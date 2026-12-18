@@ -149,7 +149,7 @@ pub(crate) fn platform_candidates() -> Vec<PathBuf> {
         for root in ["HKCU", "HKLM"] {
             let key =
                 format!(r"{root}\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe");
-            if let Ok(output) = std::process::Command::new("reg")
+            if let Ok(output) = crate::cli::background_command("reg")
                 .args(["query", &key, "/ve"])
                 .output()
                 && output.status.success()

@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -185,7 +184,7 @@ const MAX_VARIABLE_LEN: usize = 50_000;
 /// Run a git command in the given repo and return trimmed stdout, or None on failure.
 fn git_output(repo_path: &str, args: &[&str]) -> Option<String> {
     let git_bin = crate::cli::resolve_cli("git");
-    let output = Command::new(&git_bin)
+    let output = crate::cli::background_command(&git_bin)
         .arg("-C")
         .arg(repo_path)
         .arg("--no-optional-locks")
@@ -512,6 +511,7 @@ pub(crate) async fn resolve_context_variables(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn base_branch_repo() -> tempfile::TempDir {
         let repo = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();

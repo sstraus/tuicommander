@@ -167,7 +167,7 @@ fn thread_count() -> usize {
 fn child_process_summary() -> String {
     let pid = std::process::id();
     // macOS `ps` doesn't support --ppid; use -o + awk to filter
-    let output = std::process::Command::new("sh")
+    let output = crate::cli::background_command("sh")
         .args([
             "-c",
             &format!("ps -eo pid,ppid,comm,%cpu | awk '$2 == {pid}'"),
@@ -195,7 +195,7 @@ fn child_process_summary() -> String {
 /// averaged estimate; it cannot establish the size or timing of a short spike.
 fn child_cpu_summary() -> String {
     let pid = std::process::id();
-    let output = std::process::Command::new("sh")
+    let output = crate::cli::background_command("sh")
         .args(["-c", &format!("ps -eo ppid,comm,%cpu | awk '$1 == {pid}'")])
         .output();
     let Ok(o) = output else {
