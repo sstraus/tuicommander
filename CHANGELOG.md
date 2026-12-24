@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep a remote default branch fully qualified when a top-level ref, or a tag that does not point to a commit, has the same short name. Comparisons and new worktrees no longer use that other ref by mistake.
+
 ## [2.1.6] - 2026-12-18
 
 ### Added
