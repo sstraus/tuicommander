@@ -7056,7 +7056,7 @@ fn run_shell_script(
             .and_then(|(_, value)| value)
             .map(|path| (path.to_os_string(), cwd.to_path_buf()));
     });
-    let result = crate::git_cli::output_with_deadline(&mut cmd, timeout);
+    let result = crate::git_cli::output_with_deadline_tree(&mut cmd, timeout);
     #[cfg(test)]
     SHELL_SCRIPT_DIAGNOSTICS.with(|diagnostics| {
         diagnostics.borrow_mut().push(match &result {
@@ -11992,6 +11992,45 @@ branch refs/heads/feat
             waited < Duration::from_secs(5),
             "must not wait for the script; waited {waited:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_script_timeout_kills_what_the_script_started() {
+        let dir = TempDir::new().expect("temp dir");
+        let pid_file = dir.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+
+        run_shell_script(&script, dir.path(), Duration::from_secs(1))
+            .expect_err("the script outlives its deadline");
+
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("the child wrote its pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let gone_by = std::time::Instant::now() + Duration::from_secs(5);
+        while tuic_core::process_info::is_alive(pid) && std::time::Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let alive = tuic_core::process_info::is_alive(pid);
+        if alive {
+            tuic_core::process_info::kill(pid);
+        }
+        assert!(!alive, "the script's child survived the timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_script_returns_while_a_background_job_holds_its_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let started = std::time::Instant::now();
+
+        let out = run_shell_script("sleep 8 & echo done", dir.path(), Duration::from_secs(30))
+            .expect("the script itself finished");
+
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 
     /// The control: a script that finishes inside its deadline is not truncated.

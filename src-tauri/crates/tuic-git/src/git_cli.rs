@@ -153,7 +153,7 @@ impl GitCmd {
             *counts.borrow_mut().entry(family).or_default() += 1;
         });
         if let Some(input) = input {
-            return output_with_input(&mut self.cmd, self.timeout, Some(input));
+            return output_with_input(&mut self.cmd, self.timeout, Some(input), false);
         }
         match self.timeout {
             Some(t) => output_with_deadline(&mut self.cmd, t),
@@ -259,15 +259,102 @@ pub fn output_with_deadline(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Result<std::process::Output, GitError> {
-    output_with_input(cmd, Some(timeout), None)
+    output_with_input(cmd, Some(timeout), None, false)
+}
+
+/// How long a script's process group gets between SIGTERM and SIGKILL.
+const TREE_KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// How long output is still collected after a script exited, for a child it
+/// backgrounded that holds stdout or stderr open.
+const TREE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// [`output_with_deadline`] for a command that starts processes of its own,
+/// such as a worktree script run through `sh -c` or `cmd /C`.
+///
+/// A timeout ends the whole process group (Unix) or process tree (Windows). A
+/// script that exits while a background job still holds its output returns
+/// after [`TREE_DRAIN_GRACE`] and leaves that job running.
+pub fn output_with_deadline_tree(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, GitError> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    output_with_input(cmd, Some(timeout), None, true)
+}
+
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child leads its own group, so its pid is the group id.
+        let group = -(child.id() as libc::pid_t);
+        // SAFETY: kill(2) with a process group and a plain signal number.
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        let grace = Instant::now() + TREE_KILL_GRACE;
+        while Instant::now() < grace && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The shell exiting does not mean its children did.
+        // SAFETY: as above.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    {
+        let _ = tuic_ipc::process::background_command("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+/// Drain a pipe on its own thread into a shared buffer, so what was read can be
+/// taken without joining a reader that may never reach EOF.
+fn drain(mut pipe: impl std::io::Read + Send + 'static) -> impl FnOnce(Option<Instant>) -> Vec<u8> {
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&buffer);
+    let (done_tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+                Ok(read) => sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(&chunk[..read]),
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    move |deadline| {
+        match deadline {
+            None => {
+                let _ = done.recv();
+            }
+            Some(deadline) => {
+                let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        std::mem::take(
+            &mut *buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }
 
 fn output_with_input(
     cmd: &mut Command,
     timeout: Option<Duration>,
     input: Option<&[u8]>,
+    tree: bool,
 ) -> Result<std::process::Output, GitError> {
-    use std::io::Read;
     use std::io::Write;
 
     // `Command::output()` nulls stdin; `spawn()` inherits it. Match `output()`,
@@ -288,18 +375,8 @@ fn output_with_input(
         let mut stdin = child.stdin.take().expect("stdin piped above");
         std::thread::spawn(move || stdin.write_all(&input))
     });
-    let mut out_pipe = child.stdout.take().expect("stdout piped above");
-    let mut err_pipe = child.stderr.take().expect("stderr piped above");
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let out_reader = drain(child.stdout.take().expect("stdout piped above"));
+    let err_reader = drain(child.stderr.take().expect("stderr piped above"));
 
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     // Backs off from 1ms to 50ms so a fast command is not delayed by the poll
@@ -313,11 +390,13 @@ fn output_with_input(
                     .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                     .unwrap_or(poll);
                 if remaining.is_zero() {
-                    // DEFERRED (2026-09-25) — kill/reap covers the direct child only.
-                    // Killing a whole process tree needs process groups on
-                    // Unix and Job Objects on Windows; the reader threads are
-                    // deliberately not joined if a grandchild holds a pipe.
-                    let _ = child.kill();
+                    if tree {
+                        kill_tree(&mut child);
+                    } else {
+                        // Direct child only: git and `lsof` start nothing that
+                        // has to die with them.
+                        let _ = child.kill();
+                    }
                     // Reap it, so a timeout never leaves a zombie behind.
                     let _ = child.wait();
                     return Err(GitError::TimedOut {
@@ -337,10 +416,11 @@ fn output_with_input(
             written.map_err(GitError::SpawnFailed)?;
         }
     }
+    let drain_by = tree.then(|| Instant::now() + TREE_DRAIN_GRACE);
     Ok(std::process::Output {
         status,
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
+        stdout: out_reader(drain_by),
+        stderr: err_reader(drain_by),
     })
 }
 
