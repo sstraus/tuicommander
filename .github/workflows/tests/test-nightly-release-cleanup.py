@@ -41,9 +41,8 @@ def cleanup_script():
 
 def run_cleanup(attempt, published):
     """Return the gh calls the cleanup step makes."""
-    test_tmp = ROOT / ".tmp" / "tuic-tests"
-    test_tmp.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=test_tmp) as tmp:
+    # The OS temp dir (TMPDIR), never the checkout: the suite must run in a sandbox.
+    with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         gh = tmp / "bin" / "gh"
         gh.parent.mkdir()
