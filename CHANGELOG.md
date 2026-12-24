@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- When a remote SSH command times out, TUICommander now also stops the helpers it started, such as a `ProxyCommand`.
+
 ## [2.1.6] - 2026-12-18
 
 ### Added
