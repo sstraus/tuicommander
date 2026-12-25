@@ -1,3 +1,4 @@
 User-agent: *
 Allow: /
 Sitemap: https://tuicommander.com/sitemap.xml
+Sitemap: https://tuicommander.com/docs/sitemap.xml

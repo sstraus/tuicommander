@@ -27,6 +27,8 @@
 - [Agent Support](./user-guide/ai-agents.md)
 - [Agent Teams](./user-guide/agent-teams.md)
 - [Automations](./user-guide/automations.md)
+- [Native Plans and Stories](./user-guide/native-stories.md)
+- [Private Secret Forms](./user-guide/secrets.md)
 - [Create a Workflow from an Issue Snapshot](./user-guide/issue-to-plan.md)
 - [Project Progress](./user-guide/project-progress.md)
 - [AI Chat](./user-guide/ai-chat.md)
