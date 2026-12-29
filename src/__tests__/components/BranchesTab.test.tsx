@@ -28,13 +28,24 @@ const branch = (over: Partial<BranchDetail>): BranchDetail => ({
 	base_ahead: null,
 	base_behind: null,
 	base_branch: null,
+	push_remote: null,
+	fetch_remote: null,
+	fetch_ref: null,
 	...over,
 });
 
 const BRANCHES = [
-	branch({ name: "main", is_current: true, is_main: true, upstream: "origin/main" }),
-	branch({ name: "feature/foo", upstream: "fork/feature/foo", ahead: 2 }),
-	branch({ name: "origin/feature/bar", is_remote: true }),
+	branch({ name: "main", is_current: true, is_main: true, upstream: "origin/main", push_remote: "origin" }),
+	branch({
+		name: "feature/foo",
+		upstream: "team/fork/mirror/feature",
+		push_remote: "team/fork",
+		fetch_remote: "team/fork",
+		fetch_ref: "refs/heads/feature",
+		ahead: 2,
+	}),
+	branch({ name: "new-work" }),
+	branch({ name: "team/fork/mirror/bar", is_remote: true, fetch_remote: "team/fork" }),
 ];
 
 async function runFromMenu(row: string, item: string): Promise<void> {
@@ -57,13 +68,23 @@ describe("BranchesTab push and fetch", () => {
 		registerVoidTauriCommands("list_base_ref_options");
 	});
 
-	it("pushes the clicked branch to its own upstream, not the checked-out one", async () => {
+	it("pushes the clicked branch to its configured remote, not the checked-out one", async () => {
 		await runFromMenu("feature/foo", "Push");
-		await waitFor(() => gitRun(["push", "fork", "feature/foo:feature/foo"]));
+		await waitFor(() => gitRun(["push", "team/fork", "refs/heads/feature/foo"]));
 	});
 
-	it("fetches a remote branch with the remote and ref as separate arguments", async () => {
-		await runFromMenu("origin/feature/bar", "Fetch");
-		await waitFor(() => gitRun(["fetch", "origin", "feature/bar"]));
+	it("sets the upstream when the branch has none", async () => {
+		await runFromMenu("new-work", "Push");
+		await waitFor(() => gitRun(["push", "-u", "origin", "refs/heads/new-work"]));
+	});
+
+	it("fetches a local branch's configured upstream ref, not its tracking ref", async () => {
+		await runFromMenu("feature/foo", "Fetch");
+		await waitFor(() => gitRun(["fetch", "team/fork", "refs/heads/feature"]));
+	});
+
+	it("fetches the remote of a remote-only branch", async () => {
+		await runFromMenu("team/fork/mirror/bar", "Fetch");
+		await waitFor(() => gitRun(["fetch", "team/fork"]));
 	});
 });

@@ -21,6 +21,9 @@ export function branchListsEqual(a: readonly BranchDetail[], b: readonly BranchD
 			x.ahead !== y.ahead ||
 			x.behind !== y.behind ||
 			x.upstream !== y.upstream ||
+			x.push_remote !== y.push_remote ||
+			x.fetch_remote !== y.fetch_remote ||
+			x.fetch_ref !== y.fetch_ref ||
 			x.last_commit_date !== y.last_commit_date ||
 			x.last_commit_message !== y.last_commit_message ||
 			x.last_commit_author !== y.last_commit_author ||

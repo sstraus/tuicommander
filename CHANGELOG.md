@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **Push** on a branch row in the Git panel now pushes that branch, not the checked-out one, and confirms when it succeeds. **Fetch** on a remote branch no longer fails with "couldn't find remote ref".
+- **Push** on a branch row in the Git panel now pushes that branch, not the checked-out one, and confirms when it succeeds. Push follows git's `push.default`, and **Fetch** uses the configured upstream, so Fetch on a remote branch no longer fails with "couldn't find remote ref".
 
 ## [2.1.6] - 2026-12-18
 

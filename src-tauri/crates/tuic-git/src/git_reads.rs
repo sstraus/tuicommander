@@ -858,6 +858,9 @@ impl GitReads for GixGitReads {
                 base_ahead: None,
                 base_behind: None,
                 base_branch: None,
+                push_remote: None,
+                fetch_remote: None,
+                fetch_ref: None,
             });
         }
 
