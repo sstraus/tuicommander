@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- A worktree script that hits its timeout now stops everything it started, not only the shell. A script that leaves a background job running no longer hangs the operation waiting for that job.
+- A worktree setup or archive script that hits its timeout now also stops the processes it started in its process group, not only the shell, and gives them a moment to clean up. A script that leaves a background job running no longer hangs the operation waiting for that job.
 
 ## [2.1.6] - 2026-12-18
 

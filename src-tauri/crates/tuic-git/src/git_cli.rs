@@ -263,6 +263,7 @@ pub fn output_with_deadline(
 }
 
 /// How long a script's process group gets between SIGTERM and SIGKILL.
+#[cfg(unix)]
 const TREE_KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// How long output is still collected after a script exited, for a child it
@@ -292,10 +293,17 @@ fn kill_tree(child: &mut std::process::Child) {
         // SAFETY: kill(2) with a process group and a plain signal number.
         unsafe { libc::kill(group, libc::SIGTERM) };
         let grace = Instant::now() + TREE_KILL_GRACE;
-        while Instant::now() < grace && matches!(child.try_wait(), Ok(None)) {
+        // The shell exiting does not mean its children did, so the grace lasts
+        // until the whole group is gone. Reap the shell, or it keeps the group.
+        loop {
+            let _ = child.try_wait();
+            // SAFETY: as above; signal 0 only tests that the group has members.
+            let group_gone = unsafe { libc::kill(group, 0) } != 0;
+            if group_gone || Instant::now() >= grace {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // The shell exiting does not mean its children did.
         // SAFETY: as above.
         unsafe { libc::kill(group, libc::SIGKILL) };
     }
@@ -311,41 +319,60 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Drain a pipe on its own thread into a shared buffer, so what was read can be
+/// Drains a pipe on its own thread into a shared buffer, so what was read can be
 /// taken without joining a reader that may never reach EOF.
-fn drain(mut pipe: impl std::io::Read + Send + 'static) -> impl FnOnce(Option<Instant>) -> Vec<u8> {
-    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = std::sync::Arc::clone(&buffer);
-    let (done_tx, done) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 8192];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-                Ok(read) => sink
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend_from_slice(&chunk[..read]),
+struct PipeReader {
+    /// `None` once the output was taken: later bytes are read and dropped, so
+    /// a job that keeps the pipe open neither blocks nor grows memory.
+    buffer: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn spawn(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Some(Vec::new())));
+        let sink = std::sync::Arc::clone(&buffer);
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                    Ok(read) => {
+                        if let Some(buffer) = sink
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_mut()
+                        {
+                            buffer.extend_from_slice(&chunk[..read]);
+                        }
+                    }
+                }
             }
-        }
-        let _ = done_tx.send(());
-    });
-    move |deadline| {
+            let _ = done_tx.send(());
+        });
+        Self { buffer, done }
+    }
+
+    /// Takes the output, waiting for EOF no later than `deadline`.
+    fn finish(self, deadline: Option<Instant>) -> Vec<u8> {
         match deadline {
             None => {
-                let _ = done.recv();
+                let _ = self.done.recv();
             }
             Some(deadline) => {
-                let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                let _ = self
+                    .done
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()));
             }
         }
-        std::mem::take(
-            &mut *buffer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_default()
     }
 }
 
@@ -375,8 +402,8 @@ fn output_with_input(
         let mut stdin = child.stdin.take().expect("stdin piped above");
         std::thread::spawn(move || stdin.write_all(&input))
     });
-    let out_reader = drain(child.stdout.take().expect("stdout piped above"));
-    let err_reader = drain(child.stderr.take().expect("stderr piped above"));
+    let out_reader = PipeReader::spawn(child.stdout.take().expect("stdout piped above"));
+    let err_reader = PipeReader::spawn(child.stderr.take().expect("stderr piped above"));
 
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     // Backs off from 1ms to 50ms so a fast command is not delayed by the poll
@@ -419,8 +446,8 @@ fn output_with_input(
     let drain_by = tree.then(|| Instant::now() + TREE_DRAIN_GRACE);
     Ok(std::process::Output {
         status,
-        stdout: out_reader(drain_by),
-        stderr: err_reader(drain_by),
+        stdout: out_reader.finish(drain_by),
+        stderr: err_reader.finish(drain_by),
     })
 }
 
@@ -900,6 +927,31 @@ pub fn build_conflict_assist_prompt(pr_number: i64, base: &str, files: &[String]
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn output_taken_from_an_open_pipe_is_not_buffered_any_further() {
+        use std::io::Write;
+
+        let (pipe, mut writer) = std::io::pipe().expect("pipe");
+        let reader = PipeReader::spawn(pipe);
+        let buffer = std::sync::Arc::clone(&reader.buffer);
+        writer.write_all(b"a").expect("write");
+        reader.finish(Some(Instant::now() + Duration::from_millis(200)));
+
+        writer.write_all(b"later output").expect("write");
+        drop(writer);
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while std::sync::Arc::strong_count(&buffer) > 1 && Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            std::sync::Arc::strong_count(&buffer),
+            1,
+            "the reader must reach EOF"
+        );
+        assert!(buffer.lock().expect("lock").is_none());
+    }
+
     use super::*;
     use std::path::PathBuf;
 

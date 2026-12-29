@@ -526,7 +526,7 @@ Settings navigation, or from the sidebar `⋯` → "Repo Settings".
 - **Run Script** — On-demand script launchable from toolbar with `Cmd+Shift+R`
 - **Archive Script** — Runs before a worktree is archived or deleted; non-zero exit blocks the operation
 
-These scripts have a 15-minute timeout, which stops the script and everything it started. A script that finishes while a background job still holds its output returns after a couple of seconds and leaves that job running.
+The Setup Script and Archive Script have a 15-minute timeout, which stops the script and the processes it started. On macOS and Linux that means its process group: a process that moved to its own group or session (for example with `setsid`) keeps running. A script that finishes while a background job still holds its output returns after a couple of seconds and leaves that job running.
 - **Dev Server URL** — Optional address of this repository's development server. Design Mode opens it in a dedicated Chrome window; with no URL, Chrome opens `about:blank` so you can navigate manually. See [Design Mode](design-mode.md).
 
 ### Repo-Local Config (`.tuic.json`)

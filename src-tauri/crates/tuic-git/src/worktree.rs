@@ -12022,6 +12022,23 @@ branch refs/heads/feat
 
     #[cfg(unix)]
     #[test]
+    fn run_shell_script_timeout_gives_the_scripts_children_time_to_clean_up() {
+        let dir = TempDir::new().expect("temp dir");
+        // The outer shell dies on SIGTERM at once; the inner one needs a moment.
+        let script =
+            r#"sh -c 'trap "sleep 0.3; echo done > marker; exit" TERM; sleep 30 & wait' & wait"#;
+
+        run_shell_script(script, dir.path(), Duration::from_secs(1))
+            .expect_err("the script outlives its deadline");
+
+        assert!(
+            dir.path().join("marker").exists(),
+            "the child was killed before its TERM handler finished"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn run_shell_script_returns_while_a_background_job_holds_its_output() {
         let dir = TempDir::new().expect("temp dir");
         let started = std::time::Instant::now();
