@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- When a remote SSH command times out, TUICommander now also stops the helpers it started, such as a `ProxyCommand`.
 - Archiving a worktree that is in the middle of a rebase, merge, cherry-pick, revert or bisect is now refused, so the operation is not stranded in the archive.
 - `tuic agent type` now sends Ctrl-U in its own write. Claude Code dropped one bundled with the text as an invisible character and then did not submit on the first Enter.
 

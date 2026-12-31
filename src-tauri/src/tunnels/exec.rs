@@ -1,3 +1,4 @@
+use crate::process_tree::ProcessTree;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -113,9 +114,14 @@ async fn run_process(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command.spawn().map_err(|error| {
+    // ssh starts helpers of its own (ProxyCommand, ProxyJump). Dropping the
+    // tree on a timeout or cancellation ends them along with ssh.
+    let spawn_failed = |error: std::io::Error| {
         ExitReason::Unknown(format!("failed to spawn {}: {error}", binary.display()))
-    })?;
+    };
+    let mut tree = ProcessTree::prepare(command.as_std_mut()).map_err(spawn_failed)?;
+    let mut child = command.spawn().map_err(spawn_failed)?;
+    tree.assign_tokio(&child).map_err(spawn_failed)?;
 
     let writer = if let Some(payload) = stdin {
         let mut pipe = child
@@ -142,6 +148,9 @@ async fn run_process(
             return Err(ExitReason::Timeout);
         }
     };
+
+    // ssh finished on its own: leave anything it detached on purpose.
+    tree.detach();
 
     if let Some(writer) = writer {
         writer
@@ -221,6 +230,38 @@ mod tests {
         assert!(output.stdout.contains("got:secret"));
         assert!(output.stderr.contains("warning"));
         assert_eq!(output.code, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_timeout_kills_what_ssh_started() {
+        let ssh = fake_ssh_script(
+            "exec_timeout_tree",
+            "sleep 30 & echo $! > \"$0.pid\"; wait",
+            "exit /b 0",
+        );
+        let pid_file = format!("{}.pid", ssh.display());
+        let _ = std::fs::remove_file(&pid_file);
+
+        let error = ssh_exec_with_binary(&profile(), "ignored", None, Duration::from_secs(2), &ssh)
+            .await
+            .expect_err("the command outlives its deadline");
+        assert!(matches!(error, ExitReason::Timeout), "{error:?}");
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("the child wrote its pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let gone_by = std::time::Instant::now() + Duration::from_secs(5);
+        while tuic_core::process_info::is_alive(pid) && std::time::Instant::now() < gone_by {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let alive = tuic_core::process_info::is_alive(pid);
+        if alive {
+            tuic_core::process_info::kill(pid);
+        }
+        assert!(!alive, "ssh's child survived the timeout");
     }
 
     /// Catches: the one-shot ssh and scp destinations lacking `--`, so a
