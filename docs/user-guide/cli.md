@@ -170,7 +170,7 @@ code is written to `<log>.exit`. When it finishes, `tuic` requests a
 `BG DONE exit=<code> log=<log> cmd=…` wake for the originating session.
 The `cmd` label contains only the first line and at most 120 Unicode characters,
 including a final `…` when text is omitted. Read the log header for the full command. If that session is busy, the wake is queued
-until it becomes idle. `<log>.wake` records the request outcome as JSON:
+until it becomes idle. Wakes that wait together arrive in one message, one line for each command. `<log>.wake` records the request outcome as JSON:
 `queued`, `retained`, `retrying`, or `uncertain`, with `tuic_session`, the
 completion text and the number of queue attempts. Launch captures a typed wake
 origin from the host. If the host is unavailable at launch, the command still runs

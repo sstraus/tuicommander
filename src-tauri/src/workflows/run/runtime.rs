@@ -47,6 +47,8 @@ pub(super) struct RuntimeOwner {
         parking_lot::Mutex<Option<Arc<dyn super::neutral_runtime::NeutralHost>>>,
     pub(super) neutral_effect_calls: parking_lot::Mutex<std::collections::BTreeSet<String>>,
     pub(super) neutral_effect_tasks: parking_lot::Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Effect digest -> whether this process's model invoke passed its launch gate.
+    pub(super) model_launches: parking_lot::Mutex<HashMap<String, bool>>,
     #[cfg(test)]
     pub(super) neutral_effect_updates: Notify,
     #[cfg(test)]
@@ -153,6 +155,7 @@ impl RuntimeOwner {
             neutral_host: Default::default(),
             neutral_effect_calls: Default::default(),
             neutral_effect_tasks: Default::default(),
+            model_launches: Default::default(),
             #[cfg(test)]
             neutral_effect_updates: Notify::new(),
             #[cfg(test)]
@@ -264,7 +267,7 @@ impl WorkflowRuntime {
         {
             tracing::warn!(source = "workflows", %error, "Native operation catalog unavailable");
         }
-        crate::story_adapter::binding::spawn_poller(state);
+        crate::story_adapter::binding::initialize_events(state);
         let weak = Arc::downgrade(state);
         *state.workflow_runtime.state.lock() = weak.clone();
         let path = crate::db::path(crate::db::WORKFLOW_RUNS_DB);
@@ -299,7 +302,12 @@ impl WorkflowRuntime {
             if let Err(error) = crate::workflows::github_poll::refresh(&state) {
                 tracing::warn!(source="workflows",%error,"Neutral GitHub polling subscription refused");
             }
-            for id in ids {
+            let unreleased =
+                super::delivery_checkout::unreleased(&owner.store).unwrap_or_else(|error| {
+                    tracing::warn!(source="workflows",%error,"Delivery checkouts not listed");
+                    Vec::new()
+                });
+            for id in ids.into_iter().chain(unreleased) {
                 state.workflow_runtime.wake(&id);
             }
         });
@@ -339,6 +347,15 @@ impl WorkflowRuntime {
         *self.health.lock() = ExecutorHealth::Owned;
     }
 
+    /// Real delivery installation for transport tests, without the daemon schedulers.
+    #[cfg(all(test, unix))]
+    pub(crate) fn own_for_test(state: &Arc<AppState>) {
+        super::native_host::NativeHost::install(state).unwrap();
+        let path = crate::db::path(crate::db::WORKFLOW_RUNS_DB);
+        let owner = RuntimeOwner::try_acquire(&path).unwrap().unwrap();
+        state.workflow_runtime.attach_owner(owner);
+    }
+
     pub(super) fn neutral_owner(&self) -> Result<Arc<RuntimeOwner>, String> {
         self.owner.lock().clone().ok_or_else(|| {
             "workflow executor unavailable: this daemon does not own the run database".into()
@@ -374,10 +391,21 @@ impl WorkflowRuntime {
 
 pub(super) async fn run_actor(owner: Weak<RuntimeOwner>, run_id: String, notify: Arc<Notify>) {
     super::neutral_runtime::actor(owner.clone(), &run_id, &notify).await;
-    if let Some(current) = owner.upgrade() {
-        current.actors.lock().remove(&run_id);
+    let Some(current) = owner.upgrade() else {
+        return;
+    };
+    current.actors.lock().remove(&run_id);
+    let state = current.state.lock().upgrade();
+    let store = current.store.clone();
+    drop(current);
+    if let Some(state) = state {
+        super::delivery_checkout::release(&state, &store, &run_id).await;
     }
 }
+
+#[cfg(test)]
+#[path = "neutral_republish_tests.rs"]
+mod neutral_republish_tests;
 
 #[cfg(test)]
 #[path = "neutral_transport_tests.rs"]
@@ -432,10 +460,6 @@ mod correction_policy_tests;
 #[cfg(test)]
 #[path = "native_role_budget_tests.rs"]
 mod native_role_budget_tests;
-
-#[cfg(test)]
-#[path = "parity_schedule_tests.rs"]
-mod parity_schedule_tests;
 
 #[cfg(test)]
 #[path = "parity_github_live.rs"]

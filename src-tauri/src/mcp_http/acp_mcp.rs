@@ -42,19 +42,31 @@ fn loopback() -> SocketAddr {
 
 pub(crate) struct AcpMcpHost {
     state: Weak<AppState>,
-    connections: Mutex<HashMap<String, Link>>,
+    connections: Arc<Mutex<HashMap<String, Link>>>,
     /// Wake an idle ego whose inbox has mail it has not read.
     wake: Waker,
 }
 
 /// Given a peer id and what its conversation looked like before the unread
-/// check, start a turn there if nothing is running and no turn moved since.
-type WakeResult = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+/// check, start a turn there if nothing is running and no turn moved since. `None` when no
+/// turn started.
+type WakeResult =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<crate::acp::AcpTurnId>> + Send>>;
 type Waker = Arc<dyn Fn(String, Option<crate::acp::AcpWakeTicket>) -> WakeResult + Send + Sync>;
 
 /// How long a burst of mail is gathered before an idle ego is woken, so ten
 /// messages cost one turn rather than ten.
 const WAKE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The pauses before the mail of a failed wake turn wakes the agent again, for example
+/// while its provider is down. After the last one only new mail wakes it.
+pub(crate) const WAKE_RETRIES: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(2 * 60),
+    std::time::Duration::from_secs(4 * 60),
+    std::time::Duration::from_secs(8 * 60),
+    std::time::Duration::from_secs(15 * 60),
+];
 
 /// What one MCP connection holds beyond its protocol session.
 struct Link {
@@ -73,7 +85,7 @@ impl AcpMcpHost {
         let wake: Waker = Arc::new(move |peer: String, ticket| {
             let state = weak.upgrade();
             Box::pin(async move {
-                let Some(state) = state else { return false };
+                let state = state?;
                 match crate::bots::runtime::BotRuntime::wake_idle_peer(
                     &state,
                     &peer,
@@ -85,20 +97,20 @@ impl AcpMcpHost {
                     Ok(Some(turn)) => {
                         tracing::info!(source = "acp_mcp", tuic_session = %peer,
                             turn = ?turn, "Woke idle ego for new mail");
-                        true
+                        Some(turn)
                     }
-                    Ok(None) => false,
+                    Ok(None) => None,
                     Err(error) => {
                         tracing::warn!(source = "acp_mcp", tuic_session = %peer,
                             "Waking ego for new mail failed: {error:?}");
-                        false
+                        None
                     }
                 }
             })
         });
         Self {
             state: Arc::downgrade(state),
-            connections: Mutex::new(HashMap::new()),
+            connections: Arc::new(Mutex::new(HashMap::new())),
             wake,
         }
     }
@@ -107,7 +119,6 @@ impl AcpMcpHost {
         &self,
         peer_id: Option<&str>,
         notify: McpNotify,
-        origin: Option<&crate::acp::AcpMcpOrigin>,
     ) -> Result<String, McpBridgeError> {
         let state = self.state()?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -136,40 +147,12 @@ impl AcpMcpHost {
             events: state.event_bus.subscribe_shared(),
             inbox: peer_id.map(|peer| state.subscribe_agent_inbox(peer)),
             peer: peer_id.map(str::to_owned),
-            turns: if let Some(origin) = origin {
-                state
-                    .acp
-                    .snapshot(origin.connection_id)
-                    .ok()
-                    .and_then(|snapshot| {
-                        state
-                            .acp
-                            .subscribe(
-                                origin.connection_id,
-                                snapshot.latest_sequence.saturating_add(1),
-                            )
-                            .ok()
-                    })
-            } else {
-                peer_id.and_then(|peer| {
-                    state
-                        .acp
-                        .subscribe_peer_tail(peer)
-                        .map(|(stream, _)| stream)
-                })
-            },
         };
-        let wake = peer_id.map(|peer| {
-            let wake = Arc::clone(&self.wake);
-            let peer = peer.to_owned();
-            Box::new(move |ticket| wake(peer.clone(), ticket)) as ForwarderWake
-        });
         let forwarder = tokio::spawn(forward(
             Arc::downgrade(&state),
             feeds,
             Arc::clone(&subscriptions),
             notify,
-            wake,
         ));
         self.connections.lock().insert(
             id.clone(),
@@ -201,9 +184,9 @@ impl AcpMcpHost {
 
 /// Serve `tuicommander` to every ACP connection opened from now on.
 ///
-/// Installed next to the maintenance sweep, on the desktop app and on the
-/// daemon alike: both launch ego, and a connection opened before this runs
-/// is given no `tuicommander` server.
+/// Installed before background services on desktop and daemon: bot restoration
+/// can open a connection immediately, and each connection captures this host
+/// only once.
 pub(crate) fn install(state: &Arc<AppState>) {
     state.acp.set_mcp_host(Arc::new(AcpMcpHost::new(state)));
     // The transport for an agent without MCP-over-ACP (Boss, 2026-11-29):
@@ -240,6 +223,31 @@ fn stdio_bridge(state: &AppState) -> Option<crate::acp::StdioBridge> {
 }
 
 impl McpBridgeHost for AcpMcpHost {
+    fn watch_peer(&self, peer_id: &str) -> Option<JoinHandle<()>> {
+        let state = self.state.upgrade()?;
+        let connections = Arc::clone(&self.connections);
+        let peer = peer_id.to_owned();
+        let subscriptions = Arc::new(move || {
+            connections
+                .lock()
+                .values()
+                .filter(|link| link.peer_id.as_deref() == Some(peer.as_str()))
+                .flat_map(|link| link.subscriptions.lock().clone())
+                .collect()
+        });
+        Some(tokio::spawn(watch_mail(
+            Arc::downgrade(&state),
+            peer_id.to_owned(),
+            state.subscribe_agent_inbox(peer_id),
+            state
+                .acp
+                .subscribe_peer_tail(peer_id)
+                .map(|(stream, _)| stream),
+            subscriptions,
+            Arc::clone(&self.wake),
+        )))
+    }
+
     fn has_inbox_subscriber(&self, peer_id: &str) -> bool {
         self.connections.lock().values().any(|link| {
             link.peer_id.as_deref() == Some(peer_id)
@@ -253,7 +261,7 @@ impl McpBridgeHost for AcpMcpHost {
     }
 
     fn connect(&self, peer_id: Option<&str>, notify: McpNotify) -> Result<String, McpBridgeError> {
-        self.connect_inner(peer_id, notify, None)
+        self.connect_inner(peer_id, notify)
     }
 
     fn connect_scoped(
@@ -263,9 +271,12 @@ impl McpBridgeHost for AcpMcpHost {
         origin: Option<&crate::acp::AcpMcpOrigin>,
     ) -> Result<String, McpBridgeError> {
         let state = self.state()?;
-        let id = self.connect_inner(peer_id, notify, origin)?;
+        let id = self.connect_inner(peer_id, notify)?;
         if let Some(origin) = origin {
             state.mcp.acp_origins.insert(id.clone(), origin.clone());
+            if origin.bot_fork {
+                state.mcp.bot_forks.insert(id.clone());
+            }
         }
         Ok(id)
     }
@@ -290,11 +301,24 @@ impl McpBridgeHost for AcpMcpHost {
             }
             Ok((state, headers, peer_id, subscriptions))
         });
+        let connection_id = connection_id.to_owned();
         Box::pin(async move {
             let (state, headers, peer_id, subscriptions) = prepared?;
+            let fork = state.mcp.bot_forks.contains(&connection_id);
+            // The mail of the bot belongs to its main conversation.
+            if fork
+                && method.starts_with("resources/")
+                && let Ok(uri) = uri_param(params.as_ref())
+                && uri.starts_with(INBOX_URI)
+            {
+                return Err(unknown_resource(&uri));
+            }
             match method.as_str() {
                 "resources/list" => {
                     let mut result = resource_list();
+                    if fork && let Some(resources) = result["resources"].as_array_mut() {
+                        resources.retain(|resource| resource["uri"] != INBOX_URI);
+                    }
                     add_result_envelope(&mut result);
                     return Ok(result);
                 }
@@ -535,13 +559,16 @@ fn inbox_snapshot(state: &AppState, peer_id: Option<&str>) -> Value {
         .agent_read_cursor
         .get(peer_id)
         .map_or(0, |cursor| *cursor.value());
-    let messages: Vec<Value> = state
+    let mut messages: Vec<Value> = state
         .agent_inbox
         .get(peer_id)
         .map(|inbox| {
             inbox
                 .iter()
-                .filter(|message| message.timestamp > since)
+                .filter(|message| {
+                    message.timestamp > since
+                        && crate::agent_health::mail_is_current(state, message)
+                })
                 .take(INBOX_PAGE)
                 .map(|message| {
                     json!({
@@ -554,11 +581,36 @@ fn inbox_snapshot(state: &AppState, peer_id: Option<&str>) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    if !messages.is_empty() {
+        let bots = crate::bots::ActiveBots::read();
+        for message in &mut messages {
+            let from = &mut message["from"];
+            if let Some((name, kind)) = from["session"].as_str().and_then(|id| bots.of(id)) {
+                *from = json!({ "session": from["session"], "name": name, "bot": kind });
+            }
+        }
+    }
     let next_since = messages
         .last()
         .and_then(|message| message["timestamp"].as_u64())
         .unwrap_or(since);
     json!({ "messages": messages, "nextSince": next_since })
+}
+
+/// Keep the durable subscription/ACK range intact, but a settled question in
+/// that range cannot start an idle model turn merely because it was not read.
+fn batch_needs_wake(state: &AppState, batch: &Value) -> bool {
+    batch["missed_count"].as_u64().unwrap_or(0) > 0
+        || batch["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                match (message["id"].as_str(), message["content"].as_str()) {
+                    (Some(id), Some(content)) => {
+                        crate::agent_health::mail_content_is_current(state, id, content)
+                    }
+                    _ => true,
+                }
+            })
+        })
 }
 
 /// Whether an application event can change what the workspace snapshot says.
@@ -579,9 +631,6 @@ fn touches_workspace(event: &crate::state::AppEvent) -> bool {
     )
 }
 
-/// The forwarder's wake for its own peer.
-type ForwarderWake = Box<dyn Fn(Option<crate::acp::AcpWakeTicket>) -> WakeResult + Send>;
-
 /// Everything one MCP connection listens to.
 struct Feeds {
     tools: broadcast::Receiver<()>,
@@ -590,9 +639,6 @@ struct Feeds {
     inbox: Option<tokio::sync::watch::Receiver<u64>>,
     /// The peer whose inbox `inbox` watches.
     peer: Option<String>,
-    /// The owning ACP connection when scoped; legacy unscoped callers use
-    /// the peer's newest live generation at connect time.
-    turns: Option<crate::acp::AcpEventStream>,
 }
 
 /// Carry what GET `/mcp` would have streamed to ego, and announce subscribed
@@ -606,7 +652,6 @@ async fn forward(
     mut feeds: Feeds,
     subscriptions: Subscriptions,
     notify: McpNotify,
-    wake: Option<ForwarderWake>,
 ) {
     use broadcast::error::RecvError;
     let updated = |uri: &str| {
@@ -617,11 +662,8 @@ async fn forward(
     let subscribed = |uri: &str| subscriptions.lock().contains(uri);
     let mut workspace_due: Option<tokio::time::Instant> = None;
     let mut inbox_due: Option<tokio::time::Instant> = None;
-    let mut wake_due: Option<tokio::time::Instant> = None;
     let mut last_workspace: Option<Value> = None;
     let mut notified_subscriptions = std::collections::HashMap::new();
-    let mut woken_subscriptions = std::collections::HashMap::new();
-    let mut woken_inbox = None;
     let arm = |due: &mut Option<tokio::time::Instant>| {
         due.get_or_insert_with(|| tokio::time::Instant::now() + COALESCE);
     };
@@ -672,31 +714,8 @@ async fn forward(
                     if subscriptions.lock().iter().any(|uri| uri == INBOX_URI || subscription_id(uri).is_some()) {
                         arm(&mut inbox_due);
                     }
-                    // Armed whether or not ego subscribed: an idle ego is not
-                    // running, so it cannot read a notification.
-                    wake_due.get_or_insert_with(|| tokio::time::Instant::now() + WAKE_DEBOUNCE);
                 }
                 Err(_) => feeds.inbox = None,
-            },
-            event = async {
-                match feeds.turns.as_mut() {
-                    Some(turns) => turns.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => match event {
-                Some(Ok(event)) if matches!(event.event,
-                    crate::acp::AcpClientEvent::TurnSettled { .. }
-                    | crate::acp::AcpClientEvent::TurnFailed { .. }) => {
-                    // The actor has published retirement before journaling this
-                    // event. Retry through the same debounce and unread check;
-                    // never prompt directly from a lifecycle notification.
-                    wake_due.get_or_insert_with(|| tokio::time::Instant::now() + WAKE_DEBOUNCE);
-                }
-                Some(Ok(_)) => {}
-                // A stream gap can include a retirement. The idle and unread
-                // checks below still decide whether a wake is warranted.
-                Some(Err(_)) => { wake_due.get_or_insert_with(|| tokio::time::Instant::now() + WAKE_DEBOUNCE); }
-                None => feeds.turns = None,
             },
             () = until(workspace_due) => {
                 workspace_due = None;
@@ -724,36 +743,132 @@ async fn forward(
                     }
                 }
             },
-            () = until(wake_due) => {
+
+        }
+    }
+}
+
+/// One retained-mail wake path, owned by the ACP connection rather than its MCP transport.
+async fn watch_mail(
+    state: Weak<AppState>,
+    peer: String,
+    mut inbox: tokio::sync::watch::Receiver<u64>,
+    mut turns: Option<crate::acp::AcpEventStream>,
+    subscriptions: Arc<dyn Fn() -> HashSet<String> + Send + Sync>,
+    wake: Waker,
+) {
+    if let Some(state) = state.upgrade() {
+        let peer = peer.clone();
+        match tokio::task::spawn_blocking(move || state.recover_workflow_inbox(&peer, None)).await {
+            Ok(Ok(())) => {}
+            result => tracing::warn!(
+                source = "acp_mcp",
+                ?result,
+                "Recovering workflow inbox failed"
+            ),
+        }
+    }
+    // A watch has no edge for mail retained before this connection existed.
+    let mut wake_due = Some(tokio::time::Instant::now() + WAKE_DEBOUNCE);
+    let mut woken_subscriptions = HashMap::new();
+    let mut woken_inbox = None;
+    // The turn of the last wake, and how many wake turns failed since a turn completed.
+    let mut wake_turn = None;
+    let mut failed_wakes = 0;
+    loop {
+        tokio::select! {
+            changed = inbox.changed() => {
+                if changed.is_err() {
+                    let Some(state) = state.upgrade() else { return };
+                    // Peer retirement drops the old sender, not the ACP connection.
+                    // The state retains the replacement sender until another retirement.
+                    inbox = state.subscribe_agent_inbox(&peer);
+                }
+                wake_due.get_or_insert_with(|| tokio::time::Instant::now() + WAKE_DEBOUNCE);
+            },
+            event = async {
+                match turns.as_mut() {
+                    Some(turns) => turns.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match event {
+                // Its mail is still unread. A session that refuses every prompt cannot
+                // read it: the bot runtime replaces that session.
+                Some(Ok(event)) if wake_turn.is_some() && event.turn_id == wake_turn
+                    && matches!(event.event, crate::acp::AcpClientEvent::TurnFailed { .. }) => {
+                    wake_turn = None;
+                    if event.event.leaves_session_uncertain() {
+                        failed_wakes = WAKE_RETRIES.len();
+                    }
+                    if let Some(pause) = WAKE_RETRIES.get(failed_wakes) {
+                        failed_wakes += 1;
+                        woken_subscriptions.clear();
+                        woken_inbox = None;
+                        // New mail waits for the same wake.
+                        wake_due = Some(tokio::time::Instant::now() + *pause);
+                    }
+                }
+                Some(Ok(event)) if matches!(event.event, crate::acp::AcpClientEvent::TurnSettled { .. }) => {
+                    // The agent works again: mail that no wake turn could read does not
+                    // wait for the rest of a pause.
+                    if failed_wakes > 0 && event.turn_id != wake_turn {
+                        woken_subscriptions.clear();
+                        woken_inbox = None;
+                    }
+                    failed_wakes = 0;
+                    wake_due = Some(tokio::time::Instant::now() + WAKE_DEBOUNCE);
+                }
+                Some(Ok(event)) if matches!(event.event,
+                    crate::acp::AcpClientEvent::TurnFailed { .. }
+                    | crate::acp::AcpClientEvent::AttachmentState {
+                        state: crate::acp::AcpAttachmentState::Idle, ..
+                    }) => {
+                    // A retired turn or newly idle attachment can read retained mail.
+                    // Retry through the same debounce and unread check;
+                    // never prompt directly from a lifecycle notification.
+                    wake_due.get_or_insert_with(|| tokio::time::Instant::now() + WAKE_DEBOUNCE);
+                }
+                Some(Ok(_)) => {}
+                // A stream gap can include a retirement. The idle and unread
+                // checks below still decide whether a wake is warranted.
+                Some(Err(_)) => { wake_due.get_or_insert_with(|| tokio::time::Instant::now() + WAKE_DEBOUNCE); }
+                None => return,
+            },
+            () = async {
+                match wake_due {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 wake_due = None;
                 let Some(state) = state.upgrade() else { return };
-                let uris: Vec<_> = subscriptions.lock().iter().filter(|uri| subscription_id(uri).is_some()).cloned().collect();
+                let uris: Vec<_> = subscriptions().into_iter().filter(|uri| subscription_id(uri).is_some()).collect();
                 woken_subscriptions.retain(|uri, _| uris.contains(uri));
                 // Taken before the unread check: a turn that moves after it
                 // may read this mail, and the actor then refuses the wake.
-                let ticket = feeds.peer.as_deref().and_then(|peer| state.acp.wake_ticket(peer));
+                let ticket = state.acp.wake_ticket(&peer);
                 let mut unread = false;
                 let mut candidates = Vec::new();
                 let mut inbox_candidate = None;
                 if uris.is_empty() {
-                    if let Some(peer) = feeds.peer.as_deref()
-                        && inbox_snapshot(&state, Some(peer))["messages"].as_array().is_some_and(|messages| !messages.is_empty()) {
-                        inbox_candidate = state.agent_inbox.get(peer)
+                    if inbox_snapshot(&state, Some(&peer))["messages"].as_array().is_some_and(|messages| !messages.is_empty()) {
+                        inbox_candidate = state.agent_inbox.get(&peer)
                             .and_then(|messages| messages.back().map(|message| message.id.clone()));
                         unread = inbox_candidate.is_some() && inbox_candidate != woken_inbox;
                     }
-                } else if let Some(peer) = feeds.peer.as_deref() {
+                } else {
                     // A durable resource selection also filters the idle ego wake.
                     for uri in uris {
-                        let batch = crate::mail_subscriptions::read(&state,peer,&json!({"action":"inbox","subscription_id":subscription_id(&uri)})).await;
+                        let batch = crate::mail_subscriptions::read(&state,&peer,&json!({"action":"inbox","subscription_id":subscription_id(&uri)})).await;
                         let cursor = batch["cursor"].as_u64();
-                        if crate::mail_subscriptions::pending(&batch) && woken_subscriptions.get(&uri) != Some(&cursor) {
+                        if batch_needs_wake(&state, &batch) && woken_subscriptions.get(&uri) != Some(&cursor) {
                             candidates.push((uri,cursor));
                             unread = true;
                         }
                     }
                 }
-                if unread && let Some(wake) = &wake && wake(ticket).await {
+                if unread && let Some(turn) = wake(peer.clone(), ticket).await {
+                    wake_turn = Some(turn);
                     // An attempted wake can be skipped while ego is busy. Only
                     // an accepted turn consumes this frozen batch's wake.
                     woken_subscriptions.extend(candidates);
@@ -784,6 +899,334 @@ mod tests {
 
     fn object(value: Value) -> Option<Map<String, Value>> {
         value.as_object().cloned()
+    }
+
+    /// N2 ACP delivery: a stdio-backed parent must notice a stopped child's report.
+    #[tokio::test]
+    async fn stdio_parent_wakes_for_retained_child_report() {
+        use crate::acp::{AcpClientEvent, AcpConnectRequest, AcpSessionAuthority, EgoAcpConfig};
+        for mcp_acp in [false, true] {
+            let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+            let _config = crate::config::set_config_dir_override(root.path().to_owned());
+            let mut initialize: Value = serde_json::from_str(include_str!(
+                "../../tests/fixtures/acp/ego-0.4.23-v2-initialize.json"
+            ))
+            .unwrap();
+            initialize["capabilities"]["session"]["mcp"] = if mcp_acp {
+                json!({"acp":{}})
+            } else {
+                json!({"stdio":{}})
+            };
+            std::fs::write(root.path().join("initialize.json"), initialize.to_string()).unwrap();
+            let steps = [
+                json!({"step":"expect","method":"initialize","capture":"init"}),
+                json!({"step":"respond","to":"init","result_file":"initialize.json"}),
+                json!({"step":"expect","method":"session/new","capture":"new"}),
+                json!({"step":"respond","to":"new","result":{"sessionId":"stdio-parent"}}),
+                json!({"step":"expect","method":"session/prompt","capture":"wake","params":{"prompt":[{"type":"text","text":crate::pty::PEER_MAIL_WAKE}]}}),
+                json!({"step":"respond","to":"wake","result":{"messageId":"01a22646-03c9-752f-807c-4ec401960adf"}}),
+                json!({"step":"notify","method":"session/update","params":{"sessionId":"stdio-parent","update":{"sessionUpdate":"state_update","state":"idle","background":[],"stopReason":"end_turn"}}}),
+                json!({"step":"expect_no_frame"}),
+            ];
+            std::fs::write(
+                root.path().join("scenario.jsonl"),
+                steps
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+            let executable = std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(format!(
+                    "tuic-acp-fixture-agent{}",
+                    std::env::consts::EXE_SUFFIX
+                ));
+            let state = test_state();
+            install(&state);
+            let connection = state
+                .acp
+                .connect_with_peer(
+                    &EgoAcpConfig {
+                        executable,
+                        profile: String::new(),
+                        master_prompt: String::new(),
+                        ai_chat: false,
+                    },
+                    AcpConnectRequest {
+                        root: root.path().to_owned(),
+                        env: None,
+                    },
+                    PEER.into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(connection.capabilities.as_ref().unwrap().mcp_acp, mcp_acp);
+            let mut events = state.acp.subscribe(connection.connection_id, 0).unwrap();
+            state
+                .acp
+                .new_session(
+                    connection.connection_id,
+                    AcpSessionAuthority {
+                        cwd: root.path().to_owned(),
+                        additional_directories: vec![],
+                        mcp_servers: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            state.push_agent_inbox(PEER, mail("stdio-child-report", "child stopped"));
+            let observed = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    match events.next_frame().await {
+                        crate::acp::AcpStreamFrame::Event(row)
+                            if matches!(row.event, AcpClientEvent::TurnSettled { .. }) =>
+                        {
+                            return "mail wake turn settled";
+                        }
+                        crate::acp::AcpStreamFrame::End => {
+                            return "connection ended without mail wake";
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap_or("no mail wake turn");
+            state
+                .acp
+                .disconnect(connection.connection_id)
+                .await
+                .unwrap();
+            assert_eq!(observed, "mail wake turn settled", "mcp_acp={mcp_acp}");
+        }
+    }
+
+    /// N2 ACP delivery: reconnect must inspect mail stored before its watch existed.
+    #[tokio::test]
+    async fn blocked_child_reporting_acp_reconnect_wakes_retained_mail() {
+        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _config = crate::config::set_config_dir_override(root.path().to_owned());
+        let state = Arc::new(crate::state::tests_support::make_test_app_state_in(
+            root.path(),
+        ));
+        let definition = serde_json::from_value(json!({
+            "name":"local orchestrator", "botType":"orchestrator", "harness":"ego",
+            "runConfig":{"name":"fixture", "command":"ego", "args":["acp"]},
+            "repositoryScope":"all_registered_read_write", "notesFolder":"/notes/fixture",
+            "boundary":"Local fixture only", "triggersPaused":true, "contractVersion":"1",
+            "currentSessionBinding":null
+        }))
+        .unwrap();
+        let bot =
+            crate::bots::create_at(&crate::db::path(crate::db::TUIC_DB), definition, 1).unwrap();
+        let peer = bot.id.as_str();
+        state.push_agent_inbox(
+            peer,
+            crate::state::AgentMessage {
+                id: "tuic-auto-fixture-child-report".into(),
+                from_tuic_session: "child".into(),
+                from_name: "tuic".into(),
+                content: json!({"type":"child_report","state":"error"}).to_string(),
+                timestamp: 1,
+                report: None,
+                delivered_via_channel: false,
+            },
+        );
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = Arc::clone(&wakes);
+        let mut host = AcpMcpHost::new(&state);
+        host.wake = Arc::new(move |_, _| {
+            sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Some(crate::acp::AcpTurnId::new()) })
+        });
+        let watch = host.watch_peer(peer).unwrap();
+        let (notify, _) = listener();
+        let id = host.connect(Some(peer), notify).unwrap();
+        eventually("retained child report wakes reconnected ACP parent", || {
+            wakes.load(std::sync::atomic::Ordering::SeqCst) == 1
+        })
+        .await;
+        assert_eq!(
+            inbox_snapshot(&state, Some(peer))["messages"][0]["body"],
+            json!({"type":"child_report","state":"error"}).to_string()
+        );
+        watch.abort();
+        host.disconnect(&id);
+        assert_eq!(
+            inbox_snapshot(&state, Some(peer))["messages"][0]["body"],
+            json!({"type":"child_report","state":"error"}).to_string(),
+            "a durable bot retains its report after losing its last protocol connection"
+        );
+        let (notify, _) = listener();
+        let watch = host.watch_peer(peer).unwrap();
+        let resumed = host.connect(Some(peer), notify).unwrap();
+        eventually("resumed bot wakes for the same retained report", || {
+            wakes.load(std::sync::atomic::Ordering::SeqCst) == 2
+        })
+        .await;
+        watch.abort();
+        host.disconnect(&resumed);
+        crate::bots::runtime::BotRuntime::delete(&state, bot.id.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(inbox_snapshot(&state, Some(peer))["messages"], json!([]));
+        assert!(
+            !state.peer_agents.contains_key(peer),
+            "deleted bot has no address"
+        );
+    }
+
+    /// N2: retained mail must wake after attachment, even if the first debounce expired.
+    #[tokio::test]
+    async fn blocked_child_reporting_late_attachment_wakes_retained_mail() {
+        use crate::acp::{AcpClientEvent, AcpConnectRequest, AcpSessionAuthority, EgoAcpConfig};
+        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _config = crate::config::set_config_dir_override(root.path().to_owned());
+        std::fs::copy(
+            "tests/fixtures/acp/ego-0.4.23-v2-initialize.json",
+            root.path().join("initialize.json"),
+        )
+        .unwrap();
+        let steps = [
+            json!({"step":"expect","method":"initialize","capture":"init","params":{"protocolVersion":2}}),
+            json!({"step":"respond","to":"init","result_file":"initialize.json"}),
+            json!({"step":"expect","method":"session/new","capture":"new"}),
+            json!({"step":"respond","to":"new","result":{"sessionId":"late-chat"}}),
+            json!({"step":"expect","method":"session/prompt","capture":"wake","params":{"prompt":[{"type":"text","text":crate::pty::PEER_MAIL_WAKE}]}}),
+            json!({"step":"respond","to":"wake","result":{"messageId":"01a22646-03c9-752f-807c-4ec401960adf"}}),
+            json!({"step":"notify","method":"session/update","params":{"sessionId":"late-chat","update":{"sessionUpdate":"state_update","state":"idle","background":[],"stopReason":"end_turn"}}}),
+            json!({"step":"expect_no_frame"}),
+        ];
+        std::fs::write(
+            root.path().join("scenario.jsonl"),
+            steps
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let executable = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!(
+                "tuic-acp-fixture-agent{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+        let state = test_state();
+        let connection = state
+            .acp
+            .connect_with_peer(
+                &EgoAcpConfig {
+                    executable,
+                    profile: String::new(),
+                    master_prompt: String::new(),
+                    ai_chat: false,
+                },
+                AcpConnectRequest {
+                    root: root.path().to_owned(),
+                    env: None,
+                },
+                PEER.into(),
+            )
+            .await
+            .unwrap();
+        let first = Arc::new(tokio::sync::Notify::new());
+        let mut host = AcpMcpHost::new(&state);
+        host.wake = {
+            let state = state.clone();
+            let first = first.clone();
+            Arc::new(move |_, ticket| {
+                let state = state.clone();
+                let first = first.clone();
+                Box::pin(async move {
+                    if ticket.is_none() {
+                        first.notify_one();
+                        return None;
+                    }
+                    state
+                        .acp
+                        .wake_idle_peer(ticket, crate::pty::PEER_MAIL_WAKE)
+                        .await
+                        .unwrap()
+                })
+            })
+        };
+        let watch = host.watch_peer(PEER).unwrap();
+        let (notify, _) = listener();
+        let id = host
+            .connect_scoped(
+                Some(PEER),
+                notify,
+                Some(&crate::acp::AcpMcpOrigin {
+                    peer_id: Some(PEER.into()),
+                    connection_id: connection.connection_id,
+                    generation: connection.generation,
+                    bot_fork: false,
+                }),
+            )
+            .unwrap();
+        state.push_agent_inbox(PEER, mail("retained", "child stopped"));
+        // Observe the rejected first wake before permitting attachment; no timing guess.
+        tokio::time::timeout(std::time::Duration::from_secs(10), first.notified())
+            .await
+            .unwrap();
+        let mut events = state.acp.subscribe(connection.connection_id, 0).unwrap();
+        state
+            .acp
+            .new_session(
+                connection.connection_id,
+                AcpSessionAuthority {
+                    cwd: root.path().to_owned(),
+                    additional_directories: vec![],
+                    mcp_servers: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.next_frame().await {
+                    crate::acp::AcpStreamFrame::Event(row)
+                        if matches!(row.event, AcpClientEvent::TurnSettled { .. }) =>
+                    {
+                        break;
+                    }
+                    crate::acp::AcpStreamFrame::Event(_) => {}
+                    frame => panic!("expected a completed wake turn: {frame:?}"),
+                }
+            }
+        })
+        .await
+        .expect("late attachment must wake for retained mail");
+        let prompts: Vec<_> = state
+            .acp
+            .page(connection.connection_id, 0, None, None)
+            .unwrap()
+            .events
+            .iter()
+            .filter_map(|row| match &row.event {
+                AcpClientEvent::PromptSent { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prompts, vec![crate::pty::PEER_MAIL_WAKE.to_owned()]);
+        watch.abort();
+        host.disconnect(&id);
+        state
+            .acp
+            .disconnect(connection.connection_id)
+            .await
+            .unwrap();
     }
 
     /// ego's per-request identity, as it sends it on every MCP request.
@@ -1177,6 +1620,243 @@ mod tests {
         assert_eq!(updated(INBOX_URI), 1, "mail for another peer is not ego's");
     }
 
+    /// N2 ACP mail delivery and N2 durable workflow-ledger recovery: a
+    /// committed completion has a same-ID transient copy without a second journal row.
+    #[tokio::test]
+    async fn workflow_completion_wakes_once() {
+        let state = test_state();
+        let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+        let host = AcpMcpHost {
+            wake: {
+                let woken = Arc::clone(&woken);
+                Arc::new(move |peer, _| {
+                    woken.lock().push(peer);
+                    Box::pin(async { Some(crate::acp::AcpTurnId::new()) })
+                })
+            },
+            ..AcpMcpHost::new(&state)
+        };
+        let watch = host.watch_peer(PEER).unwrap();
+        assert_eq!(
+            crate::mail_subscriptions::accept_and_wake_workflow_event(
+                &state,
+                "completed-run",
+                68,
+                PEER,
+                "Workflow completed (blocked)",
+            ),
+            Ok(crate::mail_subscriptions::WorkflowMailWake::InboxOnly),
+        );
+        assert_eq!(
+            state.agent_inbox.get(PEER).unwrap()[0].id,
+            "tuic-workflow-completed-run:68"
+        );
+        let journal = crate::db::open(&state.data_dir.join(crate::db::MAIL_DB)).unwrap();
+        assert_eq!(
+            journal
+                .query_row(
+                    "SELECT COUNT(*) FROM mail_events WHERE recipient=?1 AND kind='workflow'",
+                    [PEER],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        eventually("workflow completion wake", || !woken.lock().is_empty()).await;
+        state.notify_mail_subscription_change(PEER);
+        tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
+        assert_eq!(*woken.lock(), vec![PEER.to_owned()]);
+        assert_eq!(
+            state.agent_inbox.get(PEER).unwrap().len(),
+            1,
+            "startup skips an existing copy"
+        );
+        assert_eq!(
+            inbox_snapshot(&state, Some(PEER))["messages"][0]["body"],
+            "Workflow completed (blocked)"
+        );
+        watch.abort();
+    }
+
+    // N2: retained workflow mail crosses both application restart and ACP
+    // busy/idle ordering; reads and accepted wakes are not interchangeable.
+    #[tokio::test]
+    async fn workflow_completion_recovers_without_duplicate_wakes() {
+        use crate::acp::{AcpClientEvent, AcpConnectionId, AcpEventJournal};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        for case in [
+            "unread restart",
+            "unread wake restart",
+            "read restart",
+            "default read restart",
+            "busy retirement",
+            "upgrade",
+        ] {
+            let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+            let fresh_state = || {
+                let mut state = crate::state::tests_support::make_test_app_state();
+                state.data_dir = root.path().to_owned();
+                Arc::new(state)
+            };
+            let mut state = fresh_state();
+            assert_eq!(
+                crate::mail_subscriptions::accept_and_wake_workflow_event(
+                    &state,
+                    "recovered-run",
+                    68,
+                    PEER,
+                    "Workflow completed (blocked)",
+                ),
+                Ok(crate::mail_subscriptions::WorkflowMailWake::InboxOnly)
+            );
+            if case == "default read restart" {
+                assert_eq!(
+                    state.observe_agent_inbox(PEER, 0, 100).0[0].content,
+                    "Workflow completed (blocked)"
+                );
+            }
+            if case == "upgrade" {
+                let journal = crate::db::open(&state.data_dir.join(crate::db::MAIL_DB)).unwrap();
+                // Recreate the previous schema and retained workflow row, without a saved position.
+                journal.execute_batch("DROP TABLE workflow_reads").unwrap();
+            }
+            // An ACK for a nonmatching filter must not hide completion mail.
+            let filter = if case == "read restart" {
+                "all"
+            } else {
+                "exit"
+            };
+            for args in [
+                json!({"action":"subscribe","subscription_id":"reader","filter":filter}),
+                json!({"action":"inbox","subscription_id":"reader"}),
+                json!({"action":"ack","subscription_id":"reader","cursor":1}),
+            ] {
+                let result = crate::mail_subscriptions::action(&state, PEER, &args);
+                assert!(result.get("error").is_none(), "{result}");
+            }
+            if case != "busy retirement" {
+                drop(state);
+                state = fresh_state();
+            }
+            if case != "busy retirement" {
+                assert!(state.agent_inbox.get(PEER).is_none());
+            }
+            let busy = Arc::new(AtomicBool::new(case == "busy retirement"));
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+            let wake: Waker = {
+                let busy = busy.clone();
+                let attempts = attempts.clone();
+                let woken = woken.clone();
+                Arc::new(move |peer, _| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let accepted = !busy.load(Ordering::SeqCst);
+                    if accepted {
+                        woken.lock().push(peer);
+                    }
+                    Box::pin(async move { accepted.then(crate::acp::AcpTurnId::new) })
+                })
+            };
+            let journal = AcpEventJournal::new(AcpConnectionId::new(), 1, broadcast::channel(16).0);
+            let watch = tokio::spawn(watch_mail(
+                Arc::downgrade(&state),
+                PEER.to_owned(),
+                state.subscribe_agent_inbox(PEER),
+                Some(journal.subscribe(0).unwrap()),
+                Arc::new(HashSet::new),
+                wake.clone(),
+            ));
+            if case == "busy retirement" {
+                eventually("busy attempt", || attempts.load(Ordering::SeqCst) == 1).await;
+                assert_eq!(*woken.lock(), Vec::<String>::new());
+                busy.store(false, Ordering::SeqCst);
+                journal.append(
+                    None,
+                    None,
+                    AcpClientEvent::TurnSettled {
+                        stop_reason: crate::acp::schema::StopReason::EndTurn,
+                        usage: None,
+                    },
+                );
+            }
+            let expected = if matches!(case, "read restart" | "default read restart" | "upgrade") {
+                vec![]
+            } else {
+                vec![PEER.to_owned()]
+            };
+            if !expected.is_empty() {
+                eventually("retained completion wake", || *woken.lock() == expected).await;
+            }
+            state.notify_mail_subscription_change(PEER);
+            journal.append(
+                None,
+                None,
+                AcpClientEvent::TurnSettled {
+                    stop_reason: crate::acp::schema::StopReason::EndTurn,
+                    usage: None,
+                },
+            );
+            tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
+            assert_eq!(*woken.lock(), expected, "{case}");
+            if !expected.is_empty() && case != "unread wake restart" {
+                let read = state.observe_agent_inbox(PEER, 0, 100);
+                assert_eq!(read.0[0].content, "Workflow completed (blocked)");
+            }
+            watch.abort();
+            let _ = watch.await;
+            drop(state);
+            let state = fresh_state();
+            let watch = tokio::spawn(watch_mail(
+                Arc::downgrade(&state),
+                PEER.to_owned(),
+                state.subscribe_agent_inbox(PEER),
+                None,
+                Arc::new(HashSet::new),
+                wake,
+            ));
+            let expected_after_restart = if case == "unread wake restart" {
+                vec![PEER.to_owned(), PEER.to_owned()]
+            } else {
+                expected.clone()
+            };
+            if case == "unread wake restart" {
+                eventually("unread accepted wake after restart", || {
+                    *woken.lock() == expected_after_restart
+                })
+                .await;
+            } else {
+                tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
+            }
+            assert_eq!(
+                *woken.lock(),
+                expected_after_restart,
+                "restart read state for {case}"
+            );
+            // The wake observer never consumes the agent-owned reader.
+            let batch = crate::mail_subscriptions::action(
+                &state,
+                PEER,
+                &json!({"action":"subscribe","subscription_id":"independent","filter":"all"}),
+            );
+            assert!(batch.get("error").is_none(), "{batch}");
+            let batch = crate::mail_subscriptions::action(
+                &state,
+                PEER,
+                &json!({"action":"inbox","subscription_id":"independent"}),
+            );
+            assert_eq!(
+                batch["messages"][0]["content"],
+                "Workflow completed (blocked)"
+            );
+            assert_eq!(
+                state.agent_inbox.get(PEER).map_or(0, |inbox| inbox.len()),
+                usize::from(case == "unread wake restart")
+            );
+            watch.abort();
+        }
+    }
+
     /// A burst of mail wakes an idle ego once; mail it already read wakes
     /// nothing.
     #[tokio::test]
@@ -1188,11 +1868,12 @@ mod tests {
                 let woken = Arc::clone(&woken);
                 Arc::new(move |peer, _| {
                     woken.lock().push(peer);
-                    Box::pin(async { true })
+                    Box::pin(async { Some(crate::acp::AcpTurnId::new()) })
                 })
             },
             ..AcpMcpHost::new(&state)
         };
+        let watch = host.watch_peer(PEER).unwrap();
         let (notify, _) = listener();
         let _id = host.connect(Some(PEER), notify).expect("mcp/connect");
 
@@ -1211,6 +1892,119 @@ mod tests {
         state.agent_read_cursor.insert(PEER.to_owned(), last);
         tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
         assert_eq!(woken.lock().len(), 1, "mail already read wakes nothing");
+        watch.abort();
+    }
+
+    /// N2 ACP delivery. Contract: mail whose wake turn failed wakes the agent again after
+    /// 1, 2, 4, 8 and 15 minutes, until it was read. Catches: mail that stays unread because
+    /// the provider was down at its only wake, wakes without an end, and repeated prompts to
+    /// a session that refuses all of them.
+    #[tokio::test(start_paused = true)]
+    async fn mail_of_a_failed_wake_turn_wakes_again_after_bounded_pauses() {
+        use crate::acp::{AcpClientEvent, AcpConnectionId, AcpEventJournal, AcpTurnId};
+        const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+        let down: (Option<i32>, Option<Value>) = (Some(-32603), None);
+        let cut = (Some(1020), Some(json!({"kind":"uncertain"})));
+        let refused = (Some(1012), Some(json!({"kind":"effect_uncertain"})));
+        // How each wake turn ends, whether the mail is read in the first pause, the seconds of
+        // the wakes for one mail, and for a second mail that arrives after one hour.
+        for ((code, data), read, first_mail, second_mail) in [
+            (
+                down.clone(),
+                false,
+                vec![2, 62, 182, 422, 902, 1802],
+                vec![3602],
+            ),
+            (down, true, vec![2], vec![3602, 3722, 3962, 4442, 5342]),
+            (cut, false, vec![2], vec![3602]),
+            (refused, false, vec![2], vec![3602]),
+        ] {
+            let state = test_state();
+            let mail_id = state.push_agent_inbox(PEER, mail("m-1", "result"));
+            let journal = Arc::new(AcpEventJournal::new(
+                AcpConnectionId::new(),
+                1,
+                broadcast::channel(16).0,
+            ));
+            let started = tokio::time::Instant::now();
+            let woken: Arc<Mutex<Vec<u64>>> = Arc::default();
+            let wake: Waker = {
+                let (journal, woken) = (journal.clone(), woken.clone());
+                Arc::new(move |_, _| {
+                    woken.lock().push(started.elapsed().as_secs());
+                    let turn = AcpTurnId::new();
+                    journal.append(
+                        None,
+                        Some(turn),
+                        AcpClientEvent::TurnFailed {
+                            idempotency_key: None,
+                            message: "failed".into(),
+                            state: crate::acp::AcpAttachmentState::Idle,
+                            code,
+                            data: data.clone(),
+                        },
+                    );
+                    Box::pin(async move { Some(turn) })
+                })
+            };
+            let watch = tokio::spawn(watch_mail(
+                Arc::downgrade(&state),
+                PEER.to_owned(),
+                state.subscribe_agent_inbox(PEER),
+                Some(journal.subscribe(0).unwrap()),
+                Arc::new(HashSet::new),
+                wake,
+            ));
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if read {
+                state.agent_read_cursor.insert(PEER.to_owned(), mail_id);
+            }
+            tokio::time::sleep_until(started + HOUR).await;
+            assert_eq!(*woken.lock(), first_mail);
+
+            state.push_agent_inbox(PEER, mail("m-2", "later result"));
+            tokio::time::sleep_until(started + HOUR * 2).await;
+            assert_eq!(woken.lock().split_off(first_mail.len()), second_mail);
+
+            // A turn of the user completes: the agent can read its mail now.
+            journal.append(
+                None,
+                Some(AcpTurnId::new()),
+                AcpClientEvent::TurnSettled {
+                    stop_reason: crate::acp::schema::StopReason::EndTurn,
+                    usage: None,
+                },
+            );
+            tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
+            assert_eq!(woken.lock().last(), Some(&7202));
+            watch.abort();
+        }
+    }
+
+    /// N2 ACP delivery. Catches: the stdio bridge ends its MCP session, that retires
+    /// the chat's peer, and the watcher exits while the ACP connection is still live.
+    #[tokio::test]
+    async fn mail_wakes_a_live_connection_after_its_peer_was_retired() {
+        let state = test_state();
+        let woken: Arc<Mutex<Vec<String>>> = Arc::default();
+        let host = AcpMcpHost {
+            wake: {
+                let woken = Arc::clone(&woken);
+                Arc::new(move |peer, _| {
+                    woken.lock().push(peer);
+                    Box::pin(async { Some(crate::acp::AcpTurnId::new()) })
+                })
+            },
+            ..AcpMcpHost::new(&state)
+        };
+        let watch = host.watch_peer(PEER).unwrap();
+        super::super::retire_peer(&state, PEER, true);
+        state.push_agent_inbox(PEER, mail("after-retire", "child stopped"));
+        eventually("the wake after the peer was retired", || {
+            *woken.lock() == [PEER.to_owned()]
+        })
+        .await;
+        watch.abort();
     }
 
     #[tokio::test]
@@ -1398,11 +2192,14 @@ mod tests {
         read_before_retirement: bool,
         repeat_events: bool,
         owner_race: bool,
+        structured_question: bool,
     ) {
         use crate::acp::schema as acp;
         use crate::acp::{AcpClientEvent, AcpConnectRequest, AcpSessionAuthority, EgoAcpConfig};
 
         let root = tempfile::TempDir::new_in(tuic_test_support::test_temp_root()).unwrap();
+        let _config = structured_question
+            .then(|| crate::config::set_config_dir_override(root.path().to_owned()));
         // The recorded ego 0.4.23 v2 initialize answer, and v2 turn shapes:
         // a prompt is answered with the inserted message id, and the turn ends
         // on the agent's idle.
@@ -1497,6 +2294,7 @@ mod tests {
             .await
             .unwrap();
         let host = AcpMcpHost::new(&state);
+        let watch = host.watch_peer(PEER).unwrap();
         let (notify, _) = listener();
         let id = host
             .connect_scoped(
@@ -1506,6 +2304,7 @@ mod tests {
                     peer_id: Some(PEER.to_owned()),
                     connection_id: connection.connection_id,
                     generation: connection.generation,
+                    bot_fork: false,
                 }),
             )
             .unwrap();
@@ -1548,6 +2347,7 @@ mod tests {
                     .await
                     .unwrap();
             }
+            watch.abort();
             host.disconnect(&id);
             state
                 .acp
@@ -1565,12 +2365,66 @@ mod tests {
             )
             .await
             .unwrap();
-        state.push_agent_inbox(PEER, mail("reply", "reply during owner turn"));
+        if structured_question {
+            state
+                .session_maps
+                .session_parent
+                .insert("question-child".into(), PEER.into());
+            let snapshot = crate::state::SessionState {
+                awaiting_input: true,
+                wait_request: Some("question-1".into()),
+                question_text: Some("Which branch should I review?".into()),
+                ..Default::default()
+            };
+            state
+                .session_maps
+                .session_states
+                .insert("question-child".into(), snapshot.clone());
+            crate::agent_health::report_question(
+                &state,
+                "question-child",
+                "question-child",
+                &snapshot,
+            );
+            crate::agent_health::report_question(
+                &state,
+                "question-child",
+                "question-child",
+                &snapshot,
+            );
+            let messages = inbox_snapshot(&state, Some(PEER));
+            let messages = messages["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            let payload: Value =
+                serde_json::from_str(messages[0]["body"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["type"], "child_question");
+            assert_eq!(payload["question_id"], "question-1");
+        } else {
+            state.push_agent_inbox(PEER, mail("reply", "reply during owner turn"));
+        }
         tokio::time::sleep(WAKE_DEBOUNCE + COALESCE).await;
+        let prompts_while_busy = state
+            .acp
+            .page(connection.connection_id, 0, None, None)
+            .unwrap()
+            .events
+            .iter()
+            .filter(|event| matches!(event.event, AcpClientEvent::PromptSent { .. }))
+            .count();
+        assert_eq!(prompts_while_busy, 1);
         // A forwarder that found this reply unread during the owner turn, and
         // whose wake reaches the actor only after that turn settled.
         let late_wake = Some(state.acp.wake_ticket(PEER).expect("the live conversation"));
-        if read_before_retirement {
+        if read_before_retirement && structured_question {
+            // The native answer clears the wait before the parent retires.
+            state
+                .session_maps
+                .session_states
+                .get_mut("question-child")
+                .unwrap()
+                .awaiting_input = false;
+            assert_eq!(inbox_snapshot(&state, Some(PEER))["messages"], json!([]));
+        } else if read_before_retirement {
             // Use the real consuming inbox boundary, not a hand-set read cursor.
             host.message(
                 &id,
@@ -1589,7 +2443,7 @@ mod tests {
             .list_sessions(connection.connection_id, Default::default())
             .await
             .unwrap();
-        if read_before_retirement {
+        if read_before_retirement && !structured_question {
             assert_eq!(
                 state
                     .acp
@@ -1630,6 +2484,7 @@ mod tests {
             .list_sessions(connection.connection_id, Default::default())
             .await
             .unwrap();
+        watch.abort();
         host.disconnect(&id);
         state
             .acp
@@ -1641,25 +2496,35 @@ mod tests {
     // Catches a busy-skipped wake being consumed forever (including a retained settled turn).
     #[tokio::test]
     async fn busy_reply_wakes_after_turn_retirement() {
-        retirement_mail_case(false, false, false).await;
+        retirement_mail_case(false, false, false, false).await;
     }
 
     // Catches retirement waking a reply already consumed by the active turn.
     #[tokio::test]
     async fn busy_reply_read_before_turn_retirement_does_not_wake() {
-        retirement_mail_case(true, false, false).await;
+        retirement_mail_case(true, false, false, false).await;
     }
 
     // Catches repeated inbox events or the wake turn's own retirement waking the same batch twice.
     #[tokio::test]
     async fn busy_reply_repeated_events_do_not_duplicate_wake() {
-        retirement_mail_case(false, true, false).await;
+        retirement_mail_case(false, true, false, false).await;
     }
 
     // Catches stale-idle manager checks steering or queueing concurrent wakes into an owner turn.
     #[tokio::test]
     async fn busy_reply_owner_prompt_race_never_steers_or_queues_wakes() {
-        retirement_mail_case(false, false, true).await;
+        retirement_mail_case(false, false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn busy_child_question_wakes_once_after_turn_retirement() {
+        retirement_mail_case(false, true, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn busy_child_question_answered_before_retirement_does_not_wake() {
+        retirement_mail_case(true, false, false, true).await;
     }
 
     /// ego admits the session only if every answer the host gives parses under
@@ -1747,15 +2612,16 @@ mod tests {
         let woken: Arc<Mutex<Vec<String>>> = Arc::default();
         let host = AcpMcpHost {
             state: Arc::downgrade(&state),
-            connections: Mutex::default(),
+            connections: Arc::default(),
             wake: {
                 let woken = woken.clone();
                 Arc::new(move |peer, _| {
                     woken.lock().push(peer);
-                    Box::pin(async { true })
+                    Box::pin(async { Some(crate::acp::AcpTurnId::new()) })
                 })
             },
         };
+        let watch = host.watch_peer(PEER).unwrap();
         let (notify, heard) = listener();
         let id = host.connect(Some(PEER), notify).unwrap();
         let create = crate::mail_subscriptions::action(
@@ -1813,8 +2679,10 @@ mod tests {
             &json!({"action":"ack","subscription_id":"acp","cursor":batch["cursor"]}),
         );
         assert!(ack.get("error").is_none(), "{ack}");
+        watch.abort();
         host.disconnect(&id);
         let (notify, _) = listener();
+        let watch = host.watch_peer(PEER).unwrap();
         let resumed = host.connect(Some(PEER), notify).unwrap();
         host.message(
             &resumed,
@@ -1830,6 +2698,7 @@ mod tests {
             1,
             "acknowledged RESULT must not wake after reconnect"
         );
+        watch.abort();
         host.disconnect(&resumed);
     }
     // Catches: a skipped busy wake consumes the frozen cursor and suppresses a later accepted turn.
@@ -1851,11 +2720,12 @@ mod tests {
                     if idle {
                         accepted.fetch_add(1, Ordering::SeqCst);
                     }
-                    Box::pin(async move { idle })
+                    Box::pin(async move { idle.then(crate::acp::AcpTurnId::new) })
                 })
             },
             ..AcpMcpHost::new(&state)
         };
+        let watch = host.watch_peer(PEER).unwrap();
         let (notify, _) = listener();
         let id = host.connect(Some(PEER), notify).unwrap();
         let created = crate::mail_subscriptions::action(
@@ -1891,6 +2761,7 @@ mod tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         host.disconnect(&id);
+        watch.abort();
     }
 }
 

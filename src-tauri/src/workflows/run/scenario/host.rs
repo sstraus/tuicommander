@@ -18,6 +18,28 @@ pub(super) struct Calls {
     pub entries: parking_lot::Mutex<Vec<Call>>,
     /// 1-based adapter entry whose reply is dropped; 0 disables the fault.
     pub lose: AtomicUsize,
+    /// Adapter calls whose future has not ended.
+    pub running: Arc<AtomicUsize>,
+    /// The injected crash refuses every event after this sequence.
+    pub frozen_after: parking_lot::Mutex<Option<i64>>,
+}
+
+struct Running(Arc<AtomicUsize>);
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Calls {
+    fn track(&self, future: ObservationFuture) -> ObservationFuture {
+        self.running.fetch_add(1, Ordering::AcqRel);
+        let running = Running(self.running.clone());
+        Box::pin(async move {
+            let _running = running;
+            future.await
+        })
+    }
 }
 
 pub(super) struct CountingHost {
@@ -56,7 +78,7 @@ impl NeutralHost for CountingHost {
             });
             entries.len()
         };
-        let inner = self.inner.invoke_effect(effect);
+        let inner = self.calls.track(self.inner.invoke_effect(effect));
         if self.calls.lose.load(Ordering::Acquire) != index {
             return inner;
         }
@@ -67,10 +89,10 @@ impl NeutralHost for CountingHost {
         })
     }
     fn reconcile(&self, effect: NeutralEffect) -> ObservationFuture {
-        self.inner.reconcile(effect)
+        self.calls.track(self.inner.reconcile(effect))
     }
     fn cancel(&self, effect: NeutralEffect) -> ObservationFuture {
-        self.inner.cancel(effect)
+        self.calls.track(self.inner.cancel(effect))
     }
     fn original_stopped(&self, effect: &NeutralEffect) -> Result<(), String> {
         self.inner.original_stopped(effect)

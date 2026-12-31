@@ -269,7 +269,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # Release selection already skips Vitest. Keep one receipt for the
+        # required frontend gate, not four runners installing unused packages.
+        shard: ${{ fromJSON(startsWith(github.ref, 'refs/heads/release/') && inputs.full_selection != true && '[1]' || '[1,2,3,4]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -287,20 +289,20 @@ jobs:
           force: ${{ inputs.full_selection == true }}
 
       - uses: pnpm/action-setup@v4
-        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' && env.TUIC_RELEASE_TEST_SELECTION != 'true' }}
 
       - name: Setup Node.js
-        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' && env.TUIC_RELEASE_TEST_SELECTION != 'true' }}
         uses: actions/setup-node@v6
         with:
           node-version: 24
 
       - name: Install dependencies
-        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' && env.TUIC_RELEASE_TEST_SELECTION != 'true' }}
         run: pnpm install --frozen-lockfile
 
       - name: Runner resources
-        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' && env.TUIC_RELEASE_TEST_SELECTION != 'true' }}
         run: |
           node -e 'const os = require("node:os"); console.log({node: process.version, cpus: os.cpus().length, parallelism: os.availableParallelism(), memoryGiB: os.totalmem() / 2 ** 30})'
 
@@ -368,6 +370,15 @@ jobs:
           # at all: "couldn't read src/../../plugins/plan/manifest.json".
           submodules: recursive
 
+      # A seed is produced only by a real compile on the default branch. A reused
+      # job never compiles, so while the seed is missing the job must run.
+      - name: Probe default branch compiler seed
+        id: seed
+        uses: ./.github/actions/compiler-cache
+        with:
+          operation: probe
+          slot: ci-linux
+
       - name: Restore successful job evidence
         id: reuse
         uses: ./.github/actions/job-evidence
@@ -377,7 +388,7 @@ jobs:
           dimension: ubuntu-22.04
           selection: ${{ env.TUIC_RELEASE_TEST_SELECTION == 'true' && 'release' || 'full' }}
           payloads: '[]'
-          force: ${{ inputs.full_selection == true }}
+          force: ${{ inputs.full_selection == true || steps.seed.outputs.missing == 'true' }}
 
       - name: Install Linux dependencies
         if: ${{ steps.reuse.outputs.restored != 'true' }}
@@ -454,7 +465,7 @@ jobs:
         run: bash scripts/check-desktop-embedding.sh
 
       - name: Clippy
-        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' && env.TUIC_RELEASE_TEST_SELECTION != 'true' }}
         working-directory: src-tauri
         env:
           RUSTC_WRAPPER: "sccache"
@@ -496,7 +507,7 @@ jobs:
       # This check invokes nextest and compiled Rust tests. Keep it out of the
       # frontend shell-test discovery, whose job installs neither prerequisite.
       - name: Nextest fixture setup scope
-        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' && env.TUIC_RELEASE_TEST_SELECTION != 'true' }}
         run: |
           bash scripts/with-test-tmp.sh bash scripts/check-fixture-build-profile.sh
           bash scripts/with-test-tmp.sh python3 scripts/check-fixture-build-graph.py
@@ -505,7 +516,7 @@ jobs:
       # nextest does not run doctests — run them separately so doc examples stay
       # covered. Linux-only: doctests are platform-independent logic.
       - name: Doctests
-        if: ${{ steps.reuse.outputs.restored != 'true' }}
+        if: ${{ steps.reuse.outputs.restored != 'true' && env.TUIC_RELEASE_TEST_SELECTION != 'true' }}
         working-directory: src-tauri
         env:
           RUSTC_WRAPPER: "sccache"
@@ -565,6 +576,15 @@ jobs:
           # See the rust job: include_str! reaches into the `plugins` submodule.
           submodules: recursive
 
+      # A seed is produced only by a real compile on the default branch. A reused
+      # job never compiles, so while the seed is missing the job must run.
+      - name: Probe default branch compiler seed
+        id: seed
+        uses: ./.github/actions/compiler-cache
+        with:
+          operation: probe
+          slot: ci-headless
+
       - name: Restore successful job evidence
         id: reuse
         uses: ./.github/actions/job-evidence
@@ -574,7 +594,7 @@ jobs:
           dimension: ubuntu-22.04
           selection: full
           payloads: '[]'
-          force: ${{ inputs.full_selection == true }}
+          force: ${{ inputs.full_selection == true || steps.seed.outputs.missing == 'true' }}
 
       - name: Install Linux dependencies
         if: ${{ steps.reuse.outputs.restored != 'true' }}
@@ -686,30 +706,26 @@ jobs:
       contents: read
       packages: read
       actions: read
-    timeout-minutes: ${{ matrix.timeout }}
-    name: Rust (${{ matrix.label }})
+    # 3345-c950: the cold ARM archive hit 120:27 in run 50396112241/1.
+    # 180m leaves 59:33 beyond that observed cancellation; completion still
+    # needs hosted evidence. A cache miss must not force a 93:09 retry.
+    timeout-minutes: ${{ matrix.lane == 'tests' && (matrix.platform == 'macos-latest' && 180 || 120) || (matrix.platform == 'macos-latest' && 60 || 75) }}
+    name: Rust (${{ matrix.label }} ${{ matrix.lane == 'tests' && 'archive' || 'Clippy' }})
     # Runs on pull_request too, not just push. Gating it on push meant macOS and
     # Windows breakage was only ever discovered after a merge to main.
     strategy:
       fail-fast: false
       matrix:
+        platform: [macos-latest, windows-latest]
+        # Candidate archives compile native tests; standalone lint lanes add
+        # no release artifact. Keep Clippy on PR/main and the explicit
+        # full-selection control, not on the publication critical path.
+        lane: ${{ fromJSON(startsWith(github.ref, 'refs/heads/release/') && inputs.full_selection != true && '["tests"]' || '["tests","checks"]') }}
         include:
           - platform: macos-latest
-            label: macOS-ARM archive
-            lane: tests
-            timeout: 120
-          - platform: macos-latest
-            label: macOS-ARM Clippy
-            lane: checks
-            timeout: 60
+            label: macOS-ARM
           - platform: windows-latest
-            label: Windows-x64 archive
-            lane: tests
-            timeout: 120
-          - platform: windows-latest
-            label: Windows-x64 Clippy
-            lane: checks
-            timeout: 75
+            label: Windows-x64
 
     runs-on: ${{ matrix.platform }}
     # One bounded compiler seed per lane (3400). The old GHA object backend
@@ -749,6 +765,15 @@ jobs:
         shell: pwsh
         run: Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,FileSystem,Size,FreeSpace | ConvertTo-Json -Compress
 
+      # A seed is produced only by a real compile on the default branch. A reused
+      # job never compiles, so while the seed is missing the job must run.
+      - name: Probe default branch compiler seed
+        id: seed
+        uses: ./.github/actions/compiler-cache
+        with:
+          operation: probe
+          slot: ci-${{ matrix.lane }}
+
       - name: Restore successful job evidence
         id: reuse
         uses: ./.github/actions/job-evidence
@@ -758,7 +783,7 @@ jobs:
           dimension: ${{ matrix.platform }}-${{ matrix.lane }}
           selection: full
           payloads: ${{ matrix.lane == 'tests' && format('[{0}]', toJSON(format('{0}/nextest-archive', runner.temp))) || '[]' }}
-          force: ${{ inputs.full_selection == true }}
+          force: ${{ inputs.full_selection == true || steps.seed.outputs.missing == 'true' }}
 
       - name: Let bindgen parse the VS 18 STL (Windows)
         if: ${{ steps.reuse.outputs.restored != 'true' && (matrix.platform == 'windows-latest') }}
@@ -908,8 +933,9 @@ jobs:
             find "$target/" -maxdepth 4 -type d \( -path '*/build/whisper-rs-sys-*' -o -path '*/.fingerprint/whisper-rs-sys-*' \) \
               -prune -print -exec rm -rf {} +
           fi
+          # --timings: per-unit wall times for the macOS archive (3345-c950).
           bash ../scripts/with-test-tmp.sh cargo nextest archive --locked --workspace \
-            --features dictation,test-fixtures --profile ci \
+            --features dictation,test-fixtures --profile ci --timings \
             --archive-file "$(native "$out")/tests.tar.zst"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             bash ../scripts/check-ggml-x86-baseline.sh "$target"
@@ -930,6 +956,16 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID,FileSystem,Size,FreeSpace | ConvertTo-Json -Compress
+
+      - name: Save macOS archive build timings
+        if: ${{ always() && steps.reuse.outputs.restored != 'true' && matrix.platform == 'macos-latest' && matrix.lane == 'tests' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-timings-macos
+          path: src-tauri/target/cargo-timings/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@v4
         if: matrix.lane == 'tests'

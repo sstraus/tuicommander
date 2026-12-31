@@ -61,6 +61,12 @@ means the utterance has ended and the final pass is running. A partial wake
 match is only an acknowledgement: the final transcript still decides whether
 the speech is addressed here and can be sent.
 
+On the phone, a line above the terminal keys says what to say while the
+conversation listens, for example `Say "Computer", then your message.` When a
+turn is dropped because it did not begin with the phrase, the line changes to
+`Heard, not sent. Start with "Computer".` until a turn gets through. Without an
+activation phrase there is no line.
+
 You do not need to watch the screen: two short rising notes mean your turn was
 sent to the agent, and two softer falling notes mean the activation phrase was
 missing and the turn was dropped. Only the device you are talking into plays
@@ -78,7 +84,7 @@ Speech is typed straight into the bound terminal. It does not wait for the
 agent to finish: a turn is typed at once, even while the agent is working, the
 same as when you type into a busy agent by hand. It does not use the Compose
 queue, so commands you queued there keep their order and their timing. A
-permission prompt, or text you are typing in the terminal, **keeps** your turn
+permission prompt or a startup dialog, or text you are typing in the terminal, **keeps** your turn
 until it is gone — your speech is never typed into a dialog. A kept turn stays
 visible in the hands-free panel, and anything you say meanwhile is added to it,
 so it arrives as one message in the order you said it. The conversation ends by

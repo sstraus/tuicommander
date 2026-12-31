@@ -115,14 +115,42 @@ false by default; ordinary release pushes keep the selected tests.
 
 
 The wave validation on master already ran the full Rust and Vitest suites on the
-same code. A candidate adds only what that run cannot prove: native builds and
-Clippy on macOS and Windows (unchanged, they compile everything), the platform
+same code. A candidate adds native test archives on macOS and Windows, the platform
 dependent tests, a smoke set, and the public snapshot build. The selection is the
 CLI, bridge, IPC, git, core, dictation and test-support crates; the integration
 binaries; the main crate's PTY, shell integration, agent hooks, plugin
 exec and filesystem, tunnels, watchers, config, worktree, remote runtime and native
 desktop modules; and, as the smoke set, `tuic-ansi`, the HTTP auth module and the
-app state. Doctests and the headless suite are not part of it. The archive
+app state. Doctests and the headless suite are not part of that filter. Release
+candidates skip Linux Clippy, doctests and fixture-setup self-checks, plus the two standalone
+native Clippy lanes; PR/main and the full-selection control keep them. The
+headless suite still runs in its separate job. The archive
 still compiles every test binary, because compilation, not test execution, is
 the time Cargo cannot skip. A new platform dependent module belongs in the filter
 file in the commit that adds it.
+
+### Archive timeout and retry evidence (3345-c950, 3400-b4bb)
+
+Run `50396112241` attempt 1 cancelled its cold macOS ARM archive at **120:27**;
+attempt 2 completed that archive in **86:58**. The archive limit is now 180 minutes,
+leaving **59:33** beyond the observed cancellation. This protects a slow cold
+build from the old two-hour cutoff; it does not prove its remaining compile time.
+The bounded default-branch compiler seed and weekly main run remain in place.
+No cache hit is a prerequisite for publication and no extra cache-warming run
+belongs on the release critical path. Cold completion, warm hit rate and total
+release wall time still need hosted evidence.
+
+The macOS archive log shows where the cold time goes: in run `50396112241`
+attempt 2 the dependency and workspace-crate compiles before the root
+`tuicommander` crate took 11 minutes, and the root crate units (lib, two bins,
+lib test) took 73 minutes of the 83:55 build. A compiler seed can only save the
+first part, because the root crate changes with every commit. The archive build
+passes `--timings` and the macOS job uploads `cargo-timings-macos` (7 days) so a
+hosted run can show what dominates those units.
+
+The two Clippy jobs in that run took **36:14** (macOS) and **41:06** (Windows):
+removing them from the candidate saves **77:20 job-minutes** at that workload,
+not 77 minutes of wall time, because they ran concurrently with archives and
+packages. The frontend receipt reduction removes three empty shard jobs.
+Use [the fast regression command](../release-checklist.md#fast-release-regressions-before-export)
+before exporting; reuse the already-green master wave rather than running it again.

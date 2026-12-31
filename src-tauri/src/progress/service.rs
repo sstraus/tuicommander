@@ -296,6 +296,44 @@ pub fn progress_mark_viewed(
     ProgressStore::open()?.mark_viewed_for_pty(&project_of(project)?, pty_id)
 }
 
+/// The user wrote to this agent. Hooks, mail, keepalives and agent submissions do not call this;
+/// raw keys that an agent sends with `session action=input` share the user's path and do.
+/// The input is already delivered, so a store failure is logged and not returned.
+pub(crate) fn answer_from_user(state: &crate::AppState, author: &str) {
+    match ProgressStore::open().and_then(|store| store.answer_questions(author)) {
+        Ok(0) => {}
+        Ok(_) => crate::boss_attention::changed(state),
+        Err(error) => tracing::warn!(source="progress", %error, "Cannot save the user's answer"),
+    }
+}
+
+/// A bare Enter can drive a dialog and a slash line can drive the client: the native
+/// prompt that follows confirms such an answer to a declared question.
+pub(crate) fn answer_from_terminal(state: &crate::AppState, id: &str, line: &str) {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('/') {
+        return;
+    }
+    answer_from_session(state, id);
+}
+
+pub(crate) fn settle_question(state: &crate::AppState, id: i64) {
+    match ProgressStore::open().and_then(|store| store.answer_question(id)) {
+        Ok(0) => {}
+        Ok(_) => crate::boss_attention::changed(state),
+        Err(error) => {
+            tracing::warn!(source="progress", %error, "Cannot save the declared question answer")
+        }
+    }
+}
+
+/// The user of this terminal answered, with a text that TUIC could not always read.
+pub(crate) fn answer_from_session(state: &crate::AppState, id: &str) {
+    if let Some(author) = crate::launch_service::session::live_tuic_session_for_pty(state, id) {
+        answer_from_user(state, &author);
+    }
+}
+
 /// Human replies use the existing normal mail lane, not the PTY composer.
 pub async fn progress_reply(
     state: std::sync::Arc<crate::state::AppState>,
@@ -397,7 +435,11 @@ mod tests {
         assert_eq!(entry.pty_id.as_deref(), Some("pty-a"));
         assert_eq!(
             entry.project,
-            project.path().canonical_path().unwrap().to_string_lossy()
+            project
+                .path()
+                .canonicalize_verbatim()
+                .unwrap()
+                .to_string_lossy()
         );
     }
 
@@ -441,7 +483,11 @@ mod tests {
             let hand_off = ProgressStore::open()
                 .unwrap()
                 .record_hand_off(
-                    &project.path().canonical_path().unwrap().to_string_lossy(),
+                    &project
+                        .path()
+                        .canonicalize_verbatim()
+                        .unwrap()
+                        .to_string_lossy(),
                     &NewProgressEntry {
                         kind,
                         text: format!("Review {secret}"),
@@ -515,7 +561,11 @@ mod tests {
         let hand_off = ProgressStore::open()
             .unwrap()
             .record_hand_off(
-                &project.path().canonical_path().unwrap().to_string_lossy(),
+                &project
+                    .path()
+                    .canonicalize_verbatim()
+                    .unwrap()
+                    .to_string_lossy(),
                 &NewProgressEntry {
                     kind: ProgressKind::Delegated,
                     text: "Review this".into(),
@@ -532,7 +582,11 @@ mod tests {
         let unicode_hand_off = ProgressStore::open()
             .unwrap()
             .record_hand_off(
-                &project.path().canonical_path().unwrap().to_string_lossy(),
+                &project
+                    .path()
+                    .canonicalize_verbatim()
+                    .unwrap()
+                    .to_string_lossy(),
                 &NewProgressEntry {
                     kind: ProgressKind::Message,
                     text: "Review this".into(),

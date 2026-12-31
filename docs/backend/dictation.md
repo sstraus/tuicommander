@@ -402,7 +402,7 @@ clock — the caller supplies frame durations and `now_ms`.
 | `trailing_silence_ms` | 1 500 | quiet interval that ends an utterance |
 | `min_speech_ms` | 200 | below this the utterance is discarded, not sent |
 | `max_utterance_ms` | 30 000 | hard cap; a monologue is cut rather than buffered without limit |
-| `activity_rms` | 0.01 | frame RMS at or above which a frame counts as speech |
+| `activity_rms` | `rms_threshold` | frame RMS at or above which a frame counts as speech; the application passes the Settings > Voice floor |
 
 While nobody speaks the only retained audio is the bounded pre-roll ring, so an
 armed microphone in a quiet room holds constant memory and runs no inference.
@@ -779,7 +779,10 @@ Whisper transcribes whatever it is given. On room noise it invents subtitle
 boilerplate. Before the final push-to-talk pass, the captured audio goes through
 the hands-free `Segmenter` with its 20 ms frame and `min_speech_ms` duration rule.
 Push-to-talk takes the frame activity floor from the configured transcription
-`rms_threshold`; hands-free retains its own `activity_rms` default. A short
+`rms_threshold`, and hands-free does the same. For a hands-free utterance the
+whole-buffer RMS gate below is off: the segmenter already held each frame to
+that floor, and the buffer's mean includes the pre-roll and 1.5 s of closing
+silence, which dropped short, quiet sentences before recognition. A short
 burst or capture below that floor returns `no sustained speech` without invoking
 Whisper; an utterance still open at key release counts. Three further gates in
 `transcribe()` decide whether the admitted audio is speech at all. They run in
@@ -1581,8 +1584,13 @@ transitions that matter happen on the render thread, seconds after the call that
 queued the reply returned: `Finished` and `Interrupted` have no caller to return
 to. So `speaker.rs` carries an `UtteranceObserver` port, `commands.rs` installs
 the `AppHandle`-backed adapter at startup, and every `track`/`set` is announced.
-Two details are load-bearing:
+Three details are load-bearing:
 
+- **One thread announces at a time.** The caller of `say` or `hush` and the
+  render thread both announce. While one of them delivers, the other only
+  records its changes and returns; the first delivers them next. Two deliveries
+  side by side could send `queued` after `rendering`, or `speaking` after
+  `interrupted`.
 - **Transitions are buffered and dispatched with the lock released.**
   `State::set` runs inside the render thread's critical section — several times
   per `hush` — so calling an observer there would run arbitrary caller code under
@@ -1685,7 +1693,7 @@ Resolution reasons are:
 | `accepted` | Final transcript was admitted with content; hush the old reply. |
 | `activated` | Final transcript was the activation phrase alone; hush the old reply. |
 | `rejected` | Final transcript did not pass activation; resume. |
-| `empty` | Final recognition returned no text, including downstream speech-gate skips; resume. |
+| `empty` | Final recognition returned no text, including downstream speech-gate skips; resume. A skip also logs `Hands-free audio not used` with `audio_ms` and the gate's `reason`, never the filtered text; prefix probes log it too. |
 | `stale` | Final recognition belonged to a withdrawn/unarmed generation; resume. |
 | `discard` | Capture returned to no open utterance without a qualifying closed result; resume. |
 | `limit` | A tick observed elapsed capture time strictly greater than the 8000 ms hold limit; resume. |

@@ -1805,6 +1805,7 @@ button[data-control-layout="row"].branchTabItem.active::before {
   bottom: 42px;
   right: 6px;
   width: 220px;
+  min-height: 88px;
   max-height: 300px;
   overflow-y: auto;
   background: var(--bg-secondary);

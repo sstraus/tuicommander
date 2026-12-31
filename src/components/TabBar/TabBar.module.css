@@ -22,11 +22,15 @@
 /* Scroll region — contains arrows, fades, and the scrollable tab list */
 .scrollRegion {
   display: flex;
-  flex: 1;
   align-items: stretch;
   position: relative;
   overflow: hidden;
   min-width: 0;
+}
+
+/* The AI Chat strip also uses .scrollRegion, inside a column: the growth belongs to this bar only. */
+.tabBarWrapper > .scrollRegion {
+  flex: 1;
 }
 
 /* Scrollable tab list */

@@ -7,7 +7,8 @@ import { Button } from "../ui/Button";
 
 export function handToItems(context: HandContext): ContextMenuItem[] {
 	return (handTo.state.targets[context.path] ?? []).map((target) => ({
-		label: target.disabled && target.disabledReason ? `${target.label} · ${target.disabledReason}` : target.label,
+		label: target.label,
+		title: target.disabled ? (target.disabledReason ?? undefined) : undefined,
 		disabled: target.disabled,
 		action: () => void handTo.hand(context, target.id),
 	}));

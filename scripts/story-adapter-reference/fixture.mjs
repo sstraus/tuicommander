@@ -20,7 +20,6 @@ const seed = (db, values = {}) => {
     criteria: [{ text: 'first criterion', checked: false }, { text: 'second criterion', checked: false }],
     dependencies: [], notes: [], ...values,
   };
-  story.changed_seq = ++db.seq;
   db.stories.push(story);
   save(db);
   return { id: story.id, plan_id: story.plan_id };
@@ -28,7 +27,7 @@ const seed = (db, values = {}) => {
 const result = withStoreLock(file, () => {
   let result = {};
   if (action === 'setup') {
-    result = seed({ seq: 0, plans: [{ id: 'default', title: 'Default' }], stories: [] });
+    result = seed({ plans: [{ id: 'default', title: 'Default' }], stories: [] });
   } else if (action === 'create') {
     result = seed(load(), fields);
   } else if (action === 'change') {
@@ -36,7 +35,6 @@ const result = withStoreLock(file, () => {
     const story = db.stories.find(s => s.id === fields.id);
     if (!story) throw new Error(`missing fixture story ${fields.id}`);
     story.title = fields.title;
-    story.changed_seq = ++db.seq;
     save(db);
   } else if (action !== 'prepare_complete') {
     throw new Error(`unknown fixture action ${action}`);

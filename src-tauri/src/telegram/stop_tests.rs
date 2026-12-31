@@ -126,6 +126,69 @@ async fn stop_is_one_shot_for_the_bound_chat_draft_and_preserves_next_input() {
     assert_eq!(*bytes.lock().unwrap(), b"\x1breplacement\r\x1b");
 }
 
+// Accepted Stop invalidates a known phone snapshot, including on flush failure.
+// A newer native draft retires the old Stop and must remain known and untouched.
+#[tokio::test]
+async fn stop_preserves_known_phone_drafts_and_invalidates_accepted_interrupts() {
+    struct FailedFlush(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for FailedFlush {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("Stop flush failed"))
+        }
+    }
+    for (fail_flush, text) in [(false, ""), (true, ""), (false, "phone draft")] {
+        let (_dir, paths) = setup();
+        let server =
+            FakeServer::start(vec![(StatusCode::OK, json!({"ok":true,"result":true}))]).await;
+        let (mut runtime, _session, bytes, draft) = bound(paths, &server).await;
+        assert_eq!(
+            runtime.state.composer_snapshot(PEER),
+            json!({"text":"","revision":0,"known":true})
+        );
+        if !text.is_empty() {
+            crate::mcp_http::session::write_pty_input(&runtime.state, PEER, text).unwrap();
+            assert_eq!(
+                runtime.state.composer_snapshot(PEER),
+                json!({"text":"phone draft","revision":1,"known":true})
+            );
+        }
+        if fail_flush {
+            runtime
+                .state
+                .session_maps
+                .sessions
+                .get(PEER)
+                .unwrap()
+                .lock()
+                .writer = Arc::new(parking_lot::Mutex::new(Box::new(FailedFlush(
+                bytes.clone(),
+            ))));
+        }
+        let result = runtime.stop(&stop(1111111, draft));
+        if fail_flush {
+            assert!(matches!(result, Err(crate::telegram::Error::Transport)));
+        } else {
+            assert_eq!(result.unwrap(), text.is_empty());
+        }
+        let expected = if text.is_empty() {
+            b"\x1b".as_slice()
+        } else {
+            b"phone draft".as_slice()
+        };
+        assert_eq!(*bytes.lock().unwrap(), expected);
+        assert_eq!(
+            runtime.state.composer_snapshot(PEER),
+            json!({"text":text,"revision":1,"known":!fail_flush})
+        );
+        assert!(!runtime.stop(&stop(1111111, draft)).unwrap());
+        assert_eq!(*bytes.lock().unwrap(), expected);
+    }
+}
+
 // Catches: the critic round-3 race appends old Escape after replacement bytes,
 // before delayed bookkeeping, then misclassifies the replacement Enter.
 #[tokio::test]
@@ -296,6 +359,7 @@ async fn stop_cannot_cross_pair_or_managed_write_before_bookkeeping() {
             .session_state_with_shell(PEER)
             .unwrap()
             .turn_epoch;
+        let state = runtime.state.clone();
         if managed {
             runtime
                 .state
@@ -344,7 +408,6 @@ async fn stop_cannot_cross_pair_or_managed_write_before_bookkeeping() {
                 bytes: bytes.clone(),
                 entered,
             })));
-            let state = runtime.state.clone();
             // Hold the existing line buffer to pause the real pair caller after
             // its writer unlock, before either request can advance the epoch.
             let input = state
@@ -374,18 +437,34 @@ async fn stop_cannot_cross_pair_or_managed_write_before_bookkeeping() {
                 state.session_state_with_shell(PEER).unwrap().turn_epoch,
                 epoch
             );
-            assert!(!runtime.stop(&stop(1111111, draft)).unwrap());
-            assert_eq!(*bytes.lock().unwrap(), b"replacement\r");
+            // Stop now waits on the pair's input transaction. Calling it on
+            // this thread would prevent us from ever releasing the buffer.
+            let (started, stopping) = std::sync::mpsc::channel();
+            let (finished, stopped) = std::sync::mpsc::channel();
+            let interrupt = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                finished.send(runtime.stop(&stop(1111111, draft))).unwrap();
+            });
+            stopping.recv().unwrap();
+            // This is a bounded observation window for the exclusion property,
+            // armed only after Enter was written and Stop's caller started.
+            let premature = stopped.recv_timeout(std::time::Duration::from_millis(100));
+            let before_bookkeeping = bytes.lock().unwrap().clone();
             drop(buffer);
             drop(input);
             replacement.join().unwrap();
+            let result = match premature {
+                Ok(result) => result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => stopped.recv().unwrap(),
+                Err(error) => panic!("Stop caller disconnected: {error}"),
+            };
+            interrupt.join().unwrap();
+            assert!(!result.unwrap());
+            assert_eq!(before_bookkeeping, b"replacement\r");
+            assert_eq!(*bytes.lock().unwrap(), b"replacement\r");
         }
         assert_eq!(
-            runtime
-                .state
-                .session_state_with_shell(PEER)
-                .unwrap()
-                .turn_epoch,
+            state.session_state_with_shell(PEER).unwrap().turn_epoch,
             epoch + 1
         );
     }

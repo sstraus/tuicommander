@@ -579,25 +579,6 @@ pub(crate) fn parse_lane_meta(agent_id: &str, meta_json: &str) -> Option<Lane> {
     })
 }
 
-/// Path to the directory holding one `.jsonl` + `.meta.json` pair per subagent
-/// of `session_uuid`, without checking that it exists.
-///
-/// Built through `agent_session`, which honours a `CLAUDE_CONFIG_DIR` override.
-/// `claude_usage::claude_projects_dir` looks like the same thing and is not: it
-/// hardcodes `~/.claude`, so on a machine running `CLAUDE_CONFIG_DIR` it
-/// silently resolves to a directory that holds none of the user's transcripts.
-pub(crate) fn subagents_path(
-    cwd: &str,
-    config_dir: Option<&str>,
-    session_uuid: &str,
-) -> Option<PathBuf> {
-    Some(
-        crate::agent_session::claude_project_dir_path(cwd, config_dir)?
-            .join(session_uuid)
-            .join("subagents"),
-    )
-}
-
 /// Redact first, then shorten. Cutting first could split a secret so its
 /// pattern no longer matches, and its prefix would reach the page.
 ///
@@ -777,23 +758,13 @@ pub(crate) struct TranscriptSource {
     pub parent_transcript: PathBuf,
 }
 
-/// Resolve a TUIC session id to its parent transcript and possible subagent files.
-///
-/// The id is a key into `AppState` and never reaches the filesystem: every path
-/// component comes from the session's own cwd, the agent process's
-/// `CLAUDE_CONFIG_DIR`, and the session uuid Claude itself published. An unknown
-/// id therefore resolves to `None` rather than to a path.
-///
-/// `None` is the ordinary answer for a shell tab or an undiscovered Claude
-/// session. The parent transcript does not require any subagents to exist.
+/// Resolve a terminal through Claude's exact pid registry, never discovery's
+/// newest-file fallback. A missing registry entry or transcript is unbound.
+/// The parent transcript does not require any subagents to exist.
 pub(crate) fn transcript_source(
     state: &crate::state::AppState,
     session_id: &str,
 ) -> Option<TranscriptSource> {
-    // Gate on the agent type TUIC already detected. Claude discovery falls back
-    // to "newest unclaimed session file under the project dir" when the pid is
-    // not in Claude's registry, so asking it about a shell tab would hand this
-    // session another tab's transcript (issue #119).
     let is_claude = state
         .session_maps
         .session_states
@@ -811,22 +782,12 @@ pub(crate) fn transcript_source(
     let pid = crate::pty::session_leaf_pid(state, session_id)?;
     let config_dir =
         crate::agent_session::read_agent_env_overrides("claude", pid).remove("CLAUDE_CONFIG_DIR");
-    let uuid = crate::agent_session::discover_agent_session_blocking(
-        "claude".to_owned(),
-        cwd.clone(),
-        Vec::new(),
-        Some(pid),
-        HashMap::new(),
-    )?
-    .session_id;
+    let (_, parent_transcript) =
+        crate::agent_session::claude_transcript_for_pid(pid, &cwd, config_dir.as_deref())?;
 
     Some(TranscriptSource {
-        subagents_dir: subagents_path(&cwd, config_dir.as_deref(), &uuid)?,
-        parent_transcript: crate::agent_session::claude_project_dir_path(
-            &cwd,
-            config_dir.as_deref(),
-        )?
-        .join(format!("{uuid}.jsonl")),
+        subagents_dir: parent_transcript.with_extension("").join("subagents"),
+        parent_transcript,
     })
 }
 
@@ -851,7 +812,6 @@ fn lane_files(dir: &Path) -> Vec<(String, PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Component;
 
     fn fixture(name: &str) -> &'static str {
         match name {
@@ -1305,60 +1265,6 @@ mod tests {
             first_message: "anything",
         }];
         assert!(join_spawns(&spawns, &lanes).is_empty());
-    }
-
-    /// The slug, the uuid and `subagents` must arrive as three separate path
-    /// components. Asserting the rendered string instead would pass on unix and
-    /// fail on Windows for a path that is in fact correct — the separator is the
-    /// host's business, the components are ours.
-    fn tail_components(path: &Path, n: usize) -> Vec<String> {
-        let all: Vec<String> = path
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect();
-        all[all.len() - n..].to_vec()
-    }
-
-    #[test]
-    fn subagent_map_path_uses_the_config_dir_override() {
-        let path = subagents_path("/Users/foo/bar", Some("/tmp/cfg"), "uuid-1")
-            .expect("override always resolves");
-        assert_eq!(
-            tail_components(&path, 4),
-            vec!["projects", "-Users-foo-bar", "uuid-1", "subagents"],
-        );
-        assert!(
-            path.starts_with("/tmp/cfg"),
-            "must sit under the override, not ~/.claude: {}",
-            path.display()
-        );
-    }
-
-    #[test]
-    fn subagent_map_path_slugs_a_unix_cwd() {
-        let path =
-            subagents_path("/Users/stefano.straus/Gits/p", Some("/c"), "u").expect("resolves");
-        assert_eq!(
-            tail_components(&path, 3),
-            vec!["-Users-stefano-straus-Gits-p", "u", "subagents"],
-        );
-    }
-
-    /// Catches: the drive colon replacing the projects root during Path::join.
-    /// A Windows cwd must slug the same way a Windows Claude does, and the
-    /// result must still be assembled by `join` rather than by pasting a
-    /// separator into a string.
-    #[test]
-    fn subagent_map_path_slugs_a_windows_cwd() {
-        let path = subagents_path(r"C:\Users\foo\bar", Some("/c"), "u").expect("resolves");
-        assert!(path.starts_with(Path::new("/c").join("projects")));
-        assert_eq!(
-            tail_components(&path, 3),
-            vec!["C--Users-foo-bar", "u", "subagents"],
-        );
     }
 
     const PARENT_JSONL: &str = include_str!("fixtures/subagent_map/parent.jsonl");

@@ -6,7 +6,7 @@ use super::live_support::{Live, MODEL_BUDGET};
 use super::native_test_support::Fixture;
 use super::neutral_execution::NeutralStatus;
 use super::neutral_runtime::NeutralHost;
-use super::plan_delivery::{Commands, install};
+use super::plan_delivery::{Commands, Settings, install};
 use super::{NativeCaller, NativeContext, check::git_output};
 use crate::stories::{NewPlan, NewStory, StoryOrigin, StoryStore};
 use crate::workflows::WorkflowStore;
@@ -96,7 +96,12 @@ async fn live_c_plan_delivery_commits_the_bytes_a_real_agent_wrote() {
         &installed,
         &registry,
         context.as_ref(),
-        &commands,
+        Settings {
+            commands: &commands,
+            target: None,
+            publish: false,
+        },
+        true,
     )
     .unwrap();
     let backend = StoryStore::open().unwrap();
@@ -127,6 +132,10 @@ async fn live_c_plan_delivery_commits_the_bytes_a_real_agent_wrote() {
         &f.state,
         &project,
         NeutralAction::StartDelivery {
+            publish: None,
+            pull_request: None,
+            target_branch: None,
+            verify_command: None,
             story: story.clone(),
             key: "live".into(),
         },

@@ -387,5 +387,26 @@
       "Faster release CI: reuse unchanged validation results and bounded compiler caches across candidates."
     ],
     "date": "2026-12-18"
+  },
+  "2.1.7": {
+    "highlights": [
+      "Bots: choose permissions and working folders, switch adapters, change model and effort, compact context and fork side conversations.",
+      "Deliver stories in isolated checkouts and integrate reviewed work into a local branch without changing unfinished files.",
+      "Optionally allow project-scoped pull request publication and exact-commit review and merge, with dedicated readiness and review templates.",
+      "Save named keys in Settings > Vault for agents to use without seeing their values.",
+      "Open Inbox and the unified Agents tree in a separate window, and answer bot questions directly from Telegram.",
+      "Phone drafts stay local until Send; multiline composers stay above the keyboard and menus stay steady during taps.",
+      "Permission answers match the exact visible question instead of accidentally confirming a replacement dialog.",
+      "Restore the correct agent conversation, launch settings and parent across restarts without duplicating tabs.",
+      "Recover bots and workflows without silently repeating interrupted work; retain verification and review evidence.",
+      "Numeric charts, light Markdown reading, quota pace and targeted account renewal.",
+      "Cross-platform path and fixture fixes (#164, #166, #187, thanks to @jklap).",
+      "Push and fetch the branch you select in the Git panel, keep its configured tracking remote and show Pushed after success (#188, thanks to @jklap).",
+      "Stop timed-out worktree and SSH helper processes, refuse archival during an active Git operation and send the native clear-input key separately (#189, #190, #191, #192, thanks to @jklap).",
+      "New review-and-merge workflows wait for active exact-head checks before capturing evidence, so late green checks can continue without another owner action.",
+      "Inbox separates To answer, To fix and To read, counts only pending replies and renders long desktop read lists in a small visible window without unmounting drafts.",
+      "A bot that cannot start shows its install command and focused recovery actions instead of repeated errors over an active composer."
+    ],
+    "date": "2026-12-30"
   }
 }

@@ -77,7 +77,7 @@ impl NativeHost {
         checks: Vec<crate::workflows::CheckDefinition>,
     ) -> Result<(), String> {
         crate::workflows::store::validate_checks(&checks)?;
-        let project = project.canonical_path().map_err(|e| e.to_string())?;
+        let project = project.canonicalize_verbatim().map_err(|e| e.to_string())?;
         self.checks.write().insert(project, checks);
         Ok(())
     }
@@ -276,7 +276,7 @@ impl NeutralCatalogHost for NativeHost {
         let installed = native_config::InstalledFamilies::load(&state)?;
         let mut catalog = self.catalog.clone();
         for descriptor in installed.catalog.descriptors() {
-            catalog.register(descriptor.clone())?;
+            crate::workflows::native_catalog::register_builtin(&mut catalog, descriptor.clone())?;
         }
         self.installed.write().insert(project.into(), installed);
         Ok(catalog)

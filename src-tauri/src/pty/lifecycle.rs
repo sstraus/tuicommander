@@ -59,6 +59,8 @@ pub(crate) fn sanitize_pty_parent_env(cmd: &mut CommandBuilder) {
     // sessions. Commands can still request monochrome output through their own
     // explicit CLI flags or per-command environment.
     cmd.env_remove("NO_COLOR");
+    // It describes the resumed agent that started TUIC, not the agents of this PTY.
+    cmd.env_remove(crate::agent_session::RUN_CONFIG_VAR);
 
     // `make dev` launches through Cargo/mbx. These keys describe TUIC's build,
     // not the PTY's next build: Cargo's executable/package metadata (CARGO,
@@ -202,6 +204,53 @@ pub(crate) fn bind_pty_identity(
     state.bind_live_pty(identity, session_id);
 }
 
+/// Parent authority comes from the backend restore records, never launch env.
+/// Ordinary tabs use the stable link loaded from repositories.json; suspended
+/// tabs supply their durable record through the same restoration path.
+pub(crate) fn restored_pty_parent(
+    state: &AppState,
+    identity: Option<&str>,
+    retained: Option<&crate::suspended_sessions::SuspendedSession>,
+) -> Option<String> {
+    recorded_pty_parent(state, identity, retained)
+        .filter(|parent| !crate::mcp_http::mcp_transport::is_pending_parent(parent))
+}
+
+/// The parent as recorded: it can be the placeholder of a caller that never registered,
+/// which proves that an agent started the tab but cannot receive mail.
+pub(crate) fn recorded_pty_parent(
+    state: &AppState,
+    identity: Option<&str>,
+    retained: Option<&crate::suspended_sessions::SuspendedSession>,
+) -> Option<String> {
+    retained
+        .map(|record| record.parent_session.clone())
+        .unwrap_or_else(|| {
+            identity.and_then(|identity| {
+                state
+                    .session_maps
+                    .session_parent
+                    .get(identity)
+                    .map(|parent| parent.value().clone())
+            })
+        })
+}
+
+/// Run after all caller-supplied environment, including resume launch prefixes.
+pub(crate) fn apply_pty_parent_env(cmd: &mut CommandBuilder, parent: Option<&str>) {
+    if let Some(parent) = parent {
+        cmd.env("TUIC_PARENT", parent);
+    } else {
+        cmd.env_remove("TUIC_PARENT");
+    }
+    apply_spawned_child_env(cmd, parent.is_some());
+}
+
+/// Selects the child instructions of the agent shim, at spawn and at resume.
+pub(crate) fn apply_spawned_child_env(cmd: &mut CommandBuilder, spawned_child: bool) {
+    cmd.env("TUIC_SPAWNED_CHILD", if spawned_child { "1" } else { "0" });
+}
+
 /// Undoes [`bind_pty_identity`] when a spawn fails before the session is
 /// registered (review #108): the identity map, hook generation and attachments
 /// directory it created would otherwise outlive a session that never existed.
@@ -337,13 +386,14 @@ where
         Some(cwd) => {
             let cwd = std::path::Path::new(&cwd);
             let lease = crate::worktree::claim_checkout_use(cwd)?;
-            // Avoid resolving a different symlink spelling in portable-pty.
-            if lease.is_some() {
-                command.cwd(
-                    cwd.canonicalize_verbatim()
-                        .map_err(|error| error.to_string())?,
-                );
-            }
+            // Resolve leased aliases as before; stored cwd values without a
+            // lease must also lose the verbatim spelling before a shell sees them.
+            let cwd = if lease.is_some() {
+                cwd.canonical_path().map_err(|error| error.to_string())?
+            } else {
+                cwd.to_path_buf()
+            };
+            command.cwd(tuic_ipc::paths::program_path(&cwd));
             lease
         }
         None => None,
@@ -788,6 +838,9 @@ pub(super) const PROTOCOL_STALE_TIMEOUT: std::time::Duration =
 /// interrupted screen, then discard it without changing shell state.
 const INTERRUPT_PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The key of a dialog and its line are recorded in one call.
+const DIALOG_KEY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long a plain shell latched BUSY by OSC 133 must stay silent before its
 /// foreground process group is inspected for a nested prompt. A command that is
 /// genuinely running (build, test, `dd`) either prints inside this window or
@@ -1186,12 +1239,6 @@ impl TurnEvidence {
     /// and question-cleared handling.
     pub(crate) fn awaiting_rank(&self) -> Option<EvidenceRank> {
         self.awaiting.map(|a| a.rank)
-    }
-
-    /// Who recorded the current awaiting evidence. A `progress done` clears
-    /// only a badge that a `progress blocked` raised (#1537-6c4b).
-    pub(crate) fn awaiting_source(&self) -> Option<&'static str> {
-        self.awaiting.map(|a| a.source)
     }
 
     /// True while the recorded idle evidence is strong/current enough to act
@@ -1780,10 +1827,6 @@ impl SilenceState {
         self.evidence.awaiting_rank()
     }
 
-    pub(crate) fn awaiting_source(&self) -> Option<&'static str> {
-        self.evidence.awaiting_source()
-    }
-
     /// BUSY evidence came from an observed agent hook (OSC 7770 `state=busy`
     /// with a live hook), not a bare OSC 133 shell-integration marker.
     #[cfg(test)]
@@ -1943,6 +1986,12 @@ impl SilenceState {
     pub(crate) fn dialog_answer_pending(&self) -> bool {
         self.dialog_answered_at
             .is_some_and(|at| at.elapsed() < INTERRUPT_PENDING_TTL)
+    }
+
+    /// The submitted line comes from the key that answered the dialog.
+    pub(crate) fn dialog_just_answered(&self) -> bool {
+        self.dialog_answered_at
+            .is_some_and(|at| at.elapsed() < DIALOG_KEY_WINDOW)
     }
 
     pub(super) fn note_interrupted_screen(&mut self) -> bool {
@@ -2668,7 +2717,15 @@ pub(super) fn try_shell_transition_locked<F: FnOnce()>(
                     .session_states
                     .get(session_id)
                     .is_some_and(|session| session.has_pending_background_probe());
-            if is_agent && !completion_declared && !has_background_work && !background_probe_pending
+            let not_started = silence_state.as_ref().map_or_else(
+                || state.pending_initial_prompts.contains_key(session_id),
+                |silence| first_turn::pending_locked(state, session_id, silence),
+            );
+            if is_agent
+                && !completion_declared
+                && !has_background_work
+                && !background_probe_pending
+                && !not_started
             {
                 parent_dispatch = enqueue_state_change_to_parent(
                     state,
@@ -3570,6 +3627,24 @@ fn flush_open_intent_before_session_removal(session_id: &str, state: &AppState) 
     }
 }
 
+/// A stable peer can equal an old PTY key. Its parent belongs to the resumed
+/// process now, so neither the old reader nor tombstone GC may remove it.
+fn remove_exited_parent_link(session_id: &str, state: &AppState) {
+    if state
+        .session_maps
+        .exit_reasons
+        .get(session_id)
+        .is_none_or(|reason| reason.value() != "app_quit")
+        && state
+            .session_maps
+            .live_pty_by_tuic_session
+            .get(session_id)
+            .is_none_or(|live| live.value() == session_id)
+    {
+        state.session_maps.session_parent.remove(session_id);
+    }
+}
+
 /// Discard the retained post-exit state and report whether payload was freed.
 /// `exit_and_reap_leave_no_entry_in_any_session_map` requires every new
 /// `SessionMaps` field to be classified here or in `release_live_state`.
@@ -3584,7 +3659,7 @@ pub(super) fn reap_tombstone(session_id: &str, state: &AppState) -> bool {
     state.session_maps.last_output_ms.remove(session_id);
     state.session_maps.exit_codes.remove(session_id);
     state.session_maps.exit_reasons.remove(session_id);
-    state.session_maps.session_parent.remove(session_id);
+    remove_exited_parent_link(session_id, state);
     // Kept past exit so a `child_report` can still name the resume handle.
     state.suspend_metadata.remove(session_id);
     state.session_maps.term_aliases.remove(session_id);
@@ -3628,6 +3703,7 @@ pub(super) fn release_live_state(session_id: &str, state: &AppState) {
     state.session_maps.terminal_replies.remove(session_id);
     state.session_maps.input_buffers.remove(session_id);
     state.session_maps.input_transactions.remove(session_id);
+    state.session_maps.composer_revisions.remove(session_id);
     state.session_maps.silence_states.remove(session_id);
     state.session_maps.hook_inboxes.remove(session_id);
     state.session_maps.shell_states.remove(session_id);
@@ -3643,9 +3719,34 @@ pub(super) fn release_live_state(session_id: &str, state: &AppState) {
     state.session_maps.shell_state_since_ms.remove(session_id);
     // A peer may use a separate $TUIC_SESSION key rather than the PTY key.
     // Hibernated identities keep their inbox and fixed capabilities for resume.
+    let quitting = state
+        .session_maps
+        .exit_reasons
+        .get(session_id)
+        .is_some_and(|reason| reason.value() == "app_quit");
+    let closed = !quitting
+        && state.session_maps.exit_reasons.contains_key(session_id)
+        && !ended_by_suspend(state, session_id);
     for orphaned in state.unbind_live_pty(session_id) {
-        if orphaned != session_id && !state.hibernated_peers.contains(&orphaned) {
+        // An explicit close of a resumed session also ends its retained record.
+        if closed
+            && state.hibernated_peers.remove(&orphaned).is_some()
+            && let Err(error) = crate::suspended_sessions::remove(&orphaned)
+        {
+            tracing::warn!(session_id, %error, "Cannot remove the record of a closed session");
+        }
+        if quitting {
+            crate::agent_health::ManagedSessionState::capture(
+                state,
+                &orphaned,
+                Some(session_id),
+                state.session_maps.session_parent.contains_key(&orphaned),
+            )
+            .restore(state, &orphaned, None);
+        }
+        if !quitting && orphaned != session_id && !state.hibernated_peers.contains(&orphaned) {
             crate::mcp_http::retire_peer(state, &orphaned, true);
+            state.spawned_agents.remove(&orphaned);
         }
     }
     state.pending_injections.remove(session_id);
@@ -3653,7 +3754,14 @@ pub(super) fn release_live_state(session_id: &str, state: &AppState) {
     state.pending_initial_prompts.remove(session_id);
     state.managed_first_run.remove(session_id);
     state.active_agent_waiters.remove(session_id);
-    if !state.hibernated_peers.contains(session_id) {
+    // The old PTY key may now name a stable peer with a replacement process.
+    if !quitting
+        && !state.hibernated_peers.contains(session_id)
+        && !state
+            .session_maps
+            .live_pty_by_tuic_session
+            .contains_key(session_id)
+    {
         crate::mcp_http::retire_peer(state, session_id, false);
     }
     #[cfg(unix)]
@@ -3676,9 +3784,15 @@ pub(super) fn release_live_state(session_id: &str, state: &AppState) {
     // `exited` event to this parent in `mark_session_exited`, and kill/close run
     // this cleanup before that thread reaches EOF. `mark_session_exited` and
     // `reap_tombstone` remove it (#2788-4bd6).
-    state.keep_open_sessions.remove(session_id);
-    state.blocked_children.remove(session_id);
-    state.reported_children.remove(session_id);
+    if !quitting {
+        state.keep_open_sessions.remove(session_id);
+        if !state.hibernated_peers.contains(session_id)
+            && let Some(mut obligation) = state.child_obligations.get_mut(session_id)
+            && obligation.status == crate::agent_health::Owed::Blocked
+        {
+            obligation.status = crate::agent_health::Owed::Settled;
+        }
+    }
     // mcp_to_session maps mcp_session_id → tuic_session. The reverse index
     // session_to_mcp lets us drop O(k) entries (k = mcp sessions for this
     // tuic_session, typically 1) instead of scanning every entry.
@@ -3809,6 +3923,14 @@ fn finish_session_tasks(state: &AppState, session_id: &str, exit_code: Option<i3
             tracing::debug!(source = "tasks", task_id = %task_id, error = %e, "Task not finished on session exit");
         }
     }
+    if let Err(error) = crate::bots::handoffs::finish_session(state, session_id) {
+        tracing::error!(
+            source = "bots",
+            session_id,
+            ?error,
+            "Cannot save hand outcome"
+        );
+    }
 }
 
 /// Shell convention: a signal death is `128 + signum` (SIGKILL = 137); portable-pty
@@ -3842,6 +3964,16 @@ fn record_teardown_reason(state: &AppState, session_id: &str, reason: &str) {
         .insert(session_id.to_string(), reason.to_string());
 }
 
+/// A suspend ends the process, not the session: it is not an exit for anyone
+/// who waits for the agent.
+pub(crate) fn ended_by_suspend(state: &AppState, session_id: &str) -> bool {
+    state
+        .session_maps
+        .exit_reasons
+        .get(session_id)
+        .is_some_and(|reason| reason.value() == "suspended")
+}
+
 /// Record the exit code of a session TUIC itself ended.
 fn record_teardown_exit(state: &AppState, session_id: &str, status: &portable_pty::ExitStatus) {
     state
@@ -3860,8 +3992,20 @@ pub(crate) fn mark_session_exited(session_id: &str, state: &Arc<AppState>) {
     {
         return;
     }
+    // Capture before SessionClosed removes state and teardown unbinds the peer.
+    let identity = crate::agent_health::ChildReportIdentity::for_exit(state, session_id);
     flush_open_intent_before_session_removal(session_id, state);
     let session = state.session_maps.sessions.remove(session_id);
+    // The path that removes the live session owns its one close notification.
+    // Explicit close/kill already published before signalling the child.
+    if session.is_some() {
+        crate::launch_service::session::emit_session_closed(
+            state,
+            session_id,
+            "process_exit",
+            None,
+        );
+    }
     release_live_state(session_id, state);
     if let Some((_, session)) = session {
         state
@@ -3875,23 +4019,63 @@ pub(crate) fn mark_session_exited(session_id: &str, state: &Arc<AppState>) {
                 if let Some(status) = status {
                     record_teardown_exit(&state, &sid, &status);
                 }
-                publish_session_exit(&sid, &state);
+                publish_session_exit(&sid, &state, &identity);
             }
         });
     } else {
         // Explicit close/kill already owns the child wait and records its code.
-        publish_session_exit(session_id, state);
+        publish_session_exit(session_id, state, &identity);
     }
 }
 
-fn publish_session_exit(session_id: &str, state: &Arc<AppState>) {
+/// The user closed a suspended session. Its suspend was not an exit, so this is
+/// the one end that the parent and the task see. The parent comes from the
+/// record: the exit of the suspended PTY can already have dropped the live link.
+pub(crate) fn publish_suspended_session_end(
+    state: &Arc<AppState>,
+    record: &crate::suspended_sessions::SuspendedSession,
+) {
+    let session_id = record.session_id.as_str();
+    finish_session_tasks(state, session_id, None);
+    let obligation = state
+        .child_obligations
+        .remove(&record.tuic_session)
+        .map(|(_, obligation)| obligation)
+        .or_else(|| record.managed.child_obligation.clone());
+    state
+        .session_maps
+        .session_parent
+        .remove(&record.tuic_session);
+    let Some(parent) = record.parent_session.clone() else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "type": "state_change",
+        "state": "exited",
+        "reported": obligation.is_some_and(|o| o.status == crate::agent_health::Owed::Reported),
+        "session_id": session_id,
+        "work_item": state.agent_reports.last_work_item(state, &record.tuic_session),
+        "exit_code": null,
+        "exit_reason": "close_requested",
+    });
+    if let Some(dispatch) = enqueue_state_change(state, parent, session_id, payload) {
+        let state = Arc::clone(state);
+        spawn_injection_job(move || dispatch_parent_lifecycle(&state, dispatch));
+    }
+}
+
+fn publish_session_exit(
+    session_id: &str,
+    state: &Arc<AppState>,
+    identity: &crate::agent_health::ChildReportIdentity,
+) {
     // A dead process answers no dialog. Neither a screen repaint nor a hook can
     // retract the badge now, so the exit itself is the clear (#3100-cafa).
     if state
         .session_maps
         .session_states
         .get(session_id)
-        .is_some_and(|session| session.awaiting_input)
+        .is_some_and(|session| session.awaiting_input || session.declared_question.is_some())
     {
         state.emit_pty_event(crate::state::AppEvent::PtyParsed {
             session_id: session_id.to_string(),
@@ -3902,32 +4086,51 @@ fn publish_session_exit(session_id: &str, state: &Arc<AppState>) {
             .into(),
         });
     }
-    // Notify orchestrator (if any) that this agent has exited.
-    let exit_code = state
-        .session_maps
-        .exit_codes
-        .get(session_id)
-        .map(|e| *e.value());
-    finish_session_tasks(state, session_id, exit_code);
-    crate::agent_health::report_exit(state, session_id, exit_code);
-    push_state_change_to_parent(
-        state,
-        session_id,
-        serde_json::json!({
-            "type": "state_change",
-            "state": "exited",
-            "session_id": session_id,
-            "exit_code": exit_code,
-            "exit_reason": state
-                .session_maps
-                .exit_reasons
-                .get(session_id)
-                .map(|reason| reason.value().clone()),
-        }),
-    );
+    if !ended_by_suspend(state, session_id) {
+        // Notify orchestrator (if any) that this agent has exited.
+        let exit_code = state
+            .session_maps
+            .exit_codes
+            .get(session_id)
+            .map(|e| *e.value());
+        finish_session_tasks(state, session_id, exit_code);
+        // Read before `report_exit` drops the obligation.
+        let reported = state
+            .child_obligations
+            .get(&identity.peer)
+            .is_some_and(|o| o.status == crate::agent_health::Owed::Reported);
+        let dead_report = crate::agent_health::report_exit(state, session_id, exit_code, identity);
+        push_state_change_to_parent(
+            state,
+            session_id,
+            serde_json::json!({
+                "type": "state_change",
+                "state": "exited",
+                "reported": reported,
+                "dead_report": dead_report,
+                "session_id": session_id,
+                "work_item": identity.work_item,
+                "exit_code": exit_code,
+                "exit_reason": state
+                    .session_maps
+                    .exit_reasons
+                    .get(session_id)
+                    .map(|reason| reason.value().clone()),
+            }),
+        );
+    }
 
     // The exited event is out; the parent link has no further use.
-    state.session_maps.session_parent.remove(session_id);
+    remove_exited_parent_link(session_id, state);
+    if !state
+        .session_maps
+        .exit_reasons
+        .get(session_id)
+        .is_some_and(|reason| matches!(reason.value().as_str(), "suspended" | "app_quit"))
+        && state.live_pty_for_peer(&identity.peer).is_none()
+    {
+        state.session_maps.session_parent.remove(&identity.peer);
+    }
 
     // SIMP-1: drain HTML tabs registered by this session and emit close.
     // Same helper used by `session(close)` and `session(kill)` so all three
@@ -4567,6 +4770,13 @@ pub(crate) fn close_pty_core_with_reason(
     );
 
     record_teardown_reason(state, session_id, reason);
+    let close_reason = if matches!(reason, "suspended" | "app_quit") {
+        "process_exit"
+    } else {
+        "closed"
+    };
+    // Publish before the signal: EOF may race here, or never reach the reader.
+    crate::launch_service::session::emit_session_closed(state, session_id, close_reason, None);
 
     // Teardown must never enter the writer path: either the mutex or a kernel
     // write can be stuck behind a child that no longer drains its terminal.
@@ -4650,6 +4860,7 @@ pub(crate) fn kill_pty_core(state: &AppState, session_id: &str) -> bool {
     );
 
     record_teardown_reason(state, session_id, "kill_requested");
+    crate::launch_service::session::emit_session_closed(state, session_id, "killed", None);
     // The session is already out of the map, so the reader's mark_session_exited
     // cannot try_wait. Pre-record the platform's kill code; the reaped status
     // overwrites it below. portable-pty uses TerminateProcess(..., 1) on Windows.

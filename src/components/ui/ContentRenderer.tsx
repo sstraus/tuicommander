@@ -12,6 +12,7 @@ import "./markdown-content.css";
 import { type Component, createEffect, createMemo, Index, onCleanup, Show } from "solid-js";
 import { t } from "../../i18n";
 import { appLogger } from "../../stores/appLogger";
+import { chartSvg, parseChart } from "../../utils/chartBlock";
 import { isHandlerLink } from "../../utils/handlerLink";
 import { type MarkdownSegment, type StreamSplit, splitStream } from "../../utils/incrementalMarkdown";
 import { handleOpenUrl, openConfirmedLink } from "../../utils/openUrl";
@@ -116,8 +117,9 @@ export function applyCommentBlockMetadata(container: HTMLElement, source: string
 		else {
 			while (
 				elementIndex < elements.length &&
-				(elements[elementIndex].classList.contains("mermaid-diagram") ? "PRE" : elements[elementIndex].tagName) !==
-					block.tag
+				(elements[elementIndex].matches(".mermaid-diagram, .md-chart-block")
+					? "PRE"
+					: elements[elementIndex].tagName) !== block.tag
 			)
 				elementIndex++;
 			element = elements[elementIndex++];
@@ -144,6 +146,8 @@ marked.setOptions({
 	breaks: true, // Convert \n to <br>
 });
 
+const CLOSED_FENCE_RE = /\n {0,3}(?:`{3,}|~{3,})\s*$/;
+
 const ansiConverter = new AnsiToHtml({ escapeXML: true });
 const ANSI_CSI_RE = /\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/;
 
@@ -161,6 +165,12 @@ marked.use({
 			const lang = token.lang ?? "";
 			const baseCls = lang ? `language-${lang}` : "";
 			const raw = encodeURIComponent(token.text);
+			// A `chart` block is drawn only once its fence closes, so a streaming answer
+			// shows the text chart until then; an invalid block stays a code block.
+			if (lang.split(/\s/)[0] === "chart" && CLOSED_FENCE_RE.test(token.raw)) {
+				const chart = parseChart(token.text, lang);
+				if (chart) return `<figure class="md-chart-block" data-raw-code="${raw}">${chartSvg(chart)}</figure>\n`;
+			}
 			if (ANSI_CSI_RE.test(token.text)) {
 				const cls = [baseCls, "ansi-block"].filter(Boolean).join(" ");
 				return `<pre data-raw-code="${raw}"><code class="${cls}">${ansiConverter.toHtml(token.text)}</code></pre>\n`;
@@ -416,7 +426,7 @@ function renderMarkdownSegment(
 				if (
 					opts.chatImages &&
 					code.lang === "chat-image" &&
-					/\n {0,3}(?:`{3,}|~{3,})\s*$/.test(code.raw) &&
+					CLOSED_FENCE_RE.test(code.raw) &&
 					parseChatImage(code.text)
 				) {
 					code.lang = "tuic-internal-chat-image";
@@ -610,7 +620,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 	const handleClick = (e: MouseEvent) => {
 		const target = e.target as HTMLElement;
 		if (target.closest("button[data-copy-code]") && props.onCodeCopy) {
-			const raw = target.closest("pre")?.getAttribute("data-raw-code");
+			const raw = target.closest("[data-raw-code]")?.getAttribute("data-raw-code");
 			if (raw !== null && raw !== undefined) props.onCodeCopy(decodeURIComponent(raw));
 			return;
 		}
@@ -817,7 +827,7 @@ export const ContentRenderer: Component<ContentRendererProps> = (props) => {
 			});
 			queueMicrotask(() => {
 				if (disposed) return;
-				containerRef?.querySelectorAll<HTMLPreElement>("pre[data-raw-code]").forEach((pre) => {
+				containerRef?.querySelectorAll<HTMLElement>("[data-raw-code]").forEach((pre) => {
 					if (pre.querySelector("button[data-copy-code]")) return;
 					const host = document.createElement("span");
 					host.style.display = "contents";

@@ -28,6 +28,7 @@ export const AutofixDialog: Component<{
 	onConfirm: (editedPrompt: string) => void;
 	onClose: () => void;
 }> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [loading, setLoading] = createSignal(true);
 	const [error, setError] = createSignal<string | null>(null);
 	const [detail, setDetail] = createSignal<IssueDetail | null>(null);
@@ -57,11 +58,11 @@ export const AutofixDialog: Component<{
 
 	// Escape-to-close is handled centrally (stores/modalStack): registering routes
 	// Escape to props.onClose AND stops it reaching the terminal underneath.
-	registerModal(props.onClose);
+	registerModal(props.onClose, () => modalRoot);
 
 	return (
 		<div class={s.overlay} onClick={props.onClose}>
-			<div class={s.modal} onClick={(e) => e.stopPropagation()}>
+			<div ref={modalRoot} class={s.modal} onClick={(e) => e.stopPropagation()}>
 				<div class={s.header}>
 					<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
 						<path d="M11.5 1a3.5 3.5 0 0 0-3.4 4.36L1.7 11.77a1.75 1.75 0 0 0 2.47 2.47l6.41-6.4A3.5 3.5 0 1 0 11.5 1Zm0 1.5a2 2 0 0 1 .53 3.93.75.75 0 0 0-.36.2L4.9 13.4a.25.25 0 0 1-.35 0l-.35-.35a.25.25 0 0 1 0-.35l6.77-6.77a.75.75 0 0 0 .2-.36A2 2 0 0 1 11.5 2.5Z" />

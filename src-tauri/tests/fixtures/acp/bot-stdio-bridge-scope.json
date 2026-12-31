@@ -1,0 +1,66 @@
+{
+  "provenance": {
+    "date": "2026-12-29",
+    "build": "b998b6c1b2",
+    "source": "Program session logs, not raw bridge JSON-RPC or headers. Selected tool arguments and errors only; project path normalized to /project.",
+    "agy_lines": [
+      18,
+      20,
+      32,
+      36
+    ],
+    "grok_lines": [
+      123,
+      131
+    ]
+  },
+  "agy": {
+    "story": {
+      "Arguments": {
+        "action": "list_plans",
+        "path": "/project"
+      },
+      "ServerName": "tuicommander",
+      "ToolName": "story"
+    },
+    "story_error": {
+      "error": "story requires a bound live managed session"
+    },
+    "workflow": {
+      "Arguments": {
+        "action": "neutral",
+        "input": {
+          "action": "delivery_runs",
+          "story": "test"
+        },
+        "path": "/project"
+      },
+      "ServerName": "tuicommander",
+      "ToolName": "workflow"
+    },
+    "workflow_error": {
+      "error": "neutral workflow requires a bound live managed session with a project"
+    }
+  },
+  "grok": {
+    "story": {
+      "tool_name": "tuicommander__call_tool",
+      "tool_input": {
+        "tool_name": "story",
+        "arguments": {
+          "action": "list_plans",
+          "path": "/project"
+        }
+      }
+    },
+    "story_error": {
+      "type": "MCP",
+      "tool_name": "call_tool",
+      "server_name": "tuicommander",
+      "output": {
+        "Error": "{\"error\":\"story requires a bound live managed session\"}"
+      },
+      "is_error": true
+    }
+  }
+}

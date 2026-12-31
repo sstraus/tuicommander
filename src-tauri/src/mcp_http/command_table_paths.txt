@@ -76,12 +76,15 @@
 /audio/output-devices
 /automations/action
 /bots
+/bots/contract
 /bots/hand
+/bots/model-settings
 /bots/notes-folder
 /bots/questions
 /bots/requests
 /bots/x
-/bots/x/cutover
+/bots/x/check-setup
+/bots/x/fork
 /bots/x/history
 /bots/x/pause
 /bots/x/read
@@ -124,6 +127,7 @@
 /config/notes
 /config/notifications
 /config/open-markdown-tabs
+/config/open-markdown-tabs/close-result
 /config/pane-layout
 /config/project-mcp-upstreams
 /config/prompt-library
@@ -382,6 +386,7 @@
 /sessions/wake
 /sessions/worktree
 /sessions/x
+/sessions/x/answer
 /sessions/x/chat-view
 /sessions/x/chat-view/messages/x/full-text
 /sessions/x/discussion
@@ -452,6 +457,8 @@
 /tunnels/start/x
 /tunnels/status/x
 /tunnels/stop/x
+/vault/keys
+/vault/open
 /watchers/dir
 /watchers/hot-repos
 /watchers/repo

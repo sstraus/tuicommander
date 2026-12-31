@@ -106,6 +106,12 @@ fn aggregation_preserves_source_order_and_non_success_states() {
         panic!("expected first item output")
     };
     assert_eq!(outputs["optional"].state, DataState::Absent);
+    let snapshot = super::scope_data::collection_snapshot(&aggregate).unwrap();
+    let DataState::Present(items) = &snapshot["items"].state else {
+        panic!("expected collection items")
+    };
+    assert_eq!(items[0]["absent"], json!(["optional"]));
+    assert_eq!(items[0]["outputs"], json!({}));
     assert!(
         matches!(&aggregate.items[1].state, ItemState::Failed { diagnostic } if diagnostic == "refused")
     );
@@ -121,12 +127,11 @@ fn aggregation_preserves_source_order_and_non_success_states() {
             .state,
         AggregateState::Blocked
     );
-    assert_eq!(
-        spec.aggregate(&expanded, &results[..2], &schema, &outcomes)
-            .unwrap()
-            .state,
-        AggregateState::Pending
-    );
+    let pending = spec
+        .aggregate(&expanded, &results[..2], &schema, &outcomes)
+        .unwrap();
+    assert_eq!(pending.state, AggregateState::Pending);
+    assert_eq!(pending.summary().unwrap_err(), "aggregate is pending");
 }
 
 // Catches: a prior run/scope/generation, duplicate index or invalid result contaminating a new collection.

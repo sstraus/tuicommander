@@ -270,10 +270,20 @@ pub struct Story {
     pub status: StoryStatus,
     pub revision: i64,
     pub claim_session: Option<String>,
+    /// Runtime projection of live work-item references, independent of manual claims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<StoryWorker>,
     #[serde(default)]
     pub problem: Option<String>,
     #[serde(default)]
     pub risk: Option<StoryRisk>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryWorker {
+    pub tuic_session: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -316,6 +326,9 @@ pub struct PlanView {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectStoryView {
+    /// The questions of every bot that wait for the user. Only a bot caller gets them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) open_questions: Option<Vec<crate::bots::questions::OpenQuestion>>,
     pub stories: Vec<StoryRead>,
     pub visible_story_ids: Vec<String>,
     pub columns: Vec<StoryColumn>,

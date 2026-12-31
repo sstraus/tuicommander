@@ -9,11 +9,12 @@ vi.mock("../../transport", async (importOriginal) => ({
 }));
 
 import { listen } from "@tauri-apps/api/event";
-import { createComponent } from "solid-js";
+import { createComponent, createRoot } from "solid-js";
 import { render } from "solid-js/web";
 import { Sidebar } from "../../components/Sidebar/Sidebar";
 import { handleIntentEvent, shouldApplyIntentTitle } from "../../components/Terminal/intentTitle";
 import { type AppInitDeps, browserCreatedSessions, initApp } from "../../hooks/useAppInit";
+import { useTerminalLifecycle } from "../../hooks/useTerminalLifecycle";
 import { notificationManager } from "../../notifications";
 import { activityStore } from "../../stores/activityStore";
 import { appLogger } from "../../stores/appLogger";
@@ -30,6 +31,7 @@ import { reconcileTerminalOwnership } from "../../stores/terminalOwnership";
 import { terminalsStore } from "../../stores/terminals";
 import { toastsStore } from "../../stores/toasts";
 import * as transport from "../../transport";
+import { rpc as httpRpc } from "../../transport/http";
 import { notifyRemoteConnectionChange, setRemoteBaseUrlLookup } from "../../transportRuntime";
 import egoAwaiting2103 from "../fixtures/ego-awaiting-2103.json";
 import { makeTerminal, testInScopeAsync } from "../helpers/store";
@@ -64,6 +66,7 @@ function createMockDeps(overrides: Partial<AppInitDeps> = {}): AppInitDeps {
 		},
 		setStatusInfo: vi.fn(),
 		handleBranchSelect: vi.fn().mockResolvedValue(undefined),
+		restoreTabsBesideLive: vi.fn().mockResolvedValue(undefined),
 		refreshAllBranchStats: vi.fn(),
 		getDefaultFontSize: () => 14,
 		stores: {
@@ -1950,10 +1953,20 @@ describe("initApp", () => {
 			await initApp(createMockDeps());
 			const id = terminalsStore.add(makeTerminal({ name: "Old name" }));
 			terminalsStore.setSessionId(id, "sess-renamed");
+			mockRpc.mockClear();
 
 			cb!({ payload: { session_id: "sess-renamed", name: "Foo", is_custom: true } });
+			cb!({ payload: { session_id: "sess-renamed", name: "Bar", is_custom: true } });
+			terminalsStore.update(id, { name: "Mine", nameIsCustom: true });
 
-			expect(terminalsStore.get(id)).toMatchObject({ name: "Foo", nameIsCustom: true });
+			expect(terminalsStore.get(id)).toMatchObject({ name: "Mine", nameIsCustom: true });
+			// Catches: the answer to an announced name looks like a new name, so the backend
+			// announces it again and two quick names never settle (#3822-d1e1).
+			expect(mockRpc.mock.calls.filter(([command]) => command === "set_session_name").map(([, args]) => args)).toEqual([
+				{ sessionId: "sess-renamed", name: "Foo", isCustom: true, isEcho: true },
+				{ sessionId: "sess-renamed", name: "Bar", isCustom: true, isEcho: true },
+				{ sessionId: "sess-renamed", name: "Mine", isCustom: true },
+			]);
 		});
 
 		it("retains an alias event that arrives before the session is bound to a terminal", async () => {
@@ -2000,8 +2013,8 @@ describe("initApp", () => {
 			expect(terminalsStore.get(id)?.alias).toBeNull();
 		});
 
-		// Desktop-created PTYs publish an alias but no bus `session-created`, so a
-		// browser client never binds them. The close is the last chance to forget it.
+		// A client that does not bind a session (it ended before its tab existed) still
+		// hears its alias. The close is the last chance to forget it.
 		it("forgets a retained alias once its session closes", async () => {
 			const handlers = new Map<string, (event: { payload: unknown }) => void>();
 			vi.mocked(listen).mockImplementation(((event: string, handler: (event: { payload: unknown }) => void) => {
@@ -2212,8 +2225,8 @@ describe("initApp", () => {
 		});
 	});
 
-	// Catches: restoring an all-suspended workspace twice when lazy branch selection follows init.
-	it("consumes suspended snapshots without stable session IDs before lazy branch restore", async () => {
+	// Catches: an all-suspended workspace losing its records before the next snapshot.
+	it("keeps suspended records without stable session IDs through init", async () => {
 		repositoriesStore.add({ path: "/repo", displayName: "Repo" });
 		repositoriesStore.setWorkspace("/repo", "main", {
 			worktreePath: "/repo",
@@ -2224,7 +2237,7 @@ describe("initApp", () => {
 		repositoriesStore.setActiveWorkspace("/repo", "main");
 		const deps = createMockDeps({
 			handleBranchSelect: vi.fn().mockImplementation(async () => {
-				expect(repositoriesStore.get("/repo")?.workspaces.main.savedTerminals).toEqual([]);
+				expect(repositoriesStore.get("/repo")?.workspaces.main.savedTerminals).toHaveLength(1);
 				expect(repositoriesStore.get("/repo")?.workspaces.main.terminals).toContain("term-891");
 			}),
 		});
@@ -2694,31 +2707,82 @@ describe("initApp", () => {
 		expect(closeDialogStore.state.request).toEqual({ kind: "ask", sessions: 17 });
 	});
 
-	it("beforeunload closes browser-created PTY sessions", async () => {
-		const closeSpy = vi.fn().mockResolvedValue(undefined);
-		const deps = createMockDeps({
-			pty: {
-				listActiveSessions: vi.fn().mockResolvedValue([{ session_id: "sess-1", cwd: "/tmp" }]),
-				close: closeSpy,
-			},
+	// Catches: page teardown sends DELETE like a tab close, losing an unresumed agent record.
+	it("page unload sends no session close while an ordinary tab close forgets only its saved agent", async () => {
+		repositoriesStore.add({ path: "/repo", displayName: "Repo" });
+		repositoriesStore.setWorkspace("/repo", "main", {
+			worktreePath: "/repo",
+			savedTerminals: [
+				{
+					frontendId: "saved-agent",
+					sessionId: "browser-restored",
+					name: "Saved agent",
+					cwd: "/repo",
+					fontSize: 14,
+					agentType: "claude",
+					agentSessionId: "resume-id",
+					tuicSession: "saved-identity",
+				},
+			],
 		});
-
-		await initApp(deps);
-
-		// Register sess-1 as browser-created (beforeunload only closes these)
-		browserCreatedSessions.add("sess-1");
-
-		// Browser mode without removing the Tauri internals: the settings subscription's unlisten
-		// still needs them when this dispatch stops it.
+		const closedSessions: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const path = new URL(String(input), window.location.origin).pathname;
+			if (init?.method === "DELETE" && path.startsWith("/sessions/")) closedSessions.push(path);
+			return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+		});
+		const pty = {
+			listActiveSessions: async () => [
+				{ session_id: "browser-restored", cwd: "/repo", tuic_session: "saved-identity" },
+				{
+					session_id: "browser-working",
+					cwd: "/repo",
+					state: { agent_type: "claude" },
+					tuic_session: "working-identity",
+				},
+			],
+			close: (sessionId: string) => httpRpc<void>("close_pty", { sessionId, cleanupWorktree: false }),
+		};
+		await initApp(createMockDeps({ pty }));
+		const termId = terminalsStore.getTerminalForSession("browser-restored")!;
+		// The restored PTY is still a shell while its saved agent's resume offer is open.
+		terminalsStore.update(termId, { pendingResumeCommand: "claude --resume resume-id" });
+		const records = () => repositoriesStore.get("/repo")?.workspaces.main.savedTerminals;
+		browserCreatedSessions.add("browser-restored");
+		browserCreatedSessions.add("browser-working");
+		let disposeLifecycle: (() => void) | undefined;
 		const globals = globalThis as Record<string, unknown>;
 		globals.__TAURI_SHIM__ = true;
 		try {
 			window.dispatchEvent(new Event("beforeunload"));
-			expect(closeSpy).toHaveBeenCalledWith("sess-1");
+			expect(closedSessions).toEqual([]);
+			expect(records()?.map(({ tuicSession, agentType }) => [tuicSession, agentType])).toEqual([
+				["saved-identity", "claude"],
+				["working-identity", "claude"],
+			]);
+			const lifecycle = createRoot((dispose) => {
+				disposeLifecycle = dispose;
+				return useTerminalLifecycle({
+					pty: { ...pty, canSpawn: async () => false },
+					dialogs: {
+						confirmCloseTerminal: async () => true,
+						confirmSaveChanges: async () => "discard",
+						confirm: async () => true,
+					},
+					setStatusInfo: () => {},
+					getDefaultFontSize: () => 14,
+				});
+			});
+			await lifecycle.closeTerminal(termId, true);
+			expect(closedSessions).toEqual(["/sessions/browser-restored"]);
+			expect(terminalsStore.get(termId)).toBeUndefined();
+			expect(records()?.map(({ tuicSession }) => tuicSession)).toEqual(["working-identity"]);
 		} finally {
+			disposeLifecycle?.();
 			delete globals.__TAURI_SHIM__;
+			browserCreatedSessions.delete("browser-restored");
+			browserCreatedSessions.delete("browser-working");
 		}
-		browserCreatedSessions.delete("sess-1");
 	});
 
 	it("removes splash screen after hydration", async () => {

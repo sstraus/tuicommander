@@ -1,12 +1,9 @@
 import { createSignal, For, Show } from "solid-js";
 import { Button, Textarea } from "../../components/ui";
-import { appLogger } from "../../stores/appLogger";
 import { ideasStore } from "../../stores/ideas";
-import { rpc } from "../../transport";
-import { sendCommand } from "../../utils/sendCommand";
 import { formatRelativeTime } from "../../utils/time";
 import { useBrowserDictation } from "../useBrowserDictation";
-import { retryWrite } from "../utils/retryWrite";
+import { sendSessionText } from "../utils/submitAgentReply";
 import styles from "./IdeasOverlay.module.css";
 import { MobileDictationButton } from "./MobileDictationButton";
 
@@ -14,6 +11,7 @@ interface IdeasOverlayProps {
 	sessionId: string;
 	repoPath: string | null;
 	agentType?: string | null;
+	awaitingInput?: boolean;
 	microphoneBlocked?: boolean;
 	onDismiss: () => void;
 }
@@ -53,23 +51,21 @@ export function IdeasOverlay(props: IdeasOverlayProps) {
 		}
 	}
 
+	let sending = false;
+
 	async function handleSend(note: { id: string; text: string }) {
-		props.onDismiss();
+		if (sending) return;
+		sending = true;
+		const sent = await sendSessionText({
+			sessionId: props.sessionId,
+			text: note.text,
+			agentType: props.agentType,
+			awaitingInput: () => props.awaitingInput,
+		});
+		sending = false;
+		if (!sent) return;
 		ideasStore.markUsed(note.id);
-		try {
-			// Route through the canonical sendCommand helper (split Enter for Ink
-			// raw mode, bracketed-paste for multi-line, Windows-native Ctrl-U skip).
-			await sendCommand(
-				(data) => retryWrite(() => rpc("write_pty", { sessionId: props.sessionId, data })),
-				note.text,
-				props.agentType,
-				undefined,
-				true,
-				props.sessionId,
-			);
-		} catch (err) {
-			appLogger.error("network", `Ideas send failed: ${err instanceof Error ? err.message : String(err)}`);
-		}
+		props.onDismiss();
 	}
 
 	return (

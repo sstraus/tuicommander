@@ -101,3 +101,30 @@ owns instance-scoped file paths and default-only file migration. The credential
 adapter owns the instance-scoped vault tuple, default-only legacy migration, and
 startup vault probe. `run_remote` owns the fail-before-bind ordering. Callers do
 not construct paths or keyring names independently.
+
+### Folder ownership before desktop boot
+
+Desktop startup selects the immutable instance, resolves its platform folder
+without migration, and takes the exclusive `instance.lock` before initializing
+file logging or loading configuration. The lock stays held through shutdown
+cleanup and is released as the last step of the `RunEvent::Exit` callback, before
+Tauri starts an update replacement process. It is also the liveness signal used
+by stale-instance retention. If a failed legacy migration selects its source
+folder, startup must also own that folder before it continues.
+
+A named remote daemon holds the same lock for stale-instance retention. A
+default-instance daemon does not take this lock: retention only checks named
+folders under `instances/`, and the default daemon can run beside the desktop.
+
+Startup retries lock contention for up to five seconds to let releases 2.1.4-2.1.6 exit during an update handover; other lock errors fail immediately.
+
+If another process owns the folder, startup prints an ownership diagnostic and
+exits without loading configuration, generating credentials, installing hook
+assets or running retention. Release builds first use a windowless,
+notification-only single-instance plugin path to focus the installed app; this
+path does not run product startup. Debug builds exit directly. The default
+profile and every named profile use the same ownership decision. Distinct named
+debug instances can still run at the same time.
+
+This ordering does not change credential generation, token persistence or the
+credential-store differences between debug and release builds.

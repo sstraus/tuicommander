@@ -62,6 +62,16 @@ pub(crate) struct Core<T> {
 }
 
 impl<T: Transport> Core<T> {
+    /// Both buffered and streaming admission report the same remaining pause.
+    pub(crate) fn host_backoff_error(&self, host: &str) -> Option<GatewayError> {
+        let wait = self.failures.host_wait(host)?;
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
+        Some(GatewayError::Transport(format!(
+            "Requests to {host} are paused after repeated connection failures; retry in {seconds}s. \
+             The next request after this delay will try the network again"
+        )))
+    }
+
     fn limit_key(req: &GatewayRequest, route: &Route) -> LimitKey {
         (req.account.clone(), route.bucket.clone())
     }

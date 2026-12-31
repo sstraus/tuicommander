@@ -20,6 +20,33 @@ OS drops are a cross-machine operation: desktop-only `fs_transfer_remote_paths` 
 | `src/transport/commandTable.ts` | Command-to-endpoint mappings and native/WS exclusions |
 | `src/transport/types.ts` | Shared transport and upstream MCP types |
 | `src/transport/environment.ts` | Shared Tauri environment detection |
+| `src/transport/clientPlatform.ts` | What the host program supplies to shared code: base URL, event stream, small stored values |
+| `src/transport/browserPlatform.ts` | The default host: the page |
+
+The transport files, `acpStream` and `aiChatTabs` do not read `window.location`, `EventSource` or
+`localStorage` themselves. They ask `clientPlatform()`. Other shared stores still read `localStorage`
+directly. A host without a page calls `setClientPlatform` before it loads any other shared
+module, because some stores subscribe to events while they load. `pnpm check:client-core` loads the
+shared modules without a page and checks the transport types without the DOM library.
+
+### Phone contract
+
+`src/types/phone.gen.ts` holds the types of the session list, the log window, the log stream and the
+session events. A Rust test generates it from the types that the host serializes. Do not edit it. The
+same test module records `src/__tests__/fixtures/phone-wire.json`, and
+`src/__tests__/phoneContract.test.ts` replays that file through the shared client code. After an
+intended change, rewrite both files and review the diff:
+
+```bash
+cd src-tauri && TUIC_UPDATE_PHONE_CONTRACT=1 ../scripts/with-test-tmp.sh cargo nextest run --lib -E 'test(phone_contract)'
+```
+
+`src/mobile/useSessions.ts` makes most fields of these types optional, because a host can be older
+than the client.
+
+`src/transport/phoneHost.ts` reads the log window and the host version. These two routes have no
+command in the table. Use `readLogWindow` and `readHostVersion`, not `fetch`, so that a client
+without a page reaches the selected computer.
 
 ## invoke.ts
 
@@ -151,6 +178,20 @@ Each consumer receives only its registered types. A late consumer receives its
 filter before resync. `lagged` also requests a snapshot. The server cannot replay
 missed events, so snapshots remain authoritative. Local HTTP-response events use
 the same registry and never reach another backend's consumers.
+
+A stream that drops is reconnected by the browser. A stream that is refused is not:
+a proxy in front of a restarting app answers 502, and that closes an `EventSource`
+for good. The registry then opens a new stream itself, after 1 s and later at most
+every 10 s, and every consumer gets `onResync("reconnect")`. A store whose own read
+fails uses the same rule (`src/utils/createRetry.ts`) and needs no further event.
+
+A connection can also die without an error, for example behind a proxy that keeps
+the browser side open. The server sends a `heartbeat` event at the start and every
+15 s on a stream that has a `stream_id`. After 45 s without one the registry opens a new stream, once,
+and every consumer gets `onResync("reconnect")`. Only a heartbeat of the current
+connection starts this wait, so a server that sends none never causes a reconnect. A
+page that was suspended (background tab, sleeping phone) first gives its stream
+another 45 s.
 
 Unsubscribe is idempotent and removes only that consumer. The final unsubscribe
 closes the stream; a mount disposed before the queued open creates no connection.

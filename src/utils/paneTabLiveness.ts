@@ -37,7 +37,7 @@ export function isPaneTabLive(tab: PaneTab): boolean {
 //
 // Registered HERE (imported by the desktop-only useTerminalLifecycle.ts), not
 // in paneLayout.ts: paneLayout.ts is statically reachable from the mobile
-// entry (SessionCard -> activitySnapshot -> globalWorkspace -> paneLayout), and
+// entry, and
 // importing this module from it would pull diffTabs/mdTabs/editorTabs into
 // mobile.html (~12 KB gzip — over its bundle budget). Mobile renders no panes.
 terminalsStore.onRemove((id) => {

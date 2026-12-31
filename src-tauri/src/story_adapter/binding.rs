@@ -9,12 +9,11 @@
 //! ```
 
 use super::selection::BackendStatus;
-use super::{AdapterCommand, ChangeCursor, Changes, ExternalBackend, lock};
+use super::{AdapterCommand, ExternalBackend, lock};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Duration;
 
 pub(crate) const SETTINGS_FILE: &str = "story-backends.json";
 
@@ -30,7 +29,6 @@ struct Bound {
     command: AdapterCommand,
     generation: Option<String>,
     backend: Arc<ExternalBackend>,
-    cursor: Option<ChangeCursor>,
 }
 
 static BOUND: LazyLock<Mutex<HashMap<PathBuf, Bound>>> = LazyLock::new(Default::default);
@@ -63,16 +61,14 @@ fn configured(project: &Path) -> Result<Option<Setting>, String> {
 }
 
 // DEFERRED (2026-11-18) — workflow consumers resolve the current project backend;
-// the neutral run engine has no persisted backend pin. Do not switch backends
-// during a native run; unfinished plans alone must not choose the content store.
+// the neutral run engine has no persisted backend pin.
 fn selected(project: &Path) -> Result<(BackendStatus, Option<AdapterCommand>), String> {
     let Some(setting) = configured(project)? else {
         // Marker detection is passive. Unmarked native projects need no retention reason.
         let Some(config) = super::selection::detection_config(project)? else {
             return Ok((BackendStatus::native(false), None));
         };
-        // Retained native data does not choose the backend. A detected project
-        // uses its connector; an explicit native override still exposes SQLite.
+        // Selection owns native continuity for an unapproved detected connector.
         return super::selection::automatic_detected(project, &config);
     };
     match (setting.backend.as_deref(), setting.command) {
@@ -157,6 +153,12 @@ pub(crate) fn status(project: &Path) -> BackendStatus {
     status
 }
 
+/// Whether the settings bind a canonical project path to the native store. Never
+/// starts an adapter; an invalid or unavailable binding is not native.
+pub(crate) fn is_native(project: &Path) -> bool {
+    selected(project).is_ok_and(|(status, _)| status.backend == "native")
+}
+
 /// The external backend of a canonical project path, or `None` for the native store.
 pub(crate) fn external_for(project: &Path) -> Result<Option<Arc<ExternalBackend>>, String> {
     let (status, command) = selected(project)?;
@@ -202,7 +204,6 @@ pub(crate) fn external_for(project: &Path) -> Result<Option<Arc<ExternalBackend>
             command,
             generation: status.generation.clone(),
             backend: Arc::clone(&backend),
-            cursor: None,
         },
     );
     drop(bound);
@@ -252,8 +253,7 @@ pub(crate) fn set_override(project: &Path, backend: &str) -> Result<(), String> 
     )
 }
 
-/// The repository watcher's hook. Costs one lock when no adapter is bound; the
-/// adapter call runs off the watcher thread because it can wait for the timeout.
+/// The repository watcher's hook. Never calls or starts an adapter.
 pub(crate) fn watcher_event(
     rt: &tokio::runtime::Handle,
     repo: &Path,
@@ -272,15 +272,15 @@ pub(crate) fn watcher_event(
 }
 
 /// Called with every changed path of a canonical project. When a path is under
-/// a watch path of the project's running adapter, asks the adapter for `changes`
-/// and publishes the answer. Never starts an adapter: one that is not running has
+/// a watch path of the project's running adapter, publishes an invalidation.
+/// Never starts an adapter: one that is not running has
 /// no watch paths yet.
 pub(crate) fn paths_changed(
     project: &Path,
     paths: &[PathBuf],
     bus: &crate::app_event_bus::AppEventBus,
 ) {
-    let (backend, cursor) = {
+    {
         let bound = lock(&BOUND);
         let Some(entry) = bound.get(project) else {
             return;
@@ -303,34 +303,11 @@ pub(crate) fn paths_changed(
         {
             return;
         }
-        (Arc::clone(&entry.backend), entry.cursor.clone())
-    };
-    let payload = match poll(project, &backend, cursor) {
-        Ok(payload) => payload,
-        Err(error) => serde_json::json!({ "rescan": true, "ids": [], "error": error.to_string() }),
-    };
-    publish(bus, project, payload);
+    }
+    publish(bus, project);
 }
 
-/// Asks the adapter for `changes` after `cursor` and remembers the new cursor.
-fn poll(
-    project: &Path,
-    backend: &Arc<ExternalBackend>,
-    cursor: Option<ChangeCursor>,
-) -> Result<serde_json::Value, super::AdapterError> {
-    Ok(match backend.changes(cursor.as_ref())? {
-        Changes::Changed { ids, cursor } => {
-            remember(project, backend, cursor);
-            serde_json::json!({ "rescan": false, "ids": ids })
-        }
-        Changes::RescanRequired { cursor } => {
-            remember(project, backend, cursor);
-            serde_json::json!({ "rescan": true, "ids": [] })
-        }
-    })
-}
-
-fn publish(bus: &crate::app_event_bus::AppEventBus, project: &Path, payload: serde_json::Value) {
+fn publish(bus: &crate::app_event_bus::AppEventBus, project: &Path) {
     #[cfg(feature = "desktop")]
     if let Some(state) = STATE.get().and_then(std::sync::Weak::upgrade)
         && let Some(app) = state.app_handle.read().as_ref()
@@ -339,78 +316,20 @@ fn publish(bus: &crate::app_event_bus::AppEventBus, project: &Path, payload: ser
         let _ = app.emit(
             "stories-changed",
             serde_json::json!({
-                "repo_path": project.to_string_lossy(), "payload": payload,
+                "repo_path": project.to_string_lossy(),
             }),
         );
     }
     let _ = bus.send(crate::state::AppEvent::StoriesChanged {
         repo_path: project.to_string_lossy().into_owned(),
-        payload,
     });
-}
-
-/// A poll answer worth an event: a rescan or at least one changed id.
-fn has_news(payload: &serde_json::Value) -> bool {
-    payload["rescan"] == true || payload["ids"].as_array().is_some_and(|ids| !ids.is_empty())
 }
 
 /// The running daemon, held weakly for desktop invalidations without extending its lifetime.
 static STATE: OnceLock<std::sync::Weak<crate::AppState>> = OnceLock::new();
 
-const POLL_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Polls `changes` of every running adapter on a timer, for backends that send
-/// no notification and declare no watch path. Never starts an adapter.
-pub(crate) fn spawn_poller(state: &Arc<crate::AppState>) {
-    if STATE.set(Arc::downgrade(state)).is_err() {
-        return;
-    }
-    let bus = state.event_bus.clone();
-    let spawned = std::thread::Builder::new()
-        .name("story-adapter-poll".into())
-        .spawn(move || {
-            loop {
-                std::thread::sleep(POLL_INTERVAL);
-                poll_running(&bus);
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(target: "story_adapter", "story adapter poller not started: {error}");
-    }
-}
-
-fn poll_running(bus: &crate::app_event_bus::AppEventBus) {
-    let running: Vec<_> = lock(&BOUND)
-        .iter()
-        .filter(|(_, entry)| entry.backend.running_watch_paths().is_some())
-        .map(|(project, entry)| {
-            (
-                project.clone(),
-                Arc::clone(&entry.backend),
-                entry.cursor.clone(),
-            )
-        })
-        .collect();
-    for (project, backend, cursor) in running {
-        match poll(&project, &backend, cursor) {
-            Ok(payload) if has_news(&payload) => publish(bus, &project, payload),
-            Ok(_) => {}
-            Err(error) => publish(
-                bus,
-                &project,
-                serde_json::json!({ "rescan": true, "ids": [], "error": error.to_string() }),
-            ),
-        }
-    }
-}
-
-fn remember(project: &Path, backend: &Arc<ExternalBackend>, cursor: ChangeCursor) {
-    if let Some(entry) = lock(&BOUND)
-        .get_mut(project)
-        .filter(|entry| Arc::ptr_eq(&entry.backend, backend))
-    {
-        entry.cursor = Some(cursor);
-    }
+pub(crate) fn initialize_events(state: &Arc<crate::AppState>) {
+    let _ = STATE.set(Arc::downgrade(state));
 }
 
 #[cfg(test)]

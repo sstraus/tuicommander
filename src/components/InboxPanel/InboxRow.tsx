@@ -1,14 +1,18 @@
 import { Show } from "solid-js";
-import { inboxStore } from "../../stores/inbox";
+import { inboxStore, waitsForUser } from "../../stores/inbox";
 import type { InboxEntry } from "../../stores/inboxTypes";
 import { waitingAge } from "../../utils/waitingAge";
 import { NativeAttentionActions } from "../shared/NativeAttentionActions";
 import { OutsideRequestActions } from "../shared/OutsideRequestActions";
 import { QuestionTicketActions } from "../shared/QuestionTicketActions";
-import { TriggerAttentionActions } from "../shared/TriggerAttentionActions";
+import { isDismissible, TriggerAttentionActions } from "../shared/TriggerAttentionActions";
 import { Button } from "../ui/Button";
 import s from "./InboxPanel.module.css";
 import { inboxStatusLabel } from "./labels";
+
+/** The robot head of a bot, also in the Agents tab. */
+export const BOT_ICON_PATH =
+	"M7 0h2v3h4a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4V0ZM3 5v8h10V5H3Zm2 2h2v2H5V7Zm4 0h2v2H9V7Zm-4 4h6v1H5v-1Z";
 
 function EntryIcon(props: { bot: boolean; report: boolean }) {
 	return (
@@ -16,7 +20,7 @@ function EntryIcon(props: { bot: boolean; report: boolean }) {
 			<path
 				d={
 					props.bot
-						? "M7 0h2v3h4a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4V0ZM3 5v8h10V5H3Zm2 2h2v2H5V7Zm4 0h2v2H9V7Zm-4 4h6v1H5v-1Z"
+						? BOT_ICON_PATH
 						: props.report
 							? "M3 1h7l3 3v11H3V1Zm1 1v12h8V5H9V2H4Zm1 5h6v1H5V7Zm0 3h6v1H5v-1Z"
 							: "M8 1a3 3 0 1 1 0 6 3 3 0 0 1 0-6Zm0 8c4 0 6 2 6 5v1H2v-1c0-3 2-5 6-5Z"
@@ -28,16 +32,23 @@ function EntryIcon(props: { bot: boolean; report: boolean }) {
 
 export function InboxRow(props: { onOpenSettings?: (tab: string) => void; entry: InboxEntry; now: number }) {
 	const entry = () => props.entry;
+	const dismissible = () => {
+		const item = waitsForUser(entry()) ? entry().waiting : undefined;
+		return item !== undefined && isDismissible(item);
+	};
 	return (
-		<div class={s.entry} data-section={entry().section} data-unread={entry().unread} data-status={entry().status}>
+		<div
+			class={s.entry}
+			data-section={entry().section}
+			data-unread={entry().unread}
+			data-status={entry().status}
+			data-dismiss-row={dismissible() ? "" : undefined}
+		>
 			<button type="button" data-control-layout="row" class={s.row} onClick={() => entry().open(props.onOpenSettings)}>
 				<span class={s.icon}>
 					<EntryIcon bot={entry().bot} report={entry().section === "read"} />
 				</span>
 				<span class={s.meta}>
-					<Show when={entry().section === "activity"}>
-						<span class={s.statusDot} />
-					</Show>
 					<span class={s.name} title={entry().name}>
 						{entry().name}
 					</span>
@@ -54,9 +65,11 @@ export function InboxRow(props: { onOpenSettings?: (tab: string) => void; entry:
 				>
 					{waitingAge(entry().timeMs, props.now)}
 				</span>
-				<span class={s.preview} title={entry().preview}>
-					{entry().preview}
-				</span>
+				<Show when={!waitsForUser(entry()) || entry().waiting?.target?.type !== "question"}>
+					<span class={s.preview} title={entry().preview}>
+						{entry().preview}
+					</span>
+				</Show>
 			</button>
 			<Show when={entry().section === "read"}>
 				<div class={s.readToggle}>
@@ -80,16 +93,16 @@ export function InboxRow(props: { onOpenSettings?: (tab: string) => void; entry:
 					</Button>
 				</div>
 			</Show>
-			<Show when={entry().section === "answer" && entry().waiting}>
+			<Show when={waitsForUser(entry()) && entry().waiting}>
 				{(item) => (
-					<div class={s.actions}>
+					<>
 						<NativeAttentionActions item={item()} class={s.actionGroup} />
 						<TriggerAttentionActions item={item()} class={s.actionGroup} />
 						<QuestionTicketActions item={item()} class={s.actionGroup} />
 						<Show when={item().kind === "outside_request"}>
 							<OutsideRequestActions item={item()} class={s.actionGroup} />
 						</Show>
-					</div>
+					</>
 				)}
 			</Show>
 		</div>

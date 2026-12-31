@@ -1,6 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { locateFile } from "../stores/repositories";
 import { isTauri } from "../transport";
+import { clientPlatform } from "../transport/clientPlatform";
 import { getRemoteBaseUrl, getRepoConnection, withRemoteToken } from "../transportRuntime";
 import { isAbsolutePath, joinPath, normalizePathSegments, pathBasename, pathDirname } from "./pathUtils";
 
@@ -8,7 +9,7 @@ import { isAbsolutePath, joinPath, normalizePathSegments, pathBasename, pathDirn
 export function repoImageUrl(repoPath: string, file: string, ownerRepoPath = repoPath): string {
 	const connectionId = getRepoConnection(ownerRepoPath);
 	const base = connectionId ? getRemoteBaseUrl(connectionId) : undefined;
-	const url = new URL("/fs/markdown-image", base ?? window.location.origin);
+	const url = new URL("/fs/markdown-image", base ?? clientPlatform().baseUrl());
 	url.searchParams.set("repoPath", repoPath);
 	url.searchParams.set("file", file);
 	return withRemoteToken(url.toString(), connectionId);
@@ -21,6 +22,11 @@ export function browserLocalImageUrl(path: string, localFileTab = false): string
 	// An explicitly opened local image tab already names its source directory.
 	// The existing HTTP image route still authenticates and confines the image to it.
 	return localFileTab && isAbsolutePath(path) ? repoImageUrl(pathDirname(path), pathBasename(path)) : null;
+}
+
+/** A literal trailing slash keeps relative URLs outside the encoded directory segment. */
+export function localHtmlBaseUrl(dirPath: string): string {
+	return `${convertFileSrc(dirPath.replace(/\/$/, ""))}/`;
 }
 
 /** The serialized `src` attribute back to the filesystem filename: HTML entities first, then URL escapes. */
@@ -55,5 +61,16 @@ export function rewriteLocalImages(html: string, baseDir?: string, imageSrc?: (p
 			}
 			return tag.replace(/\ssrc=(?:"[^"]*"|'[^']*'|[^\s>]+)/i, () => ` src="${src}"`);
 		},
+	);
+}
+
+/** Route local HTML images and leave unavailable relative iframe pages empty in browsers. */
+export function rewriteLocalHtmlAssets(html: string, dirPath: string): string {
+	html = html.replace(/(<iframe\b[^>]*?\s)src=(?!["']?(?:https?:|\/\/|data:|blob:|about:))/gi, "$1data-local-src=");
+	return rewriteLocalImages(
+		html,
+		dirPath,
+		(path) =>
+			browserLocalImageUrl(normalizePathSegments(isAbsolutePath(path) ? path : joinPath(dirPath, path)), true) ?? "",
 	);
 }

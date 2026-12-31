@@ -25,7 +25,12 @@ fn stale_automatic_lease_cannot_replace_a_current_human_keep() {
 
 fn merged_archive_candidate(repo: &Path) -> std::path::PathBuf {
     let checkout = worktree_with(repo, "kept-feature", true);
-    let admin = git_cmd(&checkout)
+    merge_candidate(repo, "kept-feature", &checkout);
+    checkout
+}
+
+fn merge_candidate(repo: &Path, branch: &str, checkout: &Path) {
+    let admin = git_cmd(checkout)
         .args(["rev-parse", "--absolute-git-dir"])
         .run()
         .unwrap()
@@ -49,13 +54,12 @@ fn merged_archive_candidate(repo: &Path) -> std::path::PathBuf {
             )
             .unwrap();
     }
-    worktree::guard_recent_allocation(repo, &checkout)
+    worktree::guard_recent_allocation(repo, checkout)
         .expect("fixture must pass the real allocation-age gate");
     git_cmd(repo)
-        .args(["merge", "kept-feature", "--no-edit"])
+        .args(["merge", branch, "--no-edit"])
         .run()
         .unwrap();
-    checkout
 }
 
 // Catches: archive ignores a Keep committed by the owner of the Git lock
@@ -526,4 +530,191 @@ fn post_merge_cleanup_stops_before_later_mutations_and_skips_fork_remote_delete(
             .unwrap()
             .is_empty()
     );
+}
+
+/// Contract: a merged worktree that waits for its creator session costs nothing while
+/// nothing changes, and goes as soon as the creator exits.
+/// Catches: the storm of 2026-12-29 (3957), where each refusal made every worktree of
+/// the repository be inspected again.
+#[test]
+fn a_wait_for_the_creator_session_starts_no_git_in_the_checkouts() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let repo = setup_test_repo();
+    let count = 2;
+    let merged: Vec<_> = (0..count)
+        .map(|n| worktree_with(repo.path(), &format!("merged-{n}"), true))
+        .collect();
+    let active = worktree_with(repo.path(), "active", true);
+    std::fs::write(active.join("active.txt"), "own work").unwrap();
+    git_cmd(&active).args(["add", "."]).run().unwrap();
+    git_cmd(&active)
+        .args(["commit", "-m", "feat: own work"])
+        .run()
+        .unwrap();
+    for (n, checkout) in merged.iter().enumerate() {
+        merge_candidate(repo.path(), &format!("merged-{n}"), checkout);
+        let admin = tuic_git::git::resolve_git_dir(checkout).unwrap();
+        std::fs::write(admin.join("tuic-creator-session.json"), "\"creator\"").unwrap();
+    }
+    let repo_path = repo.path().to_str().unwrap();
+    let mut settings = crate::config::RepoSettingsMap::default();
+    settings.repos.insert(
+        repo_path.to_owned(),
+        crate::config::RepoSettingsEntry {
+            path: repo_path.to_owned(),
+            auto_archive_merged: Some(true),
+            ..Default::default()
+        },
+    );
+    crate::config::save_repo_settings(Default::default(), settings).unwrap();
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    crate::state::tests_support::insert_dummy_session(&state, "creator");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let paths: Vec<_> = worktree::get_worktree_paths(repo_path.to_owned())
+        .unwrap()
+        .into_values()
+        .filter(|workspace| workspace.path != repo_path)
+        .map(|workspace| std::path::PathBuf::from(workspace.path))
+        .collect();
+    assert_eq!(paths.len(), count + 1);
+    let mut events = state.event_bus.subscribe();
+    let mut step = |run: &dyn Fn()| {
+        let forks = || -> usize { paths.iter().map(|p| crate::git_cli::git_cmd_forks(p)).sum() };
+        let before = forks();
+        run();
+        let after = forks();
+        let mut changes = 0;
+        while let Ok(event) = events.try_recv() {
+            changes += usize::from(matches!(event, crate::state::AppEvent::RepoChanged { .. }));
+        }
+        (after - before, changes)
+    };
+    let tick = || archive_tick(&state, repo_path).unwrap();
+    let sidebar = || {
+        state.invalidate_repo_caches_from_watch(repo_path);
+        let structure = runtime
+            .block_on(crate::git::get_repo_structure_impl(
+                &state,
+                repo_path.to_owned(),
+            ))
+            .unwrap();
+        let shown = serde_json::to_value(structure).unwrap();
+        for n in 0..count {
+            assert_eq!(
+                shown["archive_refusals"][format!("merged-{n}")],
+                "Automatic cleanup waits for creator session creator to exit"
+            );
+        }
+        assert_eq!(shown["archive_refusals"]["active"], serde_json::Value::Null);
+    };
+    assert_eq!(step(&tick), (0, 1), "one change for all new waits");
+    assert_eq!(step(&tick), (0, 0), "an unchanged wait");
+    assert_eq!(step(&sidebar), (0, 0), "a refresh of the sidebar");
+    assert!(merged.iter().all(|checkout| checkout.exists()));
+
+    state.session_maps.sessions.remove("creator");
+    tick();
+    assert!(
+        merged.iter().all(|checkout| !checkout.exists()),
+        "the creator exited"
+    );
+    assert!(active.exists());
+}
+
+/// Contract: an idle repository starts fewer than 10 git processes per minute, whatever
+/// the number of its worktrees, and a change in one worktree is read there only.
+/// Catches: every cause of the idle storm seen three times (2098, 2099, 3957).
+#[test]
+fn an_idle_repository_with_100_worktrees_starts_almost_no_git() {
+    const MERGED: usize = 10;
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let module = setup_test_repo();
+    let holder = setup_test_repo();
+    let repo = holder.path().canonicalize_verbatim().unwrap();
+    let git = |args: &[&str]| git_cmd(&repo).args(args).run().unwrap();
+    let source = module.path().to_str().unwrap();
+    let allow = "protocol.file.allow=always";
+    git(&["-c", allow, "submodule", "add", source, "plugins"]);
+    git(&["commit", "-m", "chore: add the submodule"]);
+    let merged: Vec<_> = (0..MERGED)
+        .map(|n| worktree_with(&repo, &format!("merged-{n}"), true))
+        .collect();
+    for n in MERGED..100 {
+        let (branch, path) = (format!("open-{n}"), format!("worktrees/open-{n}"));
+        git(&["worktree", "add", "-b", &branch, &path]);
+    }
+    for (n, checkout) in merged.iter().enumerate() {
+        merge_candidate(&repo, &format!("merged-{n}"), checkout);
+        // Half wait for a live creator, half are merged but not clean.
+        if n % 2 == 0 {
+            let admin = tuic_git::git::resolve_git_dir(checkout).unwrap();
+            std::fs::write(admin.join("tuic-creator-session.json"), "\"creator\"").unwrap();
+        } else {
+            std::fs::write(checkout.join("left.txt"), "left over").unwrap();
+        }
+    }
+    let repo_path = repo.to_str().unwrap();
+    let mut settings = crate::config::RepoSettingsMap::default();
+    settings.repos.insert(
+        repo_path.to_owned(),
+        crate::config::RepoSettingsEntry {
+            path: repo_path.to_owned(),
+            auto_archive_merged: Some(true),
+            ..Default::default()
+        },
+    );
+    crate::config::save_repo_settings(Default::default(), settings).unwrap();
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    crate::state::tests_support::insert_dummy_session(&state, "creator");
+    let paths: Vec<_> = worktree::get_worktree_paths(repo_path.to_owned())
+        .unwrap()
+        .into_values()
+        .map(|workspace| std::path::PathBuf::from(workspace.path))
+        .collect();
+    assert_eq!(paths.len(), 101, "100 worktrees and the main checkout");
+    let cache = &crate::monitoring_status::CACHE;
+    for path in &paths {
+        cache.set_watching(&repo, path, true);
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let clock = || {
+        archive_tick(&state, repo_path).unwrap();
+        worktree::sweep_archive_retention_impl(&state, repo_path).unwrap();
+    };
+    let refresh = || {
+        state.invalidate_repo_caches_from_watch(repo_path);
+        let summary = crate::git::get_repo_summary_impl(&state, repo_path.to_owned());
+        serde_json::to_value(runtime.block_on(summary).unwrap()).unwrap()
+    };
+    let starts = |run: &dyn Fn()| -> Vec<(std::path::PathBuf, usize)> {
+        let forks = || paths.iter().map(|path| crate::git_cli::git_cmd_forks(path));
+        let before: Vec<_> = forks().collect();
+        run();
+        let changed = paths.iter().cloned().zip(forks().zip(before));
+        changed
+            .map(|(path, (after, before))| (path, after - before))
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    };
+    let total = |starts: &[(std::path::PathBuf, usize)]| starts.iter().map(|s| s.1).sum::<usize>();
+    clock();
+    refresh();
+
+    let minute = starts(&clock);
+    let read = starts(&|| drop(refresh()));
+    assert!(total(&minute) + total(&read) < 10, "{minute:?} {read:?}");
+
+    let edited = repo.join("worktrees/open-50");
+    std::fs::write(edited.join("new.txt"), "new").unwrap();
+    let event = notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File));
+    cache.event(&repo, &event.add_path(edited.join("new.txt")));
+    let after_edit = starts(&|| {
+        let shown = refresh();
+        assert_eq!(shown["workspace_statuses"]["open-50"]["dirty_files"], 1);
+        assert_eq!(shown["workspace_statuses"]["open-51"]["dirty_files"], 0);
+    });
+    assert!(after_edit.iter().any(|(path, _)| *path == edited));
+    assert!(total(&after_edit) < 10, "{after_edit:?}");
 }

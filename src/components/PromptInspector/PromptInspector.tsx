@@ -3,6 +3,7 @@ import { invoke } from "../../invoke";
 import { registerModal } from "../../stores/modalStack";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import s from "./PromptInspector.module.css";
 
 export interface PromptReceipt {
@@ -26,17 +27,19 @@ function errorText(error: unknown): string {
 }
 
 export const PromptInspector: Component<{ sessionId: string | null; onClose: () => void }> = (props) => {
+	let modalRoot: HTMLElement | undefined;
 	const [receipt] = createResource(
 		() => props.sessionId || undefined,
 		(sessionId) => invoke<PromptReceipt>("get_prompt_receipt", { sessionId }),
 	);
 	createEffect(() => {
-		if (props.sessionId) registerModal(props.onClose);
+		if (props.sessionId) registerModal(props.onClose, () => modalRoot);
 	});
 	return (
 		<Show when={props.sessionId}>
 			<div class={d.overlay} onClick={props.onClose}>
 				<section
+					ref={modalRoot}
 					class={`${d.popover} ${s.dialog}`}
 					role="dialog"
 					aria-modal="true"
@@ -58,13 +61,17 @@ export const PromptInspector: Component<{ sessionId: string | null; onClose: () 
 								<>
 									<For each={data().sections}>
 										{(section) => (
-											<details class={s.section}>
-												<summary>
-													{section.label}
-													<span class={s.size}>
-														{section.bytes === null ? "Size unknown" : `${section.bytes} bytes`}
-													</span>
-												</summary>
+											<Disclosure
+												class={s.section}
+												summary={
+													<>
+														{section.label}
+														<span class={s.size}>
+															{section.bytes === null ? "Size unknown" : `${section.bytes} bytes`}
+														</span>
+													</>
+												}
+											>
 												<p class={s.source}>{section.source}</p>
 												<p class={s.note}>
 													{section.status === "not_observable"
@@ -87,7 +94,7 @@ export const PromptInspector: Component<{ sessionId: string | null; onClose: () 
 													<p class={s.note}>Truncated redacted preview (32 KiB per section, 64 KiB per receipt).</p>
 												</Show>
 												<pre class={s.text}>{section.text}</pre>
-											</details>
+											</Disclosure>
 										)}
 									</For>
 									<Show when={data().captureLimited}>

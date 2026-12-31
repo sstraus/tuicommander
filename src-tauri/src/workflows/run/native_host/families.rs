@@ -2,32 +2,8 @@ use super::*;
 use crate::workflows::catalog::{HandlerRef, ReusableTarget};
 
 impl NativeHost {
-    pub(super) fn require_current_outcomes(
-        publication: &NeutralPublication,
-        descriptor: &ActivityDescriptor,
-    ) -> Result<(), String> {
-        let required: &[&str] = match descriptor.handler.name.as_str() {
-            "native.agent.worker" => &["needs_input", "agent_error", "lost"],
-            "host.agent.role" => &["exhausted"],
-            _ => &[],
-        };
-        if required
-            .iter()
-            .any(|outcome| !descriptor.outcomes.contains(*outcome))
-        {
-            return Err(
-                crate::workflows::neutral_api::refusal::descriptor_republish_required(
-                    &publication.id,
-                    publication.revision,
-                    &descriptor.id,
-                ),
-            );
-        }
-        Ok(())
-    }
-
     pub(super) fn native(&self, descriptor: &ActivityDescriptor) -> bool {
-        self.catalog.get(&descriptor.id) == Some(descriptor)
+        self.catalog.resolve_descriptor(descriptor).is_ok()
     }
 
     pub(super) fn family(
@@ -51,7 +27,11 @@ impl NativeHost {
                 .cloned()
                 .ok_or("configured catalog snapshot unavailable")?
         };
-        if installed.catalog.get(&invocation.descriptor.id) != Some(&invocation.descriptor) {
+        if installed
+            .catalog
+            .resolve_descriptor(&invocation.descriptor)
+            .is_err()
+        {
             return Err("activity differs from current installed configuration".into());
         }
         installed
@@ -62,20 +42,48 @@ impl NativeHost {
             .ok_or("installed family unavailable".into())
     }
 
+    /// Whether a permission covers this step and no question is open for it. A question
+    /// is part of the effect, so a permission that starts later must not remove it: the
+    /// answer would belong to another effect and the step would never start.
+    pub(super) fn unasked(
+        bound: &NativeBinding,
+        invocation: &NeutralInvocation,
+    ) -> Result<bool, String> {
+        let asked = bound
+            .store
+            .neutral_execution(&invocation.fence.run)?
+            .effect_for(&invocation.fence)
+            .is_some_and(|effect| {
+                effect.invocation == *invocation && effect.preparation.approval.is_some()
+            });
+        Ok(!asked && bound.context.standing_covered(&bound.store, invocation)?)
+    }
+
     pub(super) fn connector(
         &self,
         invocation: &NeutralInvocation,
         caller: Option<NativeContext>,
         current: bool,
     ) -> Result<native_connectors::ConnectorAdapter, String> {
-        let covered = self
-            .bindings
-            .lock()
-            .get(&invocation.fence.run)
-            .cloned()
-            .map(|bound| bound.context.standing_covered(&bound.store, invocation))
-            .transpose()?
-            .unwrap_or(false);
+        let bound = self.bindings.lock().get(&invocation.fence.run).cloned();
+        let standing = match bound {
+            Some(bound) if Self::unasked(&bound, invocation)? => {
+                let invocation = invocation.clone();
+                let read: Arc<super::super::neutral_github_review::GitHubAuthority> =
+                    Arc::new(move || {
+                        if bound
+                            .context
+                            .record_standing_authority(&bound.store, &invocation)?
+                        {
+                            Ok(())
+                        } else {
+                            Err("the permission for this write was withdrawn".into())
+                        }
+                    });
+                Some(read)
+            }
+            _ => None,
+        };
         native_connectors::ConnectorAdapter::new(
             self.state
                 .upgrade()
@@ -83,11 +91,12 @@ impl NativeHost {
             &invocation.descriptor,
             self.family(invocation, current)?,
             caller,
-            if covered {
+            if standing.is_some() {
                 None
             } else {
                 Some(self.question(invocation)?)
             },
+            standing,
         )
     }
 

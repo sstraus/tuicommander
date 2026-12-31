@@ -37,6 +37,7 @@ const lastVisited = new Map<string, string>();
  * connection, which the daemon already serves from `shared_routes()`.
  */
 export const RemoteRepoPicker: Component<RemoteRepoPickerProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [cwd, setCwd] = createSignal("/");
 	const [draft, setDraft] = createSignal("/");
 	const [entries, setEntries] = createSignal<DirEntry[]>([]);
@@ -108,7 +109,7 @@ export const RemoteRepoPicker: Component<RemoteRepoPickerProps> = (props) => {
 
 	createEffect(() => {
 		if (!props.visible) return;
-		registerModal(props.onClose);
+		registerModal(props.onClose, () => modalRoot);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (e.key === "Enter" && !loading() && cwd().trim() && !isOnActivatableControl(e)) {
@@ -124,7 +125,7 @@ export const RemoteRepoPicker: Component<RemoteRepoPickerProps> = (props) => {
 	return (
 		<Show when={props.visible}>
 			<div class={d.overlay} onClick={props.onClose}>
-				<div class={d.popover} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={d.popover} onClick={(e) => e.stopPropagation()}>
 					<div class={d.header}>
 						<div class={d.headerText}>
 							<h4>{t("remoteRepoPicker.title", "Add Repository")}</h4>

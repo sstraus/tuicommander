@@ -18,6 +18,19 @@ describe("egoLoginCommand", () => {
 	it("keeps a hostile provider name as one inert argument", () => {
 		expect(egoLoginCommand("/bin/ego", "x'; rm -rf ~; '")).toBe("'/bin/ego' auth login 'x'\\''; rm -rf ~; '\\'''");
 	});
+
+	it("targets one numbered account and asks ego to replace its credential", () => {
+		expect(egoLoginCommand("/bin/ego", "anthropic", { account: 2, renew: true })).toBe(
+			"'/bin/ego' auth login 'anthropic' --account 2 --renew",
+		);
+	});
+
+	it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "2; rm -rf ~" as unknown as number])(
+		"refuses %s as an account number",
+		(account) => {
+			expect(() => egoLoginCommand("/bin/ego", "anthropic", { account })).toThrow(/positive integer/);
+		},
+	);
 });
 
 describe("startEgoLogin", () => {

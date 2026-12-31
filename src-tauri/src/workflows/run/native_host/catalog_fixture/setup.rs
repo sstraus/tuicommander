@@ -1,6 +1,4 @@
 use crate::state::AppState;
-use crate::workflows::catalog::*;
-use crate::workflows::command::Invocation;
 use serde_json::json;
 use std::path::Path;
 
@@ -57,28 +55,4 @@ pub(super) fn configure(root: &Path, state: &AppState) {
     // Configured executable metadata is never launched by catalog/preview.
     settings.ego_executable = "//workflow-fixture/bin/model".into();
     settings.ego_profile = "fixture-profile".into();
-}
-
-pub(super) fn script() -> ActivityDescriptor {
-    let contract: ActivityDescriptor = serde_json::from_value(json!({
-        "id":{"namespace":"custom","name":"calculate","version":1},"purpose":"Calculate a structured value",
-        "handler":{"name":"host.script","version":1},"target":null,"config":{"fields":{}},
-        "inputs":{"fields":{"value":{"value_type":"integer","required":true,"default":null}}},"subject":null,
-        "outputs":{"fields":{"next":{"value_type":"integer","required":true,"default":null}}},
-        "outcomes":["ok"],"required_capabilities":[],"execution_policies":["local"]
-    })).unwrap();
-    let policy = serde_json::from_value(json!({"version":1,"timeout_secs":10,"input_bytes":65536,
-        "stdout_bytes":16384,"stderr_bytes":16384,"artifact_limit":4,"resources":[],"environment_refs":{},
-        "secret_refs":{},"mutation":false,"retry":"never","reconciliation":{"type":"read_only"},
-        "output":{"type":"structured"}})).unwrap();
-    crate::workflows::run::neutral_script::script_descriptor(
-        contract,
-        Invocation::Shell {
-            program: "python3".into(),
-            script: "import json,sys; q=json.load(sys.stdin)".into(),
-            version: 1,
-        },
-        &policy,
-    )
-    .unwrap()
 }

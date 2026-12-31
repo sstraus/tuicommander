@@ -34,7 +34,7 @@ pub(crate) struct MailSubscriptions {
     append_error: Mutex<Option<String>>,
 }
 
-fn open(path: &Path) -> Result<Connection, String> {
+pub(crate) fn open(path: &Path) -> Result<Connection, String> {
     let connection = crate::db::open(&path.join(crate::db::MAIL_DB))?;
     connection.execute_batch("
         PRAGMA synchronous=FULL;
@@ -42,6 +42,8 @@ fn open(path: &Path) -> Result<Connection, String> {
         DROP INDEX IF EXISTS tracked_delegations_retention;
         DROP TABLE IF EXISTS tracked_delegations;
         CREATE TABLE IF NOT EXISTS mail_heads(recipient TEXT PRIMARY KEY, head INTEGER NOT NULL);
+        -- Not a column of mail_heads: older builds insert there by position.
+        CREATE TABLE IF NOT EXISTS workflow_reads(recipient TEXT PRIMARY KEY, seq INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS mail_events(
             recipient TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL,
             kind TEXT NOT NULL, body TEXT NOT NULL,
@@ -81,7 +83,7 @@ fn event_kind(message: &AgentMessage) -> &'static str {
             _ => "routine",
         },
         Some("exit" | "exited") => "exit",
-        Some("child_report") => "report",
+        Some("child_report" | "child_question") => "report",
         Some(
             "failure"
             | "failed"
@@ -108,7 +110,20 @@ impl MailSubscriptions {
     }
 
     pub(crate) fn append(&self, path: &Path, recipient: &str, message: &AgentMessage) {
-        let result = self.with_connection(path, |connection| {
+        if let Err(error) = self.try_append(path, recipient, message) {
+            tracing::error!(source="agent_msg", %error, "Durable mail journal append failed");
+            *self.append_error.lock() = Some(error);
+        }
+    }
+
+    /// A caller may acknowledge mail only after the existing journal commits it.
+    pub(crate) fn try_append(
+        &self,
+        path: &Path,
+        recipient: &str,
+        message: &AgentMessage,
+    ) -> Result<(), String> {
+        self.with_connection(path, |connection| {
             let tx = connection.transaction().map_err(|e| e.to_string())?;
             let exists: bool = tx
                 .query_row(
@@ -121,11 +136,7 @@ impl MailSubscriptions {
                 insert_mail_event(&tx, recipient, message, event_kind(message))?;
             }
             tx.commit().map_err(|e| e.to_string())
-        });
-        if let Err(error) = result {
-            tracing::error!(source="agent_msg", %error, "Durable mail journal append failed");
-            *self.append_error.lock() = Some(error);
-        }
+        })
     }
 
     /// Journal-only effect. Pass the key from a persisted workflow intent and
@@ -183,11 +194,38 @@ impl MailSubscriptions {
                 report: None,
                 delivered_via_channel: false,
             };
+            initialize_workflow_read(&tx, initiating_session)?;
             insert_mail_event(&tx, initiating_session, &message, WORKFLOW_FILTER)?;
             tx.commit().map_err(|e| e.to_string())?;
             Ok(Ok(WorkflowMailAcceptance::Accepted))
         })
         .map_err(WorkflowMailFailure::Storage)?
+    }
+
+    pub(crate) fn workflow_messages(
+        &self,
+        path: &Path,
+        recipient: &str,
+        id: Option<&str>,
+    ) -> Result<Vec<AgentMessage>, String> {
+        self.with_connection(path, |connection| {
+            initialize_workflow_read(connection, recipient)?;
+            let mut query = connection.prepare("SELECT body FROM mail_events WHERE recipient=?1 AND kind='workflow' AND (?2 IS NULL OR id=?2) AND seq>(SELECT seq FROM workflow_reads WHERE recipient=?1) ORDER BY seq").map_err(|e| e.to_string())?;
+            let rows = query.query_map(params![recipient, id], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            rows.map(|row| serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
+        })
+    }
+
+    pub(crate) fn acknowledge_workflow(
+        &self,
+        path: &Path,
+        recipient: &str,
+        ids: &[String],
+    ) -> Result<(), String> {
+        self.with_connection(path, |connection| {
+            connection.execute("UPDATE workflow_reads SET seq=MAX(seq,COALESCE((SELECT MAX(seq) FROM mail_events WHERE recipient=?1 AND kind='workflow' AND id IN (SELECT value FROM json_each(?2))),0)) WHERE recipient=?1", params![recipient, serde_json::to_string(ids).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+            Ok(())
+        })
     }
 
     /// One validation and transaction boundary for every transport.
@@ -314,11 +352,19 @@ impl MailSubscriptions {
             let cursor = if page_more { rows.last().map_or(ack.max(floor), |row| row.0) } else { read_head.max(ack) };
             let has_more: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM mail_events WHERE recipient=?1 AND seq>?2 AND {MATCH_FILTER})"), params![recipient,cursor,filter], |r| r.get(0)).map_err(|e| e.to_string())?;
             tx.execute("UPDATE mail_subscriptions SET offered=MAX(offered,?3), batch_end=CASE WHEN ?4 THEN ?3 ELSE batch_end END WHERE recipient=?1 AND id=?2", params![recipient,id,cursor,!rows.is_empty() || missed>0]).map_err(|e| e.to_string())?;
-            let messages: Vec<_> = rows.into_iter().map(|(_,message)| message).collect();
+            let mut messages: Vec<_> = rows.into_iter().map(|(_,message)| message).collect();
             tx.commit().map_err(|e| e.to_string())?;
+            crate::mcp_http::mcp_transport_peer::mark_bot_senders(&mut messages);
             Ok(json!({"subscription_id":id,"messages":messages,"count":messages.len(),"cursor":cursor,"acknowledged_cursor":ack,"missed_count":missed,"has_more":has_more}))
         })
     }
+}
+
+/// A missing position starts at the present head. It never stays past the head,
+/// which restarts after the cleanup of a dead recipient.
+fn initialize_workflow_read(connection: &Connection, recipient: &str) -> Result<(), String> {
+    connection.execute("INSERT INTO workflow_reads VALUES(?1,COALESCE((SELECT head FROM mail_heads WHERE recipient=?1),0)) ON CONFLICT(recipient) DO UPDATE SET seq=MIN(seq,excluded.seq)", [recipient]).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 // Shared insertion preserves cursor, loss accounting, and retention for both paths.
@@ -384,13 +430,23 @@ pub(crate) fn accept_and_wake_workflow_event(
     recipient: &str,
     content: &str,
 ) -> Result<WorkflowMailWake, WorkflowMailFailure> {
-    match state.mail_subscriptions.accept_workflow_event(
+    let acceptance = state.mail_subscriptions.accept_workflow_event(
         &state.data_dir,
         run_id,
         event_sequence,
         recipient,
         content,
-    )? {
+    )?;
+    // Also on a duplicate: an earlier attempt can commit the row and then fail here.
+    if state.live_pty_for_peer(recipient).is_none() {
+        state
+            .recover_workflow_inbox(
+                recipient,
+                Some(&format!("tuic-workflow-{run_id}:{event_sequence}")),
+            )
+            .map_err(WorkflowMailFailure::Storage)?;
+    }
+    match acceptance {
         WorkflowMailAcceptance::Accepted => {
             // Wake durable subscription waits on the same exact key. The
             // signal is a read hint, not proof that a waiter received mail.

@@ -115,9 +115,9 @@ it("inactive_quota_push_does_not_replace_the_active_account", async () => {
 	setTerminals({ activeId: "a", terminals: { a: { agentType: "claude", sessionId: "first" } } });
 	initAgentUsage();
 	await settle();
-	handlers.get("provider-quota-changed")?.({ payload: view("second", 99) });
+	handlers.get("provider-quota-changed")?.({ payload: [view("first", 21), view("second", 99)] });
 	expect(statusBarTicker.getAll()[0]?.text).toBe("7d: 21%");
-	handlers.get("provider-quota-changed")?.({ payload: view("first", 55) });
+	handlers.get("provider-quota-changed")?.({ payload: [view("first", 55), view("second", 99)] });
 	expect(statusBarTicker.getAll()[0]?.text).toBe("7d: 55%");
 });
 
@@ -163,13 +163,15 @@ it("quota_priority_follows_the_shown_weekly_window", async () => {
 	await settle();
 	expect(statusBarTicker.getAll()[0]).toMatchObject({ text: "7d: 97%", priority: 96 });
 	handlers.get("provider-quota-changed")?.({
-		payload: {
-			...quota,
-			snapshot: {
-				...quota.snapshot!,
-				windows: [{ ...quota.snapshot!.windows[0], used_percent: 20 }, quota.snapshot!.windows[1]],
+		payload: [
+			{
+				...quota,
+				snapshot: {
+					...quota.snapshot!,
+					windows: [{ ...quota.snapshot!.windows[0], used_percent: 20 }, quota.snapshot!.windows[1]],
+				},
 			},
-		},
+		],
 	});
 	expect(statusBarTicker.getAll()[0]).toMatchObject({ text: "7d: 20%", priority: 10 });
 });
@@ -319,12 +321,11 @@ it("same_value_refreshes_do_not_write_the_ticker_store", async () => {
 	const add = vi.spyOn(statusBarTicker, "addMessage");
 	const remove = vi.spyOn(statusBarTicker, "removeMessage");
 	for (let i = 0; i < 10; i++) {
-		handlers.get("provider-quota-changed")?.({ payload: view("first", 21) });
-		handlers.get("provider-quota-changed")?.({ payload: view("second", 40 + i) });
+		handlers.get("provider-quota-changed")?.({ payload: [view("first", 21), view("second", 40 + i)] });
 	}
 	expect(add).not.toHaveBeenCalled();
 	expect(remove).not.toHaveBeenCalled();
-	handlers.get("provider-quota-changed")?.({ payload: view("first", 22) });
+	handlers.get("provider-quota-changed")?.({ payload: [view("first", 22), view("second", 49)] });
 	expect(add).toHaveBeenCalledOnce();
 	expect(statusBarTicker.getAll()[0]?.text).toBe("7d: 22%");
 });
@@ -353,10 +354,10 @@ it("backoff_without_snapshot_keeps_the_last_good_text", async () => {
 	setTerminals({ activeId: "a", terminals: { a: { agentType: "claude", sessionId: "first" } } });
 	initAgentUsage();
 	await settle();
-	handlers.get("provider-quota-changed")?.({ payload: { ...view("first", 21), state: "backoff", snapshot: null } });
+	handlers.get("provider-quota-changed")?.({ payload: [{ ...view("first", 21), state: "backoff", snapshot: null }] });
 	expect(statusBarTicker.getAll()[0]?.text).toBe("7d: 21%");
 	handlers.get("provider-quota-changed")?.({
-		payload: { ...view("first", 21), state: "auth_invalid", snapshot: null },
+		payload: [{ ...view("first", 21), state: "auth_invalid", snapshot: null }],
 	});
 	expect(statusBarTicker.getAll()[0]?.text).toBe("waiting for auth");
 });
@@ -371,15 +372,15 @@ it("credits_retry_warning_uses_the_registry_threshold_and_clears_on_success", as
 	await settle();
 	invoke.mockClear();
 	for (const retry_warning of [false, false, true]) {
-		handlers.get("provider-quota-changed")?.({ payload: { ...credits, state: "backoff", retry_warning } });
+		handlers.get("provider-quota-changed")?.({ payload: [{ ...credits, state: "backoff", retry_warning }] });
 		expect(statusBarTicker.getAll()[0]?.text).toBe(
 			retry_warning ? "7d: 21% · credits: 8418 left · retry" : "7d: 21% · credits: 8418 left",
 		);
 	}
 	// Forced reads can fail while the retained snapshot is still fresh.
-	handlers.get("provider-quota-changed")?.({ payload: { ...credits, retry_warning: true } });
+	handlers.get("provider-quota-changed")?.({ payload: [{ ...credits, retry_warning: true }] });
 	expect(statusBarTicker.getAll()[0]?.text).toBe("7d: 21% · credits: 8418 left · retry");
-	handlers.get("provider-quota-changed")?.({ payload: { ...credits, retry_warning: false } });
+	handlers.get("provider-quota-changed")?.({ payload: [{ ...credits, retry_warning: false }] });
 	expect(statusBarTicker.getAll()[0]?.text).toBe("7d: 21% · credits: 8418 left");
 	expect(invoke).not.toHaveBeenCalled();
 });
@@ -394,7 +395,9 @@ it("retry_balance_cache_is_scoped_to_the_full_subscription_key", async () => {
 	initAgentUsage();
 	await settle();
 	const other = { ...credits.key, connection: "two" };
-	handlers.get("provider-quota-changed")?.({ payload: { ...credits, key: other, snapshot: null, state: "backoff" } });
+	handlers.get("provider-quota-changed")?.({
+		payload: [credits, { ...credits, key: other, snapshot: null, state: "backoff" }],
+	});
 	handlers.get("provider-quota-binding-changed")?.({ payload: { session_id: "first", key: other } });
 	expect(statusBarTicker.getAll()[0]?.text).toBe("updating");
 });
@@ -409,7 +412,7 @@ it.each(["auth_invalid", "contract_error"] as const)(
 		setTerminals({ activeId: "a", terminals: { a: { agentType: "claude", sessionId: "first" } } });
 		initAgentUsage();
 		await settle();
-		handlers.get("provider-quota-changed")?.({ payload: { ...credits, state, retry_warning: true } });
+		handlers.get("provider-quota-changed")?.({ payload: [{ ...credits, state, retry_warning: true }] });
 		expect(statusBarTicker.getAll()[0]?.text).toBe(state === "auth_invalid" ? "waiting for auth" : "contract error");
 	},
 );
@@ -422,9 +425,9 @@ it("cold_quota_retry_stays_neutral_until_the_registry_warns", async () => {
 	initAgentUsage();
 	await settle();
 	expect(statusBarTicker.getAll()[0]).toMatchObject({ text: "updating", priority: 10 });
-	handlers.get("provider-quota-changed")?.({ payload: { ...cold, retry_warning: true } });
+	handlers.get("provider-quota-changed")?.({ payload: [{ ...cold, retry_warning: true }] });
 	expect(statusBarTicker.getAll()[0]).toMatchObject({ text: "retry", priority: 50 });
-	handlers.get("provider-quota-changed")?.({ payload: { ...cold, state: "auth_invalid" } });
+	handlers.get("provider-quota-changed")?.({ payload: [{ ...cold, state: "auth_invalid" }] });
 	expect(statusBarTicker.getAll()[0]?.text).toBe("waiting for auth");
 });
 
@@ -459,10 +462,10 @@ it("agent_transition_retracts_previous_account_until_matching_binding_arrives", 
 	expect(statusBarTicker.getAll()[0]?.text).toContain("8418 left");
 	setTerminals("terminals", "a", "agentType", "claude");
 	expect(statusBarTicker.getAll()).toEqual([]);
-	handlers.get("provider-quota-changed")?.({ payload: { ...previous, state: "backoff", snapshot: null } });
+	handlers.get("provider-quota-changed")?.({ payload: [{ ...previous, state: "backoff", snapshot: null }] });
 	expect(statusBarTicker.getAll()).toEqual([]);
 	const current = view("pty", 79);
-	handlers.get("provider-quota-changed")?.({ payload: current });
+	handlers.get("provider-quota-changed")?.({ payload: [{ ...previous, state: "backoff", snapshot: null }, current] });
 	handlers.get("provider-quota-binding-changed")?.({ payload: { session_id: "pty", key: current.key } });
 	expect(statusBarTicker.getAll()[0]).toMatchObject({ label: "Claude", sessionId: "pty", text: "7d: 79%" });
 	const { mdTabsStore } = await import("../../stores/mdTabs");

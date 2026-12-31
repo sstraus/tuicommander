@@ -2,6 +2,7 @@ import { appLogger } from "../stores/appLogger";
 import { paneLayoutStore } from "../stores/paneLayout";
 import { type TerminalData, terminalsStore } from "../stores/terminals";
 import { rpc } from "../transport";
+import { HttpRpcError } from "../transport/http";
 import { clearShellFamilyCache } from "./sendCommand";
 import { isWorkingActivity } from "./terminalVisualState";
 
@@ -14,6 +15,7 @@ export function suspendRefusal(term: TerminalData): string | null {
 	if (!term.sessionId) return "no live session";
 	if (term.sessionActivity === "question" || term.sessionActivity === "error") return "waiting for input";
 	if (term.queuedCommands > 0) return "queued commands pending";
+	if (term.agentType && term.sessionActivity === "background") return "background job running";
 	if (isWorkingActivity(term.sessionActivity)) {
 		return term.agentType ? "agent working" : "command running";
 	}
@@ -69,7 +71,9 @@ async function suspendTab(id: string): Promise<SuspendOutcome> {
 		});
 	} catch (e) {
 		appLogger.warn("terminal", "Suspend: closing the PTY failed", { id, error: String(e) });
-		return { ok: false, reason: "closing the session failed" };
+		// Rust names why it refused: as an HTTP error body, or as a plain string over IPC.
+		const refused = e instanceof HttpRpcError ? e.detail : e;
+		return { ok: false, reason: typeof refused === "string" ? refused : "closing the session failed" };
 	}
 	// The tab may have been closed while close_pty was pending: there is nothing left to mark.
 	if (!terminalsStore.get(id)) return { ok: false, reason: "unknown tab" };

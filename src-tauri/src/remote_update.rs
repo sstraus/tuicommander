@@ -271,7 +271,12 @@ pub async fn update_and_restart_remote(
     update_and_restart(state.inner(), &id, confirmed_sessions, &expected_sha256).await
 }
 
+#[cfg(not(test))]
 const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+// Exercise the same streamed boundary, hash, flush and cleanup with small files.
+// The production daemon keeps its 512 MiB limit.
+#[cfg(test)]
+const MAX_UPDATE_BYTES: u64 = 8 * 1024;
 
 /// An update may touch only the executable selected when the daemon started.
 pub(crate) struct RemoteUpdateState {
@@ -963,8 +968,8 @@ mod tests {
     // limit reaches the sha256 check (`>=` and `==` reject it as too large).
     #[tokio::test]
     async fn streamed_body_of_exactly_the_limit_reaches_the_digest_check() {
-        const MIB: usize = 1024 * 1024;
-        let (status, message) = upload_chunks(&[MIB; 512]).await;
+        let limit = usize::try_from(MAX_UPDATE_BYTES).unwrap();
+        let (status, message) = upload_chunks(&vec![1024; limit / 1024]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(message, "remote binary sha256 mismatch");
     }
@@ -974,9 +979,9 @@ mod tests {
     // the limit without ever landing on it, so only a `>` comparison refuses it.
     #[tokio::test]
     async fn streamed_body_that_steps_past_the_limit_is_rejected() {
-        const MIB: usize = 1024 * 1024;
-        let mut sizes = vec![MIB; 511];
-        sizes.push(MIB + 1);
+        let limit = usize::try_from(MAX_UPDATE_BYTES).unwrap();
+        let mut sizes = vec![1024; limit / 1024 - 1];
+        sizes.push(1025);
         let (status, message) = upload_chunks(&sizes).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(message, "remote binary too large");

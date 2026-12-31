@@ -2,6 +2,10 @@ pub use crate::agy_dialog::parse_agy_dialog;
 pub use crate::ego_question::{
     parse_ego_approval, parse_ego_free_text_question, parse_ego_question,
 };
+pub use crate::opencode_dialog::{
+    opencode_dialog_owns_keys, opencode_dialog_text, opencode_permission_text,
+    opencode_reject_step_is_empty,
+};
 use crate::reply_grammar::ReplyGrammar;
 use serde::Serialize;
 
@@ -19,19 +23,21 @@ fn expand_tilde(path: &str) -> String {
 }
 
 /// Native ego recovery snapshot. Bounded before deserialization at the OSC boundary.
-#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderRecovery {
     pub phase: String,
     pub next_attempt_ms: Option<u64>,
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 pub fn parse_provider_recovery(payload: &str) -> Option<ParsedEvent> {
     if payload == "clear" {
         return Some(ParsedEvent::ProviderRecovery { recovery: None });
     }
-    if payload.len() > 256 {
+    if payload.len() > 2048 {
         return None;
     }
     // Require null explicitly for retrying, rather than accepting a missing field.
@@ -39,6 +45,10 @@ pub fn parse_provider_recovery(payload: &str) -> Option<ParsedEvent> {
     value.get("next_attempt_ms")?;
     let recovery: ProviderRecovery = serde_json::from_value(value).ok()?;
     let valid = recovery.attempt > 0
+        && recovery
+            .cause
+            .as_ref()
+            .is_none_or(|cause| cause.len() <= 1024 && !cause.chars().any(char::is_control))
         && match recovery.phase.as_str() {
             "waiting" => recovery
                 .next_attempt_ms
@@ -225,9 +235,16 @@ pub enum ParsedEvent {
 
 /// Payload for ParsedEvent::ChoicePrompt. Separate struct so it can be reused
 /// as a SessionState field without duplicating shape.
-#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ChoicePromptPayload {
+    /// Identity of this opened dialog, independent of screen repaints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog_id: Option<String>,
     pub title: String,
+    /// Command of the uniquely owned pending approval, for display. The host changes
+    /// `dialog_id` with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     pub options: Vec<ChoiceOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_mode: Option<ChoiceSelectionMode>,
@@ -248,7 +265,9 @@ pub struct ChoicePromptPayload {
     pub question_count: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChoiceSelectionMode {
     /// A clipped native form exposes navigation controls, not a complete choice list.
@@ -258,7 +277,7 @@ pub enum ChoiceSelectionMode {
 }
 
 /// A single option in a numbered choice dialog (edit-confirm, bash-confirm, etc.).
-#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ChoiceOption {
     /// Keypress the agent expects to select this option (e.g. "1", "2", "3").
     pub key: String,
@@ -274,7 +293,7 @@ pub struct ChoiceOption {
 }
 
 /// A single item in a slash command autocomplete menu.
-#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct SlashMenuItem {
     pub command: String,
     pub description: String,
@@ -501,8 +520,13 @@ impl OutputParser {
             events.push(evt);
         }
 
-        // Question/attention — iterates lines internally
-        if let Some(evt) = parse_question(&joined) {
+        // Frame recognition needs the original fences, not backtick-stripped text.
+        let question_rows = rows
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(evt) = parse_question(&question_rows) {
             events.push(evt);
         }
 
@@ -664,6 +688,15 @@ impl OutputParser {
         }
         None
     }
+}
+
+/// True when an agent's own error text names a server or connection failure: the
+/// same input can succeed later. A login failure or an unknown text is not one.
+pub fn is_transient_api_error(text: &str) -> bool {
+    matches!(
+        OutputParser::new().parse_api_error(text),
+        Some(ParsedEvent::ApiError { error_kind, .. }) if error_kind == "server"
+    )
 }
 
 impl Default for OutputParser {
@@ -881,9 +914,10 @@ fn build_api_error_patterns() -> Vec<ApiErrorPattern> {
         // Native failures use an assistant bullet or an unadorned row. Tool
         // receipts (⎿) and their indented continuation rows quote another
         // process: they are not evidence that the agent provider failed.
+        // Claude 2.1.358 draws `∷` before a lost connection.
         ae(
             "claude-transport-error",
-            r"(?m)^ {0,2}(?:⏺[ \t]*)?API Error: (?:Connection (?:lost|to the|dropped|refused)\b|Request timed out\b|The response (?:stopped|stalled|stream)\b|Server error\b|Part of the\b|Unable to connect\b)",
+            r"(?m)^ {0,2}(?:[⏺∷][ \t]*)?API Error: (?:Connection (?:lost|to the|dropped|refused|closed)\b|Can['’]t reach the API server\b|Your computer went to sleep\b|Request timed out\b|The response (?:stopped|stalled|stream)\b|Server error\b|Part of the\b|Unable to connect\b)",
             "server",
         ),
         ae(
@@ -1068,10 +1102,9 @@ pub fn parse_osc777_notifies(text: &str) -> Vec<ParsedEvent> {
                 return None;
             }
             // ProviderTurnNotices emits this suffix only for an unsuccessful
-            // Provider termination, never for a retry or a cancelled turn.
-            if title == "εgo"
-                && body.ends_with("; review the output, then send a new prompt to continue")
-            {
+            // Provider termination, never for a retry or a cancelled turn. Older
+            // versions wrote "review the output, then" in front of it.
+            if title == "εgo" && body.ends_with("send a new prompt to continue") {
                 return Some(ParsedEvent::ApiError {
                     pattern_name: "ego-provider-failure".into(),
                     matched_text: body.into(),
@@ -1439,54 +1472,31 @@ fn parse_agent_session_conflict(clean: &str) -> Option<ParsedEvent> {
         .or_else(|| try_match(&SESSION_NOT_FOUND_RE, "not-found"))
 }
 
-/// Whether a rendered row is the Ink dialog footer itself, rather than a copy of
-/// it somewhere in an agent's own output.
-///
-/// The anchor is matched against the row **unindented**. A dialog is drawn
-/// full-bleed by the TUI and its footer starts at column 0; everything an agent
-/// streams — prose, code blocks, quoted screens — is indented inside the agent's
-/// own frame. That indentation is the only thing telling the two apart, because
-/// the text is otherwise identical byte for byte.
-///
-/// Observed 2026-08-30: an agent pasted a screen it had just read, footer
-/// included, into a fenced code block. The two leading spaces were the entire
-/// difference; without this check the row matched, the tab latched
-/// `question_confident`, and no clear path retracts a confident question — the
-/// agent had marked *itself* as blocked on the user while it was working.
+/// Historical single-row form, also used to locate legacy capture boundaries.
 fn is_ink_dialog_footer_row(row: &str) -> bool {
-    lazy_static::lazy_static! {
-        // Anchored at column 0 of the rendered row, NOT of its trimmed text. See
-        // the doc comment: the indentation is the signal.
-        static ref INK_FOOTER_RE: regex::Regex =
-            regex::Regex::new(r"^Enter to select").unwrap();
-    }
-    INK_FOOTER_RE.is_match(row) && !line_is_diff_or_code_context(row)
+    crate::native_dialog::legacy_question_footer(row)
 }
 
-/// The Ink dialog footer, if one is visible anywhere on the screen.
-///
-/// This is the same anchor `parse_question` matches, read as a **level** instead
-/// of an edge: as long as the row is on screen, an interactive dialog is open and
-/// the agent is blocked on the user. Deliberately no structure parsing — no
-/// title, no options, no wizard tab bar. Those all move between the sub-questions
-/// of a multi-question `AskUserQuestion`, which is exactly what made the
-/// changed-rows path miss them: the footer is the one row that stays byte-identical
-/// from the first sub-question to the last, so it is useless as a *change* signal
-/// and perfect as a *presence* signal.
+/// The footer of the shared native answer frame, read as a presence signal.
 pub fn ink_dialog_footer(screen_rows: &[String]) -> Option<&str> {
-    screen_rows
-        .iter()
-        .find_map(|row| is_ink_dialog_footer_row(row).then(|| row.trim()))
+    let dialog = crate::native_dialog::read_native_dialog(screen_rows)?;
+    Some(screen_rows[dialog.footer].trim())
 }
 
-/// Question detection: most detection is handled by the silence-based detector
-/// in pty.rs (last line ending with `?` + 10s of silence = real question).
-///
-/// Only Ink interactive menu footers are detected instantly — "Enter to select"
-/// is ultra-specific to real interactive prompts and never appears in streaming
-/// agent output, so it doesn't suffer from the false-positive problem that
-/// killed all the other regex patterns.
+/// Recognize native answer frames immediately; other prose questions remain
+/// the responsibility of the silence-based detector in pty.rs.
 fn parse_question(clean: &str) -> Option<ParsedEvent> {
+    let rows = clean.lines().collect::<Vec<_>>();
+    if let Some(dialog) = crate::native_dialog::read_native_dialog(&rows)
+        && dialog.kind == crate::native_dialog::DialogKind::Question
+    {
+        return Some(ParsedEvent::Question {
+            prompt_text: rows[dialog.title.unwrap_or(dialog.footer)]
+                .trim()
+                .to_string(),
+            confident: true,
+        });
+    }
     lazy_static::lazy_static! {
         // cliclack interactive prompt: "◆  Do you allow this tool call?"
         // ◆ (U+25C6) is Goose's cliclack active-prompt marker. It is NOT unique to
@@ -1501,16 +1511,6 @@ fn parse_question(clean: &str) -> Option<ParsedEvent> {
             regex::Regex::new(r"^\s*\u{25C6}\s+(.+)").unwrap();
     }
     for line in clean.lines() {
-        let trimmed = line.trim();
-        // Column-0 anchored — see `is_ink_dialog_footer_row`. An agent quoting a
-        // dialog it read reproduces the footer's text exactly; only the frame's
-        // indentation separates the copy from the original.
-        if is_ink_dialog_footer_row(line) {
-            return Some(ParsedEvent::Question {
-                prompt_text: trimmed.to_string(),
-                confident: true,
-            });
-        }
         if let Some(caps) = CLICLACK_PROMPT_RE.captures(line) {
             let text = caps[1].trim();
             // Require a question mark: Goose's cliclack prompts are all questions
@@ -2280,16 +2280,9 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
         // Option: optional ❯/›/> marker, digit(s), . or ), space, label.
         static ref OPTION_RE: regex::Regex =
             regex::Regex::new(r"^\s*(?:[❯›>]\s*)?(\d+)[.)]\s+(.+?)\s*$").unwrap();
-        // Footer: `Esc to cancel · Tab to amend` style.
-        static ref FOOTER_RE: regex::Regex =
-            regex::Regex::new(r"^\s*(?:Esc|esc|ESC)\s+to\s+(\S+).*?(?:·|\||•)\s*(?:Tab|tab|TAB)\s+to\s+(\S+)").unwrap();
         // Supported Codex 0.162 request_user_input opens with Shift+Left.
         static ref CODEX_FOOTER_RE: regex::Regex =
             regex::Regex::new(r"(?i)^\s*enter\s+submit\s+⌃\]\s+skip\s+⇧→\s+main prompt\s*$").unwrap();
-        // Narrow /plan layouts put each footer action on its own row.
-        static ref CODEX_PLAN_NOTES_RE: regex::Regex = regex::Regex::new(
-            r"^(?:option [1-9][0-9]*/[1-9][0-9]* \| )?tab to add notes$"
-        ).unwrap();
         // Title sentinel: question mark OR imperative verb. Keeps us off markdown lists.
         static ref TITLE_VERB_RE: regex::Regex =
             regex::Regex::new(r"(?i)^\s*(?:do you want|proceed with|continue|should i|confirm|apply|allow)\b").unwrap();
@@ -2298,6 +2291,43 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
             regex::Regex::new(r"\s*\(([^()]+)\)\s*$").unwrap();
     }
 
+    let native_permission = crate::native_dialog::read_native_dialog(screen_rows)
+        .filter(|dialog| dialog.kind != crate::native_dialog::DialogKind::Question);
+    let mut normalized = Vec::new();
+    let screen_rows = if let Some(dialog) = native_permission {
+        let title = dialog.title?;
+        let options = dialog.options.unwrap_or(title + 1);
+        if dialog.kind == crate::native_dialog::DialogKind::Elicitation {
+            normalized.extend_from_slice(&screen_rows[..title]);
+            normalized.push(
+                screen_rows[title..options]
+                    .iter()
+                    .take_while(|row| !row.trim().is_empty())
+                    .map(|row| row.trim())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        } else {
+            normalized.extend_from_slice(&screen_rows[..=title]);
+        }
+        for row in &screen_rows[options..dialog.footer] {
+            if row.trim().is_empty() {
+                continue;
+            }
+            if OPTION_RE.is_match(row) {
+                normalized.push(row.clone());
+            } else if row.starts_with("      ") && normalized.len() > title + 1 {
+                normalized.last_mut()?.push(' ');
+                normalized.last_mut()?.push_str(row.trim());
+            } else {
+                return None;
+            }
+        }
+        normalized.push(screen_rows[dialog.footer].clone());
+        normalized.as_slice()
+    } else {
+        screen_rows
+    };
     if screen_rows.is_empty() {
         return None;
     }
@@ -2308,6 +2338,7 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
     let mut codex_footer = false;
     let mut codex_approval = false;
     let mut codex_plan = false;
+    let mut codex_unanswered = false;
 
     // Step 1: skip trailing blanks + optional footer.
     while idx > 0 {
@@ -2316,9 +2347,22 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
             idx -= 1;
             continue;
         }
-        if let Some(caps) = FOOTER_RE.captures(&screen_rows[idx - 1]) {
-            dismiss_key = Some(caps[1].to_string());
-            amend_key = Some(caps[2].to_string());
+        if crate::native_dialog::permission_footer(&screen_rows[idx - 1])
+            && (native_permission.is_some()
+                || !screen_rows[idx - 1].starts_with(char::is_whitespace))
+        {
+            dismiss_key = Some("cancel".to_string());
+            amend_key = crate::native_dialog::has_footer_action(row, "tab to amend")
+                .then(|| "amend".to_string());
+            idx -= 1;
+            continue;
+        }
+        if native_permission
+            .is_some_and(|dialog| dialog.kind == crate::native_dialog::DialogKind::Elicitation)
+            && crate::native_dialog::has_footer_action(row, "enter to submit")
+            && crate::native_dialog::has_footer_action(row, "esc to cancel")
+        {
+            dismiss_key = Some("cancel".to_owned());
             idx -= 1;
             continue;
         }
@@ -2328,22 +2372,19 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
             idx -= 1;
             continue;
         }
-        if idx >= 3
-            && row == "esc to interrupt"
-            && screen_rows[idx - 2].trim() == "enter to submit answer"
-            && CODEX_PLAN_NOTES_RE.is_match(screen_rows[idx - 3].trim())
-        {
-            dismiss_key = Some("cancel".to_owned());
-            amend_key = Some("amend".to_owned());
+        // One digit answers a question. In this last step it only selects, so there is no
+        // dismiss key: the clients add Enter, and "Go back" is an option.
+        if let Some(footer) = codex_footer_row(&screen_rows[..idx], &[CODEX_UNANSWERED_FOOTER]) {
+            codex_unanswered = true;
             codex_plan = true;
-            idx -= 3;
+            idx = footer;
             continue;
         }
-        if row == "tab to add notes | enter to submit answer | esc to interrupt" {
+        if let Some(footer) = codex_footer_row(&screen_rows[..idx], CODEX_QUESTION_FOOTERS) {
             dismiss_key = Some("cancel".to_owned());
             amend_key = Some("amend".to_owned());
             codex_plan = true;
-            idx -= 1;
+            idx = footer;
             continue;
         }
         if CODEX_FOOTER_RE.is_match(&screen_rows[idx - 1]) {
@@ -2365,13 +2406,16 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
             break;
         }
         if let Some(caps) = OPTION_RE.captures(raw) {
-            let key = caps[1].to_string();
+            let mut key = caps[1].to_string();
             let mut label = caps[2].trim().to_string();
             let highlighted = raw.contains('❯') || raw.contains('›');
 
             // /plan renders descriptions in a second column, including its
             // notes hint. They are not part of the selectable answer label.
-            let hint = if codex_plan {
+            let hint = if codex_plan
+                || native_permission.is_some_and(|dialog| {
+                    dialog.kind == crate::native_dialog::DialogKind::Elicitation
+                }) {
                 let label_column = raw[..caps.get(2)?.start()].chars().count();
                 let hint_column = label.find("  ").map(|split| {
                     label_column
@@ -2412,12 +2456,26 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
                 }
                 hint.map(|(_, description)| description)
             } else {
+                for continuation in continuations.drain(..).rev() {
+                    label.push(' ');
+                    label.push_str(continuation.trim());
+                }
                 let hint = HINT_RE.captures(&label).map(|c| c[1].to_string());
                 if hint.is_some() {
                     label = HINT_RE.replace(&label, "").trim().to_string();
                 }
                 hint
             };
+
+            if codex_approval {
+                key = match hint.as_deref()? {
+                    "y" => "y",
+                    "p" => "p",
+                    "esc" => "esc",
+                    _ => return None,
+                }
+                .to_owned();
+            }
 
             let destructive = {
                 let lower = label.to_lowercase();
@@ -2438,7 +2496,9 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
                 hint,
             });
             idx -= 1;
-        } else if codex_plan && raw.starts_with("       ") {
+        } else if (codex_plan && raw.starts_with("       "))
+            || (codex_approval && raw.starts_with("     "))
+        {
             continuations.push(raw.as_str());
             idx -= 1;
         } else {
@@ -2460,15 +2520,24 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
     // The command approval puts Environment, Reason and the command between
     // its question and options. Its exact footer distinguishes it from the
     // queued native question panel, whose numbers also submit immediately.
-    let title_row = if codex_approval {
+    let title_start = if codex_approval {
         screen_rows[..idx]
             .iter()
-            .rev()
-            .find(|row| row.trim() == "Would you like to run the following command?")?
-            .trim()
+            .rposition(|row| row.trim() == "Would you like to run the following command?")?
+    } else if codex_unanswered {
+        screen_rows[..idx]
+            .iter()
+            .rposition(|row| row.trim() == "Submit with unanswered questions?")?
+    } else if codex_plan {
+        // A long question wraps below its counter.
+        let header = screen_rows[..idx]
+            .iter()
+            .rposition(|row| codex_question_counter(row.trim()))?;
+        (header + 1..idx).find(|&row| !screen_rows[row].trim().is_empty())?
     } else {
-        screen_rows[idx - 1].trim()
+        idx - 1
     };
+    let title_row = screen_rows[title_start].trim();
     // A quoted numbered list can include the footer text. Codex's actual
     // request_user_input panel has this heading above the question.
     if codex_footer
@@ -2480,36 +2549,16 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
     {
         return None;
     }
-    // /plan is a distinct native form, not the queued-follow-up panel. Require
-    // its counter immediately above the title rather than accepting prose lists
-    // solely because their title is imperative or their footer was quoted.
-    if codex_plan {
-        let header = screen_rows[..idx - 1]
+    // The keys of the native question form count up from 1. Its counter, found above,
+    // keeps out a prose list whose footer was quoted.
+    if codex_plan
+        && options_rev
             .iter()
             .rev()
-            .find(|row| !row.trim().is_empty())?
-            .trim();
-        let counter = header.strip_prefix("Question ")?;
-        let (position, unanswered) = counter.split_once(" (")?;
-        let (current, total) = position.split_once('/')?;
-        let current = current.parse::<usize>().ok()?;
-        let total = total.parse::<usize>().ok()?;
-        let unanswered = unanswered
-            .strip_suffix(" unanswered)")?
-            .parse::<usize>()
-            .ok()?;
-        if current == 0
-            || current > total
-            || unanswered == 0
-            || unanswered > total
-            || options_rev
-                .iter()
-                .rev()
-                .enumerate()
-                .any(|(index, option)| option.key.parse::<usize>().ok() != Some(index + 1))
-        {
-            return None;
-        }
+            .enumerate()
+            .any(|(index, option)| option.key.parse::<usize>().ok() != Some(index + 1))
+    {
+        return None;
     }
     // The exact Codex footer plus queued-panel heading is authoritative even
     // for imperative titles such as the recorded `Pick a color.`.
@@ -2518,7 +2567,11 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
     if !title_qualifies {
         return None;
     }
-    let title = title_row.to_string();
+    let title = screen_rows[title_start..idx]
+        .iter()
+        .map(|row| row.trim())
+        .collect::<Vec<_>>()
+        .join(if codex_plan { " " } else { "\n" });
 
     // Step 4: restore top-to-bottom order.
     options_rev.reverse();
@@ -2534,10 +2587,112 @@ pub fn parse_choice_prompt(screen_rows: &[String]) -> Option<ParsedEvent> {
     Some(ParsedEvent::ChoicePrompt {
         title,
         options,
-        selection_mode: None,
+        selection_mode: native_permission.and_then(|dialog| dialog.selection_mode),
         dismiss_key,
         amend_key,
     })
+}
+
+/// Whether a row is the counter of a live Codex question, such as `Question 1/2 (1
+/// unanswered)`. Without an unanswered question only `Question 2/2` stays. After one minute
+/// Codex adds `· auto-resolves in 59s`, and it cuts that text at the width of the terminal.
+fn codex_question_counter(row: &str) -> bool {
+    let counts = |row: &str| -> Option<bool> {
+        let row = row.strip_prefix("Question ")?;
+        let (position, rest) = row.split_once(' ').unwrap_or((row, ""));
+        let (current, total) = position.split_once('/')?;
+        let current = current.parse::<usize>().ok()?;
+        let total = total.parse::<usize>().ok()?;
+        if rest.is_empty() || rest.starts_with('·') {
+            return Some((1..=total).contains(&current));
+        }
+        let (unanswered, rest) = rest.strip_prefix('(')?.split_once(" unanswered)")?;
+        let unanswered = unanswered.parse::<usize>().ok()?;
+        Some(
+            (1..=total).contains(&current)
+                && (1..=total).contains(&unanswered)
+                && (rest.is_empty() || rest.starts_with(" ·")),
+        )
+    };
+    counts(row).unwrap_or(false)
+}
+
+/// A form with more than one question names the keys that change the question, and Enter on
+/// its last question submits the whole form.
+const CODEX_QUESTION_FOOTERS: &[&str] = &[
+    "tab to add notes enter to submit answer esc to interrupt",
+    "tab to add notes enter to submit answer ←/→ to navigate questions esc to interrupt",
+    "tab to add notes enter to submit all ←/→ to navigate questions esc to interrupt",
+];
+const CODEX_NOTES_FOOTERS: &[&str] = &[
+    "tab or esc to clear notes enter to submit answer",
+    "tab or esc to clear notes enter to submit all",
+];
+/// The form asks this when it is submitted with an open question (#3894-7e7d).
+const CODEX_UNANSWERED_FOOTER: &str = "Press enter to confirm or esc to go back";
+
+/// A Codex question whose notes are open. It takes text and has no options to choose, so it
+/// is a question with the title of the form (#3897-57d6).
+pub fn parse_codex_question_notes(screen_rows: &[String]) -> Option<ParsedEvent> {
+    lazy_static::lazy_static! {
+        static ref COUNTER_RE: regex::Regex = regex::Regex::new(r"^  Question \d+/\d+\b").unwrap();
+        static ref OPTION_RE: regex::Regex = regex::Regex::new(r"^\s*(?:›\s*)?1\. \S").unwrap();
+    }
+    let end = screen_rows.iter().rposition(|row| !row.trim().is_empty())? + 1;
+    let footer = codex_footer_row(&screen_rows[..end], CODEX_NOTES_FOOTERS)?;
+    let counter = screen_rows[..footer]
+        .iter()
+        .rposition(|row| COUNTER_RE.is_match(row))?;
+    let title = &screen_rows[counter + 1..footer];
+    let title = &title[..title.iter().position(|row| OPTION_RE.is_match(row))?];
+    let prompt_text = title
+        .iter()
+        .map(|row| row.trim())
+        .filter(|row| !row.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!prompt_text.is_empty()).then_some(ParsedEvent::Question {
+        prompt_text,
+        confident: true,
+    })
+}
+
+/// The first row of the one Codex footer that ends the given rows.
+fn codex_footer_row(rows: &[String], footers: &[&str]) -> Option<usize> {
+    footers
+        .iter()
+        .find_map(|footer| codex_footer_start(rows, footer))
+}
+
+/// The first row of the Codex footer that ends the given rows. Codex puts its
+/// hints on one, two or three rows, as the width allows, so only the words count. The
+/// number of the selected option can stand before them.
+fn codex_footer_start(rows: &[String], footer: &str) -> Option<usize> {
+    let mut left = footer.split(' ').collect::<Vec<_>>();
+    for (index, row) in rows.iter().enumerate().rev() {
+        let mut words = row
+            .split(|c: char| c == '|' || c.is_whitespace())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        while let (Some(word), Some(expected)) = (words.last(), left.last()) {
+            if word != expected {
+                return None;
+            }
+            words.pop();
+            left.pop();
+        }
+        if left.is_empty() {
+            let numbered = matches!(words[..], ["option", position]
+            if position.split_once('/').is_some_and(|(at, of)| {
+                at.parse::<usize>().is_ok() && of.parse::<usize>().is_ok()
+            }));
+            return (words.is_empty() || numbered).then_some(index);
+        }
+        if row.trim().is_empty() {
+            return None;
+        }
+    }
+    None
 }
 
 // /plan wraps at word boundaries, but punctuation can start a continuation.
@@ -2741,16 +2896,17 @@ fn split_at_cell_column(row: &str, column: usize) -> (&str, &str) {
 }
 
 /// Claude Ink AskUserQuestion uses arrow navigation and Enter, even though its
-/// displayed options are numbered. Parse only while its column-zero footer is
-/// present; descriptions and wrapped text may separate option rows.
+/// displayed options are numbered. The shared native-frame readout admits its
+/// footer; descriptions and wrapped text may separate option rows.
 ///
 /// The Submit review that closes a multi-question form (`← ☒ A  ☒ B  ✔ Submit →`
 /// over `Ready to submit your answers?`) has no footer. It is anchored on that
 /// column-zero tab bar instead and ends at the next separator row.
 pub fn parse_claude_ask_user_question(screen_rows: &[String]) -> Option<ParsedEvent> {
-    let footer = screen_rows
-        .iter()
-        .rposition(|row| is_ink_dialog_footer_row(row))
+    let dialog = crate::native_dialog::read_native_dialog(screen_rows)
+        .filter(|dialog| dialog.kind == crate::native_dialog::DialogKind::Question);
+    let footer = dialog
+        .map(|dialog| dialog.footer)
         .or_else(|| submit_review_end(screen_rows))?;
     lazy_static::lazy_static! {
         static ref OPTION_RE: regex::Regex =
@@ -2865,7 +3021,13 @@ pub fn parse_claude_ask_user_question(screen_rows: &[String]) -> Option<ParsedEv
     if options.len() < 2 {
         return None;
     }
-    if !options.iter().any(|option| option.highlighted) {
+    let selection_mode = dialog
+        .and_then(|dialog| dialog.selection_mode)
+        .unwrap_or(ChoiceSelectionMode::NavigateEnter);
+    // A checkbox frame without a selected option has its cursor on Submit.
+    if selection_mode != ChoiceSelectionMode::ToggleEnter
+        && !options.iter().any(|option| option.highlighted)
+    {
         options[0].highlighted = true;
     }
     if let Some(preview) = preview
@@ -2878,7 +3040,7 @@ pub fn parse_claude_ask_user_question(screen_rows: &[String]) -> Option<ParsedEv
     Some(ParsedEvent::ChoicePrompt {
         title: title_text,
         options,
-        selection_mode: Some(ChoiceSelectionMode::NavigateEnter),
+        selection_mode: Some(selection_mode),
         dismiss_key: Some("cancel".to_string()),
         amend_key: None,
     })
@@ -2890,16 +3052,16 @@ fn claude_question_first_option(
     footer: usize,
     option_re: &regex::Regex,
 ) -> Option<(usize, bool)> {
-    // Claude replaces a clipped option's cursor with a column-zero scroll
-    // arrow. Hidden rows are not an ordered choice list: expose only the
-    // footer's native navigation instead of guessing labels or cursor offsets.
+    // Claude replaces a clipped option's cursor with a scroll arrow at its
+    // current indent. Hidden rows are not an ordered choice list: expose only
+    // native navigation instead of guessing labels or cursor offsets.
     let last_first_option = (0..footer).rev().find(|&idx| {
         option_re
             .captures(&screen_rows[idx])
             .is_some_and(|caps| &caps[2] == "1")
     });
     let clipped = (last_first_option.unwrap_or(0)..footer).rev().find(|&idx| {
-        let row = &screen_rows[idx];
+        let row = screen_rows[idx].trim_start();
         row.strip_prefix('↑')
             .or_else(|| row.strip_prefix('↓'))
             .is_some_and(|rest| option_re.is_match(rest))
@@ -2912,10 +3074,10 @@ fn claude_question_first_option(
     });
     // Native titles can be imperative ("Pick a colour"). Locate the title
     // from the active numbered form, not punctuation in earlier output or in
-    // an option description. The column-zero footer/review remains the anchor.
+    // an option description. The admitted footer/review remains the anchor.
     let first_option = if let Some(start) = clipped_start {
         (start..footer).find(|&idx| {
-            let row = screen_rows[idx].trim_start_matches(['↑', '↓']);
+            let row = screen_rows[idx].trim_start().trim_start_matches(['↑', '↓']);
             option_re.is_match(row)
         })
     } else {
@@ -4729,6 +4891,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
             "Invalid auth token · Fix external auth token",
             "Authentication required · Sign in again to continue",
             "API Error: Connection refused — a firewall may be blocking it",
+            "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
         ] {
             for (prefix, expected) in [
                 ("", true),
@@ -4752,7 +4915,8 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
     #[test]
     fn api_error_2335_ego_final_notification_not_retry_or_prose() {
         let body = "the response stream failed: HTTP response body failed; review the output, then send a new prompt to continue";
-        for end in ["\x07", "\x1b\\"] {
+        let current = "the response stream failed: the Codex WebSocket made no generation progress before its deadline (chatgpt.com); send a new prompt to continue";
+        for (body, end) in [(body, "\x07"), (body, "\x1b\\"), (current, "\x07")] {
             let events = parse_osc777_notifies(&format!("\x1b]777;notify;εgo;{body}{end}"));
             assert_eq!(
                 get_api_error(&events).map(|(name, _, kind)| (name, kind)),

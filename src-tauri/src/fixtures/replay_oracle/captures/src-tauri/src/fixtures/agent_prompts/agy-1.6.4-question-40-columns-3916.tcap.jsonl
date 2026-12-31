@@ -1,0 +1,27 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/agy-1.6.4-question-40-columns-3916.tcap","agent":"agy","geometry":[40,40]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":4,"event":{"type":"progress","state":4,"value":100,"_turn_epoch":0}}
+{"record":6,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":6,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":7,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":7,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":8,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":10,"event":{"type":"protocol-question-cleared"}}
+{"record":10,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":10,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":10,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":23,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":23,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":23,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":37,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":80,"event":{"type":"progress","state":4,"value":100,"_turn_epoch":0}}
+{"record":81,"event":{"type":"choice-prompt","title":"Grant requested permission? tool:ask_question","options":[{"key":"1","label":"Yes, grant permission","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and always grant permission for 'tool:ask_question' in this conversation","highlighted":false,"destructive":false},{"key":"3","label":"Yes, and always grant permission for 'tool:ask_question' (Persist to settings.json)","highlighted":false,"destructive":false},{"key":"4","label":"No, deny permission","highlighted":false,"destructive":true},{"key":"5","label":"No, and always deny permission for 'tool:ask_question' in this conversation","highlighted":false,"destructive":true},{"key":"6","label":"No, and always deny permission for 'tool:ask_question' (Persist to settings.json)","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":81,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Grant requested permission? tool:ask_question","confident":true,"last_question":"","choice_sig":"Grant requested permission? tool:ask_question|1,2,3,4,5,6","fullscreen":false}}
+{"record":87,"event":{"type":"choice-prompt","title":"Which storage backend should the new service use for its long term data?","options":[{"key":"1","label":"PostgreSQL with one schema for each customer","highlighted":true,"destructive":false},{"key":"2","label":"SQLite with one file for each customer","highlighted":false,"destructive":false},{"key":"3","label":"Plain files","highlighted":false,"destructive":false},{"key":"4","label":"Write-in...","highlighted":false,"destructive":false}],"selection_mode":"navigate-enter","dismiss_key":"cancel","_turn_epoch":0}}
+{"record":87,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which storage backend should the new service use for its long term data?","confident":true,"last_question":"","choice_sig":"Which storage backend should the new service use for its long term data?|1,2,3,4","fullscreen":false}}
+{"record":92,"event":{"type":"protocol-question-cleared"}}
+{"record":92,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":92,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":92,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":92,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"ring_len":17169}

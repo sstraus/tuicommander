@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { validateBranchName } from "../components/RenameBranchDialog/RenameBranchDialog";
-import { cleanOscTitle } from "../components/Terminal/Terminal";
+import { cleanOscTitle, stripPrompt } from "../components/Terminal/Terminal";
 import { parseDiff, parseDiffFiles } from "../components/ui/DiffViewer";
 import { stripAnsi } from "../utils/stripAnsi";
 
@@ -264,7 +264,7 @@ describe("cleanOscTitle", () => {
 	});
 
 	it("returns empty for bare user@host (no path or command)", () => {
-		expect(cleanOscTitle("stefano.straus@DGQT92CJFP")).toBe("");
+		expect(cleanOscTitle("demo.engineer@example.com")).toBe("");
 	});
 
 	it("strips bare user@host prefix followed by space and command", () => {
@@ -369,5 +369,19 @@ describe("cleanOscTitle", () => {
 	it("strips geometric shape spinners", () => {
 		expect(cleanOscTitle("\u25D0 building")).toBe("building");
 		expect(cleanOscTitle("\u25CB loading")).toBe("loading");
+	});
+});
+
+describe("stripPrompt", () => {
+	it.each([
+		// The backend returns the row trimmed, so nothing follows a bare sign.
+		[">", ""],
+		["❯", ""],
+		["user@host project %", ""],
+		["> fix the form", "fix the form"],
+		["❯ echo 100%", "echo 100%"],
+		["plain text", "plain text"],
+	])("turns the row %j into the draft %j", (row, draft) => {
+		expect(stripPrompt(row)).toBe(draft);
 	});
 });

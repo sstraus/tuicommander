@@ -34,3 +34,9 @@ The mobile interface is optimized for observation and quick actions: inspect ses
 `tuic-remote` provides a standalone backend process for remote access. It is useful when the machine running the repositories is different from the machine displaying the UI.
 
 See [Remote Access](remote-access.md) for connection methods, TLS/relay options, and configuration details.
+
+### Reading CLI output on a phone
+
+The mobile CLI view joins terminal soft wraps without changing their spaces. It also joins recognized prompt, prose and list continuations laid out by an agent at the source terminal width. Wrapped prompt and list text aligns under its content. This changes only the mobile display; it does not resize the shared terminal.
+
+Blank lines, new prompts and list items, tool results, code, tables and shell output keep their row boundaries. Short or ambiguous rows stay separate.

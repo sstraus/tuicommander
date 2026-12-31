@@ -16,7 +16,10 @@ vi.mock("../../transport", async (importOriginal) => ({
 	// Keep their async registration from outliving the test's Tauri mocks.
 	subscribeEvents: vi.fn().mockResolvedValue(() => {}),
 }));
-vi.mock("../../utils/navigateToTerminal", () => ({ navigateToTerminal: mockNavigate }));
+vi.mock("../../utils/navigateToTerminal", () => ({
+	navigateToTerminal: mockNavigate,
+	setNavigationTabRestore: () => {},
+}));
 
 import { listen } from "@tauri-apps/api/event";
 import { type AppInitDeps, initApp } from "../../hooks/useAppInit";
@@ -35,6 +38,7 @@ function deps(): AppInitDeps {
 		pty: { listActiveSessions: vi.fn().mockResolvedValue([]), close: vi.fn().mockResolvedValue(undefined) },
 		setStatusInfo: vi.fn(),
 		handleBranchSelect: vi.fn().mockResolvedValue(undefined),
+		restoreTabsBesideLive: vi.fn().mockResolvedValue(undefined),
 		refreshAllBranchStats: vi.fn(),
 		getDefaultFontSize: () => 14,
 		stores: {

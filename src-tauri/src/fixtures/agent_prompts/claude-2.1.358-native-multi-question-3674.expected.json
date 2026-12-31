@@ -1,0 +1,21 @@
+{
+  "title": "Which color?",
+  "options": [
+    [
+      "1",
+      "Red"
+    ],
+    [
+      "2",
+      "Blue"
+    ],
+    [
+      "3",
+      "Type something else"
+    ]
+  ],
+  "selection_mode": "navigate-enter",
+  "dismiss_key": "cancel",
+  "amend_key": null,
+  "screen_observation": "Ask Color Size Submit tab bar; first of two questions active; footer includes left/right to switch. Written from multi-question.screen.txt before invoking the readout."
+}

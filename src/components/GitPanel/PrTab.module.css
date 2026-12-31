@@ -85,6 +85,12 @@ button[data-control-layout="row"].link {
   gap: 6px;
 }
 
+/* The view switches sit beside 22px panel buttons. */
+.filter {
+  composes: toolbar from "../ui/FormControls.module.css";
+  align-self: flex-start;
+}
+
 /* Thread cards come from the PR diff tab; a column has no room for its side margins. */
 .threads :global(section[data-thread-id]) {
   margin: 0;

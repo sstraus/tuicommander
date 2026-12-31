@@ -230,6 +230,11 @@ function createRemoteConnectionsStore() {
 		}
 	}
 
+	async function readStatuses(): Promise<void> {
+		const statuses = await invoke<RemoteConnectionStatusPayload[]>("remote_connection_statuses");
+		for (const status of statuses ?? []) applyStatus(status);
+	}
+
 	// ---------------------------------------------------------------------------
 	// Actions
 	// ---------------------------------------------------------------------------
@@ -272,13 +277,20 @@ function createRemoteConnectionsStore() {
 				// Status before the subscription would race a change landing in
 				// between; the other order only ever re-applies the same value.
 				if (!statusSubscribed) {
-					await subscribeEvents({
-						"remote-connection-status": (payload) => applyStatus(payload as RemoteConnectionStatusPayload),
-					});
+					await subscribeEvents(
+						{
+							"remote-connection-status": (payload) => applyStatus(payload as RemoteConnectionStatusPayload),
+						},
+						{
+							onResync: () =>
+								void readStatuses().catch((err) =>
+									appLogger.warn("store", "Failed to read remote connection statuses", err),
+								),
+						},
+					);
 					statusSubscribed = true;
 				}
-				const statuses = await invoke<RemoteConnectionStatusPayload[]>("remote_connection_statuses");
-				for (const status of statuses ?? []) applyStatus(status);
+				await readStatuses();
 			} catch (err) {
 				appLogger.error("store", "Failed to hydrate remote connections", err);
 			}

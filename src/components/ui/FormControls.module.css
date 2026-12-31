@@ -112,6 +112,14 @@
 	cursor: pointer;
 	user-select: none;
 }
+.wrapButton {
+	height: auto;
+	min-height: var(--control-height, 36px);
+	padding-block: 6px;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+.wrapButton svg { flex-shrink: 0; }
 /* Keep the native icon hit region square; only the decorative surface is circular. */
 .iconButton {
  --control-height: var(--control-icon-height, 36px);
@@ -120,8 +128,10 @@
  max-width: none;
  height: var(--control-height);
  padding: 0;
- border-radius: 0;
+ border-radius: var(--radius-md);
 }
+/* The send boxes keep square Send and Stop icons. */
+[data-compose-control] .iconButton { border-radius: 0; }
 .circleButton, .circleButton:focus-visible, .button.circleButton[aria-pressed="true"] {
  background: transparent;
  border-color: transparent;
@@ -166,6 +176,8 @@
  width: var(--control-height, 36px);
  height: var(--control-height, 36px);
 }
+/* The 36px track keeps its width in a 22px toolbar. */
+.switchControl { min-width: 36px; }
 .switchInput, .colorInput input {
  position: absolute;
  inset: 0;

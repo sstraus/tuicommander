@@ -646,24 +646,55 @@ fn ego_snapshot(report: &Value, session_id: &str) -> Result<SessionUsage, String
             snapshot.line(label, format!("{prefix}{amount} {currency}"));
         }
     }
+    let has_estimate = cost["subscription_equivalent"]
+        .as_array()
+        .is_some_and(|amounts| !amounts.is_empty());
+    let estimate_label = if has_estimate {
+        "Estimate unknown"
+    } else {
+        "Cost unknown"
+    };
     for (key, label) in [
         ("unknown", "Cost unknown"),
-        ("subscription_unknown", "Estimate unknown"),
+        ("subscription_unknown", estimate_label),
     ] {
         let reasons = cost
             .get(key)
             .and_then(Value::as_array)
             .ok_or("Failed to parse ego cost reasons")?;
+        let mut texts: Vec<String> = Vec::new();
         for reason in reasons {
-            snapshot.line(label, reason.to_string());
+            let text = cost_reason_text(reason);
+            if !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        if !texts.is_empty() {
+            snapshot.line(label, texts.join(" · "));
         }
     }
-    if cost["known"].as_array().is_some_and(Vec::is_empty)
-        && cost["unknown"].as_array().is_some_and(Vec::is_empty)
-    {
+    let has_cost_line = snapshot
+        .lines
+        .iter()
+        .any(|line| line.label == "Cost" || line.label == "Cost unknown");
+    if !has_cost_line {
         snapshot.line("Cost", "not reported");
     }
     Ok(snapshot)
+}
+
+/// Readable text for one entry of ego's `unknown` cost lists.
+fn cost_reason_text(reason: &Value) -> String {
+    let code = reason.get("reason").and_then(Value::as_str);
+    let text = match code {
+        Some("no_pricing_quote") => "no price for this model".to_owned(),
+        Some(code) => code.replace('_', " "),
+        None => "no reason given".to_owned(),
+    };
+    match reason.get("category").and_then(Value::as_str) {
+        Some(category) => format!("{text} ({})", category.replace('_', " ")),
+        None => text,
+    }
 }
 
 #[cfg(test)]
@@ -1100,9 +1131,11 @@ cat "$EGO_HOME/report.json""#,
                 .any(|line| line.label == "API-equivalent estimate" && line.value == "≈3.75 USD")
         );
         assert!(
-            snapshot.lines.iter().any(
-                |line| line.label == "Cost unknown" && line.value.contains("unpriced_category")
-            )
+            snapshot
+                .lines
+                .iter()
+                .any(|line| line.label == "Cost unknown"
+                    && line.value == "unpriced category (output)")
         );
         assert!(
             !snapshot

@@ -1,4 +1,5 @@
 import { createMemo, For, Show } from "solid-js";
+import { Disclosure } from "../ui/Disclosure";
 import { knownBindingSource } from "./bindingSourceShape";
 import type { ActivityDescriptor, FieldSchema } from "./catalogTypes";
 import { type InputBindings, MappingFields } from "./MappingFields";
@@ -167,10 +168,9 @@ export function NodeDataFlow(props: {
 				</dl>
 			</Show>
 			<Show when={Object.keys(mappingSchema().fields).length}>
-				<details open>
-					<summary>Edit input mappings</summary>
+				<Disclosure open summary="Edit input mappings">
 					<MappingFields schema={mappingSchema()} bindings={bindings() ?? {}} onChange={props.onChange} />
-				</details>
+				</Disclosure>
 			</Show>
 		</section>
 	);

@@ -1,0 +1,26 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/agy-1.6.4-command-declined-3927.tcap","agent":"agy","geometry":[40,100]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":4,"event":{"type":"progress","state":4,"value":100,"_turn_epoch":0}}
+{"record":6,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":6,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":7,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":7,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":8,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":10,"event":{"type":"protocol-question-cleared"}}
+{"record":10,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":10,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":10,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":23,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":23,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":23,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":38,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":56,"event":{"type":"progress","state":4,"value":100,"_turn_epoch":0}}
+{"record":56,"event":{"type":"choice-prompt","title":"Run this command? touch made.txt","options":[{"key":"1","label":"Yes, run command","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and always allow in this conversation for commands that start with 'touch'","highlighted":false,"destructive":false},{"key":"3","label":"Yes, and always allow for commands that start with 'touch' (Persist to settings.json)","highlighted":false,"destructive":false},{"key":"4","label":"No, cancel","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":56,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Run this command? touch made.txt","confident":true,"last_question":"","choice_sig":"Run this command? touch made.txt|1,2,3,4","fullscreen":false}}
+{"record":61,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":62,"event":{"type":"protocol-question-cleared"}}
+{"record":62,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":62,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":62,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":62,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"ring_len":11074}

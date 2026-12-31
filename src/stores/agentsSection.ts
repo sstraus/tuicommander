@@ -1,8 +1,11 @@
 import { createMemo, createRoot, createSignal } from "solid-js";
 import {
 	type AgentInput,
+	type AgentRow,
 	type AgentsOverview,
+	type AgentsTree,
 	buildAgentsOverview,
+	buildAgentsTree,
 	DELIVERED_TTL_MS,
 	type NeedsYouItem,
 	type PrInput,
@@ -10,6 +13,7 @@ import {
 	type WaitingInput,
 } from "../components/Sidebar/agentsOverview";
 import { onSessionCompletion } from "../hooks/useAgentPolling";
+import { displayTask } from "../utils/displayTask";
 import { prReadinessOf } from "../utils/prReadiness";
 import { reconcileById, sameData } from "../utils/reconcileById";
 import { githubStore } from "./github";
@@ -123,18 +127,25 @@ function placement(id: string) {
 	return { repoPath, repoName: repo?.displayName ?? null, branchName: workspace?.branchName ?? null };
 }
 
-function agentInputs(): AgentInput[] {
+/** Last segment of a directory. */
+export const folderName = (cwd: string | null | undefined): string | null =>
+	cwd?.split(/[\\/]/).filter(Boolean).pop() ?? null;
+
+/** The bot that started a session. */
+export const botOfSession = (sessionId: string | null): string | undefined =>
+	waitingItemsStore.snapshot()?.bots?.find((bot) => bot.children.some((child) => child.id === sessionId))?.id;
+
+/** Agents for the sidebar section; `everything` adds shells and the details of the Agents tab. */
+function agentInputs(everything = false): AgentInput[] {
 	const delivered = deliveredAt();
 	const out: AgentInput[] = [];
 	for (const id of terminalsStore.getIds()) {
 		const term = terminalsStore.get(id);
-		if (!term?.agentType) continue;
+		if (!term || (!term.agentType && !everything)) continue;
 		const where = placement(id);
 		out.push({
 			id,
-			botId: waitingItemsStore
-				.snapshot()
-				?.bots?.find((bot) => bot.children.some((child) => child.id === term.sessionId))?.id,
+			botId: botOfSession(term.sessionId),
 			name: term.name,
 			repoPath: where.repoPath,
 			repoName: where.repoName,
@@ -144,6 +155,16 @@ function agentInputs(): AgentInput[] {
 			lastActivityAt: term.lastActivityAt,
 			unseen: term.unseen,
 			deliveredAt: delivered.get(id) ?? null,
+			details: everything
+				? {
+						agentType: term.agentType ?? "shell",
+						task: displayTask(term.currentTask, term.agentType),
+						subTasks: term.activeSubTasks,
+						lastError: term.lastError ?? null,
+						lastPrompt: term.lastPrompt,
+						folder: folderName(term.cwd),
+					}
+				: undefined,
 		});
 	}
 	return out;
@@ -156,13 +177,20 @@ function waitingKind(item: WaitingItem): WaitingInput["kind"] {
 		case "outside_request":
 			return "outside-request";
 		case "workflow":
+		case "delivery_blocked":
 			return "workflow";
 		case "acp_permission":
 		case "acp_question":
 			return "native";
 		case "trigger_error":
 			return "trigger";
+		case "run_failed":
+			return "run-failed";
+		case "run_timed_out":
+			return "run-timed-out";
 		case "question_ticket":
+		case "terminal_question":
+		case "progress_question":
 			return "question";
 		case "bot":
 			return "bot";
@@ -174,16 +202,30 @@ function waitingKind(item: WaitingItem): WaitingInput["kind"] {
 }
 
 function waitingInputs(): WaitingInput[] {
-	return (waitingItemsStore.snapshot()?.items ?? []).map((item) => ({
-		id: item.id,
-		kind: waitingKind(item),
-		title: item.title,
-		detail: item.kind === "manual_check" ? (item.story?.title ?? item.detail) : item.detail,
-		since: null,
-	}));
+	return (waitingItemsStore.snapshot()?.items ?? [])
+		.filter((item) => item.target?.type !== "terminal")
+		.map((item) => ({
+			id: item.id,
+			kind: waitingKind(item),
+			title: item.title,
+			detail: item.detail,
+			repoPath: item.project || undefined,
+			repoName: item.project
+				? (repositoriesStore.get(item.project)?.displayName ?? item.project.split(/[\\/]/).filter(Boolean).pop())
+				: undefined,
+			since: null,
+		}));
 }
 
 let memo: (() => AgentsOverview) | undefined;
+let treeMemo: (() => AgentsTree) | undefined;
+
+/** The sessions of the detached window, which has no terminals of its own. */
+export interface AgentsWindowSource {
+	sessions: () => AgentInput[];
+	parentOf: (id: string) => string | undefined;
+}
+const [windowSource, setWindowSource] = createSignal<AgentsWindowSource>();
 
 function needsYouKey(item: NeedsYouItem): string {
 	switch (item.type) {
@@ -234,6 +276,37 @@ export const agentsSection = {
 		) as () => AgentsOverview;
 		return memo();
 	},
+	/** Every session in one tree, for the Agents tab. */
+	tree(): AgentsTree {
+		track();
+		treeMemo ??= createRoot(() =>
+			createMemo<AgentsTree | undefined>((prev) => {
+				const source = windowSource();
+				const next = buildAgentsTree(
+					source ? source.sessions() : agentInputs(true),
+					now(),
+					source ? source.parentOf : terminalsStore.family().parentOf,
+				);
+				const keep = (rows: AgentRow[], before?: AgentRow[]) => reconcileById(rows, before, (row) => row.agent.id);
+				return {
+					botWorkers: Object.fromEntries(
+						Object.entries(next.botWorkers).map(([bot, rows]) => [bot, keep(rows, prev?.botWorkers[bot])]),
+					),
+					agents: keep(next.agents, prev?.agents),
+					shells: keep(next.shells, prev?.shells),
+					counts: next.counts,
+				};
+			}, undefined),
+		) as () => AgentsTree;
+		return treeMemo();
+	},
+	/** Build the tree from the sessions of a detached window. Returns the release. */
+	attachWindow(source: AgentsWindowSource): () => void {
+		setWindowSource(() => source);
+		return () => setWindowSource(undefined);
+	},
+	/** Time of each completion that can still show as delivered. */
+	deliveredTimes: deliveredAt,
 	/** Repository totals use the same items as the pinned section. */
 	needsYouCountForRepo(repoPath: string): number {
 		return agentsSection.overview().needsYou.reduce((count, item) => {

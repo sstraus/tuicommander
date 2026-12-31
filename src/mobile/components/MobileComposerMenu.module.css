@@ -1,5 +1,5 @@
 .root {
-  position: static;
+  position: relative;
   flex-shrink: 0;
 }
 
@@ -27,4 +27,42 @@
   display: flex;
   width: 100%;
   justify-content: flex-start;
+}
+
+/* As wide as the screen; a host with a padded composer moves it back to the edge. */
+.withInformation {
+  left: var(--composer-menu-left, 4px);
+  width: min(384px, calc(100vw - 16px));
+}
+
+.information {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+/* The agent works: a dot in the corner of the trigger, without extra width. */
+.workingDot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--activity);
+}
+
+/* Stop is first, apart from the commands for the draft. */
+.stop {
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.stop svg {
+  width: 16px;
+  height: 16px;
+  color: var(--error);
+}
+.stop .action {
+  gap: 8px;
 }

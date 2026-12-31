@@ -3,7 +3,10 @@ import { getCtrlEnterSequence } from "../../agents";
 import { Button } from "../../components/ui";
 import { appLogger } from "../../stores/appLogger";
 import { toastsStore } from "../../stores/toasts";
-import { rpc } from "../../transport";
+import { HttpRpcError, rpc } from "../../transport";
+import { CHOICE_CHANGED } from "../../utils/sendNativeChoice";
+import type { ChoicePrompt } from "../useSessions";
+import { createDialogGuard } from "../utils/dialogGuard";
 import { retryWrite } from "../utils/retryWrite";
 import type { ComposerInputKey } from "./syncGuards";
 import styles from "./TerminalKeybar.module.css";
@@ -13,22 +16,24 @@ interface TerminalKeybarProps {
 	agentType?: string | null;
 	awaitingInput?: boolean;
 	choicePromptOpen?: boolean;
-	/** True when the question was detected with high confidence (Ink menu footer) */
-	questionConfident?: boolean;
+	/** The open dialog takes a text, so Yes and No do not answer it. */
+	takesText?: boolean;
+	/** The open choice dialog, which takes the keys. */
+	choicePrompt?: ChoicePrompt;
 	sessionExists?: boolean;
 	onCommandWidgetOpen?: () => void;
 	/** Insert "/" at the composer selection through its normal input path. */
 	onSlashRequest?: () => void;
 	/** Request completion/history through the local composer's input ownership. */
 	onInputKeyRequest?: (key: ComposerInputKey) => void;
+	/** True when the local composer consumed this submission. Native dialogs and shells return false. */
+	onSubmitRequest?: (intent?: "ctrl") => boolean;
 }
 
 interface KeyDef {
 	label: string;
 	seq: string;
 	danger?: boolean;
-	autoEnter?: boolean;
-	confirm?: boolean;
 }
 
 const STANDARD_KEYS: KeyDef[] = [
@@ -41,6 +46,9 @@ const STANDARD_KEYS: KeyDef[] = [
 	{ label: "\u21B5", seq: "\r" },
 ];
 
+/** Enter and Ctrl+Enter confirm the selected option. */
+const CONFIRM_KEYS = ["\r", "\x1b[13;5u"];
+
 const CONTROL_KEYS: KeyDef[] = [
 	{ label: "Ctrl+C", seq: "\x03", danger: true },
 	{ label: "Ctrl+B", seq: "\x02" },
@@ -48,34 +56,22 @@ const CONTROL_KEYS: KeyDef[] = [
 	{ label: "Ctrl+Enter", seq: "\x1b[13;5u" },
 ];
 
-/** Agents that use Ink/Bubble Tea menus where Enter=select, Escape=cancel */
-const INK_AGENTS = new Set(["claude", "codex", "opencode"]);
-
-/** Resolve confirm keys based on agent type and question confidence.
- *  - Ink-based agents with confident (menu) detection: Enter/Escape
- *  - Text-based agents or low-confidence questions: send y/n + Enter */
-function getConfirmKeys(agentType?: string | null, questionConfident?: boolean): KeyDef[] {
-	const isInkAgent = agentType ? INK_AGENTS.has(agentType) : false;
-
-	if (isInkAgent && questionConfident) {
-		// Ink multiselect: Enter selects highlighted, Escape cancels
-		return [
-			{ label: "Yes", seq: "\r", confirm: true },
-			{ label: "No", seq: "\x1b", confirm: true },
-		];
-	}
-
-	// Text-based prompts (generic Y/N questions, non-confident detection):
-	// send the actual letter + Enter
-	return [
-		{ label: "Yes", seq: "y\r", confirm: true },
-		{ label: "No", seq: "n\r", confirm: true },
-	];
-}
+const ANSWER_KEYS = [
+	{ label: "Yes", yes: true },
+	{ label: "No", yes: false },
+];
 
 export function TerminalKeybar(props: TerminalKeybarProps) {
 	const [sending, setSending] = createSignal(false);
 	const [ctrlOpen, setCtrlOpen] = createSignal(false);
+	const dialog = createDialogGuard(() => props.choicePrompt);
+	/** A key that was pressed for one dialog must not answer the next one. The other
+	 *  keys always pass: a person can always move and stop. */
+	function refuseStalePress(seq: string) {
+		if (!dialog.stale() || !CONFIRM_KEYS.includes(seq)) return false;
+		toastsStore.add("Reply not sent", CHOICE_CHANGED, "error", true);
+		return true;
+	}
 	let ctrlButton: HTMLButtonElement | undefined;
 	let ctrlMenu: HTMLDivElement | undefined;
 
@@ -101,14 +97,29 @@ export function TerminalKeybar(props: TerminalKeybarProps) {
 		if (props.sessionExists === false) setCtrlOpen(false);
 	});
 
-	async function send(seq: string, autoEnter?: boolean) {
+	/** The host reads the live screen and confirms the row that means the answer.
+	 *  Not retried: a lost response can follow an answer that was given. */
+	async function answer(yes: boolean) {
 		if (props.sessionExists === false) return;
-		const data = autoEnter ? seq + "\r" : seq;
+		setSending(true);
+		try {
+			await rpc("answer_yes_no", { sessionId: props.sessionId, yes });
+		} catch (err) {
+			const msg = err instanceof HttpRpcError ? err.detail : err instanceof Error ? err.message : String(err);
+			appLogger.warn("terminal", `Yes/No answer not sent: ${msg}`);
+			toastsStore.add("Reply not sent", msg, "error", true);
+		} finally {
+			setSending(false);
+		}
+	}
+
+	async function send(seq: string) {
+		if (props.sessionExists === false) return;
 		const label = seq.length <= 3 ? JSON.stringify(seq) : `${seq.length}b`;
 		appLogger.debug("terminal", `TerminalKeybar send: ${label} to ${props.sessionId}`);
 		setSending(true);
 		try {
-			await retryWrite(() => rpc("write_pty", { sessionId: props.sessionId, data }));
+			await retryWrite(() => rpc("write_pty", { sessionId: props.sessionId, data: seq }));
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			appLogger.error("network", `Key send failed after retries: ${msg}`);
@@ -118,15 +129,18 @@ export function TerminalKeybar(props: TerminalKeybarProps) {
 		}
 	}
 
+	function submitDraft(intent?: "ctrl") {
+		if (props.choicePrompt || (props.awaitingInput && !props.takesText)) return false;
+		return props.onSubmitRequest?.(intent) ?? false;
+	}
+
 	function handleSlash() {
 		if (props.sessionExists === false) return;
 		props.onSlashRequest?.();
 	}
 
-	const confirmKeys = () => getConfirmKeys(props.agentType, props.questionConfident);
-
 	return (
-		<div class={styles.root}>
+		<div class={styles.root} onPointerDown={dialog.press}>
 			<Show when={ctrlOpen()}>
 				<div ref={ctrlMenu} class={styles.ctrlMenu} role="menu" aria-label="Control keys">
 					<For each={CONTROL_KEYS}>
@@ -140,6 +154,8 @@ export function TerminalKeybar(props: TerminalKeybarProps) {
 								onMouseDown={(event) => event.preventDefault()}
 								onClick={() => {
 									setCtrlOpen(false);
+									if (refuseStalePress(k.seq)) return;
+									if (k.label === "Ctrl+Enter" && submitDraft("ctrl")) return;
 									void send(k.label === "Ctrl+Enter" ? getCtrlEnterSequence(props.agentType) : k.seq);
 								}}
 							>
@@ -150,16 +166,17 @@ export function TerminalKeybar(props: TerminalKeybarProps) {
 				</div>
 			</Show>
 			<div class={styles.bar}>
-				<Show when={props.awaitingInput && !props.choicePromptOpen}>
-					<For each={confirmKeys()}>
+				<Show when={props.awaitingInput && !props.choicePromptOpen && !props.takesText}>
+					<For each={ANSWER_KEYS}>
 						{(k) => (
 							<Button
 								geometry="stretch"
 								data-ready="true"
+								data-mobile-native-click
 								class={`${styles.key} ${styles.confirm}`}
 								classList={{ [styles.sending]: sending() }}
 								disabled={sending() || props.sessionExists === false}
-								onClick={() => send(k.seq, k.autoEnter)}
+								onClick={() => answer(k.yes)}
 							>
 								{k.label}
 							</Button>
@@ -196,6 +213,8 @@ export function TerminalKeybar(props: TerminalKeybarProps) {
 							classList={{ [styles.danger]: !!k.danger }}
 							disabled={props.sessionExists === false}
 							onClick={() => {
+								if (refuseStalePress(k.seq)) return;
+								if (k.seq === "\r" && submitDraft()) return;
 								const key =
 									k.seq === "\t" ? "Tab" : k.seq === "\x1b[A" ? "ArrowUp" : k.seq === "\x1b[B" ? "ArrowDown" : null;
 								if (key && props.onInputKeyRequest) props.onInputKeyRequest(key);

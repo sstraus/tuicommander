@@ -124,7 +124,7 @@ async fn cancelled_uncertain_mutation_records_wait_and_operator_release_wakes_di
     assert_eq!(cached_sequence, waiting.sequence);
     let view = owner
         .store
-        .neutral_inspection_view(&other.run.id, 0, 500)
+        .neutral_inspection_view(&other.run.id, 0, 500, None, None)
         .unwrap();
     assert_eq!(
         view["progress"]["node_states"][&waiting.node],
@@ -201,3 +201,46 @@ async fn cancelled_uncertain_mutation_records_wait_and_operator_release_wakes_di
 
 #[path = "neutral_resource_resolution_tests.rs"]
 mod resolution_tests;
+
+// Catches: a write behind an unsettled issue publication treated as a failed start,
+// which would ask the operator instead of waiting for the publication.
+#[tokio::test]
+async fn a_write_behind_an_uncertain_issue_publication_waits_and_then_starts() {
+    let (dir, owner, run, at) = fixture(30, false);
+    let run = prepared(&owner, &run, at);
+    let host = FileHost::new(&owner, dir.path().join("write"), Reply::Pending, false);
+    owner.neutral_host(host.clone());
+    let (activity, attempt) = run.pending_invocations()[0];
+    let invocation = NeutralInvocation {
+        fence: attempt.fence.clone(),
+        publication: run.publication.clone(),
+        descriptor: run.descriptor(activity).unwrap().clone(),
+        instance: run.publication.definition.instances[activity].clone(),
+        inputs: attempt.inputs.clone(),
+        subject: attempt.subject.clone(),
+    };
+    let preparation = host.prepare(&invocation).unwrap();
+    let mut publication = NeutralEffect::prepare(invocation, preparation).unwrap();
+    publication.invocation.descriptor.handler.name =
+        super::super::native_issue_publication::HANDLER.into();
+    publication.key.fence.activation += 1;
+    publication.key.digest = "publication".into();
+    publication.dispatched = true;
+    publication.observation = Some(EffectObservation {
+        stopped: false,
+        outcome: EffectOutcome::Uncertain {
+            diagnostic: "publication reply lost".into(),
+        },
+    });
+    let mut behind = run.clone();
+    behind
+        .effects
+        .insert(publication.key.digest.clone(), publication);
+    let notify = Arc::new(Notify::new());
+    assert!(!owner.dispatch_neutral(&behind, &notify).unwrap());
+    assert_eq!(host.calls.load(Ordering::Acquire), 0);
+    let settled = owner.store.neutral_execution(&run.run.id).unwrap();
+    assert!(settled.effects.values().all(|e| e.question.is_none()));
+    assert!(owner.dispatch_neutral(&settled, &notify).unwrap());
+    assert_eq!(host.calls.load(Ordering::Acquire), 1);
+}

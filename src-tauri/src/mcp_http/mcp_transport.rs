@@ -621,6 +621,11 @@ async fn dispatch_mcp_tool_call_with_context(
     } else {
         None
     };
+    if mcp_session_id.is_some_and(|sid| state.mcp.bot_forks.contains(sid))
+        && let Some(refusal) = super::caller_role::refuse_mail_of_fork(name, args)
+    {
+        return refusal;
+    }
     let role = super::caller_role::resolve(state, mcp_session_id);
     if let Some(mut refusal) =
         super::capability_gate::refuse_call(state, name, args, mcp_session_id)
@@ -676,7 +681,10 @@ async fn dispatch_mcp_tool_call_with_context(
             }
             None => serde_json::json!({"error":"Action is handled by the automation catalogue"}),
         },
-        "secret" => crate::secrets::handle_secret(state, args).await,
+        "secret" => {
+            let local = addr.ip().is_loopback();
+            crate::secrets::handle_secret(state, args, mcp_session_id, local).await
+        }
         "telegram" => crate::telegram::handle_tool(state, args, mcp_session_id).await,
         "session" => {
             let action = args["action"].as_str().unwrap_or("");
@@ -777,6 +785,20 @@ async fn dispatch_mcp_tool_call_with_context(
                 serde_json::json!({
                     "error": "Inter-agent messaging is restricted to localhost or authenticated connections"
                 })
+            } else if action == "quota_refresh" && !caller.is_owner() {
+                serde_json::json!({"error":"Quota refresh is restricted to localhost or authenticated connections"})
+            } else if action == "quota_refresh" {
+                match serde_json::from_value::<super::mcp_agent_action::AgentAction>(args.clone()) {
+                    Ok(super::mcp_agent_action::AgentAction::QuotaRefresh { key }) => {
+                        match crate::provider_quota_transport::refresh(state, &key).await {
+                            Ok(view) => to_json_or_error(view),
+                            Err(error) => serde_json::json!({"error": error}),
+                        }
+                    }
+                    _ => {
+                        serde_json::json!({"error":"quota_refresh requires a key from agent quotas"})
+                    }
+                }
             } else if action == "wait" {
                 handle_agent_wait(state, args, mcp_session_id).await
             } else if agent_action_requires_blocking_pool(action) {
@@ -1085,7 +1107,20 @@ pub(super) async fn mcp_post(
     Json(mut body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     let method = body["method"].as_str().unwrap_or("");
-    let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    // JSON-RPC notifications never have a response, even for an unknown method.
+    // Do this before request dispatch so a notification cannot run a request handler.
+    if body.get("id").is_none() {
+        if method == "notifications/cancelled"
+            && body["jsonrpc"] == "2.0"
+            && let Some(key) =
+                maccontrol_request_key(&state, &headers, &body["params"]["requestId"])
+            && let Some(call) = state.mcp.maccontrol_calls.get(&key)
+        {
+            call.store(true, std::sync::atomic::Ordering::Release);
+        }
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = body["id"].clone();
 
     match method {
         "initialize" => {
@@ -1161,6 +1196,10 @@ pub(super) async fn mcp_post(
                     .filter(|s| !s.is_empty())
                     .or(ancestry_identity.as_deref()),
             );
+
+            if headers.contains_key(super::mcp_transport_peer::BOT_FORK_HEADER) {
+                state.mcp.bot_forks.insert(session_id.clone());
+            }
 
             // One record per handshake. `initialize` happens once per client
             // connection, so this is not a hot path, and it is the only evidence
@@ -1267,17 +1306,6 @@ pub(super) async fn mcp_post(
             .into_response()
         }
 
-        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
-        "notifications/cancelled" if body["jsonrpc"] == "2.0" && body.get("id").is_none() => {
-            if let Some(key) =
-                maccontrol_request_key(&state, &headers, &body["params"]["requestId"])
-                && let Some(call) = state.mcp.maccontrol_calls.get(&key)
-            {
-                call.store(true, std::sync::atomic::Ordering::Release);
-            }
-            StatusCode::ACCEPTED.into_response()
-        }
-
         // Standard MCP liveness request. The bridge uses this instead of
         // rebuilding and serializing the complete tools/list payload every
         // three seconds per terminal.
@@ -1382,6 +1410,13 @@ pub(super) async fn mcp_post(
                         .get(TUIC_SESSION_HEADER)
                         .and_then(|v| v.to_str().ok()),
                 );
+            }
+
+            // Again here: a restarted app gives a known session no new handshake.
+            if let Some(sid) = session_id_str.as_deref()
+                && headers.contains_key(super::mcp_transport_peer::BOT_FORK_HEADER)
+            {
+                state.mcp.bot_forks.insert(sid.to_owned());
             }
 
             let params = &body["params"];
@@ -1735,6 +1770,7 @@ pub(super) async fn mcp_delete(
 pub(super) fn end_mcp_session(state: &AppState, sid: &str) {
     state.settings_policy.disconnect_mcp(sid);
     state.mcp.sessions.remove(sid);
+    state.mcp.bot_forks.remove(sid);
     // Now that an identity can have co-owners, teardown has to read the
     // survivor list and act on it as one step: a bridge joining in the middle
     // would otherwise re-create the routes this loop is about to delete and be

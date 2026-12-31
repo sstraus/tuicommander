@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { t } from "../../../i18n";
 import type { WorkItemProvider } from "../../../plugins/workItemProvider";
 import { workItemLinksStore } from "../../../stores/workItemLinks";
 import type {
@@ -8,10 +9,10 @@ import type {
 	WorkItemRef,
 } from "../../../types/work-items.gen";
 import { Button } from "../../ui/Button";
-import { GatewayNotice } from "../../ui/GatewayNotice";
 import { Input } from "../../ui/Input";
 import { Select } from "../../ui/Select";
 import { Switch } from "../../ui/Switch";
+import { TasksLoadState, TasksState } from "../TasksState";
 import { filterOptions, loadFilterChoices } from "./filterChoices";
 import { TaskRows } from "./TaskRows";
 import s from "./tasksList.module.css";
@@ -272,38 +273,48 @@ export function TasksList(props: TasksListProps) {
 					</div>
 				)}
 			</Show>
-			<div class={s.status} role="status" aria-live="polite">
-				{model.state().loading ? "Loading tasks…" : itemsLabel()}
-				<Show when={!model.state().loading && provider() && model.state().local}>
-					<span>All items loaded</span>
-				</Show>
-				<Show when={model.state().stale}>
-					<span class={s.stale}>Stale results</span>
-				</Show>
-				<GatewayNotice limit={model.state().limit} stale={model.state().stale} cachedAt={model.state().cachedAt} />
-				<Show when={model.state().error && !model.state().limit}>
-					<span class={s.error}>{model.state().error}</span>
-					<Button type="button" onClick={() => void model.refresh()}>
-						Retry
-					</Button>
-				</Show>
-			</div>
+			<Show when={provider() && (!model.state().error || model.state().items.length > 0) && !model.state().loading}>
+				<div class={s.status} role="status" aria-live="polite">
+					{itemsLabel()}
+					<Show when={model.state().local && !model.state().error}>
+						<span>All items loaded</span>
+					</Show>
+				</div>
+			</Show>
+			<TasksLoadState
+				loading={model.state().loading}
+				error={model.state().error}
+				hasData={model.state().items.length > 0}
+				cachedAt={model.state().cachedAt}
+				limit={model.state().limit}
+				onRetry={() => void model.refresh()}
+				disabled={props.visible === false}
+			/>
 			<Show when={!provider()}>
 				<p class={s.empty}>Install a work-item provider to show tasks.</p>
 			</Show>
 			<Show when={provider() && !model.state().loading && !shownItems().length && !model.state().error}>
-				<p class={s.empty}>No tasks match this query.</p>
+				<TasksState
+					kind="empty"
+					title={t("tasks.states.noTasks", "No tasks match this query")}
+					description={t(
+						"tasks.states.noTasksDescription",
+						"Change the search, preset or filters, or create a task in your provider.",
+					)}
+				/>
 			</Show>
-			<TaskRows
-				repoPath={props.repoPath}
-				items={shownItems()}
-				groups={shownGroups()}
-				loading={model.state().loading}
-				resetKey={[query(), linkedOnly()]}
-				linkedBranch={linkedBranch}
-				selected={props.selected}
-				onOpen={props.onOpen}
-			/>
+			<Show when={shownItems().length > 0}>
+				<TaskRows
+					repoPath={props.repoPath}
+					items={shownItems()}
+					groups={shownGroups()}
+					loading={model.state().loading}
+					resetKey={[query(), linkedOnly()]}
+					linkedBranch={linkedBranch}
+					selected={props.selected}
+					onOpen={props.onOpen}
+				/>
+			</Show>
 			<Show when={model.state().nextCursor}>
 				<Button
 					class={s.more}

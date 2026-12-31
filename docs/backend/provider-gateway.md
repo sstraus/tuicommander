@@ -8,6 +8,20 @@ production code sends to a GitHub host outside it.
 This document describes the gateway as built. Limits of the plan that are not
 implemented are listed in [Not wired](#not-wired).
 
+## Connection recovery
+
+The shared provider client and the plugin-egress, no-redirect and limited-redirect
+clients use the same HTTP/2 liveness settings: a ping every 10 seconds, a
+5-second acknowledgement timeout, including idle connections. An unanswered ping
+closes the pooled connection so a later request can open a new one. The existing
+connect and request timeouts still apply; a request timeout alone cancels its
+stream and can leave the shared HTTP/2 connection available for reuse.
+
+Host failure memory is shared across these pools. A paused-host error names the
+host and rounds the remaining pause up to whole seconds. It explains that the
+next request after the pause will try the network again; it does not promise to
+schedule an automatic retry for a caller that has no polling loop.
+
 ## Layout
 
 | Path | Contents |

@@ -16,7 +16,7 @@ export default defineConfig({
 export * from "/src/transport.ts";
 export const isTauri = () => false;
 export async function rpc(command) {
- if (command === 'list_open_markdown_tabs') return Array.from({length:14}, (_,i) => ({id:'md-'+i,title:'document-'+i+'.md',relative_path:'docs/document-'+i+'.md',absolute_path:'/repo/docs/document-'+i+'.md',fs_root:'/repo'}));
+ if (command === 'list_open_markdown_tabs') return Array.from({length:14}, (_,i) => ({id:'md-'+i,title:'document-'+i+'.md',relative_path:'docs/document-'+i+'.md',folder:'docs',absolute_path:'/repo/docs/document-'+i+'.md',fs_root:'/repo'}));
  if (command === 'get_session_usage') {
   const mode = new URLSearchParams(location.search).get('state');
   if (mode === 'loading') return new Promise(() => {});

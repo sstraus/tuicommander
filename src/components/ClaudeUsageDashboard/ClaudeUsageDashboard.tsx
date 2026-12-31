@@ -436,7 +436,10 @@ const UsageChart: Component<{ timeline: TimelinePoint[]; days: number }> = (prop
 // Component
 // ---------------------------------------------------------------------------
 
-export const ClaudeUsageDashboard: Component<{ sessionId?: string | (() => string | undefined) }> = (props) => {
+export const ClaudeUsageDashboard: Component<{
+	sessionId?: string | (() => string | undefined);
+	visible?: () => boolean;
+}> = (props) => {
 	const selectedSessionId = () => (typeof props.sessionId === "function" ? props.sessionId() : props.sessionId);
 	const quota = () =>
 		selectedSessionId()
@@ -517,6 +520,7 @@ export const ClaudeUsageDashboard: Component<{ sessionId?: string | (() => strin
 
 	// Re-fetch stats and timeline whenever scope changes.
 	createEffect(() => {
+		if (props.visible?.() === false) return;
 		const currentScope = scope();
 		setLoading(true);
 		void refreshStatsAndTimeline(currentScope).finally(() => {
@@ -524,14 +528,11 @@ export const ClaudeUsageDashboard: Component<{ sessionId?: string | (() => strin
 		});
 	});
 
-	// Auto-refresh every 5 minutes
-	const timer = setInterval(
-		() => {
-			void refreshStatsAndTimeline(scope());
-		},
-		5 * 60 * 1000,
-	);
-	onCleanup(() => clearInterval(timer));
+	createEffect(() => {
+		if (props.visible?.() === false) return;
+		const timer = setInterval(() => void refreshStatsAndTimeline(scope()), 5 * 60 * 1000);
+		onCleanup(() => clearInterval(timer));
+	});
 
 	// Computed data for rate limit cards.
 	// `key` matches the `representative_claim` header value so we can flag the bottleneck bucket.

@@ -16,6 +16,7 @@ const flow = (participants: ProgressFlow["participants"], events: ProgressFlow["
 	project: "/r",
 	participants,
 	events,
+	warnings: [],
 	truncated: false,
 });
 

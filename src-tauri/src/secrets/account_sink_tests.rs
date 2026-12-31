@@ -20,7 +20,7 @@ fn input(provider: &str, host: &str) -> NewAccount {
 
 fn open(store: &SecretStore, request: account_sink::Request) -> Form {
     let form = store
-        .open_with_sink(account_sink::form().unwrap(), Some(request))
+        .open_with_sink(account_sink::form().unwrap(), Some(Sink::Account(request)))
         .unwrap();
     // Production forms::ask_with_sink registers this label before creating the
     // window; Tauri supplies the actual caller label to secret_form_submit.

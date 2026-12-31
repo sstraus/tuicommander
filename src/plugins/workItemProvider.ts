@@ -15,6 +15,13 @@ import type {
 	WorkItemSavedFilter,
 } from "../types/work-items.gen";
 
+/** Provider-owned names and completed search scope for the host Board status UI. */
+export interface WorkItemBoardDiscovery {
+	readonly concept: string;
+	/** Owners actually searched by the last successful discovery, not inferred from returned boards. */
+	readonly owners: readonly string[];
+}
+
 export interface WorkItemProvider {
 	readonly providerId: string;
 	readonly accountId: string;
@@ -22,6 +29,8 @@ export interface WorkItemProvider {
 	readonly fields: readonly WorkItemFieldSchema[];
 	readonly savedFilters: readonly WorkItemSavedFilter[];
 	readonly boards: readonly WorkItemBoard[];
+	/** Read after listBoards resolves; getters may expose updated discovery scope. */
+	readonly boardDiscovery?: WorkItemBoardDiscovery;
 	/** Optional read-only discovery when the Board view opens. */
 	listBoards?(signal?: AbortSignal): Promise<WorkItemBoard[]>;
 	/** Optional account-scoped user search for create fields; results contain provider user IDs. */

@@ -54,6 +54,20 @@ fn scroll_up() {
     assert_eq!(grid[Line(9)].occ, 0);
 }
 
+// Backport of upstream 32edde84: a scroll inside a region with fixed top lines
+// adds no history, so it must not push the display offset past the history.
+#[test]
+fn scroll_region_keeps_display_offset_inside_history() {
+    let mut grid = Grid::<usize>::new(10, 1, 100);
+    grid.scroll_up(&(Line(0)..Line(10)), 2);
+    grid.scroll_display(Scroll::Delta(1));
+
+    grid.scroll_up(&(Line(1)..Line(10)), 5);
+
+    assert_eq!(grid.history_size(), 2);
+    assert_eq!(grid.display_offset(), 1);
+}
+
 // Scroll down moves lines downward.
 #[test]
 fn scroll_down() {

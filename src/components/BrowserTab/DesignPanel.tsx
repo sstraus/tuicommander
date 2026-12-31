@@ -1,7 +1,9 @@
 import { type Component, createEffect, createSignal, For, on, Show } from "solid-js";
 import { t } from "../../i18n";
 import { appLogger } from "../../stores/appLogger";
+import p from "../shared/panel.module.css";
 import { Button } from "../ui/Button";
+import { IconClose } from "../ui/PanelWindowControls";
 import { Select } from "../ui/Select";
 import { Textarea } from "../ui/Textarea";
 import { browserDesign, browserDesignAgents, type DesignAgent, type DesignView } from "./browserClient";
@@ -16,6 +18,7 @@ export const DesignPanel: Component<{
 	view: DesignView;
 	error?: string;
 	onView: (view: DesignView) => void;
+	onClose: () => void;
 }> = (props) => {
 	const [agents, setAgents] = createSignal<DesignAgent[]>([]);
 	const [agent, setAgent] = createSignal("");
@@ -51,11 +54,22 @@ export const DesignPanel: Component<{
 
 	return (
 		<aside class={s.panel} aria-label={t("browserTab.design.title", "Design feedback")} data-testid="design-panel">
-			<div class={s.header}>
-				<span class={s.title}>{t("browserTab.design.title", "Design feedback")}</span>
-				<Show when={props.view.cards.length > 0}>
-					<span class={s.badge}>{props.view.cards.length}</span>
-				</Show>
+			<div class={p.header}>
+				<div class={p.headerLeft}>
+					<span class={p.title}>{t("browserTab.design.title", "Design feedback")}</span>
+					<Show when={props.view.cards.length > 0}>
+						<span class={p.fileCountBadge}>{props.view.cards.length}</span>
+					</Show>
+				</div>
+				<Button
+					shape="icon"
+					variant="ghost"
+					title={t("browserTab.design.close", "Close")}
+					aria-label={t("browserTab.design.close", "Close")}
+					onClick={props.onClose}
+				>
+					<IconClose />
+				</Button>
 			</div>
 			<div class={s.content}>
 				<Show when={props.view.armed}>

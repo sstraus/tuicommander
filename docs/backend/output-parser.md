@@ -5,12 +5,27 @@
 Parses terminal output to detect structured events: rate limits, status lines, PR URLs, and progress indicators.
 
 For mobile choices, `choice-prompt` includes an optional `selection_mode`.
-The Claude-specific Ink AskUserQuestion parser requires a full-bleed
-`Enter to select` footer and reads numbered options across description rows;
-it emits `navigate-enter`, so the client sends arrow keys followed by Enter.
+The Claude-specific Ink AskUserQuestion parser uses the shared native-frame
+readout and reads numbered options across description rows. Single-choice forms
+emit `navigate-enter`; checkbox forms emit `toggle-enter`, which keeps native
+digit toggles and a separate Submit action. For Claude, Enter on a numbered
+checkbox option toggles it; Submit moves to the unnumbered Submit row before
+Enter. The shared readout keeps that row and its `enter to confirm` footer
+readable, with checkbox mode retained from the option labels and no numbered
+option highlighted. The footer's action tokens admit
+question-switch hints without changing the selected question. A clipped form
+keeps navigation controls rather than inventing answers that are offscreen.
 Other numbered confirmations retain their existing key selection path. The
 screen trim keeps an open Ink dialog intact because its highlighted option
 also begins with the composer glyph `❯`.
+
+Every native frame can end with one closing horizontal rule, with an optional
+label, below its footer. Blank rows can stand between them when a shorter step
+of a form replaces a taller one. The shared frame reader still requires the
+selected numbered options, title and footer. Any other nonblank row below the
+frame rejects it. Choice normalization ends at that proven footer;
+it does not treat the closing rule as another option or as command text.
+The command readout still requires owned, matching hook receipts.
 
 Terminal-grid row snapshots retain the base character and all stored zero-width
 characters. A combining mark received in a later PTY chunk marks its base cell
@@ -21,6 +36,11 @@ A Codex interrupt banner beside the live composer can close native busy only
 while a host-requested interrupt is pending. The existing interrupted-screen
 transition retires native busy as well as shell busy; historical banners and
 still-working screens do not override native activity (#2961-8724).
+
+Codex command approvals use the same choice parser. The exact native approval footer
+permits wrapped option labels; the projected title keeps Environment, Reason and the
+command below the question. Approval choices expose their native `y`, `p` and `esc`
+keys. The shared choice sender encodes `esc` as Escape without appending Enter.
 
 ## Usage
 
@@ -202,16 +222,18 @@ same transition retires the native tool and wait records and publishes the new
 tool value.
 
 A `progress type=blocked` report from an agent with a live PTY emits a
-confident `question` with `source: "progress-blocked"`, and the reducer records
-that source on the awaiting evidence. When the same PTY later reports `done`, or
-journals a `delegated` hand-off, `emit_progress_entry` emits
-`progress-superseded` for that PTY. A successfully submitted queued user command
-also emits this event: an idle progress wait accepts the user's queued answer,
-while native dialogs still own their controls. A late blocked report cannot
-replace existing confident native awaiting evidence. The reducer clears the badge only when the
-current awaiting evidence still has the `progress-blocked` source: a dialog, a
-choice prompt or another confident question records a different source and
-stays awaiting. A new `blocked` report replaces the question text.
+confident `question` with `source: "progress-blocked"`. The reducer stores it as the
+declared question of the session, apart from the awaiting evidence of the screen. The
+session snapshot publishes it as `awaiting_input` with its text while no dialog and no
+confident native question is open. A dialog hides it but does not replace it. A new
+`blocked` report replaces its text.
+
+`progress-superseded` clears the declared question and nothing else. `emit_progress_entry`
+emits it when the same PTY reports `done` or journals a `delegated` hand-off. The input
+and mail paths emit it for an answer; see
+[what counts as an answer](pty.md). `user-input` and `protocol-question-cleared` do not
+clear the declared question, except when the source of the second is `agent-exit` or
+`process-exit`.
 
 ### Raw Capture Regression Fixtures
 
@@ -293,7 +315,8 @@ Native Claude transport/auth and Codex stream errors match short anchored
 failure prefixes, not the complete English sentence. Rendered physical rows are
 joined with newlines, so a narrow pane can split the remaining sentence.
 Claude's friendly auth/transport signatures accept an unadorned row with at
-most two leading spaces or an assistant `⏺` bullet. A tool receipt `⎿`, a
+most two leading spaces or an assistant `⏺` bullet. The transport signature also
+accepts `∷`, which Claude 2.1.358 draws before a lost connection (#3846-633b). A tool receipt `⎿`, a
 tab-indented row, or a continuation with four or more spaces quotes another
 process and cannot set an agent failure. The recorded expanded tool transcript
 `claude-tool-auth-output-2429.tcap` covers archived auth and transport diagnostics
@@ -319,14 +342,14 @@ parameters, not invented captured transcripts. Pattern names refer to
 | Claude: interrupted response | `API Error: Connection lost mid-response. The response above may be incomplete.`; `API Error: Connection lost before a response was produced. Try again.` | `claude-transport-error` |
 | Claude: stalled response | `API Error: The response stopped arriving. The response above may be incomplete.`; `API Error: The response stalled before a response was produced. Try again.` | `claude-transport-error` |
 | Claude: broken stream | `API Error: Server error mid-response. The response above may be incomplete.`; `API Error: Part of the response never arrived. The response above may be incomplete.`; `API Error: The response stream was malformed. The response above may be incomplete.`; the last two also have `and no response was produced. Try again.` variants | `claude-transport-error` |
-| Claude: timeout and connection refusal | `API Error: Request timed out` or `API Error: Request timed out. Check your internet connection and proxy settings`; `API Error: Connection dropped ({code})`; `API Error: Connection refused — a firewall or proxy may be blocking it ({code})`; `API Error: Unable to connect to API. Check your internet connection` | `claude-transport-error` |
+| Claude: timeout and connection refusal | `API Error: Request timed out` or `API Error: Request timed out. Check your internet connection and proxy settings`; `API Error: Connection dropped ({code})`; `API Error: Connection refused — a firewall or proxy may be blocking it ({code})`; `API Error: Unable to connect to API. Check your internet connection`; `API Error: Can't reach the API server — check your internet or DNS ({code})` | `claude-transport-error` |
 | Claude: 5xx after native retry | `API Error: {formatted_error}. This is a server-side issue, usually temporary — try again in a moment.{status_link}`; JSON variant contains `"type":"api_error"` | Existing `claude-server-error-friendly` for a status-prefixed formatter, or `claude-api-error` for JSON |
 | Claude: authentication refusal | `Invalid API key · Fix external API key`; `Invalid auth token · Fix external auth token`; `Authentication required · Sign in again to continue`; JSON contains `"type":"authentication_error"` | `claude-auth-friendly` / existing `claude-auth-error` |
 | Codex: final stream or timeout failure | `■ stream disconnected before completion: {cause}`; `■ request timed out` | `codex-native-transport` |
 | Codex: retry exhaustion / 5xx | `■ exceeded retry limit, last status: {status}{request_id}`; `■ unexpected status {status}: {body}` (5xx) | `codex-native-transport`; legacy `stream error: exceeded retry limit, last status: ...` remains supported |
 | Codex: auth refusal | `■ unexpected status {status}: {body}` or `■ exceeded retry limit, last status: {status}{request_id}` with 401/403 | `codex-native-auth` |
 | Codex: intermediate retry | `ErrorNotification.will_retry=true` calls `on_stream_error` and updates the status indicator; it does **not** create the `■` history cell | No new error match for the status-indicator text |
-| ego: final connection loss, timeout, 5xx or auth | OSC 777 `notify;εgo;{cause}; review the output, then send a new prompt to continue`, followed by OSC 7770 `state=idle` | `ego-provider-failure`; HTTP 401/403 causes classify as auth, others as server |
+| ego: final connection loss, timeout, 5xx or auth | OSC 777 `notify;εgo;{cause}; send a new prompt to continue` (older versions: `; review the output, then send …`), followed by OSC 7770 `state=idle` | `ego-provider-failure`; HTTP 401/403 causes classify as auth, others as server |
 | ego: startup auth refusal | `εgo: the provider returned HTTP {status}: {cause}` with 401/403 | `ego-startup-auth` |
 | ego: intermediate retry | OSC 7770 `ego-recovery={...}` (`waiting` / `retrying`), then `clear` | Existing provider-recovery overlay, not ApiError |
 | ego: turn refused by its own request (preflight gap) | OSC 7770 `error={message}` (`;` sent as `,`), then `state=error`, on every refused turn; a bare `state=error` keeps the last message | Not ApiError: the PTY reader sets `last_error` and the `agent_state=error` input before the idle edge. Peer mail wakes, notices, orchestrator wakes, MCP agent submits, guarded automated input and API auto-retry type nothing until a submitted user line or native `busy`/`prompt`. Human replies and queued Compose commands still pass. `busy` clears `last_error` (#3011-1784) |
@@ -561,7 +584,7 @@ Emitted by the reader thread on real-output→busy and idle transitions. The fro
 
 The backend foreground probe enables agent parsing for hand-launched agents in both desktop and headless sessions. HTTP foreground queries update the same stored identity. Screen activity cached before identity discovery is reclassified when that identity changes.
 
-Goose replies are append-only below the submitted prompt. The PTY reader preserves those changed rows instead of trimming them as fixed composer chrome. This lets the reply prove consumption before a stable Ready screen closes the submitted turn; no protocol-stale timeout is needed (#1812-022d).
+Goose replies are append-only below the submitted prompt. The PTY reader preserves those changed rows instead of trimming them as fixed composer chrome. This lets the reply prove consumption before a stable Ready screen closes the submitted turn; no protocol-stale timeout is needed (#1812-022d). The phone screen and the `last_text` of a child report keep the goose reply too, and cut only a composer that is the last row (#3890-a070).
 
 
 Ordinary output and spinner repaints cannot override a protocol idle marker.
@@ -621,7 +644,7 @@ ParsedEvent::ChoicePrompt {
 
 **Claude multi-question forms:** every tab (`← ☒ Lista  ☐ Branch  ✔ Submit →`) parses as its own prompt. The closing Submit review has no `Enter to select` footer, so `parse_claude_ask_user_question` anchors on the column-zero tab bar and ends at the next separator row (`claude-askuser-multi-question-20261012.tcap`). The mobile choice buttons re-arm whenever the prompt title or labels change, not only when the prompt disappears.
 
-**Flow:** the payload is stored on `SessionState.choice_prompt` and dispatched via `pluginRegistry.dispatchStructuredEvent("choice-prompt", …)`. Animated status-line updates preserve the prompt and its `awaiting_input` lifecycle; resolution, disappearance, replacement, and PTY exit clear it. A disappearing or resolved dialog emits `choice-cleared` so frontend and plugin consumers do not retain stale state. Single-key replies should go through `sendPtyKey()` in `src/utils/sendCommand.ts`, never raw `text + \r`.
+**Flow:** the payload is stored on `SessionState.choice_prompt` and dispatched via `pluginRegistry.dispatchStructuredEvent("choice-prompt", …)`. Animated status-line updates preserve the prompt and its `awaiting_input` lifecycle; resolution, disappearance, replacement, and PTY exit clear it. A disappearing or resolved dialog emits `choice-cleared` so frontend and plugin consumers do not retain stale state. Native replies go through `sendNativeChoice()` in `src/utils/sendNativeChoice.ts`; one guarded key list preserves the whole answer across repaints.
 
 The mobile session header opens a queued Codex question with `Shift+Left`. Before it opens, Codex exposes a waiting signal but not the option labels; after the panel renders, `ChoicePrompt` supplies the title and options to the session list and detail overlay. A free-form answer goes to the opened panel's PTY composer, not the atomic idle-agent submission route.
 
@@ -631,11 +654,29 @@ Observed Codex prompt forms and evidence:
 |------|---------------|-----------|
 | `request_user_input` choices and `Other` | `codex-native-question-2026.tcap`; `captured_codex_0162_question_reaches_answer_controls` replays input/output through the real accumulator | A queued waiting signal appears first. `Shift+Left` opens the panel; `parse_choice_prompt` recognizes its `Queued follow-up inputs` heading, title, numbered options, and `⌃]` / `⇧→` footer. |
 | Command approval | `codex-0.157.1-approval-cancel.tcap`; `codex_canceled_approval_capture_clears_the_waiting_badge` replays an `Action Required` approval and Esc cancellation | The approval title sets the waiting question; the current screen and cancellation logic in `pty.rs` clear it when Codex returns to its composer. This capture does not establish that the approval uses the queued follow-up panel. |
+| MCP tool approval | Real 0.180.0 `mcp-live`, `mcp-two-options`, `mcp-escape`, `mcp-cancel` and `mcp-allow` captures for 3723; the incident is retained from its recovered original capture | The shared native dialog readout requires the live `Field N/M` frame, selected numbered option and `enter to submit \| esc to cancel` footer. `parse_choice_prompt` exports the real tool question, numeric keys, descriptions and navigate/Enter controls. The normal choice lifecycle owns retention and clearing; title animation is not the dialog identity. |
+| Command approval (0.180.0) | `codex-0.180.0-command-escape-3723.tcap` | The existing command-approval parser preserves `Yes, proceed` with native `y`/`p`/`esc` keys and the command metadata. |
+
+With open notes the Codex form below ends with `tab or esc to clear notes | enter to submit
+answer`. `parse_codex_question_notes` reads it as a confident question with the title of the
+form and no options, because it takes text (`codex-0.180.0-question-notes-3897.tcap`). The
+options come back when the notes close.
+
+A form with more than one question adds `←/→ to navigate questions` to its footer, and Enter
+reads `enter to submit all` on the last question, also in its notes. The counter is only
+`Question 2/2` when no question is open. The prompt always holds the question on the screen.
+A form submitted with an open question asks `Submit with unanswered questions?` with `Proceed`
+and `Go back`. There a digit only selects and Enter confirms, so this prompt has no
+`dismiss_key`: clients then add Enter to the key, and a digit alone does not end the wait
+(`codex-0.180.0-two-questions-3894.tcap`, also at 60 columns).
 
 The distinct `/plan` form uses `Question N/M (K unanswered)` above the title and
 `tab to add notes | enter to submit answer | esc to interrupt` below its options.
-The footer can also use three native rows (tab, enter, esc), with an optional
-`option N/M |` prefix on the notes row. Both anchors and contiguous keys starting
+The footer can also use two or three native rows, with an optional
+`option N/M |` prefix on the notes row. A long question wraps below its counter; the title
+joins its rows. After one minute Codex adds `· auto-resolves in …` to the counter row and
+cuts that text at the terminal width. The question is still open then
+(`codex-0.180.0-question-50-columns-3893.tcap`). Both anchors and contiguous keys starting
 at 1 are required. Only the complete final footer enables continuation rows;
 wrapped answers and descriptions keep their separate native columns. Descriptions in the
 second column become option hints, not answer labels. Numeric answers submit
@@ -840,11 +881,11 @@ wake. Other agents retain their existing uncertain-write recovery contracts.
 
 The terminal ego CLI reports human-question waits with OSC 7770 awaiting and resumes busy after settlement. TUIC recognizes ego selectors by their exact single-choice or multiple-choice footer and a highlighted numbered option. Footer matching ignores whitespace so a narrow terminal can wrap in the middle of a word. The complete footer must end the active surface: only blank rows may follow it. Answered selectors retained above newer output, a spinner or a composer do not establish a question. A real 12-row ego capture covers the answered selector and next ordinary submission. Single-choice uses `navigate-enter`; multiple-choice uses `toggle-enter`, preserves the visible `[ ]`/`[x]` marks, and submits only on explicit Enter. Changed checkbox labels update the existing choice state. After protocol busy clears an answered ego selector, repainting the same retained title and options cannot re-arm it without a fresh native wait. A different signature or disappearance followed by a new dialog remains detectable. During a confident ego wait, a free-text modal above an empty `>` row supplies the question text without creating numbered choices. An empty composer alone never establishes a question, and a busy spinner is rejected. Desktop and mobile read the same accumulated state; mobile opens the full question card on demand and uses the existing composer for free-text replies. The recorded 1973 captures cover each form at 120 and 44 columns. A fresh-session output-ring export also covers startup/help rows contiguous with the free-text modal. Free-text extraction stops at the nearest blank, separator, startup banner or shortcut-help row, preserving wrapped question rows below it. Opening the mobile card does not change the explicit human-reply transport or stream the draft into the PTY.
 
-Selector and free-text title extraction share boundaries at `εgo:` diagnostics, submitted composer rows and native working rows. Wrapped question text below the boundary remains intact. Default-mode CLI approvals use a separate strict surface: an `Allow …?` title, a `Risk:` row and the native `y/a/n/e/d` controls. Refusing with `n` replaces the buttons with the CLI explanation prompt; Enter then settles the wait. Real captures cover selector titles and the refusal path, not edit/details or persistent approval actions.
+Selector and free-text title extraction share boundaries at `εgo:` diagnostics, submitted composer rows, native working rows and startup notices (`! mcp …`, with its rows indented by 11 columns, `ego-0.5.9-question-below-notice-3893.tcap`). Wrapped question text below the boundary remains intact. Default-mode CLI approvals use a separate strict surface: an `Allow …?` title (`Child <name>: Allow …?` for a child agent), a `Risk:` text and the native `y/g/a/n/k/e/d` controls, of which `g`, `a` and `k` are optional. Refusing with `n` replaces the buttons with the CLI explanation prompt; Enter then settles the wait. Real captures cover selector titles and the refusal path, not edit/details or persistent approval actions.
 
 Default-mode approval titles can contain explicit CRLF continuation rows. The parser joins the contiguous `Allow` title immediately before `Risk:` without crossing a question boundary, and still requires the exact native controls. Each empty-title ego OSC awaiting marker establishes a fresh wait; content dedup must not depend on whether an earlier approval produced a choice prompt or changed rows. The `ego-mcp-questions-2088-2089.tcap` recording covers three MCP approvals, including both bare-key and key-plus-Enter answers.
 
-Approval controls can span more than two physical rows, including explicit newlines inside a remembered-rule label. The parser finds the last `Risk:` row and reads the complete footer below it, instead of assuming a fixed height. It still requires the ordered `y/a/n/e/d` controls and a final `[d] details` control, so newer output after an approval does not expose historical buttons. `ego-wrapped-approval-2102.tcap` records a wrapped printf approval answered through the mobile question card, followed by native busy and successful command output.
+Approval controls can span more than two physical rows, including explicit newlines inside a remembered-rule label. The parser finds the last `Risk:` row and reads the complete footer below it, instead of assuming a fixed height. The Risk text can wrap, so the footer starts at the first row with `[y]` (`ego-0.5.9-permission-50-columns-3893.tcap`). It still requires the ordered `y/n/e/d` controls, with `g`, `a` and `k` in their places when ego offers them, and a final `[d] details` control, so newer output after an approval does not expose historical buttons. `ego-wrapped-approval-2102.tcap` records a wrapped printf approval answered through the mobile question card, followed by native busy and successful command output.
 
 Ego enforced-approval buttons also send only their native key. In particular, `n` opens the refusal explanation without an appended Enter that would immediately settle it.
 
@@ -862,12 +903,16 @@ ESC ]7770;ego-recovery=clear BEL
 ```
 
 `ESC \` is also a valid terminator. The value is compact JSON, not base64.
-Only detected ego PTY sessions accept this status. The value is at most 256
-UTF-8 bytes. The object has exactly these fields: `phase` is `waiting` or
+Only detected ego PTY sessions accept this status. The value is at most 2048
+UTF-8 bytes. The object has these fields: `phase` is `waiting` or
 `retrying`; `attempt` is an integer in `1..=4294967295`; `next_attempt_ms` is
 an integer Unix epoch millisecond timestamp in `0..=8640000000000000` for
 `waiting`, and must be null for `retrying`. Unknown fields, invalid values,
 and oversized payloads are ignored without changing the previous snapshot.
+An optional `cause` carries the latest host-safe provider error (at most 1024
+UTF-8 bytes, without control characters). Numeric-only snapshots from older ego
+versions remain valid. A retry-dispatch snapshot without `cause` retains the last
+error until recovery clears; it does not restart the continuous-recovery clock.
 The producer sends a complete snapshot whenever its recovery phase, attempt,
 or next attempt changes. `clear` explicitly removes recovery. Busy/idle
 OSC 7770 state markers and shell OSC 133 A also remove recovery, so a stale
@@ -881,6 +926,16 @@ signal. Consumers show the phase, attempt, next attempt time and a countdown;
 a countdown reaching zero does not invent a successful recovery. Force retry
 submits `/retry` once to that same PTY through the normal agent-aware command
 submission path. It does not attach ACP or launch another ego process.
+
+Managed children in continuous provider recovery get one `child_report` mail to
+their existing parent after five minutes, with child identity, the host's recovery
+start timestamp and latest provider cause. Older snapshots that lack the cause
+say it is unavailable rather than attributing an unrelated terminal error to the
+provider. Recovery remains an overlay on an owned running turn: the supervisor
+stage is `recovering`, no turn is ended or submitted, and the 24-hour provider
+retry horizon is unchanged. Clearing recovery re-arms a later outage. The
+maintenance sweep owns timing and deduplication; no model response is required.
+
 
 ## Codex native session identity
 
@@ -1021,8 +1076,9 @@ consumers; frontend terminal cell geometry stays synchronous and local.
 `pty::first_run_dialog_text` reads native startup controls once per changed
 screen, using the shared answer-footer module. `pty/startup_dialog.rs` classifies
 that readout for Claude confirmation controls (`Esc to cancel`, `Esc to disable`,
-and `Esc to exit`), Codex Folder access, and Codex Hooks need review
-(`enter confirm · esc skip`). Hook review produces `hook_trust` and is not
+and `Esc to exit`, in any letter case), Codex Folder access, and Codex Hooks need review
+(`enter confirm · esc skip`), and the Codex new-model dialog
+(`enter/esc confirm · ^c quit`, kind `new_model`). Hook review produces `hook_trust` and is not
 eligible for an automatic managed answer.
 It requires the selected answer and the live bottom footer, not a quoted trust
 question in the transcript. The readout enriches the existing question event

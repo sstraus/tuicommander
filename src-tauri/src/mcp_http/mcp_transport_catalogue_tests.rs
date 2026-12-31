@@ -16,7 +16,8 @@ fn every_tool_caller(state: &Arc<AppState>) -> Option<&'static str> {
 }
 
 /// Catches: Anthropic rejects advertised action contracts with root combinators,
-/// including schemas returned through lazy search and exact lookup.
+/// including schemas returned through lazy search and exact lookup; also catches
+/// a nested required field with no declared property (the agent quota key).
 #[test]
 fn advertised_native_schemas_have_no_root_combinators() {
     let state = test_state();
@@ -28,8 +29,37 @@ fn advertised_native_schemas_have_no_root_combinators() {
     }
     rebuild_tool_search_index(&state);
     let mut failures = Vec::new();
+    fn check_required(schema: &serde_json::Value, path: &str, failures: &mut Vec<String>) {
+        match schema {
+            serde_json::Value::Object(object) => {
+                if let Some(required) = object.get("required").and_then(serde_json::Value::as_array)
+                {
+                    for field in required {
+                        let field = field.as_str().expect("required field name");
+                        if schema["properties"].get(field).is_none() {
+                            failures.push(format!("{path}: required {field} has no property"));
+                        }
+                    }
+                }
+                for (key, child) in object {
+                    check_required(child, &format!("{path}/{key}"), failures);
+                }
+            }
+            serde_json::Value::Array(array) => {
+                for (index, child) in array.iter().enumerate() {
+                    check_required(child, &format!("{path}/{index}"), failures);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut check = |surface: &str, tool: &serde_json::Value| {
         let schema = &tool["inputSchema"];
+        check_required(
+            schema,
+            &format!("{surface}/{}", tool["name"]),
+            &mut failures,
+        );
         // Catches: pruning removes `$defs`, then an indexing write re-inserts it as null (#2883-c897).
         if schema.get("$defs").is_some_and(|defs| !defs.is_object()) {
             failures.push(format!("{surface}: {} has non-object $defs", tool["name"]));
@@ -1288,7 +1318,7 @@ fn mcp_instruction_surface_bytes_stay_within_budget() {
         "response.spawn",
         serde_json::to_string(&spawn_response(
             "11111111-2222-3333-4444-555555555555",
-            "66666666-7777-8888-9999-000000000000",
+            Some("66666666-7777-8888-9999-000000000000"),
             "worker",
             1_700_000_000_000,
             Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),

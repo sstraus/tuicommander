@@ -1,4 +1,4 @@
-# Command Palette & Activity Dashboard
+# Command Palette & Agents tab
 
 ## Command Palette
 
@@ -92,71 +92,20 @@ With no work-item plugin installed, a pasted URL is searched like any other text
 
 ---
 
-## Activity Dashboard
+## Agents tab
 
-Open with `Cmd+Shift+A`, or click the **Agents** ticker in the status bar. You can also focus the ticker and press Enter or Space. Its cycle badge still advances to the next ticker.
-A real-time overview of all your terminal sessions.
-The overlay stays compact in the main window and fits narrow windows; detaching
-it keeps the same list in a separate window.
+Open it with `Cmd+Shift+A`, or click the **Agents** ticker in the status bar. You can also focus the ticker and press Enter or Space. Its cycle badge still advances to the next ticker.
 
-### What You See
+The right panel has two tabs. **Inbox** lists what needs you. **Agents** shows every session of every repository in one tree, and stays open while you work. Use the button in the panel header to move both tabs to a separate window.
 
-Terminals come first in **WORKING** and **IDLE** groups. Each group preserves its
-stable row order. The footer shows the terminal count and the working count.
+### What you see
 
-A collapsed alert strip appears only when there are actionable items: agent
-health reports and automation runs that failed or timed out in the last 24 hours.
-Expand it for one line per alert. Longer alert lists scroll inside the strip so
-terminal activity stays visible. **Go to session** opens the reported agent's
-available terminal. **Open run** opens the saved run record. Blocked agents also
-show their health state on their terminal row. Successful and skipped runs do not
-appear in the strip. **Recent runs** in the footer opens the Automations Runs view
-for older runs and other outcomes on the same host as the dashboard, even when
-a remote project is active. The detached dashboard has the same actions.
+- **Bots**: each bot with its workers
+- **Agents**: each coordinator with its workers under it, then the other agents. A worker that waits for you or is blocked stays under its coordinator
+- **Terminals**: shells without an agent
 
-Each terminal row shows:
+Each row shows the name, the state, the repository, the branch, the agent type, the intent and the time since the last activity. If there is no intent, it shows your last prompt. More lines show the current task, the running sub-tasks and the last error.
 
-| Column | Description |
-|--------|-------------|
-| **Terminal name** | The tab name |
-| **Agent type** | Detected agent (Claude, Codex, etc.) with brand icon |
-| **Status** | Current state with color indicator |
-| **Last activity** | Relative timestamp ("2s ago", "1m ago") — auto-refreshes |
+Click a row to open its terminal. Click the globe on a top-level row to add the terminal to the Global Workspace or remove it. Click an arrow to fold a block or a group.
 
-Spawned agent rows include a robot-head marker. Hover it to see the parent
-terminal's name, or "external agent" when its tab is unavailable.
-
-### Status Colors
-
-| Color | Meaning |
-|-------|---------|
-| Green | Agent is actively working |
-| Yellow | Agent is waiting for input |
-| Red | Agent is rate-limited (with countdown) |
-| Gray | Terminal is idle |
-
-A terminal with a ready input composer is shown as idle even if the agent left a
-long-lived background terminal, such as a development server, running.
-
-### Interactions
-
-- **Click any row** — Switches to that terminal and closes the dashboard
-- **Rate limit indicators** — Show countdown timers for when the limit expires
-
-The dashboard is useful when running many agents in parallel — you can spot at a glance which ones need attention, which are stalled, and which are making progress.
-
-### Automations
-
-**Automations** opens scheduled agent runs on the connected app's machine.
-The entry is available in desktop and browser mode. See the
-[Automations guide](automations.md). It requires the Automations backend API.
-
-### Plans and Stories
-
-**Plans and Stories** opens the Plans and Stories dialog for the active repository.
-
-### Workflows
-
-**Workflows** opens the Workflows space for the active repository: **Definitions** (the Workflow Designer) and **Runs** (every run of the project, newest first). It opens without a selected plan or story. A run started from a plan or story shows **Open in Plans and stories**, and Plans and Stories has a **Workflows** button; each space keeps its own selection.
-It does nothing when no repository is active. The entry is available in desktop and browser mode. See
-[Native Stories](native-stories.md).
+The footer counts the terminals and the ones that work. **Recent runs** opens the runs in the Automations window. If the health of the agents cannot be read, a line with **Refresh health** shows at the top.

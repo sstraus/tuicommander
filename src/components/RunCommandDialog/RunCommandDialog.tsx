@@ -15,6 +15,7 @@ export interface RunCommandDialogProps {
 }
 
 export const RunCommandDialog: Component<RunCommandDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [command, setCommand] = createSignal("");
 	let inputRef: HTMLInputElement | undefined;
 
@@ -37,7 +38,7 @@ export const RunCommandDialog: Component<RunCommandDialogProps> = (props) => {
 
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to props.onClose AND stops it reaching the terminal underneath.
-		registerModal(props.onClose);
+		registerModal(props.onClose, () => modalRoot);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -59,7 +60,7 @@ export const RunCommandDialog: Component<RunCommandDialogProps> = (props) => {
 	return (
 		<Show when={props.visible}>
 			<div class={d.overlay} onClick={props.onClose}>
-				<div class={cx(d.popover, s.wider)} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={cx(d.popover, s.wider)} onClick={(e) => e.stopPropagation()}>
 					<div class={d.header}>
 						<span class={d.headerIcon}>▶</span>
 						<h4>{t("runCommand.title", "Run Command")}</h4>

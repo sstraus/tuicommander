@@ -27,14 +27,17 @@ import { cx } from "../../utils";
 import { isBackendVersionMismatch } from "../../utils/backendMismatch";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { openFileLinkHere, resolveFileLink } from "../../utils/openFileLink";
+import { trackPanelWidth } from "../../utils/trackPanelWidth";
 import { SETTINGS_SECTION_EGO } from "../SettingsPanel/sections";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import { PanelResizeHandle } from "../ui/PanelResizeHandle";
 import { PanelWindowControls } from "../ui/PanelWindowControls";
 import s from "./AIChatPanel.module.css";
+import { ChatTabStrip } from "./ChatTabStrip";
 import { Composer } from "./Composer";
 import { aiChatDraft } from "./draft";
+import { modelProvider } from "./EgoRenewOffer";
 import { Interactions, InterventionReceipts, LinkedRequestStatus } from "./Interactions";
 import { NewConversationDialog } from "./NewConversationDialog";
 import { RemoteInteractions } from "./RemoteInteractions";
@@ -42,7 +45,6 @@ import { conversationLabel, SessionControls, SessionSettingsDialog } from "./Ses
 import { SetupChecklist } from "./SetupChecklist";
 import { Transcript, type TranscriptSearchRef } from "./Transcript";
 import { openChatTableDocument } from "./tableDocument";
-import { trackPanelWidth } from "./trackPanelWidth";
 import { createAcpChat } from "./useAcpChat";
 
 const tabActivityLabel = { busy: "Working…", awaiting: "Waiting for input", idle: "Idle" };
@@ -125,6 +127,7 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 	};
 	const [hiddenGoals, setHiddenGoals] = createSignal<Record<string, string>>({});
 	const goalHidden = () => hiddenGoals()[chat.sessionId() ?? ""] === selectedGoal()?.goalId;
+	let composerInput: import("../shared/composeControlLogic").ComposeEditor | undefined;
 	let transcriptSearch: TranscriptSearchRef | undefined;
 	let scrollTranscriptToBottom: (() => void) | undefined;
 	const send: typeof chat.send = (...args) => {
@@ -143,8 +146,7 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 			return;
 		}
 		if (!window.getSelection()?.isCollapsed) return;
-		const composer = panelEl.querySelector<HTMLTextAreaElement>('textarea[data-control-layout="composer-editor"]');
-		(composer ?? panelEl).focus({ preventScroll: true });
+		(composerInput?.view.contentDOM ?? panelEl).focus({ preventScroll: true });
 	};
 	const keyDown = (event: KeyboardEvent) => {
 		if (event.key === "Escape" && !event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -169,12 +171,11 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 				"button, a[href], input, textarea, select, [contenteditable], [role], [tabindex]",
 			);
 			if (!control || control === panelEl || control.getAttribute("aria-label") === "Chat transcript") {
-				const composer = panelEl.querySelector<HTMLTextAreaElement>('textarea[data-control-layout="composer-editor"]');
-				if (composer && !composer.disabled && !composer.readOnly) {
+				const composer = composerInput;
+				if (composer?.isConnected && !composer.view.state.readOnly) {
 					event.preventDefault();
-					composer.focus({ preventScroll: true });
+					composer.view.contentDOM.focus({ preventScroll: true });
 					composer.setRangeText(event.key, composer.selectionStart, composer.selectionEnd, "end");
-					composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: event.key }));
 					return;
 				}
 			}
@@ -288,9 +289,19 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 					/>
 				</div>
 			</div>
+			<Show when={chat.connectionId() && chat.capabilities()?.authentication === "needs_login"}>
+				<div class={s.frozenBanner} role="status">
+					This agent needs a login. Sign in outside TUIC.
+				</div>
+			</Show>
+			<Show when={chat.capabilities()?.mcpMissingSessionId}>
+				<div role="alert">
+					Some MCP requests were refused because the adapter omitted sessionId; the host grant was not expanded.
+				</div>
+			</Show>
 			{/* Shown before ego runs too: "+" is one of the two ways a chat starts. */}
 			<Show when={chat.tabs().length > 1}>
-				<div class={s.chatTabs} role="tablist" aria-label="AI Chat tabs">
+				<ChatTabStrip active={chat.sessionId()}>
 					<For each={chat.tabs()}>
 						{(session) => {
 							const label = () =>
@@ -387,7 +398,7 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 							);
 						}}
 					</For>
-				</div>
+				</ChatTabStrip>
 			</Show>
 			<Show when={newOptionsOpen()}>
 				<NewConversationDialog chat={chat} onClose={() => setNewOptionsOpen(false)} />
@@ -480,6 +491,8 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 			</Show>
 
 			<Transcript
+				commands={chat.availableCommands}
+				egoProvider={() => modelProvider(chat.configOptions())}
 				onSetupProvider={() =>
 					void configureProvider().catch((error) =>
 						appLogger.error("ai-chat", "Failed to open AI Chat settings", error),
@@ -652,6 +665,9 @@ export const AIChatPanel: Component<AIChatPanelProps> = (props) => {
 
 			<Show when={chat.phase() !== "unconfigured"}>
 				<Composer
+					editorRef={(input) => {
+						composerInput = input;
+					}}
 					chat={chat}
 					onSend={send}
 					sendBlocked={chat.phase() === "starting"}

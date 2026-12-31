@@ -224,6 +224,29 @@ describe("useKeyboardRedirect", () => {
 	});
 
 	describe("focus context", () => {
+		it("keeps printable keys in a shared compose editor", async () => {
+			await testInScopeAsync(async () => {
+				useKeyboardRedirect(false);
+				await flushEffects();
+				const wrapper = document.createElement("div");
+				wrapper.className = "cm-editor";
+				const editor = document.createElement("div");
+				editor.contentEditable = "true";
+				editor.tabIndex = 0;
+				wrapper.append(editor);
+				document.body.append(wrapper);
+				try {
+					editor.focus();
+					const event = new KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true });
+					editor.dispatchEvent(event);
+					expect(event.defaultPrevented).toBe(false);
+					expect(document.activeElement).toBe(editor);
+				} finally {
+					wrapper.remove();
+				}
+			});
+		});
+
 		it("does not redirect when focus is on an input element", async () => {
 			await testInScopeAsync(async () => {
 				useKeyboardRedirect();

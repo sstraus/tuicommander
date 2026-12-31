@@ -287,14 +287,24 @@ pub(crate) fn config_dir() -> PathBuf {
     }
 }
 
+/// Resolve the instance folder without migration or other filesystem effects.
+pub(crate) fn unmigrated_config_dir() -> PathBuf {
+    let platform_dir = dirs::config_dir();
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    tuic_core::config_dir::production_path(
+        platform_dir.as_deref(),
+        &home,
+        crate::app_instance::current_app_instance(),
+    )
+}
+
 /// The real, platform-derived config directory and its legacy migration.
 /// Test builds use tuic-core's safe test-support resolver instead.
 #[cfg_attr(test, allow(dead_code))]
 fn resolve_real_config_dir() -> PathBuf {
     let platform_dir = dirs::config_dir();
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let instance = crate::app_instance::current_app_instance();
-    let new_dir = tuic_core::config_dir::production_path(platform_dir.as_deref(), &home, instance);
+    let new_dir = unmigrated_config_dir();
 
     // Migrate if our config file is missing (the dir may already exist from Tauri's window-state plugin)
     if instance.is_default() && !new_dir.join(APP_CONFIG_FILE).exists() {
@@ -2678,7 +2688,8 @@ fn hydrate_one_secret(
             }
         }
         Ok(None) => SecretHydration {
-            exists: false,
+            // Development builds use a different vault from the released app.
+            exists: cfg!(debug_assertions) && previous_exists,
             migrated: false,
         },
         Err(e) => {
@@ -3373,7 +3384,10 @@ fn commit_config_change_locked(
     // A process may hold generated first-run values before config.json exists.
     // There is no competing persisted document in that case, so use the cache as
     // the base rather than dropping those values back to AppConfig::default().
-    let latest = if file_exists { latest } else { cached.clone() };
+    let mut latest = if file_exists { latest } else { cached.clone() };
+    if cfg!(debug_assertions) {
+        preserve_redacted_app_config_secrets(&mut latest, &cached);
+    }
     let previous_json = serde_json::to_value(&latest)
         .map_err(|e| format!("Could not serialize current config: {e}"))?;
     let mut next_json = previous_json.clone();
@@ -4242,7 +4256,7 @@ fn resolve_setup_script_from(
     None
 }
 
-// Repositories (opaque JSON — schema owned by frontend)
+// Repositories (frontend JSON shape with backend-owned saved role metadata)
 
 const REPOSITORY_MUTATION_VERSION: u8 = 1;
 
@@ -4363,11 +4377,177 @@ const DERIVED_BRANCH_FIELDS: [&str; 8] = [
 /// document is only ever under one of them, so this is one path, not two.
 const REPOSITORY_ENTRY_KEYS: [&str; 2] = ["workspaces", "branches"];
 
+/// Saved role metadata belongs to the tab, not a second role registry on disk.
+pub(crate) fn visit_saved_terminals(
+    record: &mut serde_json::Value,
+    mut visit: impl FnMut(&mut serde_json::Value),
+) {
+    for key in REPOSITORY_ENTRY_KEYS {
+        let Some(entries) = record
+            .get_mut(key)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        for entry in entries.values_mut() {
+            if let Some(tabs) = entry
+                .get_mut("savedTerminals")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for tab in tabs {
+                    visit(tab);
+                }
+            }
+        }
+    }
+}
+
+fn saved_orchestrator_role(
+    state: &crate::state::AppState,
+    identity: &str,
+) -> Option<serde_json::Value> {
+    state
+        .orchestrator_peers
+        .contains(identity)
+        .then(|| state.peer_agents.get(identity))
+        .flatten()
+        .map(|peer| serde_json::json!({"name":peer.name,"project":peer.project}))
+}
+
+/// Registration holds the saved coordinator role lock through the role change and this
+/// write. Snapshot saves take the same lock, so an older snapshot cannot undo
+/// a new declaration. Update existing tabs even when the frontend has no delta.
+pub(crate) fn persist_saved_orchestrator(
+    state: &crate::state::AppState,
+    identity: &str,
+) -> Result<(), String> {
+    let role = saved_orchestrator_role(state, identity);
+    let changed = ConfigFile::<serde_json::Value>::at_path(repository_file()).update_with_strict(
+        |document| {
+            let mut changed = false;
+            if let Some(repos) = document
+                .get_mut("repos")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                for record in repos.values_mut() {
+                    visit_saved_terminals(record, |tab| {
+                        if tab.get("tuicSession").and_then(serde_json::Value::as_str)
+                            != Some(identity)
+                        {
+                            return;
+                        }
+                        if tab.get("orchestrator") == role.as_ref() {
+                            return;
+                        }
+                        if let Some(tab) = tab.as_object_mut() {
+                            tab.remove("orchestrator");
+                            if let Some(role) = &role {
+                                tab.insert("orchestrator".into(), role.clone());
+                            }
+                            changed = true;
+                        }
+                    });
+                }
+            }
+            Ok((changed, changed))
+        },
+    )?;
+    if changed {
+        state.notify_repositories_changed();
+    }
+    Ok(())
+}
+
+/// The role was declared through register before the tab snapshot was saved.
+/// Restore its mailbox and managed parent links before transports start; a
+/// reconnect binds the new protocol session without declaring the role again.
+pub(crate) fn restore_saved_orchestrators(state: &crate::state::AppState) {
+    let mut repositories = load_repositories();
+    let retained = crate::suspended_sessions::list().unwrap_or_else(|error| {
+        tracing::warn!(%error, "Cannot restore suspended tab task metadata");
+        Default::default()
+    });
+    let Some(repos) = repositories
+        .get_mut("repos")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for record in repos.values_mut() {
+        visit_saved_terminals(record, |tab| {
+            if tab.get("agentType").is_none_or(serde_json::Value::is_null)
+                && tab.get("suspended").and_then(serde_json::Value::as_bool) != Some(true)
+            {
+                return;
+            }
+            let Some(identity) = tab.get("tuicSession").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            let managed = retained
+                .get(identity)
+                .map(|record| record.managed.clone())
+                .or_else(|| {
+                    tab.get("managedSessionState").cloned().and_then(|value| {
+                        serde_json::from_value::<crate::agent_health::ManagedSessionState>(value)
+                            .ok()
+                    })
+                });
+            // The rest of the managed state needs a parent; this mark does not.
+            if managed.as_ref().is_some_and(|managed| managed.spawned) {
+                state.spawned_agents.insert(identity.to_string());
+            }
+            if let Some(parent) = tab
+                .get("parentTuicSession")
+                .and_then(serde_json::Value::as_str)
+            {
+                state
+                    .session_maps
+                    .session_parent
+                    .insert(identity.to_string(), parent.to_string());
+                managed
+                    .unwrap_or_else(crate::agent_health::ManagedSessionState::legacy_unknown)
+                    .restore(state, identity, None);
+            }
+            let Some(role) = tab
+                .get("orchestrator")
+                .and_then(serde_json::Value::as_object)
+            else {
+                return;
+            };
+            let Some(name) = role.get("name").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            state.peer_agents.insert(
+                identity.to_string(),
+                crate::state::PeerAgent {
+                    tuic_session: identity.to_string(),
+                    mcp_session_id: String::new(),
+                    name: name.to_string(),
+                    project: role
+                        .get("project")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    registered_at: crate::launch_service::identity::now_unix_ms(),
+                },
+            );
+            state.orchestrator_peers.insert(identity.to_string());
+        });
+    }
+}
+
 /// A repository record with `DERIVED_BRANCH_FIELDS` removed, for the conflict
 /// comparison only. Records without entries come back unchanged, so this is
 /// safe to apply to any repo record shape.
 fn repository_intent_view(value: &Option<serde_json::Value>) -> Option<serde_json::Value> {
     let mut record = value.clone()?;
+    // Clients do not own role metadata and may omit it in a fresh tab snapshot.
+    visit_saved_terminals(&mut record, |tab| {
+        if let Some(tab) = tab.as_object_mut() {
+            tab.remove("orchestrator");
+            tab.remove("parentTuicSession");
+            tab.remove("managedSessionState");
+        }
+    });
     for key in REPOSITORY_ENTRY_KEYS {
         let Some(entries) = record.get_mut(key).and_then(|b| b.as_object_mut()) else {
             continue;
@@ -4665,9 +4845,17 @@ pub(crate) fn registered_repo_paths() -> Vec<String> {
 
 type RepositoryFileKey = (PathBuf, u64, Option<std::time::SystemTime>, u64);
 
-type LocalRepositoryPaths = Option<(RepositoryFileKey, Vec<String>)>;
+/// What `repositories.json` registers on this machine (no `connectionId`).
+#[derive(Default)]
+struct LocalRepositories {
+    paths: Vec<String>,
+    /// The repositories and the folders of their workspaces, as registered.
+    folders: Vec<String>,
+}
 
-static LOCAL_REPOSITORY_PATHS: std::sync::LazyLock<std::sync::Mutex<LocalRepositoryPaths>> =
+type LocalRepositoriesCache = Option<(RepositoryFileKey, std::sync::Arc<LocalRepositories>)>;
+
+static LOCAL_REPOSITORIES: std::sync::LazyLock<std::sync::Mutex<LocalRepositoriesCache>> =
     std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
@@ -4675,11 +4863,21 @@ thread_local! {
     static LOCAL_REPOSITORY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Paths of the repositories on this machine (no `connectionId`), parsed from
+/// Paths of the repositories on this machine (no `connectionId`).
+pub(crate) fn local_repository_paths() -> Vec<String> {
+    local_repositories().paths.clone()
+}
+
+/// The registered folders on this machine: the repositories and their workspaces.
+pub(crate) fn local_project_folders() -> Vec<String> {
+    local_repositories().folders.clone()
+}
+
+/// The local repositories, parsed from
 /// `repositories.json` only when the file changed. The attention snapshot asked
 /// about 0.7 times a second and each time read and parsed ~350 KB. Every writer
 /// replaces the file atomically, so its size, mtime or inode moves.
-pub(crate) fn local_repository_paths() -> Vec<String> {
+fn local_repositories() -> std::sync::Arc<LocalRepositories> {
     let path = repository_file();
     let key = std::fs::metadata(&path).ok().map(|m| {
         #[cfg(unix)]
@@ -4688,25 +4886,35 @@ pub(crate) fn local_repository_paths() -> Vec<String> {
         let inode = 0;
         (path.clone(), m.len(), m.modified().ok(), inode)
     });
-    let mut cache = LOCAL_REPOSITORY_PATHS
+    let mut cache = LOCAL_REPOSITORIES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let (Some(key), Some((cached, paths))) = (&key, cache.as_ref())
+    if let (Some(key), Some((cached, local))) = (&key, cache.as_ref())
         && key == cached
     {
-        return paths.clone();
+        return local.clone();
     }
     #[cfg(test)]
     LOCAL_REPOSITORY_READS.with(|count| count.set(count.get() + 1));
-    let paths: Vec<String> = load_repositories()["repos"]
+    let mut local = LocalRepositories::default();
+    for (path, repo) in load_repositories()["repos"]
         .as_object()
         .into_iter()
-        .flat_map(|repos| repos.iter())
-        .filter(|(_, repo)| repo["connectionId"].as_str().is_none())
-        .map(|(path, _)| path.clone())
-        .collect();
-    *cache = key.map(|key| (key, paths.clone()));
-    paths
+        .flatten()
+    {
+        if repo["connectionId"].as_str().is_some() {
+            continue;
+        }
+        local.paths.push(path.clone());
+        local.folders.push(path.clone());
+        let workspaces = repo["workspaces"].as_object().into_iter().flatten();
+        local
+            .folders
+            .extend(workspaces.filter_map(|(_, w)| w["worktreePath"].as_str().map(str::to_string)));
+    }
+    let local = std::sync::Arc::new(local);
+    *cache = key.map(|key| (key, local.clone()));
+    local
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -4801,8 +5009,68 @@ pub(crate) struct RepositorySaveReply {
 /// path both transports take, so their replies and announcements cannot drift.
 pub(crate) fn save_and_announce_repositories(
     state: &crate::state::AppState,
-    config: serde_json::Value,
+    mut config: serde_json::Value,
 ) -> Result<RepositorySaveReply, RepositorySaveError> {
+    let _saved_coordinator_roles = state.bots.saved_coordinator_roles.lock();
+    if let Some(mutations) = config
+        .get_mut("repos")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for mutation in mutations {
+            if let Some(record) = mutation.get_mut("after") {
+                visit_saved_terminals(record, |tab| {
+                    let identity = tab.get("tuicSession").and_then(serde_json::Value::as_str);
+                    let role =
+                        identity.and_then(|identity| saved_orchestrator_role(state, identity));
+                    let parent = identity.and_then(|identity| {
+                        state
+                            .session_maps
+                            .session_parent
+                            .get(identity)
+                            .or_else(|| {
+                                state
+                                    .live_pty_for_peer(identity)
+                                    .as_deref()
+                                    .and_then(|pty| state.session_maps.session_parent.get(pty))
+                            })
+                            .map(|parent| parent.value().clone())
+                    });
+                    let managed = identity
+                        .filter(|identity| {
+                            parent.is_some() || state.spawned_agents.contains(*identity)
+                        })
+                        .map(|identity| {
+                            crate::agent_health::ManagedSessionState::capture(
+                                state,
+                                identity,
+                                state.live_pty_for_peer(identity).as_deref(),
+                                parent.is_some(),
+                            )
+                        });
+                    if let Some(tab) = tab.as_object_mut() {
+                        tab.remove("managedSessionState");
+                        if let Some(managed) = managed {
+                            tab.insert(
+                                "managedSessionState".into(),
+                                serde_json::to_value(managed).expect("managed state serialization"),
+                            );
+                        }
+                        tab.remove("orchestrator");
+                        tab.remove("parentTuicSession");
+                        if let Some(role) = role {
+                            tab.insert("orchestrator".into(), role);
+                        }
+                        if let Some(parent) = parent {
+                            tab.insert(
+                                "parentTuicSession".into(),
+                                serde_json::Value::String(parent),
+                            );
+                        }
+                    }
+                });
+            }
+        }
+    }
     let changed = save_repositories_request(config)?;
     Ok(RepositorySaveReply {
         generation: changed.then(|| state.notify_repositories_changed()),
@@ -4861,7 +5129,10 @@ fn is_under_recognized_temp_root(path: &str) -> bool {
     recognized_temp_roots()
         .iter()
         .any(|root| !root.as_os_str().is_empty() && candidate.starts_with(root))
-        && !tuic_core::temp_paths::is_persistent_test_fixture(&candidate)
+        && !tuic_core::temp_paths::is_under_temp_roots(
+            &candidate,
+            tuic_core::temp_paths::persistent_fixture_roots(),
+        )
 }
 
 /// One candidate the classifier found — enough for the frontend to preview
@@ -6547,6 +6818,9 @@ mod tests {
             ai_chat_launches: HashMap::from([(
                 "observer-session".to_string(),
                 crate::acp_chat::ChatLaunch {
+                    agent: crate::acp_chat::ChatAgent::Ego,
+                    args: vec![],
+                    env: Default::default(),
                     executable: "/opt/observer/ego".to_string(),
                     profile: "coordinator".to_string(),
                     master_prompt: String::new(),
@@ -9042,24 +9316,6 @@ mod tests {
                 .expect("vault readable"),
             None
         );
-    }
-
-    /// A genuine absence is still reported as absence — the fix must not make every
-    /// missing secret look present forever.
-    #[test]
-    fn a_genuinely_absent_secret_clears_the_flag() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let _guard = set_config_dir_override(dir.path().to_path_buf());
-        let _ = crate::credentials::delete(crate::credentials::Credential::RelayToken);
-
-        let mut plaintext = String::new();
-        let out = hydrate_one_secret(
-            crate::credentials::Credential::RelayToken,
-            &mut plaintext,
-            true,
-            "relay token",
-        );
-        assert!(!out.exists, "vault answered 'not there' — believe it");
     }
 
     /// Plaintext still in config.json must move into the vault AND flag the file for

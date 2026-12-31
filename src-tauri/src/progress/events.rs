@@ -35,13 +35,9 @@ pub(crate) fn emit_progress_entry_with_acp(
     let _ = state
         .event_bus
         .send(crate::state::AppEvent::ProgressRecorded { repo_path, payload });
-    // A terminal that reports done or hands work off has moved on from any
-    // question it raised with `blocked`. The accumulator clears only that
-    // source; a later `blocked` re-arms by replacing the question text.
-    if matches!(
-        entry.kind,
-        crate::progress::ProgressKind::Done | crate::progress::ProgressKind::Delegated
-    ) && let Some(session_id) = entry.pty_id.as_deref()
+    // Done clears terminal progress evidence, never the journal's unanswered rows.
+    if entry.kind == crate::progress::ProgressKind::Done
+        && let Some(session_id) = entry.pty_id.as_deref()
         && state.session_maps.sessions.contains_key(session_id)
     {
         state.emit_pty_event(crate::state::AppEvent::PtyParsed {

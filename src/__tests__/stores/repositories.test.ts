@@ -404,7 +404,7 @@ describe("repositoriesStore", () => {
 			});
 		});
 
-		it("removeTerminalFromWorkspace clears savedTerminals when last terminal removed", () => {
+		it("removeTerminalFromWorkspace keeps savedTerminals: a moved tab was not closed", () => {
 			testInScope(() => {
 				store.add({ path: "/repo", displayName: "test" });
 				store.setWorkspace("/repo", "main", {
@@ -414,15 +414,8 @@ describe("repositoriesStore", () => {
 					],
 				});
 				store.addTerminalToWorkspace("/repo", "main", "term-1");
-				store.addTerminalToWorkspace("/repo", "main", "term-2");
-
-				// Remove first — savedTerminals should persist (still have one terminal)
 				store.removeTerminalFromWorkspace("/repo", "main", "term-1");
 				expect(store.get("/repo")!.workspaces["main"].savedTerminals).toHaveLength(2);
-
-				// Remove last — savedTerminals should be cleared
-				store.removeTerminalFromWorkspace("/repo", "main", "term-2");
-				expect(store.get("/repo")!.workspaces["main"].savedTerminals).toHaveLength(0);
 			});
 		});
 	});

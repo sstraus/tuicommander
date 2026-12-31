@@ -77,7 +77,7 @@ function createOptions() {
 		blockSearchToggle: vi.fn(),
 		toggleWorktreeManager: vi.fn(),
 		toggleBranchSwitcher: vi.fn(),
-		toggleActivityDashboard: vi.fn(),
+		toggleAgentsTab: vi.fn(),
 	};
 	const terminalLifecycle = {
 		reopenClosedTab: vi.fn(),

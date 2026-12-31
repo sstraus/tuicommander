@@ -489,3 +489,64 @@ fn linux_glibc_session_payload_release_returns_scrollback_pages() {
         );
     }
 }
+
+/// Catches: explicit teardown and the later reader EOF each publish SessionClosed.
+#[test]
+fn session_end_publishes_one_close_per_live_terminal() {
+    fn closes(events: &mut crate::app_event_bus::AppEventReceiver) -> Vec<(String, String)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                crate::state::AppEvent::SessionClosed { session_id, reason } => {
+                    Some((session_id, reason))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    for (action, expected) in [
+        ("close", "closed"),
+        ("kill", "killed"),
+        ("exit", "process_exit"),
+    ] {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let sid = format!("close-event-{action}");
+        let (mut input, waited, _) = insert_gated_child(&state, &sid);
+        state.grid.vt_log_buffers.insert(
+            sid.clone(),
+            Mutex::new(state.new_vt_log_buffer(24, 80, crate::state::VT_LOG_BUFFER_CAPACITY)),
+        );
+        let mut events = state.event_bus.subscribe();
+        match action {
+            "close" => crate::launch_service::session::close(&state, &sid, "close_requested"),
+            "kill" => crate::launch_service::session::stop(&state, &sid).unwrap(),
+            "exit" => input.write_all(b"release\n").unwrap(),
+            _ => unreachable!(),
+        }
+        drop(input);
+        if action != "exit" {
+            // No reader thread exists: explicit close must publish on its own.
+            assert_eq!(
+                closes(&mut events),
+                vec![(sid.clone(), expected.to_owned())]
+            );
+        }
+        mark_session_exited(&sid, &state);
+        mark_session_exited(&sid, &state);
+        // Teardown can reap through try_wait before the release worker calls wait.
+        match waited.recv_timeout(Duration::from_secs(30)) {
+            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("child was not released"),
+        }
+        let expected_after_eof = if action == "exit" {
+            vec![(sid, "process_exit".to_owned())]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            closes(&mut events),
+            expected_after_eof,
+            "{action}: duplicate EOF notification"
+        );
+    }
+}

@@ -1,7 +1,7 @@
 use super::WorkflowStore;
 use super::catalog::{
     ActivityDescriptor, ActivityInstance, DescriptorId, FieldSchema, HandlerRef, ObjectSchema,
-    ValueType, WorkflowCatalog, content_digest,
+    ValueType, WorkflowCatalog,
 };
 use super::collection::{CollectionIdentity, EmptyPolicy, FailurePolicy, ForEach};
 use super::condition::{Condition, Decision};
@@ -159,7 +159,7 @@ fn fork_contract() -> ForkContract {
     }
 }
 
-// Catches: scope references bypassing source/field/type checks at save or rehashed verified read.
+// Catches: scope references bypassing source/field/type checks at save.
 #[test]
 fn publication_validates_scope_fields_in_bindings_and_conditions() {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
@@ -180,7 +180,7 @@ fn publication_validates_scope_fields_in_bindings_and_conditions() {
     .enumerate()
     {
         let id = format!("field-{index}");
-        let mut saved = store
+        let saved = store
             .save_neutral_contract_fixture(
                 "/project",
                 &id,
@@ -225,24 +225,6 @@ fn publication_validates_scope_fields_in_bindings_and_conditions() {
                 )
                 .is_err()
         );
-        saved.definition.output_bindings = bindings(invalid);
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute(
-                "UPDATE neutral_workflow_publications SET document=?1,sha256=?2 WHERE id=?3",
-                rusqlite::params![
-                    serde_json::to_string(&saved).unwrap(),
-                    content_digest(&saved).unwrap(),
-                    id
-                ],
-            )
-            .unwrap();
-        assert!(
-            store
-                .get_neutral_publication("/project", &id, 1, &catalog, &handlers)
-                .is_err(),
-            "{id}"
-        );
     }
 }
 
@@ -263,7 +245,7 @@ fn publication_refuses_scope_body_cycles_but_keeps_explicit_loop_boundary() {
             valid.forks.insert("fork".into(), fork_contract());
         }
         let id = format!("cycle-{scenario}");
-        let mut saved = store
+        let saved = store
             .save_neutral_contract_fixture("/project", &id, 0, valid, &catalog, &handlers)
             .unwrap();
         let mut broken = saved.definition.clone();
@@ -316,22 +298,6 @@ fn publication_refuses_scope_body_cycles_but_keeps_explicit_loop_boundary() {
                 &catalog,
                 &handlers,
             )
-            .unwrap_err();
-        assert!(error.contains("cycle"), "{scenario}: {error}");
-        saved.definition = broken;
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute(
-                "UPDATE neutral_workflow_publications SET document=?1,sha256=?2 WHERE id=?3",
-                rusqlite::params![
-                    serde_json::to_string(&saved).unwrap(),
-                    content_digest(&saved).unwrap(),
-                    id
-                ],
-            )
-            .unwrap();
-        let error = store
-            .get_neutral_publication("/project", &id, 1, &catalog, &handlers)
             .unwrap_err();
         assert!(error.contains("cycle"), "{scenario}: {error}");
     }

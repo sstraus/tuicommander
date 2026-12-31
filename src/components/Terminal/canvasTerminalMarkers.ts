@@ -66,7 +66,7 @@ export function planCanvasMarkers(
 		hidden: hiddenMarkerRows(plan.blocks),
 		answerMarkers: plan.answerMarkers,
 		key: plan.key,
-		blocks: plan.blocks.filter((block) => block.row < rows),
+		blocks: plan.blocks,
 	};
 }
 
@@ -114,26 +114,27 @@ export interface MarkerPlanAnchor {
 	generation: number;
 }
 
-/** `plan` with every viewport-relative row moved by `shift`. */
-function shiftMarkerPlan(plan: MarkerPlan, shift: number): MarkerPlan {
-	if (shift === 0) return plan;
-	return {
-		hidden: new Set([...plan.hidden].map((row) => row + shift)),
-		answerMarkers: new Set([...plan.answerMarkers].map((row) => row + shift)),
-		key: `${plan.key}@${shift}`,
-		blocks: plan.blocks.map((block) => ({ ...block, row: block.row + shift })),
-	};
+/** Only recent resolved output is retained, and only for pending ownership reads. */
+const RETAINED_MARKER_ROWS_MAX = 512;
+
+interface RetainedMarkerRow {
+	snapshot: RowSnapshot;
+	hidden: boolean;
+	answerMarker: boolean;
+	blocks: OverlayBlock[];
+}
+
+function sameMarkerSnapshot(a: RowSnapshot | null, b: RowSnapshot | null): boolean {
+	return a === b || (!!a && !!b && a.text === b.text && a.isWrapped === b.isWrapped);
 }
 
 /**
- * Reuse a plan while every row generation it inspected is unchanged.
+ * One planner for both paint paths. Whole-row movement replans the visible band;
+ * sub-row pixel movement with unchanged inputs returns the same plan. Context is
+ * always read from the current source, never from retained classification text.
  *
- * With an `anchor`, a plan that waits for an offscreen prompt boundary returns
- * the last resolved plan of the same cache generation, moved by the scroll since
- * then, and keeps `pendingPrompt` so the caller still starts the read. Painting
- * the pending plan itself would show every hidden marker row and drop every
- * answer gutter until the read lands, then repaint them: two jumps for each
- * output row that scrolls the prompt further out of the cache.
+ * While prompt ownership is pending, only each unchanged row's last resolved
+ * classification is reused. A streaming tail cannot erase an unchanged marker.
  */
 export function createCanvasMarkerPlanner(): (
 	rows: number,
@@ -142,54 +143,105 @@ export function createCanvasMarkerPlanner(): (
 	boundary?: PromptBoundary,
 	anchor?: MarkerPlanAnchor,
 ) => MarkerPlan {
-	const plan = createCachedCanvasMarkerPlanner();
-	let resolved: { plan: MarkerPlan; rows: number; anchor: MarkerPlanAnchor } | undefined;
-	return (rows, getRow, prompts = [], boundary, anchor) => {
-		const fresh = plan(rows, getRow, prompts, boundary);
-		if (!anchor) return fresh;
-		if (fresh.pendingPrompt === undefined) {
-			resolved = { plan: fresh, rows, anchor };
-			return fresh;
+	const retained = new Map<number, RetainedMarkerRow>();
+	let generation: number | undefined;
+	let previous:
+		| {
+				base: number;
+				rows: number;
+				promptKey: string;
+				boundaryEnd?: number;
+				boundaryResolved?: boolean;
+				inputs: ReadonlyMap<number, RowSnapshot | null>;
+				plan: MarkerPlan;
+		  }
+		| undefined;
+	return (rows, getRow, prompts = [], boundary, anchor = { base: 0, generation: 0 }) => {
+		const { base } = anchor;
+		if (generation !== anchor.generation) {
+			retained.clear();
+			previous = undefined;
+			generation = anchor.generation;
 		}
-		if (!resolved || resolved.rows !== rows || resolved.anchor.generation !== anchor.generation) return fresh;
-		return {
-			...shiftMarkerPlan(resolved.plan, resolved.anchor.base - anchor.base),
-			pendingPrompt: fresh.pendingPrompt,
+		const current = new Map<number, RowSnapshot | null>();
+		const read = (index: number): RowSnapshot | null => {
+			if (!current.has(index)) current.set(index, getRow(index));
+			return current.get(index)!;
 		};
-	};
-}
-
-function createCachedCanvasMarkerPlanner(): typeof planCanvasMarkers {
-	let previous: MarkerPlan | undefined;
-	let previousRows = -1;
-	let previousPrompt: number | undefined;
-	let previousBoundary: PromptBoundary | undefined;
-	let dependencies = new Map<number, RowSnapshot | null>();
-	return (rows, getRow, prompts = [], boundary) => {
-		const prompt = markerPromptStart(prompts);
+		const inputs = new Map<number, RowSnapshot | null>();
+		// Pending plans may stop at the missing prefix; their own output rows still
+		// participate in memo invalidation and row-local fallback validation.
+		for (let index = -1; index <= rows; index++) inputs.set(index, read(index));
+		const promptKey = prompts.join(",");
 		if (
 			previous &&
-			rows === previousRows &&
-			prompt === previousPrompt &&
-			boundary?.end === previousBoundary?.end &&
-			boundary?.resolved === previousBoundary?.resolved &&
-			[...dependencies].every(([index, snapshot]) => getRow(index) === snapshot)
+			previous.base === base &&
+			previous.rows === rows &&
+			previous.promptKey === promptKey &&
+			previous.boundaryEnd === boundary?.end &&
+			previous.boundaryResolved === boundary?.resolved &&
+			[...previous.inputs].every(([index, snapshot]) => sameMarkerSnapshot(read(index), snapshot))
 		)
-			return previous;
-		dependencies = new Map();
-		previous = planCanvasMarkers(
+			return previous.plan;
+
+		const fresh = planCanvasMarkers(
 			rows,
 			(index) => {
-				if (!dependencies.has(index)) dependencies.set(index, getRow(index));
-				return dependencies.get(index)!;
+				const snapshot = read(index);
+				inputs.set(index, snapshot);
+				return snapshot;
 			},
 			prompts,
 			boundary,
 		);
-		previousRows = rows;
-		previousPrompt = prompt;
-		previousBoundary = boundary;
-		return previous;
+		const hidden = new Set<number>();
+		const answerMarkers = new Set<number>();
+		const blocks: OverlayBlock[] = [];
+		for (let index = -1; index <= rows; index++) {
+			const absolute = base + index;
+			const snapshot = read(index);
+			if (!snapshot) continue;
+			let value = retained.get(absolute);
+			if (fresh.pendingPrompt === undefined) {
+				value = {
+					snapshot,
+					hidden: fresh.hidden.has(index),
+					answerMarker: fresh.answerMarkers.has(index),
+					blocks: fresh.blocks.filter((block) => block.row === index).map((block) => ({ ...block, row: absolute })),
+				};
+				retained.delete(absolute);
+				retained.set(absolute, value);
+			} else if (!value || !sameMarkerSnapshot(value.snapshot, snapshot)) {
+				retained.delete(absolute);
+				continue;
+			}
+			if (value.hidden) hidden.add(index);
+			if (value.answerMarker) answerMarkers.add(index);
+			if (index < rows) blocks.push(...value.blocks.map((block) => ({ ...block, row: index })));
+		}
+		const limit = Math.max(RETAINED_MARKER_ROWS_MAX, rows + 2);
+		while (retained.size > limit) retained.delete(retained.keys().next().value!);
+		const plan: MarkerPlan = {
+			hidden,
+			answerMarkers,
+			blocks,
+			key:
+				hidden.size || answerMarkers.size || blocks.length
+					? JSON.stringify([[...hidden], [...answerMarkers], blocks])
+					: "",
+			pendingPrompt: fresh.pendingPrompt,
+			promptBoundary: fresh.promptBoundary,
+		};
+		previous = {
+			base,
+			rows,
+			promptKey,
+			boundaryEnd: boundary?.end,
+			boundaryResolved: boundary?.resolved,
+			inputs,
+			plan,
+		};
+		return plan;
 	};
 }
 

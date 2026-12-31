@@ -1,5 +1,5 @@
 import { For, Show } from "solid-js";
-import { cx } from "../../utils";
+import { cx } from "../../utils/cx";
 import s from "./FormControls.module.css";
 
 export interface SegmentOption<T extends string> {

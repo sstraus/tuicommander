@@ -33,6 +33,10 @@ def checked_git(*args, cwd=None, env=None):
     r=subprocess.run(['git',*args],cwd=cwd,env=env,capture_output=True,text=True)
     if r.returncode: raise RuntimeError(tail(r.stderr or r.stdout))
     return r.stdout.strip()
+def head_ref():
+    r=git('symbolic-ref','-q','HEAD')
+    if r.returncode not in (0,1): raise RuntimeError(tail(r.stderr))
+    return r.stdout.strip() or 'HEAD'
 def candidate_tree(paths, base, index):
     env={**os.environ,'GIT_INDEX_FILE':index,'GIT_LITERAL_PATHSPECS':'1'}
     checked_git('read-tree',base,env=env)
@@ -44,42 +48,40 @@ s=i['story'];changed=i['changed'];reviewed=i['reviewed']
 def refuse(why):
     sys.stderr.write(why); done('refused',commit='',diagnostic=why); sys.exit(0)
 candidate=i['candidate']
-if not candidate.get('base') or not candidate.get('tree'):
+if not candidate.get('base') or not candidate.get('tree') or not candidate.get('commit') or not candidate.get('ref'):
     refuse('verification did not produce a deliverable candidate')
 # Only paths an attempt changed; files that were there before the run stay out.
+head=checked_git('rev-parse','HEAD')
+recovering=head==candidate['commit']
 current=snapshot()
-moved=sorted(x for x in changed if current.get(x)!=reviewed.get(x))
+moved=sorted(x for x in changed if not recovering and current.get(x)!=reviewed.get(x))
 if moved: refuse('changed after the review: '+', '.join(moved))
 foreign=sorted(x for x in git('diff','--cached','--name-only','-z').stdout.split('\0') if x and x not in changed)
 if foreign: refuse('staged paths outside this run: '+', '.join(foreign))
-paths=[x for x in changed if x in current]
+paths=changed if recovering else [x for x in changed if x in current]
 try:
-    base=checked_git('rev-parse','HEAD')
-    if base!=candidate.get('base'): refuse('HEAD changed after verification')
+    base=candidate['base']
+    if head not in (base,candidate['commit']): refuse('HEAD changed after verification')
+    if head_ref()!=candidate['ref']: refuse('target branch changed after verification')
     with tempfile.TemporaryDirectory(prefix='tuic-delivery-') as tmp:
         if candidate_tree(paths,base,os.path.join(tmp,'index'))!=candidate.get('tree'):
             refuse('delivery candidate differs from the verified tree')
 except (RuntimeError,OSError) as error:
     refuse('could not check the verified tree: '+str(error))
 try:
-    hooks=checked_git('rev-parse','--git-path','hooks')
-    # Do not silently bypass repository commit hooks. A manual commit is needed
-    # when Git's normal commit sequence can replace the verified index.
-    commit_hooks=[name for name in ('pre-commit','prepare-commit-msg','commit-msg','post-commit','post-rewrite')
-                  if os.path.isfile(os.path.join(hooks,name))]
-    if commit_hooks: refuse('automatic delivery cannot run repository commit hooks: '+', '.join(commit_hooks))
     if checked_git('rev-parse',base+'^{tree}')==candidate['tree']: refuse('nothing to deliver')
     if any(os.path.exists(checked_git('rev-parse','--git-path',name))
            for name in ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')):
         refuse('another Git operation is in progress')
-    # Keep the original index untouched on refusal. Only publish the verified
-    # immutable tree, and require the verified parent to still be HEAD.
-    message=str(s.get('title') or 'Story delivery')+' (#'+str(s['id'])+')'
-    signing=git('config','--type=bool','--get','commit.gpgsign')
-    if signing.returncode not in (0,1): refuse('could not read commit signing configuration')
-    sign=['-S'] if signing.stdout.strip()=='true' else []
-    commit=checked_git('commit-tree',candidate['tree'],'-p',base,*sign,'-m',message)
-    checked_git('update-ref','-m','commit: '+message.splitlines()[0],'HEAD',commit,base)
+    commit=candidate['commit']
+    if checked_git('rev-list','--parents','-n','1',commit).split()!=[commit,base]:
+        refuse('prepared commit has a different parent')
+    if checked_git('rev-parse',commit+'^{tree}')!=candidate['tree']:
+        refuse('prepared commit has a different tree')
+    # Publication uses the already tested, hooked and reviewed commit exactly once.
+    if not recovering:
+        subject=checked_git('show','-s','--format=%s',commit)
+        checked_git('update-ref','-m','commit: '+subject,candidate['ref'],commit,base)
 except (RuntimeError,OSError) as error:
     refuse('could not publish verified tree: '+str(error))
 # Align the real index with the new commit without writing working tree files.

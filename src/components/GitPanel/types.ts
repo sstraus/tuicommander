@@ -56,7 +56,7 @@ export interface BranchDetail {
 	base_behind: number | null;
 	/** The stored base branch name, if any */
 	base_branch: string | null;
-	/** Remote git pushes a local branch to; null when none is configured */
+	/** Remote git pushes a local branch to; "." is this repository, null is unconfigured */
 	push_remote: string | null;
 	/** Upstream remote of a local branch, or the remote of a remote-tracking row */
 	fetch_remote: string | null;

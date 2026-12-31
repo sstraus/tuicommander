@@ -1,6 +1,6 @@
 import { type Component, createEffect, createSignal, For, Show } from "solid-js";
 import { t } from "../../i18n";
-import { registerModal } from "../../stores/modalStack";
+import { cycleFocus, deferFocusBehindModal } from "../../stores/modalStack";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import s from "./BrowserTab.module.css";
@@ -84,7 +84,8 @@ export const NoBrowser: Component<{
 	);
 };
 
-/** Page alert / confirm / prompt as a TUIC dialog. */
+/** Page alert / confirm / prompt as a TUIC dialog. It belongs to its tab, which can be hidden or next to
+ *  a terminal, so it handles only the keys typed in it and stays out of the window-wide modal stack. */
 export const PageDialog: Component<{
 	kind: "alert" | "confirm" | "prompt" | "beforeunload";
 	origin: string;
@@ -92,26 +93,34 @@ export const PageDialog: Component<{
 	defaultPrompt?: string;
 	onReply: (accept: boolean, text?: string) => void;
 }> = (props) => {
+	let root!: HTMLDivElement;
 	const [text, setText] = createSignal(props.defaultPrompt ?? "");
-	registerModal(() => props.onReply(false));
 	let okRef: HTMLButtonElement | undefined;
-	createEffect(() => okRef?.focus());
+	createEffect(() => {
+		if (okRef && !deferFocusBehindModal(okRef)) okRef.focus();
+	});
 	const submit = () => props.onReply(true, props.kind === "prompt" ? text() : undefined);
+	const onKeyDown = (e: KeyboardEvent) => {
+		if (e.ctrlKey || e.metaKey || e.altKey) return;
+		// Else the window-wide redirect sends a character typed on a button to the terminal.
+		e.stopPropagation();
+		if (e.key === "Tab") cycleFocus(root, e.shiftKey);
+		else if (e.key === "Escape") props.onReply(false);
+		else if (e.key === "Enter" && e.target instanceof HTMLInputElement) submit();
+		else return;
+		e.preventDefault();
+	};
 	return (
 		<div class={s.dialogLayer}>
-			<div class={s.box} role="dialog" aria-label={props.origin}>
+			{/* Native listener: a delegated one runs on the document, next to the redirect. */}
+			<div ref={root} on:keydown={onKeyDown} class={s.box} role="dialog" aria-label={props.origin}>
 				<h4>
 					<Icon path={ALERT} class={s.attention} />
 					{props.origin} {t("browserTab.dialog.says", "says")}
 				</h4>
 				<p class={s.dialogMessage}>{props.message}</p>
 				<Show when={props.kind === "prompt"}>
-					<Input
-						value={text()}
-						onInput={(e) => setText(e.currentTarget.value)}
-						onKeyDown={(e) => e.key === "Enter" && submit()}
-						aria-label={props.message}
-					/>
+					<Input value={text()} onInput={(e) => setText(e.currentTarget.value)} aria-label={props.message} />
 				</Show>
 				<div class={s.row}>
 					<Show when={props.kind !== "alert"}>

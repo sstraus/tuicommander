@@ -17,5 +17,9 @@ def fits(path):
 
 if __name__ == "__main__":
     path = Path(os.environ["SCCACHE_DIR"])
+    ok = fits(path)
+    if not ok:
+        # Without a seed the default branch recompiles on every run (ci.yml probe).
+        print(f"::warning::compiler seed not saved: {path} is empty or over {LIMIT} bytes")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(f"fits={str(fits(path)).lower()}\n")
+        output.write(f"fits={str(ok).lower()}\n")

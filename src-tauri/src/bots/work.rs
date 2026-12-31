@@ -83,7 +83,7 @@ pub(super) fn read_request(conn: &Connection, id: &str) -> Result<Request, BotEr
         .optional()
         .map_err(store_error)?
         .ok_or(BotError::NotFound)?;
-    Ok(Request {
+    let mut request = Request {
         reference: WorkItemRef {
             source: Source::Request,
             id: format!("R-{}", number(id)?),
@@ -92,7 +92,11 @@ pub(super) fn read_request(conn: &Connection, id: &str) -> Result<Request, BotEr
         text,
         source_object: serde_json::from_str(&json).map_err(store_error)?,
         state: serde_json::from_value(serde_json::Value::String(state)).map_err(store_error)?,
-    })
+    };
+    if let Some(attempt) = handoff_attempts::attempt(&request)? {
+        request.source_object["attempt"] = serde_json::to_value(attempt).map_err(store_error)?;
+    }
+    Ok(request)
 }
 pub(crate) fn execute_at(path: &Path, command: Command) -> Result<Request, BotError> {
     let mut conn = connect(path)?;

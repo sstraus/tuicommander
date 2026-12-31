@@ -1,0 +1,17 @@
+{
+  "recorded_at": "2026-12-25",
+  "agent": "ego",
+  "version": "0.5.9",
+  "revision": "5ac3a9801",
+  "capture": "ego-0.5.9-native-choice-red-3681.tcap",
+  "sha256": "03eb507eda2d58cca446597750ccd1438e6ea699ee265e249c02518737e8cceb",
+  "format": "TCAP v3, output-only original ordered chunks with original monotonic microseconds",
+  "geometry": [
+    40,
+    120
+  ],
+  "source": "3681/ego-stub-red/capture.tcap",
+  "input_actions": "3681/ego-stub-red/meta.json",
+  "provider_requests": "3681/ego-stub-red/requests.json",
+  "method": "Installed unmodified CLI with isolated home, PTY and loopback scripted provider. The provider controls tool calls only; the real CLI owns native selector input and returns the recorded answer."
+}

@@ -3,6 +3,7 @@ import { uiStore } from "../../stores/ui";
 import { workflowsUi } from "../../stores/workflowsUi";
 import { randomUuid } from "../../utils/randomId";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { Input } from "../ui/Input";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { SplitResizer } from "../ui/SplitResizer";
@@ -45,7 +46,7 @@ const CONTROLS: { label: string; node: ControlNode }[] = [
 ];
 
 /** Neutral workflow authoring surface. */
-export function NeutralDesigner(props: { project: string; actions?: JSX.Element }) {
+export function NeutralDesigner(props: { project: string; title?: string; actions?: JSX.Element }) {
 	let inspectorPane: HTMLElement | undefined;
 	const state = useNeutralDraft(() => props.project);
 	const [selected, setSelectedNode] = createSignal("start");
@@ -160,6 +161,7 @@ export function NeutralDesigner(props: { project: string; actions?: JSX.Element 
 			<section class={s.designer} aria-label="Catalog workflow designer" data-toast-placement="center">
 				<header class={s.header}>
 					<div class={s.titleGroup}>
+						<Show when={props.title}>{(title) => <h2>{title()}</h2>}</Show>
 						<DraftSwitcher
 							drafts={state.drafts()}
 							templates={state.templates()}
@@ -320,7 +322,7 @@ export function NeutralDesigner(props: { project: string; actions?: JSX.Element 
 						</Show>
 						<div class={s.palette}>
 							<Show
-								when={state.catalog().activities.length}
+								when={state.catalog().latest_activities.length}
 								fallback={
 									<p class={s.muted}>No catalog activities loaded. Refresh when the neutral backend is available.</p>
 								}
@@ -328,7 +330,9 @@ export function NeutralDesigner(props: { project: string; actions?: JSX.Element 
 								<For
 									each={state
 										.catalog()
-										.activities.filter((item) => matches(`${item.id.namespace} ${item.id.name} ${item.purpose}`))}
+										.latest_activities.filter((item) =>
+											matches(`${item.id.namespace} ${item.id.name} ${item.purpose}`),
+										)}
 								>
 									{(item) => (
 										<div>
@@ -461,8 +465,7 @@ export function NeutralDesigner(props: { project: string; actions?: JSX.Element 
 													}}
 												/>
 											</CatalogInspector>
-											<details>
-												<summary>Presets</summary>
+											<Disclosure summary="Presets">
 												<ActivityPresets
 													busy={state.busy()}
 													onSave={(id, revision) =>
@@ -492,7 +495,7 @@ export function NeutralDesigner(props: { project: string; actions?: JSX.Element 
 														})
 													}
 												/>
-											</details>
+											</Disclosure>
 										</>
 									)}
 								</Show>

@@ -4,7 +4,7 @@
 > [Architect bot](bots.md#architect-and-existing-ai-chat) handles project design
 > in its own tab; it does not replace or migrate AI Chat.
 
-While public reasoning streams, AI Chat keeps the **Working…** indicator in place. Completed public reasoning is available under **Thinking** in the transcript. Private provider continuation data is never displayed.
+While public reasoning streams, AI Chat keeps the **Working…** indicator in place. Completed public reasoning is not shown in the transcript. Private provider continuation data is never displayed.
 
 While an agent works, Chat shows a breathing dot and ring in the theme accent color beside **Working…**. Desktop and mobile share this indicator. With reduced motion enabled, the dot is static and the ring is hidden. The indicator disappears when the turn ends; provider retry messages take its place while a request waits to retry.
 
@@ -19,7 +19,7 @@ over ACP. TUICommander is the environment — terminals, repositories, the MCP
 server — and ego is the intelligence. TUICommander keeps no provider, no API key,
 no tool loop and no sandbox of its own.
 
-Click the free-context indicator (for example, **92% free**, or **Context** before usage is reported) to see context occupancy, nominal remaining tokens, and session cost when reported. The same popup offers **Compact context** when supported and **Fresh start**. Use **Hide goal** to collapse goal details without stopping or changing the goal.
+Click the free-context indicator (for example, **92% free**, or **Context** before usage is reported) to see context occupancy, nominal remaining tokens, and session cost when reported. The same popup offers **Compact context** when the agent has a compaction of its own or announces a `/compact` command, and **Fresh start**. Use **Hide goal** to collapse goal details without stopping or changing the goal.
 
 The setup checklist uses the executable selected in **Settings → General**, just
 like the AI Chat settings page. An installed ego found on the host is only a
@@ -29,17 +29,65 @@ signing in. Provider-query failures do not clear a selected executable.
 Chat opens while this check runs. The checklist shows **Checking providers…**
 until the result arrives; a slow check does not hide the panel or composer.
 
+
+## ACP programs and adapters
+
+Use **New conversation → Agent** to select **ego**, **Codex (ACP v2)**,
+**Claude (ACP v2)**, **agy (ACP v1)** or **Grok (ACP v1)**. TUIC detects
+`codex-acp`, `claude-agent-acp`, `agy` and `grok` beside the terminal CLIs on PATH. You can also supply the adapter's absolute executable
+path. Selecting a terminal CLI alone does not provide ACP support.
+
+The adapter launches with literal arguments and environment, without ego's
+`acp`, `-C`, profile or instruction flags. Its workspace travels in `session/new`.
+The selected agent, executable, arguments and environment are saved with the
+conversation and reused on reopen. Existing conversations retain the ego
+argument template. Ego profiles, repository profile ceilings and AI Chat master
+instructions apply only to ego; adapters use their own configuration and policy.
+Do not put secrets in saved launch environment values.
+
+Sign in using the agent's existing authorized account outside TUIC. AI Chat
+queries the adapter's advertised read-only `auth/status` method and displays
+**authenticated**, **needs login**, or **unknown**. An absent status capability,
+unrecognized state or failed status query is unknown, not authenticated. TUIC
+adds no login flow. Only agy and Grok use TUIC's ACP v1 translation boundary;
+other programs must negotiate ACP v2. Controls for capabilities the program does
+not offer stay hidden.
+
+When Grok is selected, the dialog warns: **Grok may be set to approve every
+action. Then it does not ask, and you cannot refuse an action in TUICommander.**
+TUIC does not change the program's permission settings.
+
+TUIC still replaces incoming MCP lists with its host-issued `tuicommander` grant.
+A grant is an offer, not proof that the adapter started the server. Startup tool
+failures and policy notices are retained in the transcript, including notices
+sent before `session/new` returns. Existing adapter or organization policy can
+exclude the host server; TUIC does not override that policy. Only reported
+currency amounts are shown as cost. Missing prices are **unknown**; quota is not
+converted to money.
+
+Unpaid setup probes on December 19, 2026 used `codex-acp` 2.16.1 and
+`claude-agent-acp` 0.118.1: both negotiated v2, created a session, returned model
+and mode options, and were sent idle-session cancel notifications. Codex reported authentication unknown and
+excluded the offered MCP server because its own configuration already defined
+`tuicommander`. Claude reported authenticated and attempted MCP discovery without
+a `sessionId`; TUIC's existing MCP-over-ACP boundary requires that field and
+refuses such requests, with an explicit MCP-unavailable warning in AI Chat. Neither policy was widened. A paid prompt, tool execution,
+replay and live cost reporting remain unverified; paid validation needs explicit
+operator approval.
+
 ## Before it can talk
 
 AI Chat shows a setup checklist until it receives a first successful reply. The checklist uses the configured executable, the model selected in ego, and ego’s credential status. On phones, steps that cannot run there tell you where to finish on the host. A failed or stopped turn does not complete setup.
 
 1. Open **AI Chat** from the desktop status bar or **Chat** on mobile. No experimental switch is required.
-2. Set **ego executable** in `Settings > General` (**Install latest** downloads and selects the latest ego release; **Select…** opens a file picker). While it is empty, ACP is not
-   configured: the panel explains why it is inactive and offers **Configure ego**, which opens
+2. Set **ego executable** in `Settings > General` (**Install latest** downloads and selects the latest ego release; **Select…** opens a file picker). While it is empty, the panel treats ACP as not
+   configured: it explains why it is inactive and offers **Configure ego**, which opens
    the ego section in General. Use `Settings > AI Chat` to log in to a provider and select
    the default model (`ego config set model`). Saving the executable enables the composer
    immediately, without restarting TUICommander.
    If the panel is detached, return to its window after saving; it refreshes the settings on focus.
+   At the launch boundary, AI Chat and Bots resolve an empty setting through host
+   detection; direct ego ACP connections still require an explicit setting.
 3. Optionally set **ego profile** in `Settings > General` to select a profile from ego's user configuration.
    An empty value leaves ego's usual profile selection in effect. TUICommander passes only the name at launch;
    it does not send profile rules in `session/new`.
@@ -109,8 +157,8 @@ and input hint. Use Up/Down and Tab or Enter to complete a name, or click a row.
 Completion does not submit it. Add arguments and press Enter or Send to run it.
 Escape closes the list without stopping a turn.
 
-Agent commands come from ACP `available_commands_update` and are sent as
-`/<name> <arguments>`. The latest offer replaces the previous list, including an
+Agent commands come from the ACP answer that opens the session and from
+`available_commands_update`, and are sent as `/<name> <arguments>`. The latest offer replaces the previous list, including an
 empty offer. Commands from another conversation do not enter this list.
 
 TUICommander handles these actions locally instead of sending them to the model:
@@ -121,7 +169,7 @@ TUICommander handles these actions locally instead of sending them to the model:
 | `/clear` | Same as **Fresh start**: start with empty agent context without deleting the old conversation. |
 | `/quit`, `/q` | Stop the current AI Chat connection through the existing stop action. Saved history remains. Other tabs on that connection also disconnect. |
 | `/usage` | Show the context usage and cost already reported for this conversation. |
-| `/compact` | Run the same action as **Compact context**. Available only when advertised; wait for the turn to finish. |
+| `/compact` | Run the same action as **Compact context**. Available only when advertised; wait for the turn to finish. An agent that announces its own `/compact`, such as Codex or Claude, also takes instructions after the command. |
 | `/fork` | Fork into a new tab. While busy, use the last successful completed turn observed on this connection; requires message-point fork support. |
 | `/pause`, `/resume` | Run the advertised pause/resume controls in their applicable turn state. |
 
@@ -146,7 +194,7 @@ When ego reports an exhausted context and supports compaction, AI Chat shows **C
 
 ## Compact panel controls
 
-After a pause is accepted, the active status says **Pause pending…** until the running tool reaches the paused boundary. **Resume** remains available.
+After a pause is accepted, the active status says **Pause pending…** until the running tool reaches the paused boundary. **Resume** remains available. If you click it before the pause is reached, the pause is released as soon as it is reached. With ego, **Resume** releases the conversation but does not continue the interrupted turn: your next message does. **Stop** cancels that, and a restart of TUICommander forgets it.
 
 Closing a chat tab stops its running turn without disconnecting other conversations, including a prompt that is still being sent. The tab closes immediately; its saved history stays in the session list. If the stop request fails, an error notification names the conversation and warns that it may still be running. Reopen it and try **Stop** again. After a successful stop, reopen it to see the cancelled turn or send another prompt.
 
@@ -164,7 +212,7 @@ The footer shows context occupancy, used/window tokens and approximate free toke
 
 AI Chat keeps short fields and headers on one line. Longer text uses the remaining space. Tables with multiple long columns use the approved wide layout; the first column stays visible while you scroll. A scroll hint appears only when the table is wider than its viewport. Priority values use compact badges.
 
-Each table has **Markdown**, **Copy as Markdown**, and **Open as document** actions. Markdown toggles the original source, including inline formatting and escaped pipes; Copy uses that source in either view. Open creates a read-only TUIC Markdown tab. In a detached AI Chat window, the document opens in the main window. On mobile, it opens a document view with **Back to Chat**. Other Markdown documents and terminal transcripts retain their existing layout.
+Point at a table, or move the focus into it, to show its **Markdown**, **Copy as Markdown** and **Open as document** icons; a touch screen always shows them. Markdown toggles the original source, including inline formatting and escaped pipes; Copy uses that source in either view. Open creates a read-only TUIC Markdown tab. In a detached AI Chat window, the document opens in the main window. On mobile, it opens a document view with **Back to Chat**. Other Markdown documents and terminal transcripts retain their existing layout.
 
 ## Opening it
 
@@ -189,7 +237,7 @@ Mobile offers the **Chat** tab only when the host has a configured ego executabl
 On the mobile PWA, **Chat** is the second tab, after the default **Sessions**
 tab, and opens without choosing a repository. It uses the same workspace root
 and saved sessions as desktop. The composer shares the session input styling,
-auto-grow, right-side attachment icon and round Send button. Enter sends;
+auto-grow, right-side attachment icon and round Send button. Enter sends when idle and queues during a turn;
 Shift+Enter inserts a new line. Long transcript content wraps, while tables scroll
 inside their own block.
 A repository in a push link is sent with a message as context, not used as the
@@ -284,7 +332,7 @@ view that does not change what Copy copies) and **Quote reply** (every chat surf
 flow: AI Chat and Terminal Chat on desktop and mobile append the message as a `>` quote to the
 composer draft and focus it; it never sends).
 
-In desktop and mobile web Terminal Chat, clicking a suggested reply from the terminal transcript sends it through the composer's send path: it is queued while the agent is busy, and the current draft is kept. Alt+click fills and focuses the draft instead, so you can edit it before sending. A suggestion never answers a native confirmation. On mobile web, Markdown links to files open in the session file viewer. Terminal Chat does not expose ACP controls such as model switching or context compaction.
+In desktop and mobile web Terminal Chat, clicking a suggested reply from the terminal transcript sends it through the composer's send path: it is queued while the agent is busy, and the current draft is kept. Alt+click fills and focuses the draft instead, so you can edit it before sending. A suggestion never answers a native confirmation. On mobile web, Markdown links to files open in the session file viewer. Terminal Chat does not expose ACP controls such as model switching or context compaction. It reads only the exact transcript owned by that terminal. If the agent cannot publish an exact binding or its transcript is missing, Chat is unavailable; it never substitutes a newer session from the same folder. Complete standalone paste envelopes with matching IDs display their inner text without the envelope’s outer newlines. Quoted examples, incomplete or mismatched envelopes, and ordinary code stay unchanged. **Copy message** keeps the original decoded text.
 
 AI Chat answers with a native source message ID also offer **Thumbs up**, **Thumbs down**,
 **Heart**, **Celebrate**, and **Comment on message** in the same menu. These are conversational
@@ -333,7 +381,9 @@ current text and image previews. The **Parked draft** control on desktop, or the
 **Restore parked draft** icon on mobile, shows that a
 draft is waiting. Press `Ctrl+S` or tap it again while the composer is empty to
 restore the draft; when the composer contains another draft, the two swap.
-On mobile, open **More composer actions (+)** and tap **Stop** while a turn is running.
+On mobile, a dot on **More composer actions (+)** shows that a turn is running. Open the menu
+and tap **Stop**, the first entry. **Steer** is in the same menu. Messages that wait in the
+queue are listed above the message row.
 On desktop and mobile, the transcript shows **Stopping…** once the host sends the stop request, until the agent settles the turn.
 Sending the intervening prompt also restores the parked draft automatically.
 Parking survives closing and reopening the panel or reloading its window, and
@@ -376,23 +426,35 @@ read its full command and output.
   conversation has no recorded timing data.
 - **The plan** ego publishes is shown as a list and replaced whole each time it
   changes.
-- **Stop** cancels the turn. **Pause** and **Resume** hold it where ego supports
+- **Stop** (the square icon) shows only while a turn runs and cancels it. **Pause** and **Resume** hold it where ego supports
   them; **Compact** shortens the conversation. Each button is drawn only when ego
   advertised that extension, so a build without it shows no button rather than a
   button that fails. Resume remains available when a paused turn ends at its
   boundary; select it to continue the conversation.
-- **Send during a turn** uses **Steer** on desktop and phone. TUIC cancels the
-  displayed running turn, waits for cancellation, then submits the correction
-  once as a replacement turn. It never silently redirects a stale Steer action
-  to a newer turn. The correction shows **Queued** until insertion is
-  acknowledged; TUIC does not hold a second copy in a local queue.
+- **Enter and the main button wait their turn** on desktop and phone. During a
+  running turn, the main button says **Queue**. It keeps the message in the
+  **Queued inputs** list and sends it once after the turn ends, without stopping
+  the agent. Delivery follows the conversation's session, using its current
+  connection even when another tab is selected. Each queued row has **Cancel**
+  and, when supported, **Steer**.
+  Queued payloads stay with their delivery receipts across history refreshes,
+  session rotation and reconnect; they are not saved across an app restart.
+  Closing a tab removes its queued inputs before stopping its turn.
+- **Steer** (the bent arrow icon on desktop) is a separate button during a running turn. It stops the displayed
+  turn, waits for cancellation, then submits the correction once as a replacement
+  turn. It never redirects a stale Steer action to a newer turn. Steering a queued
+  row consumes that row rather than sending a second copy later.
   **Delivered in this turn** refers to admission in the replacement turn, not
-  proof that the model acted on the correction. An explicit rejection shows **Not delivered**
-  and **Resend**, which retries the same submission. This includes a Steer the agent could not act on because it had not yet stopped the running turn: nothing was sent, and **Resend** queues the text as an ordinary prompt. If TUIC loses the receipt
-  it shows **Delivery not confirmed** rather than offering a potentially duplicate
-  resend. While **Stopping…** shows and the agent has not confirmed the stop, **Reconnect** reopens the same conversation on a fresh agent process without sending anything; it also ends turns running in other windows on that connection. **Stop** affects the active turn on all devices and leaves your unsent
-  draft in the composer. If mid-turn delivery is unavailable, you can send it
-  after the turn ends.
+  proof that the model acted on the correction. An explicit rejection shows
+  **Not delivered** and **Resend**, which retries the same submission without
+  cancelling the old turn again. If TUIC loses the receipt, it shows
+  **Delivery not confirmed** rather than offering a potentially duplicate resend.
+  While **Stopping…** shows and the agent has not confirmed the stop, **Reconnect**
+  reopens the same conversation on a fresh agent process without sending anything;
+  it also ends turns running in other windows on that connection. **Stop** affects
+  the active turn on all devices and leaves your unsent draft in the composer.
+  When Steer is unavailable, you can still queue a message. Agent questions keep
+  their own answer controls; answering one does not queue a new message.
 - The activity indicator stays on **Working…** while a turn runs. Tool names appear in their transcript entries, not in the activity indicator. If delegated agents are still active after the turn ends, the indicator shows their count. A message sent during a turn addresses the current chat turn, not a delegated agent directly.
 - **Session settings** are published by the current conversation. On desktop, click the model,
   reasoning and mode summary below the input, or use **⋯ → Session settings**.
@@ -413,7 +475,12 @@ read its full command and output.
   its own option ids. TUICommander never invents an Allow/Deny pair of its own.
   With ACP v2 the card shows the request title, an optional description
   (Markdown, sanitized) and what the permission is for: the tool call, or the
-  command with its working directory. If ego withdraws the question, the card
+  command with its working directory. When a program asks to run an MCP tool, the
+  card also shows the arguments of the call, one `name: value` line each, so you see
+  what you allow. A line **MCP server** names the server when the request text does not.
+  If the program sends none of this, the card shows its title only. Long arguments
+  scroll and the buttons stay in view. **Needs you**, the
+  Inbox, a bot conversation and the phone show the same card. If ego withdraws the question, the card
   closes without an answer from you.
 - **A form.** An elicitation is drawn as a form built from the schema ego sent.
   A single choice field with one to three values appears as direct answer
@@ -518,6 +585,9 @@ latest-connected live AI Chat agent when no agent has explicitly registered.
 With several live chats, connection order determines the fallback, not the
 selected tab. An agent can call `telegram register` to take over the channel;
 that registration has priority until it ends or another agent replaces it.
+With no registered agent and no live AI Chat, your message goes to the last agent
+that wrote to you. If that agent is closed, TUIC keeps the message and delivers it
+when the agent returns or another agent registers.
 Registration lasts only while its MCP identity remains live. No PTY is needed.
 Incoming phone text arrives through the normal peer inbox and TUIC wakes an idle
 conversation. The no-agent reply appears only when neither a registered agent
@@ -592,6 +662,8 @@ The built-in instructions ask AI Chat to answer and plan in the conversation. Fo
 
 The host also tells attended AI Chat sessions that fenced `mermaid` code blocks render as diagrams. When a diagram helps explain architecture, flows or relationships, the agent is asked to prefer Mermaid over ASCII. Diagrams are not required. This guidance applies with an empty or custom master prompt and when a saved conversation starts a new process. It does not consume the user prompt limit or reach unattended tasks.
 
+The same defaults ask the agent to put numbers that compare three or more values in a fenced `chart` block: a title, then one `label  bar  number` row per item, or a header row and number columns for several series or a `chart line` trend. The bot engagement contracts carry the same rule. Chat, the Markdown tab and mobile draw a `chart` block as a chart once its fence closes, from the numbers, not the bars. A block that does not fit the format stays a code block.
+
 ### Result files
 
 Selected workspace files appear beneath a reply. **Open** uses the app’s file viewer. In the web app, PDFs use the browser’s PDF viewer when supported. **Save as…** opens the desktop picker or downloads through your browser. Browser downloads and PDF previews are limited to 64 MiB. If the file is removed, its name remains in the reply and the card says **No longer available**. To select a result, the agent can put its absolute workspace path alone inside a fenced `chat-file` block.
@@ -607,3 +679,5 @@ For agents: place a fenced `chat-image` block containing one JSON object at the 
 ### Path-based image previews
 
 Messages with `[image: /absolute/path.png]` attachments show framed previews above the text in Pending bubbles, session Chat, AI Chat and queue lists. One image uses one frame. Two images sit side by side. Three or more use a two-column grid. The marker is hidden from the displayed text. If the image cannot be read, its frame shows **Image unavailable**. Copy and reply actions keep the original attachment paths. Native image placeholders without a file path keep their attachment labels.
+
+Native choice answers on desktop and phone are bound to the opened dialog, even when the next dialog has the same title and choices. Cursor movement and repaint of an open dialog keep its identity. If the question changes before a write reaches the host, the answer is refused with “The question changed. Answer the new one.” On the phone, text that you began to type before the open question appeared is not sent; the text stays and the message is “This text was not typed for the open question. Edit it or choose an option.” The existing session update shows the current choice.

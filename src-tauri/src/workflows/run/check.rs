@@ -54,20 +54,7 @@ fn check_diagnostic(bytes: &[u8]) -> (String, bool) {
     (text, truncated)
 }
 
-#[cfg(test)]
-thread_local! {
-    // Pause the real Git boundary without replacing its output with a fixture.
-    pub(super) static BEFORE_GIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-}
-
 pub(super) fn git_output(path: &Path, args: &[&str]) -> Result<String, String> {
-    #[cfg(test)]
-    BEFORE_GIT.with(|slot| {
-        let hook = slot.borrow_mut().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    });
     let output = tuic_ipc::process::background_command("git")
         .args(args)
         .current_dir(path)
@@ -344,21 +331,6 @@ pub(super) fn execute_run_check(
     path: &Path,
     db_path: &Path,
     run_id: &str,
-    allow_cancelled: bool,
-) -> Result<CheckReceipt, String> {
-    execute_check_owned(
-        check,
-        path,
-        Some((db_path.to_owned(), run_id.to_owned())),
-        allow_cancelled,
-    )
-}
-
-fn execute_check_owned(
-    check: &CheckDefinition,
-    path: &Path,
-    owner: Option<CheckOwner>,
-    allow_cancelled: bool,
 ) -> Result<CheckReceipt, String> {
     let (commit, tree) = clean_artifact(path)?;
     let ref_name = git_output(path, &["symbolic-ref", "HEAD"])?;
@@ -373,11 +345,11 @@ fn execute_check_owned(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = execute_process(
+    let output = execute_process_recording(
         command,
         Duration::from_secs(u64::from(check.timeout_secs)),
-        owner,
-        allow_cancelled,
+        Some((db_path.to_owned(), run_id.to_owned())),
+        false,
     )?;
     if output.cancelled {
         return Err("workflow check cancelled".into());
@@ -452,23 +424,12 @@ impl From<ProcessError> for String {
     }
 }
 
-/// One cancellation registry for legacy checks and positioned command nodes.
-pub(in crate::workflows) fn execute_process(
-    command: Command,
-    timeout: Duration,
-    owner: Option<(PathBuf, String)>,
-    allow_cancelled: bool,
-) -> Result<ProcessOutput, ProcessError> {
-    execute_process_recording(command, timeout, owner, allow_cancelled, false)
-}
-
 /// `record_group` leaves a durable trace of the process group, for an attempt
 /// that an operator may approve to run again.
 pub(in crate::workflows) fn execute_process_recording(
     mut command: Command,
     timeout: Duration,
     owner: Option<(PathBuf, String)>,
-    allow_cancelled: bool,
     record_group: bool,
 ) -> Result<ProcessOutput, ProcessError> {
     let start = Instant::now();
@@ -476,13 +437,12 @@ pub(in crate::workflows) fn execute_process_recording(
     // fences workers which were reading Git when the run was cancelled.
     let mut registry = CHECKS.lock().unwrap_or_else(|error| error.into_inner());
     if registry.stopped
-        || (!allow_cancelled
-            && owner.as_ref().is_some_and(|owner| {
-                registry
-                    .cancelled
-                    .iter()
-                    .any(|cancelled| owner_matches(owner, cancelled))
-            }))
+        || owner.as_ref().is_some_and(|owner| {
+            registry
+                .cancelled
+                .iter()
+                .any(|cancelled| owner_matches(owner, cancelled))
+        })
     {
         return Err(ProcessError::NotStarted("workflow check cancelled".into()));
     }

@@ -11,8 +11,13 @@ fn reference() -> WorkItemRef {
         id: "1".into(),
     }
 }
+/// With one connected client.
 fn state() -> Arc<AppState> {
-    Arc::new(crate::state::tests_support::make_test_app_state())
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    state
+        .sse_client_count
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    state
 }
 
 async fn run(

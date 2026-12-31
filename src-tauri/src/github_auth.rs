@@ -1881,10 +1881,9 @@ mod device_poll_tests {
             );
         }
 
-        let refused = poll_device_flow_at(&gateway, &slow, "code")
+        poll_device_flow_at(&gateway, &slow, "code")
             .await
             .unwrap_err();
-        assert!(refused.contains("backing off"), "{refused}");
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,

@@ -505,13 +505,22 @@ impl<T> Term<T> {
                 if cell.flags.contains(Flags::WIDE_CHAR)
                     && iter.point().column < self.last_column() =>
             {
-                iter.next();
+                // Advance only if spacer is present.
+                let next = iter.point().add(self, Boundary::Grid, 1);
+                if self.grid[next].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    iter.next();
+                }
             }
             Direction::Right if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) => {
                 if let Some(Indexed { cell: new_cell, .. }) = iter.next() {
                     *cell = new_cell;
                 }
-                iter.next();
+
+                // Advance only if spacer is present.
+                let next = iter.point().add(self, Boundary::Grid, 1);
+                if self.grid[next].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    iter.next();
+                }
             }
             Direction::Left if cell.flags.contains(Flags::WIDE_CHAR_SPACER) => {
                 if let Some(Indexed { cell: new_cell, .. }) = iter.prev() {
@@ -1489,5 +1498,43 @@ mod tests {
             term.regex_search_left(&mut regex, start, end),
             Some(match_end..=match_start)
         );
+    }
+
+    // Backport of upstream 407c3980.
+    #[test]
+    fn left_iter_over_replaced_spacer() {
+        let mut term = mock_term("xx日xx");
+        term.grid_mut()[Line(0)][Column(3)].flags = Flags::empty();
+        term.grid_mut()[Line(0)][Column(3)].c = 'x';
+
+        let mut regex = RegexSearch::new("日").unwrap();
+        let start = Point::new(Line(0), Column(5));
+        let end = Point::new(Line(0), Column(0));
+        let mut regex_iter = RegexIter::new(start, end, Direction::Left, &term, &mut regex);
+
+        let match_start = Point::new(Line(0), Column(2));
+        let match_end = Point::new(Line(0), Column(2));
+        assert_eq!(regex_iter.next(), Some(match_start..=match_end));
+
+        assert_eq!(regex_iter.next(), None);
+    }
+
+    // Backport of upstream 407c3980.
+    #[test]
+    fn right_iter_over_replaced_spacer() {
+        let mut term = mock_term("xxxxx");
+        term.grid_mut()[Line(0)][Column(4)].flags = Flags::WIDE_CHAR;
+        term.grid_mut()[Line(0)][Column(4)].c = '日';
+
+        let mut regex = RegexSearch::new("日").unwrap();
+        let start = Point::new(Line(0), Column(0));
+        let end = Point::new(Line(0), Column(4));
+        let mut regex_iter = RegexIter::new(start, end, Direction::Right, &term, &mut regex);
+
+        let match_start = Point::new(Line(0), Column(4));
+        let match_end = Point::new(Line(0), Column(4));
+        assert_eq!(regex_iter.next(), Some(match_start..=match_end));
+
+        assert_eq!(regex_iter.next(), None);
     }
 }

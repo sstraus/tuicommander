@@ -12,10 +12,14 @@ Reference adapter: `scripts/story-adapter-reference/adapter.mjs`.
 
 ## Automatic selection and explicit bindings
 
-Automatic selection uses project markers, not the presence or state of retained
-native plans. TUIC selects Wiz when passive project data contains a `.wiz` directory or a
-recognized hashed Wiz story filename. A generic `stories/` directory is not a
-marker. Story-directory settings come from `.claude/settings.local.json`, then
+Passive discovery detects Wiz when the project's `.claude/settings.local.json`
+sets a valid `wiz.storiesDirectory`, or the configured story directory or its
+`archive/` subdirectory contains a recognized hashed Wiz story filename. Other
+subdirectories are not scanned. A bare `.wiz/` directory is runtime state,
+not a marker; a global story-directory setting alone is not a marker. Selection
+then applies the native continuity rule below before it uses an unapproved or
+unavailable connector. A generic `stories/` directory is not a marker.
+Story-directory settings come from `.claude/settings.local.json`, then
 global Claude settings, then `stories`; absolute paths and parent traversal are
 rejected. Linked worktrees read the main checkout's shared story store. Detection
 reads data only and never runs a repository script.
@@ -24,8 +28,8 @@ The installed plugin registry (`<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/install
 suggests the installation of `wiz@lansweeper-tools`. Applicable registry scopes use
 local > project > user precedence; project/local entries must map to the canonical
 owning project, and unrelated projects do not create ambiguity. Scope never approves
-code. Multiple entries at the winning scope fail closed with instructions to select
-one installation in the plugin manager, remove the duplicate, then refresh.
+code. Multiple entries at the winning scope produce a connector error with instructions
+to select one installation in the plugin manager, remove the duplicate, then refresh.
 The Stories header shows the
 resolved path. The user must select **Approve installed Wiz connector** once.
 TUIC stores the resolved installation, script path, entry SHA-256 and version in
@@ -36,9 +40,9 @@ process even when its executable arguments are unchanged. The approved connector
 directly with an absolute Node runtime path and project cwd. Do not use `wiz-run`:
 its synchronous timeout wrapper cannot host a long-lived connector.
 
-An unmarked project uses TUIC native SQLite. A detected Wiz project with a missing,
-broken, ambiguous or unapproved connector stays unavailable; it never shows native
-content instead. Explicit overrides remain in `<config dir>/story-backends.json`:
+An unmarked project uses TUIC native SQLite. A missing, broken, ambiguous or
+unapproved connector remains unavailable unless the native continuity rule below
+applies. Explicit overrides remain in `<config dir>/story-backends.json`:
 
 ```json
 {
@@ -50,10 +54,7 @@ content instead. Explicit overrides remain in `<config dir>/story-backends.json`
 
 Explicit overrides take precedence over detection. A malformed file or invalid
 binding is an error, not automatic selection. Legacy commands remain explicitly
-trusted machine settings; repository files cannot supply commands. A project
-can select an external backend while unfinished native plans remain. Selection does not
-complete, archive, migrate or delete native records. Choose the explicit native override
-to read or continue those records, and automatic selection to return to the connector.
+trusted machine settings; repository files cannot supply commands. Without an explicit selection or a usable connector command, automatic detection keeps a project on native if it has a non-archived native plan and no connector approval has ever been saved on this host. This includes plans whose stories are all done and missing connectors. The reason shows pending approval only when a connector identity is available; otherwise it shows the connector error. A saved approval, including a broken approval file, prevents this native continuity rule. Approved connectors and explicit selections keep precedence. Projects without non-archived native plans keep the usual detection behavior. Selection does not complete, archive, migrate or delete native records. Choose the explicit native override to read or continue retained records, and automatic selection to return to detection.
 Existing native records stay in SQLite. Desktop and headless use the same selector.
 Do not change backends during an active or paused workflow run: the current neutral
 engine does not persist a story backend pin. Select the explicit native override
@@ -89,9 +90,10 @@ or pretend that unsupported operations are available.
   `expected_version`.
 - Status: `pending` = backlog, `ready`, `in_progress`, `blocked`,
   `complete` = done.
-- Legacy aggregate (`set_fields:true`) `update_story` becomes one `apply` per change (`set_fields`,
-  `add_criterion`, `add_dependency`, `remove_dependency`). The sequence is
-  not atomic: a refusal leaves the earlier operations applied. Editing or
+- When `set_fields_multiple:true`, `update_story` may send one `apply` per
+  change (`set_fields`, `add_criterion`, `add_dependency`, `remove_dependency`).
+  That multi-operation sequence is not atomic: a refusal leaves earlier
+  operations applied. `set_fields:true` alone does not permit multi-operation saves. Editing or
   removing a criterion, file scope, origin, type and risk are unsupported.
 - Unsupported: plan creation, plan edit, archive of plans and stories, note
   receipts, unchecking or editing a criterion, `wont_fix`.
@@ -174,7 +176,6 @@ An adapter can add fields. TUIC ignores fields it does not know.
 | `create_story` | `{fields}` | `story` |
 | `apply` | `{id, expected_version, op}` | `story` |
 | `append_note` | `{id, text}` | `story` |
-| `changes` | `{cursor}` | `{changed: [id], cursor}` or `{rescan_required: true, cursor}` |
 | `shutdown` | `{}` | `{}`, then the adapter exits |
 
 `apply` operations (`op.kind`): `set_status {status}`, `check_criterion {index}`,
@@ -188,51 +189,44 @@ different `protocol`.
 `apply` operation names (`set_status`, …). A missing key means `false`. TUIC
 disables the matching UI actions; unsupported server operations still refuse.
 
-Optional protocol-1 `set_title` and `set_priority` flags each authorize exactly
-one field in one atomic `set_fields` apply. Missing individual flags mean false.
-Aggregate `set_fields:true` implies title, priority and problem support, including
-combined metadata in a single apply; it does not imply support for TUIC-only
-metadata (type, risk, origin, file scope). No protocol version bump is needed.
+`set_fields` authorizes title and priority edits. `set_fields_problem` also
+allows problem edits; `set_fields_multiple` permits multiple fields in one
+atomic write. Missing keys mean false. These flags do not authorize TUIC-only
+metadata (type, risk, origin, file scope).
 
-The TUIC capability descriptor retains `operations.update_story` unchanged:
-native true, external `apply && set_fields`. Additive
-`operations.story_edits` contains `{title, priority, problem, criteria_add,
-single_change}`. Native supports all four with `single_change:false`. External
-mapping is title = `apply && (set_fields || set_title)`, priority analogously,
-problem = `apply && set_fields`, criteria_add = `apply && add_criterion`, and
-single_change = `!set_fields`. Missing optional external keys grant nothing.
-Older UI consumers without `story_edits` retain their existing aggregate behavior.
+The TUIC descriptor's `operations.update_story` is native true, external
+`apply && set_fields`. `operations.story_edits` contains
+`{title, priority, problem, criteria_add, single_change}`. Native supports all
+four edits with `single_change:false`. External title and priority require
+`apply && set_fields`; problem also requires `set_fields_problem`.
+Criterion append requires `apply && add_criterion`.
+`single_change` is `!set_fields_multiple`.
 
-Restricted saves (`single_change:true`) accept exactly one supported title or
-priority patch, or exactly one appended criterion preserving the entire existing
+Restricted saves (`single_change:true`) accept exactly one supported title,
+priority or problem patch, or exactly one appended criterion preserving the entire existing
 prefix. Unsupported metadata, editor dependencies, multiple metadata fields,
 multiple additions and criterion edits/reorders/removals refuse before any apply;
 unsupported fields refuse before the port reads content. Each successful save
 sends exactly one ApplyOp, never a silent split. The editor disables unsupported
 controls and enables Save only for one supported change, with a one-change hint.
-Dedicated dependency methods keep their separate semantics. Native writes and
-the existing non-atomic legacy aggregate apply sequence are unchanged.
+Dedicated dependency methods keep their separate semantics. Native writes are
+unchanged. External multi-operation saves require `set_fields_multiple:true`;
+their apply sequence is not atomic.
 
-`watch_paths` are absolute paths, or paths relative to the repository root. TUIC
-watches them with its own watcher and calls `changes` when one changes. A
-file-based adapter does not need a watcher of its own. The answer goes on the
-event bus as `stories-changed {repo_path, payload: {rescan, ids, error?}}`
-(SSE `/events`). The watch covers the repository tree only; a watch path
-outside the repository is not observed. The watcher never starts an adapter.
+`watch_paths` are absolute paths, or paths relative to the repository root.
+When TUIC's repository watcher sees a changed path under one of these roots,
+it emits `stories-changed {repo_path}` on desktop and SSE `/events`. Consumers
+refresh their current count; the event carries no story IDs or cursor. The
+watch covers the repository tree only; a path outside it is not observed. The
+watcher never starts an adapter. On Linux, a gitignored story folder refreshes
+with the next repository event. There is no periodic adapter poll: adapters
+without watched paths require a manual refresh.
 
 ## Change detection
 
-Correctness never depends on events:
-
-1. Every write carries `expected_version`. The adapter refuses the write with
-   `conflict` when the record changed. The adapter must make the check and the
-   write one atomic step.
-2. TUIC calls `changes` when the watcher sees a change under a watch path,
-   every 30 s for each running adapter, and before each decision of a
-   workflow run on the project. A `null`
-   cursor asks for a baseline: the adapter answers `rescan_required` with a
-   current cursor. A cursor the adapter cannot use also gets `rescan_required`.
-3. The `changed {ids}` notification is a hint for latency only.
+Reads obtain current records from the adapter. Every `apply` carries the last
+read `expected_version`. A changed record must return `conflict`; checking and
+writing must be atomic. Notifications are invalidation hints, not write guards.
 
 ## Errors
 
@@ -251,14 +245,8 @@ Correctness never depends on events:
   process and restarts it on a later call. The first restart is immediate; each
   further consecutive failure waits longer (1 s, doubled to 60 s at most). One
   answered request resets the backoff.
-- Each started process is a new generation. A cursor from an earlier generation
-  is answered with `rescan_required`, because the adapter could have missed
-  changes while it was down.
-- When the backend is unavailable, reads return `unavailable`. A workflow run on
-  the project pauses before its next decision with a cause that starts with
-  `story backend unavailable`. The daemon probes the backend every 10 s and
-  resumes the run when `changes` answers. Runs on a pull request or an issue do
-  not wait. TUIC never reads or writes the native SQLite stories instead.
+- When the backend is unavailable, reads return `unavailable`. TUIC never reads
+  or writes the native SQLite stories instead.
 
 ## Trust
 
@@ -271,7 +259,7 @@ did not configure.
 
 - DEFERRED (2026-11-07): selection replacement in `binding.rs` can hold the global `BOUND` lock while
   an adapter call runs, so a hanging adapter can stall other repos' watcher
-  callbacks for up to 30 s. Fix: clone the `Arc` and cursor, drop the guard, then call.
+  callbacks for up to 30 s. Fix: clone the `Arc`, drop the guard, then call.
 - DEFERRED (2026-11-07): a `story-backends.json` key that does not canonicalize
   (`~/x`, a typo, a relative path) is ignored and the project reads native stories.
 - A workflow run reads and moves stories through its project's backend: the
@@ -279,8 +267,8 @@ did not configure.
   approve, reopen, history). On an external backend they write the adapter and
   the ledger; dependency readiness needs no reconcile write, because it is
   derived from receipts on every read.
-- DEFERRED (2026-11-07): run story proposals (`create_story_once`) on an external
-  backend are refused: the ledger has no idempotency row for an adapter create yet.
+- Run story proposals on external projects return `unsupported`. External
+  proposal creation, idempotency rows and proposal metadata overlays are not supported.
 - DEFERRED (2026-11-07): after a lost response, an automatic run resumes its own
   criterion checks by comparing revisions in order. External revisions are
   hashes, so that resume is reliable for native stories only.

@@ -1,4 +1,5 @@
 import { getRemoteBaseUrl, resolveOwningConnection, transportLogger, withRemoteToken } from "../transportRuntime";
+import { clientPlatform } from "./clientPlatform";
 import { COMMAND_TABLE, mapCommandToHttp } from "./commandTable";
 import { isTauri } from "./environment";
 
@@ -35,13 +36,9 @@ export class HttpRpcError extends Error {
 	}
 }
 
-/** Build a full URL for HTTP transport using current window origin or a remote baseUrl */
+/** Build a full URL for HTTP transport from a remote baseUrl or the client's own instance */
 export function buildHttpUrl(path: string, baseUrl?: string): string {
-	if (baseUrl) return `${baseUrl}${path}`;
-	if (typeof window !== "undefined" && window.location?.origin) {
-		return `${window.location.origin}${path}`;
-	}
-	return path;
+	return `${baseUrl || clientPlatform().baseUrl()}${path}`;
 }
 
 /**
@@ -130,7 +127,27 @@ function reapDrainedQueue<P>(
 	}
 }
 
-const _writeQueues = new Map<string, CoalescingQueue<string[]>>();
+interface QueuedWrite {
+	parts: string[];
+	/** Set when any part is composer text: the host refuses such a write at an open dialog. */
+	composerText?: true;
+}
+
+const _writeQueues = new Map<string, CoalescingQueue<QueuedWrite>>();
+/** A conditional/cancellable write cannot merge with its neighbours, but still
+ * belongs to the same per-session order as raw keys. Freeze the preceding
+ * coalesced batch and let following raw keys accumulate behind this barrier. */
+function orderedWrite(queueKey: string, send: () => Promise<unknown>): Promise<unknown> {
+	const previous = _writeQueues.get(queueKey);
+	const queue: CoalescingQueue<QueuedWrite> = { tail: Promise.resolve(), pending: null, flushChained: false };
+	_writeQueues.set(queueKey, queue);
+	const start = async () => send();
+	queue.tail = (previous ? previous.tail.then(start, start) : start()).finally(() =>
+		reapDrainedQueue(_writeQueues, queueKey, queue),
+	);
+	return queue.tail;
+}
+
 const _resizeQueues = new Map<string, CoalescingQueue<{ rows: number; cols: number }>>();
 
 /** Two connections to the same session id are two different backends. */
@@ -188,26 +205,44 @@ export function rpc<T>(
 ): Promise<T> {
 	const connectionId =
 		explicitConnectionId === null ? undefined : (explicitConnectionId ?? owningConnectionFor(command, args));
+	if (
+		(command === "write_pty_parts" || (command === "submit_agent_reply" && args.composerAction)) &&
+		(!isTauri() || connectionId)
+	) {
+		return orderedWrite(queueKeyFor(String(args.sessionId), connectionId), async () => {
+			signal?.throwIfAborted();
+			return rpcImpl<T>(command, args, connectionId, signal);
+		}) as Promise<T>;
+	}
 	// Serialize write_pty per session in browser mode to prevent letter reordering
 	if (command === "write_pty" && (!isTauri() || connectionId)) {
 		const sessionId = (args.sessionId ?? args.id) as string;
 		if (sessionId && typeof args.data === "string") {
+			if (signal || args.expectedChoiceSignature !== undefined) {
+				return orderedWrite(queueKeyFor(sessionId, connectionId), async () => {
+					signal?.throwIfAborted();
+					return rpcImpl<T>(command, args, connectionId, signal);
+				}) as Promise<T>;
+			}
 			return coalescedRpc(
 				_writeQueues,
 				// Keyed with the connection: two connections to the same session id
 				// are two different backends, and their bytes must not merge.
 				queueKeyFor(sessionId, connectionId),
-				[args.data],
-				(pending, next) => (pending ?? []).concat(next),
+				{ parts: [args.data], composerText: args.composerText === true ? true : undefined },
+				(pending, next) => ({
+					parts: [...(pending?.parts ?? []), ...next.parts],
+					composerText: pending?.composerText ?? next.composerText,
+				}),
 				// One round trip either way, but the inputs stay SEPARATE: the
 				// backend runs its per-input bookkeeping once per part, and joining
 				// them would change what it reads (a lone "/" opens slash mode, an
 				// exact option key clears a choice prompt). A solitary keystroke has
 				// no batch to describe, so it keeps the single-input route.
-				(parts) =>
+				({ parts, composerText }) =>
 					parts.length === 1
-						? rpcImpl<T>(command, { ...args, data: parts[0] }, connectionId)
-						: rpcImpl<T>("write_pty_parts", { sessionId, parts }, connectionId),
+						? rpcImpl<T>(command, { ...args, data: parts[0], composerText }, connectionId)
+						: rpcImpl<T>("write_pty_parts", { sessionId, parts, composerText }, connectionId),
 			) as Promise<T>;
 		}
 	}

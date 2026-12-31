@@ -5,3 +5,9 @@
   --fg-secondary: #b5b5b5;
   --fg-muted: #a6a6a6;
 }
+
+/* Repo colors are picked against a dark UI; shade them for repo names on white
+   (shadeRepoTextColor). */
+[data-theme="vscode-light"] {
+  --repo-text-shade: 40%;
+}

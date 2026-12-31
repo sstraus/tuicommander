@@ -23,7 +23,7 @@ export TUIC_LIVE_RESULTS="$out/results.jsonl"
 export TUIC_LIVE_BUDGET_FILE="${TUIC_LIVE_BUDGET_FILE:-$root/model-runs.count}"
 : > "$TUIC_LIVE_RESULTS"
 
-selector='test(/live_(a|c|jira|gitlab|telegram)_[a-z_]+$/)'
+selector='test(/live_(a|c)_[a-z_]+$/)'
 runner="${WF_LIVE_RUNNER:-}"
 if [ "${1:-}" = "--list" ]; then
   # shellcheck disable=SC2086

@@ -1,0 +1,9 @@
+.dialog.dialog { width: min(480px, calc(100vw - 32px)); }
+.section { margin: 16px 0 8px; color: var(--fg-muted); font-size: var(--font-sm); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
+.list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-primary); overflow: hidden; }
+.list li + li { border-top: 1px solid var(--border); }
+.row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; }
+label.row { cursor: pointer; }
+.text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; color: var(--fg-primary); font-size: var(--font-md); overflow-wrap: anywhere; }
+.path { color: var(--fg-muted); font: var(--font-xs) var(--font-mono); }
+.reason { color: var(--fg-secondary); font-size: var(--font-sm); }

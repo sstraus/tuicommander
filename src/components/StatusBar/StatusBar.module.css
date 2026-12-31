@@ -192,9 +192,10 @@
   padding: 1px 6px;
   border-radius: var(--radius-sm);
   color: var(--fg-muted);
+  display: flex;
+  align-items: baseline;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   flex: 0 1 auto;
   min-width: 0;
 }
@@ -217,7 +218,8 @@
   display: inline-flex;
   align-items: center;
   margin-right: 3px;
-  vertical-align: middle;
+  align-self: center;
+  flex-shrink: 0;
 }
 
 .tickerIcon svg {
@@ -226,17 +228,35 @@
 }
 
 .tickerLabel {
+  flex-shrink: 0;
   color: var(--fg-secondary);
   font-weight: 600;
 }
 
+/* Flex items: `pre` keeps the spaces around the separator. */
 .tickerSep {
+  white-space: pre;
+  flex-shrink: 0;
   color: var(--fg-muted);
 }
 
+/* Only the text gives way; the label, the count and the cycle badge keep their width. */
 .tickerText {
   overflow: hidden;
   text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.tickerCount {
+  white-space: pre;
+  flex-shrink: 0;
+}
+
+/* Room for the label, a count and the cycle badge while the neighbours in the bar can still shrink. */
+.tickerArea:has(.tickerCount),
+.tickerMessage:has(.tickerCount) {
+  min-width: 16em;
 }
 
 .tickerAttention {
@@ -466,12 +486,11 @@
   box-shadow: var(--shadow-bottom-anchor);
 }
 
-.quotaOverview header, .quotaOverview footer { padding: 8px 12px; }
+.quotaOverview header, .quotaOverview footer { padding: 12px; }
 .quotaOverview h2 { margin: 0; font-size: var(--font-lg); }
 .quotaOverview footer { display: flex; justify-content: flex-end; border-top: 1px solid var(--border); }
 .quotaAccounts { overflow-y: auto; border-top: 1px solid var(--border); }
-.quotaAccounts p { margin: 12px; }
-.quotaAccount { display: grid; gap: 5px; padding: 8px 12px; }
+.quotaAccount { display: grid; gap: 5px; padding: 12px; line-height: 1.4; }
 .quotaAccount + .quotaAccount, .quotaAccount + .quotaStatus, .quotaStatus + .quotaStatus, .quotaStatus + .quotaAccount { border-top: 1px solid var(--border); }
 .quotaHead { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .quotaWho { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -492,12 +511,27 @@
 .quotaWindow[data-level="low"] .quotaPercent { color: var(--warning); }
 .quotaWindow[data-level="empty"] .quotaPercent { color: var(--error); }
 .quotaWindow[data-level="unknown"] .quotaPercent { color: var(--fg-muted); }
-.quotaTrack { height: 4px; background: var(--bg-highlight); border-radius: var(--radius-sm); overflow: hidden; }
-.quotaTrack span { display: block; height: 100%; background: var(--success); }
-.quotaWindow[data-level="low"] .quotaTrack span { background: var(--warning); }
-.quotaWindow[data-level="empty"] .quotaTrack span { background: var(--error); }
-.quotaWindow[data-level="unknown"] .quotaTrack span { background: repeating-linear-gradient(90deg, var(--fg-muted) 0 4px, transparent 4px 7px); opacity: 0.55; }
+.quotaTrack { position: relative; height: 4px; background: var(--bg-highlight); border-radius: var(--radius-sm); }
+.quotaFill { display: block; height: 100%; border-radius: inherit; background: var(--success); }
+.quotaTick { position: absolute; top: -3px; width: 1px; height: 10px; background: var(--fg-primary); box-shadow: 0 0 0 1px var(--bg-secondary); }
+.quotaWindow[data-level="low"] .quotaFill { background: var(--warning); }
+.quotaWindow[data-level="empty"] .quotaFill { background: var(--error); }
+.quotaWindow[data-level="unknown"] .quotaFill { background: repeating-linear-gradient(90deg, var(--fg-muted) 0 4px, transparent 4px 7px); opacity: 0.55; }
 .quotaStatus { display: flex; align-items: center; gap: 8px; padding: 5px 12px; font-size: var(--font-sm); }
 .quotaStatus small[data-tone="error"] { color: var(--error); }
 .quotaDot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--fg-muted); }
 .quotaDot[data-tone="error"] { background: var(--error); }
+
+/* Account rows keep their position across quota and access-state changes. */
+.quotaOverview header { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.quotaOverview footer { align-items: center; gap: 8px; }
+.quotaOverview footer > span { flex: 1; }
+.quotaHead { flex-wrap: wrap; }
+.quotaReason, .quotaMeta { margin: 0; color: var(--fg-secondary); font-size: var(--font-xs); overflow-wrap: anywhere; }
+.quotaReason[data-tone="error"] { color: var(--error); }
+.quotaAccounts > .quotaReason { padding: 12px; }
+.quotaBadge[data-tone="error"] { color: var(--error); border-color: color-mix(in srgb, var(--error) 45%, transparent); background: color-mix(in srgb, var(--error) 10%, transparent); }
+@media (max-width: 600px) {
+  .quotaOverview footer { flex-wrap: wrap; }
+  .quotaWindows { grid-template-columns: minmax(26px, auto) 1fr 38px 72px; }
+}

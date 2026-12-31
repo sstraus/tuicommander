@@ -37,6 +37,7 @@ import type { SearchOptions } from "../shared/DomSearchEngine";
 import { DomSearchEngine } from "../shared/DomSearchEngine";
 import { DomSearchOverview } from "../shared/DomSearchOverview";
 import e from "../shared/editor-header.module.css";
+import { FilePathLabel } from "../shared/FilePathLabel";
 import { createSearchVisibility, SearchBar } from "../shared/SearchBar";
 import { Button } from "../ui/Button";
 import { ContentRenderer } from "../ui/ContentRenderer";
@@ -51,11 +52,16 @@ export interface MarkdownTabProps {
 	tab: MdTabData;
 	onClose?: () => void;
 	reloadToken?: () => number;
+	visible?: () => boolean;
+	onRetainChange?: (retain: boolean) => void;
+	initialScrollTop?: number;
+	onSaveScroll?: (top: number) => void;
 	onOpenFileLink?: (target: MarkdownFileLink) => void;
 }
 
 /** Public handle exposed via ref for external callers (e.g. App.tsx keybinding) */
 export interface MarkdownTabHandle {
+	closeBlockReason: () => string | null;
 	openSearch: () => void;
 }
 
@@ -92,6 +98,7 @@ function headingSlug(text: string): string {
 }
 
 export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
+	const visible = () => props.visible?.() ?? true;
 	const [content, setContent] = createSignal("");
 	const reviewBaseline = createMarkdownReviewBaseline();
 	const loadContent = (text: string) => {
@@ -116,6 +123,12 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 	const [editedSinceSend, setEditedSinceSend] = createSignal(false);
 	const [sentCommentIds, setSentCommentIds] = createSignal<ReadonlySet<string>>(new Set());
 	const [scrollEl, setScrollEl] = createSignal<HTMLElement>();
+	const initialScrollTop = props.initialScrollTop ?? 0;
+	let restoredScroll = false;
+	let restoreScrollTop: number | undefined;
+	let stopScrollRestore = () => {
+		restoredScroll = true;
+	};
 	const repo = useRepository();
 	const pty = usePty();
 	const contextMenu = createContextMenu();
@@ -130,6 +143,10 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 
 	// Expose openSearch for external callers
 	const handle: MarkdownTabHandle = {
+		closeBlockReason: () =>
+			liveMode() || liveDirty() || hasReviewChanges() || sendingChanges() || retainComment()
+				? "This document has work in progress on the desktop. Finish or discard it there before closing."
+				: null,
 		openSearch: () => {
 			openSearchBar();
 		},
@@ -178,6 +195,7 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 	};
 
 	createEffect(() => {
+		if (!visible() || liveDirty()) return;
 		const tab = props.tab;
 
 		if (tab.type === "file") {
@@ -267,7 +285,7 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 	// (catches external edits both on tab switch and while the tab is already active).
 	createEffect(() => {
 		const isActive = mdTabsStore.state.activeId === props.tab.id;
-		if (!isActive) return;
+		if (!isActive || !visible() || liveDirty()) return;
 		props.reloadToken?.();
 		const tab = props.tab;
 		if (tab.type !== "file" || !tab.filePath) return;
@@ -365,6 +383,7 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 		const absolute = normalizeSep(isAbsolutePath(tab.filePath) ? tab.filePath : joinPath(root, tab.filePath));
 		const anchor = consumePendingHeading(absolute);
 		if (!anchor) return;
+		restoredScroll = true;
 		requestAnimationFrame(() => scrollToHeading(anchor));
 	});
 
@@ -517,8 +536,43 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 		}
 	};
 
+	const reviewComments = createMemo(() => parseTweakComments(content()));
+	const hasReviewChanges = () =>
+		editedSinceSend() || reviewComments().some((comment) => !sentCommentIds().has(comment.id));
 	const [liveMode, setLiveMode] = createSignal(false);
 	const [liveDirty, setLiveDirty] = createSignal(false);
+	const [retainComment, setRetainComment] = createSignal(false);
+	createEffect(() =>
+		props.onRetainChange?.(liveMode() || liveDirty() || hasReviewChanges() || sendingChanges() || retainComment()),
+	);
+	onCleanup(() => props.onRetainChange?.(false));
+	createEffect(() => {
+		const el = scrollEl();
+		const rendered = overlayContentEl();
+		if (!visible() || !el || !rendered || loading() || !content() || restoredScroll) return;
+		const restore = () => {
+			if (restoredScroll) {
+				disconnect();
+				return;
+			}
+			el.scrollTop = initialScrollTop;
+			restoreScrollTop = el.scrollTop;
+			// Images and diagrams can leave the saved target outside the current scroll range.
+			if (restoreScrollTop === initialScrollTop) stopScrollRestore();
+		};
+		const observer = new ResizeObserver(restore);
+		const frame = requestAnimationFrame(restore);
+		const disconnect = () => {
+			cancelAnimationFrame(frame);
+			observer.disconnect();
+		};
+		stopScrollRestore = () => {
+			restoredScroll = true;
+			disconnect();
+		};
+		observer.observe(rendered);
+		onCleanup(disconnect);
+	});
 	const liveAvailable = () => props.tab.type === "file" && liveModeSupported(content());
 	const toggleLive = () => {
 		if (liveMode() && liveDirty() && !window.confirm(t("markdownTab.liveDiscard", "Discard unsaved changes?"))) return;
@@ -576,10 +630,7 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 		};
 	});
 
-	const reviewComments = createMemo(() => parseTweakComments(content()));
 	const canSend = () => !!selectedAgentSession() && !sendingChanges();
-	const hasReviewChanges = () =>
-		editedSinceSend() || reviewComments().some((comment) => !sentCommentIds().has(comment.id));
 	const reviewAgents = createMemo(() => {
 		const tab = props.tab;
 		if (tab.type !== "file") return [];
@@ -700,9 +751,7 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 			onKeyDown={handlePagingKey}
 		>
 			<div class={e.header} onContextMenu={handleHeaderContextMenu}>
-				<span class={e.filename} title={displayPath()}>
-					{displayPath()}
-				</span>
+				<FilePathLabel path={displayPath()} fullPath={fullPath() ?? undefined} />
 				<Show when={props.tab.type === "file"}>
 					<Button class={e.btn} onClick={handleEdit} title={t("markdownTab.edit", "Edit file")}>
 						<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
@@ -725,6 +774,9 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 									)
 						}
 					>
+						<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+							<path d="M4.5 1.5h1.25A3 3 0 0 1 8 2.52 3 3 0 0 1 10.25 1.5h1.25v1.25h-1.25c-.9 0-1.62.73-1.62 1.62v7.26c0 .9.72 1.62 1.62 1.62h1.25v1.25h-1.25A3 3 0 0 1 8 13.48a3 3 0 0 1-2.25 1.02H4.5v-1.25h1.25c.9 0 1.62-.73 1.62-1.62V4.37c0-.9-.72-1.62-1.62-1.62H4.5Z" />
+						</svg>
 						{t("markdownTab.liveBtn", "Live")}
 						<Show when={liveDirty()}> ●</Show>
 					</Button>
@@ -751,6 +803,27 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 							{t("markdownTab.diffBtn", "Diff")}
 						</Button>
 					</Show>
+				</Show>
+				<Button
+					class={e.btn}
+					aria-pressed={uiStore.state.markdownLight}
+					variant={uiStore.state.markdownLight ? "primary" : "secondary"}
+					onClick={() => uiStore.setMarkdownLight(!uiStore.state.markdownLight)}
+					title={t("markdownTab.lightBackground", "Use a white background for Markdown")}
+				>
+					<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+						<circle cx="8" cy="8" r="3" />
+						<path
+							d="M8 1.2v1.9M8 12.9v1.9M1.2 8h1.9M12.9 8h1.9M3.2 3.2l1.3 1.3M11.5 11.5l1.3 1.3M3.2 12.8l1.3-1.3M11.5 4.5l1.3-1.3"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.3"
+							stroke-linecap="round"
+						/>
+					</svg>
+					{t("markdownTab.lightBtn", "Light")}
+				</Button>
+				<Show when={props.tab.type === "file"}>
 					<Show when={hasReviewChanges()}>
 						<div class={s.agentActions}>
 							<label class={s.agentLabel} for={`review-agent-${props.tab.id}`}>
@@ -802,64 +875,85 @@ export const MarkdownTab: Component<MarkdownTabProps> = (props) => {
 				matchCount={matchCount()}
 			/>
 
-			<Show
-				when={liveMode()}
-				fallback={
-					<div class={s.content} ref={(el) => setScrollEl(el)}>
-						<Show when={searchVisible()}>
-							<DomSearchOverview scrollEl={scrollEl} fractions={overviewFractions} />
-						</Show>
-						<ContentRenderer
-							content={content()}
-							commentableBlocks={props.tab.type === "file"}
-							baseDir={baseDir()}
-							autoLinkFiles={props.tab.type === "file"}
-							onLinkClick={props.tab.type === "file" ? handleMdLink : undefined}
-							onCheckboxToggle={(idx, mark, col) => {
-								void handleCheckboxToggle(idx, mark, col);
+			<div class={s.view} classList={{ [s.lightView]: uiStore.state.markdownLight }}>
+				<Show
+					when={liveMode()}
+					fallback={
+						<div
+							class={s.content}
+							ref={(el) => setScrollEl(el)}
+							onWheel={() => stopScrollRestore()}
+							onTouchStart={() => stopScrollRestore()}
+							onKeyDown={(event) => {
+								if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
+									stopScrollRestore();
+								}
 							}}
-							contentRef={(el) => {
-								contentRef = el;
-								setOverlayContentEl(el);
+							onScroll={(event) => {
+								const top = event.currentTarget.scrollTop;
+								if (!restoredScroll && top === restoreScrollTop) return;
+								stopScrollRestore();
+								props.onSaveScroll?.(top);
 							}}
-							fontSize={props.tab.fontSize}
-							emptyMessage={
-								loading()
-									? t("markdownTab.loading", "Loading...")
-									: error()
-										? `${t("markdownTab.error", "Error:")} ${error()}`
-										: t("markdownTab.noContent", "No content")
-							}
-						/>
-					</div>
-				}
-			>
-				<LiveMarkdownEditor
-					content={content()}
-					onSave={writeTweakedSource}
-					readDisk={() => {
-						const ft = props.tab as FileTab;
-						return readFileContent(ft.fsRoot || ft.repoPath, ft.filePath);
-					}}
-					onDirtyChange={setLiveDirty}
-					baseDir={baseDir()}
-					onLinkClick={props.tab.type === "file" ? (href) => void handleMdLink(href) : undefined}
-					fontSize={props.tab.fontSize}
-				/>
-			</Show>
+						>
+							<Show when={searchVisible()}>
+								<DomSearchOverview scrollEl={scrollEl} fractions={overviewFractions} />
+							</Show>
+							<ContentRenderer
+								content={content()}
+								commentableBlocks={props.tab.type === "file"}
+								baseDir={baseDir()}
+								autoLinkFiles={props.tab.type === "file"}
+								onLinkClick={props.tab.type === "file" ? handleMdLink : undefined}
+								onCheckboxToggle={(idx, mark, col) => {
+									void handleCheckboxToggle(idx, mark, col);
+								}}
+								contentRef={(el) => {
+									contentRef = el;
+									setOverlayContentEl(el);
+								}}
+								fontSize={props.tab.fontSize}
+								emptyMessage={
+									loading()
+										? t("markdownTab.loading", "Loading...")
+										: error()
+											? `${t("markdownTab.error", "Error:")} ${error()}`
+											: t("markdownTab.noContent", "No content")
+								}
+							/>
+						</div>
+					}
+				>
+					<LiveMarkdownEditor
+						content={content()}
+						onSave={writeTweakedSource}
+						readDisk={() => {
+							const ft = props.tab as FileTab;
+							return readFileContent(ft.fsRoot || ft.repoPath, ft.filePath);
+						}}
+						onDirtyChange={setLiveDirty}
+						baseDir={baseDir()}
+						onLinkClick={props.tab.type === "file" ? (href) => void handleMdLink(href) : undefined}
+						fontSize={props.tab.fontSize}
+					/>
+				</Show>
+			</div>
 
-			{/* Mount CommentOverlay ONLY for the active file tab — otherwise every
-          open markdown tab would attach its own selectionchange listener and
-          they'd all fire on every cursor move across the app. */}
+			{/* Inactive files release the overlay unless it holds an unfinished comment. */}
 			<Show
 				when={
-					!liveMode() && props.tab.type === "file" && mdTabsStore.state.activeId === props.tab.id && overlayContentEl()
+					!liveMode() &&
+					props.tab.type === "file" &&
+					(mdTabsStore.state.activeId === props.tab.id || retainComment()) &&
+					overlayContentEl()
 				}
 				keyed
 			>
 				{(el) => (
 					<CommentOverlay
 						contentRef={el}
+						onRetainChange={setRetainComment}
+						visible={visible}
 						chatReference={chatReference()}
 						onSave={handleTweakSave}
 						onSaveBlock={handleTweakBlockSave}

@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { Input } from "../ui/Input";
 import { Select } from "../ui/Select";
 import { Textarea } from "../ui/Textarea";
@@ -306,8 +307,7 @@ function FieldChoice(props: {
 function AdvancedSource(props: { name: string; source: DataSource; onChange: (source: DataSource) => void }) {
 	const [error, setError] = createSignal("");
 	return (
-		<details>
-			<summary>Advanced source JSON</summary>
+		<Disclosure summary="Advanced source JSON">
 			<Textarea
 				aria-label={`${props.name} composite source`}
 				value={JSON.stringify(props.source, null, 2)}
@@ -326,7 +326,7 @@ function AdvancedSource(props: { name: string; source: DataSource; onChange: (so
 			<Show when={error()}>
 				<span role="alert">{error()}</span>
 			</Show>
-		</details>
+		</Disclosure>
 	);
 }
 

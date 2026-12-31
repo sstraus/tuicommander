@@ -32,8 +32,12 @@ export function createPanelSyncReceiver<T>(panelId: string) {
 			lastTs = event.payload.ts;
 			setState(() => event.payload.snapshot);
 		})
-		.then((fn) => cleanups.push(guardTauriUnlisten(fn)))
-		.catch((e) => appLogger.error("panel-sync", `Failed to register panel-sync listener for ${panelId}`, e));
+		.then((fn) => {
+			cleanups.push(guardTauriUnlisten(fn));
+			// An earlier emit can succeed before this document has a listener.
+			return emitTo("main", "panel-resync-request", { panelId });
+		})
+		.catch((e) => appLogger.error("panel-sync", `Failed to initialize panel-sync for ${panelId}`, e));
 
 	const onVisChange = () => {
 		if (!document.hidden) {
@@ -62,7 +66,7 @@ export function createPanelSyncProvider(panelId: string, serialize: () => unknow
 	let resyncUnlisten: (() => void) | undefined;
 	let pushCount = 0;
 	let lastEncoded: string | undefined;
-	/** Ordinal of the newest snapshot known to have been delivered. */
+	/** Ordinal of the newest successfully emitted snapshot. */
 	let lastDelivered = 0;
 
 	/**
@@ -87,11 +91,9 @@ export function createPanelSyncProvider(panelId: string, serialize: () => unknow
 			ts: Date.now(),
 			snapshot,
 		})
-			// Only a delivered snapshot is the peer's state. Recording it before
-			// the emit resolved made a failure permanent: the first push happens
-			// while the detached window may not be addressable yet, and every
-			// later interval then suppressed that same unchanged snapshot as
-			// already sent, leaving the panel empty until an explicit resync.
+			// Retry failed emits: the first push can precede the native target.
+			// A successful emit need not reach a listener; the receiver requests
+			// a forced snapshot after registering its listener.
 			.then(() => {
 				// Two pushes can be in flight; the older one resolving last must
 				// not name an older snapshot as the peer's state, or a return to

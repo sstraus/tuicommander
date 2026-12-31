@@ -71,7 +71,7 @@ async fn menu_scopes_titles_and_relative_paths_to_the_deepest_registered_reposit
     let list = menu(tabs.clone(), "/repo/src", config()).await;
     assert_eq!(
         list,
-        json!([{"id":"a","title":"guide.md","relative_path":"docs/guide.md","absolute_path":"/repo/docs/guide.md","fs_root":"/repo"}])
+        json!([{"id":"a","title":"guide.md","relative_path":"docs/guide.md","folder":"docs","absolute_path":"/repo/docs/guide.md","fs_root":"/repo"}])
     );
     let nested = menu(tabs, "/repo/nested/src", config()).await;
     assert_eq!(
@@ -140,9 +140,9 @@ async fn menu_lists_open_tabs_outside_every_registered_root_with_an_openable_pat
     assert_eq!(
         list,
         json!([
-            {"id":"it","title":"report_it.md","relative_path":"report_it.md","absolute_path":"/home/boss/.tmp/it/report_it.md","fs_root":"/home/boss/.tmp/it"},
-            {"id":"sibling","title":"notes.md","relative_path":"notes.md","absolute_path":"/repo-other/notes.md","fs_root":"/repo-other"},
-            {"id":"stray-root","title":"plan.md","relative_path":"plan.md","absolute_path":"/unregistered/plan.md","fs_root":"/unregistered"}
+            {"id":"it","title":"report_it.md","relative_path":"report_it.md","folder":"/home/boss/.tmp/it","absolute_path":"/home/boss/.tmp/it/report_it.md","fs_root":"/home/boss/.tmp/it"},
+            {"id":"sibling","title":"notes.md","relative_path":"notes.md","folder":"/repo-other","absolute_path":"/repo-other/notes.md","fs_root":"/repo-other"},
+            {"id":"stray-root","title":"plan.md","relative_path":"plan.md","folder":"/unregistered","absolute_path":"/unregistered/plan.md","fs_root":"/unregistered"}
         ])
     );
 }
@@ -155,6 +155,7 @@ async fn windows_file_paths_have_relative_menu_labels_and_absolute_viewer_addres
     let tabs = vec![tab("a", "C:\\repo", "C:\\repo\\docs\\guide.md", None)];
     let list = menu(tabs, "C:\\repo\\src", cfg).await;
     assert_eq!(list[0]["relative_path"], "docs/guide.md");
+    assert_eq!(list[0]["folder"], "docs");
     assert_eq!(list[0]["absolute_path"], "C:/repo/docs/guide.md");
 }
 

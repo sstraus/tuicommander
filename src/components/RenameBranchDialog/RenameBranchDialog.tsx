@@ -54,6 +54,7 @@ export function validateBranchName(name: string): string | null {
 }
 
 export const RenameBranchDialog: Component<RenameBranchDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [newName, setNewName] = createSignal("");
 	const [error, setError] = createSignal<string | null>(null);
 	const [isRenaming, setIsRenaming] = createSignal(false);
@@ -81,7 +82,7 @@ export const RenameBranchDialog: Component<RenameBranchDialogProps> = (props) =>
 
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to props.onClose AND stops it reaching the terminal underneath.
-		registerModal(props.onClose);
+		registerModal(props.onClose, () => modalRoot);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (e.key === "Enter" && !isRenaming() && !isImeComposing(e)) {
@@ -134,7 +135,7 @@ export const RenameBranchDialog: Component<RenameBranchDialogProps> = (props) =>
 	return (
 		<Show when={props.visible}>
 			<div class={d.overlay} onClick={props.onClose}>
-				<div class={d.popover} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={d.popover} onClick={(e) => e.stopPropagation()}>
 					<div class={d.header}>
 						<span class={d.headerIcon}>Y</span>
 						<h4>{t("renameBranch.title", "Rename Branch")}</h4>

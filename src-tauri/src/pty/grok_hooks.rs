@@ -27,11 +27,17 @@ pub(super) struct GrokHooks {
     wait: super::native_wait::NativeWait,
     /// Live tool calls of the current prompt, for the tool readout.
     pub(super) tools: crate::agent_tool_readout::ToolReadout,
+    /// The last receipt was a `StopFailure`, until the reader takes it.
+    failed: bool,
 }
 
 impl GrokHooks {
     pub(super) fn active(&self) -> bool {
         self.session.is_some()
+    }
+
+    pub(super) fn take_failure(&mut self) -> bool {
+        std::mem::take(&mut self.failed)
     }
 
     pub(super) fn awaiting(&self) -> bool {
@@ -111,6 +117,7 @@ impl GrokHooks {
                 if receipt.prompt_id.is_some() && receipt.prompt_id != self.prompt {
                     return None;
                 }
+                self.failed = event == "stop_failure";
                 self.finish()
             }
             _ if self.ended || self.prompt.is_none() => None,

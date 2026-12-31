@@ -709,6 +709,81 @@ async fn a_tool_call_permission_shows_its_call_first_and_refuses_an_undefined_ou
         .unwrap();
 }
 
+/// Codex names the call by id only: the request carries what an earlier update
+/// said the call was given, on the stream and in the list a late host reads.
+// catches: a permission card that names only the tool, so the person cannot see
+// if the call reads an inbox or starts a run.
+#[tokio::test]
+async fn a_permission_by_call_id_carries_the_input_of_the_earlier_update() {
+    let fixture = Fixture::with("permission-codex-mcp-call");
+    let connection = fixture.connect().await;
+    let session = fixture
+        .manager
+        .new_session(connection.connection_id, authority(fixture.root()))
+        .await
+        .expect("session/new");
+    let mut stream = fixture
+        .manager
+        .subscribe(connection.connection_id, 0)
+        .expect("subscribe");
+    fixture
+        .manager
+        .prompt(
+            connection.connection_id,
+            session.session_id.clone(),
+            vec![text("read your inbox")],
+        )
+        .await
+        .expect("session/prompt");
+
+    let seen = until(&mut stream, |event| {
+        matches!(event, AcpClientEvent::PermissionRequested { .. })
+    })
+    .await;
+    let input = serde_json::json!({
+        "server": "tuicommander_bot",
+        "tool": "agent",
+        "arguments": { "action": "inbox" },
+    });
+    let streamed = seen
+        .iter()
+        .find(|event| matches!(event.event, AcpClientEvent::PermissionRequested { .. }))
+        .expect("the question is on the stream");
+    let streamed = serde_json::to_value(&streamed.event).expect("the event is JSON");
+    assert_eq!(
+        streamed.pointer("/request/subject/toolCall/rawInput"),
+        Some(&input),
+        "{streamed}"
+    );
+    let pending = fixture
+        .manager
+        .pending_interactions(connection.connection_id)
+        .await
+        .expect("pending interactions");
+    let pending = serde_json::to_value(&pending).expect("the list is JSON");
+    assert_eq!(
+        pending.pointer("/0/request/subject/toolCall/rawInput"),
+        Some(&input),
+        "{pending}"
+    );
+
+    fixture
+        .manager
+        .respond_permission(
+            connection.connection_id,
+            asked(&seen),
+            selected("allow_once"),
+        )
+        .await
+        .expect("the answer is accepted");
+    until_settled(&mut stream).await;
+    fixture
+        .manager
+        .disconnect(connection.connection_id)
+        .await
+        .unwrap();
+}
+
 /// Cancelling a turn answers every question that turn was waiting on.
 ///
 /// ACP requires the `Cancelled` outcome for pending permissions on cancel: a

@@ -12,6 +12,17 @@ pub(crate) enum Command {
     Receipts {
         path: String,
     },
+    Trail {
+        receipt: String,
+    },
+    RecordAnswer {
+        receipt: String,
+        attempt: String,
+        question: String,
+        answerer: String,
+        text: String,
+        routed_to_user: bool,
+    },
     Hand {
         path: String,
         target: String,
@@ -29,11 +40,54 @@ struct Target {
     disabled: bool,
     disabled_reason: Option<String>,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Trail {
+    receipts: Vec<work::Request>,
+    pending_questions: usize,
+    first_pending_question: Option<String>,
+}
+
+/// The question and answer trail of one receipt's attempt. A replacement hand
+/// keeps its own receipt and trail; evidence is never merged across them.
+fn trail_at(path: &Path, state: &AppState, id: &str) -> Result<Trail, BotError> {
+    let conn = connect(path)?;
+    let receipt = project_receipt(&conn, state, work::read_request(&conn, id)?)?;
+    let attempt = handoff_attempts::attempt(&receipt)?;
+    let pending: Vec<_> = attempt
+        .iter()
+        .flat_map(|attempt| {
+            attempt
+                .questions
+                .iter()
+                .filter(|question| question.answer.is_none())
+                .map(move |question| format!("{}:{}", attempt.id, question.id))
+        })
+        .collect();
+    Ok(Trail {
+        receipts: attempt.is_some().then_some(receipt).into_iter().collect(),
+        pending_questions: pending.len(),
+        first_pending_question: pending.into_iter().next(),
+    })
+}
+
 fn invalid(error: impl Into<String>) -> BotError {
     BotError::InvalidInput {
         error: error.into(),
     }
 }
+/// Keep reconciliation from declaring a launch lost while its receipt is
+/// being created or spawn is in flight. Drop also covers a cancelled caller.
+struct LaunchGuard<'a> {
+    launching: &'a dashmap::DashSet<String>,
+    id: String,
+}
+impl Drop for LaunchGuard<'_> {
+    fn drop(&mut self) {
+        self.launching.remove(&self.id);
+    }
+}
+
 fn db_path() -> std::path::PathBuf {
     crate::db::path(crate::db::TUIC_DB)
 }
@@ -107,10 +161,12 @@ fn record_dispatch_at(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(store_error)?;
+    // Native questions can arrive before spawn returns. Merge into the current
+    // receipt rather than overwriting the exchange with the pre-spawn snapshot.
+    receipt = work::read_request(&tx, &receipt.reference.id)?;
     match result {
         Ok(dispatch) => {
             receipt.source_object["dispatch"] = dispatch;
-            receipt.state = work::RequestState::Working;
         }
         Err(error) => {
             history::append(
@@ -123,11 +179,10 @@ fn record_dispatch_at(
                 crate::db::retention::now_ms(),
             )?;
             receipt.source_object["error"] = serde_json::json!(error);
-            receipt.state = work::RequestState::NeedsYou;
         }
     }
     tx.execute(
-        "UPDATE bot_requests SET source_json=?2,state=?3 WHERE id=?1",
+        "UPDATE bot_requests SET source_json=?2 WHERE id=?1",
         params![
             receipt
                 .reference
@@ -136,122 +191,177 @@ fn record_dispatch_at(
                 .parse::<i64>()
                 .map_err(store_error)?,
             serde_json::to_string(&receipt.source_object).map_err(store_error)?,
-            serde_json::to_value(receipt.state)
-                .map_err(store_error)?
-                .as_str(),
         ],
     )
     .map_err(store_error)?;
     tx.commit().map_err(store_error)?;
     Ok(receipt)
 }
+/// Save terminal task evidence before its in-memory registry can expire.
+pub(crate) fn finish_session(state: &AppState, session: &str) -> Result<(), BotError> {
+    // Suspend and quit end a process, not its task: the worker can resume.
+    if state
+        .session_maps
+        .exit_reasons
+        .get(session)
+        .is_some_and(|reason| matches!(reason.value().as_str(), "suspended" | "app_quit"))
+    {
+        return Ok(());
+    }
+    let Some(task) = state.tasks.for_session(session) else {
+        return Ok(());
+    };
+    use crate::tasks::TaskStatus;
+    let (status, error) = match task.status {
+        TaskStatus::Completed => ("done", None),
+        TaskStatus::Failed | TaskStatus::Cancelled => (
+            "needs_you",
+            Some(
+                task.error
+                    .or(task.status_message)
+                    .unwrap_or_else(|| "Worker stopped before the hand finished".into()),
+            ),
+        ),
+        _ => return Ok(()),
+    };
+    let path = db_path();
+    if !path.exists() {
+        return Ok(());
+    }
+    connect(&path)?.execute(
+        "UPDATE bot_requests SET state=?2, source_json=CASE WHEN ?3 IS NULL THEN json_remove(source_json,'$.error') ELSE json_set(source_json,'$.error',?3) END WHERE state!='done' AND json_type(source_json,'$.handPath')='text' AND (json_extract(source_json,'$.attempt.workerSession')=?1 OR json_extract(source_json,'$.dispatch.session')=?1)",
+        params![session, status, error],
+    ).map_err(store_error)?;
+    Ok(())
+}
+
+/// A hand is a dispatch record plus current worker evidence. This projection
+/// never saves inferred state, history, or a second copy of a worker report.
+pub(super) fn project_receipt(
+    conn: &Connection,
+    state: &AppState,
+    mut receipt: work::Request,
+) -> Result<work::Request, BotError> {
+    use work::RequestState::{Done, NeedsYou, Queued, Working};
+    if receipt.state == Done || receipt.source_object.get("handPath").is_none() {
+        return Ok(receipt);
+    }
+    let dispatch = &receipt.source_object["dispatch"];
+    let attempt = handoff_attempts::attempt(&receipt)?;
+    let (status, reason) = if dispatch.is_null()
+        && let Some(error) = receipt.source_object["error"].as_str()
+    {
+        (NeedsYou, Some(error.to_owned()))
+    } else if dispatch.is_null()
+        && receipt.source_object["launch"]
+            .as_str()
+            .is_some_and(|id| state.bots.launching.contains(id))
+    {
+        (Queued, None)
+    } else if dispatch["kind"] == "agent" || attempt.is_some() {
+        let task = dispatch["task"]
+            .as_str()
+            .and_then(|id| state.tasks.get(id))
+            .or_else(|| {
+                attempt
+                    .as_ref()
+                    .and_then(|attempt| state.tasks.for_session(&attempt.worker_session))
+            });
+        match task {
+            Some(task) => match task.status {
+                crate::tasks::TaskStatus::Completed => (Done, None),
+                crate::tasks::TaskStatus::Working => (Working, None),
+                crate::tasks::TaskStatus::InputRequired => (NeedsYou, Some(task.status_message.unwrap_or_else(|| "Worker needs input".into()))),
+                crate::tasks::TaskStatus::Failed | crate::tasks::TaskStatus::Cancelled => (NeedsYou, Some(task.error.or(task.status_message).unwrap_or_else(|| "Worker stopped before the hand finished".into()))),
+            },
+            None if attempt.as_ref().is_some_and(|attempt| state.bots.launching.contains(&attempt.id) || state.live_pty_for_peer(&attempt.worker_session).is_some()) => (Working, None),
+            None => (NeedsYou, Some(receipt.source_object["error"].as_str().unwrap_or("Worker evidence is unavailable, possibly after a restart. Check the worker's work before handing it again.").into())),
+        }
+    } else if dispatch["kind"] == "bot" {
+        let session = dispatch["session"].as_str();
+        let settled = session
+            .map(|session| {
+                history::settled_receipt(conn, &receipt.bot_id, session, &dispatch["turn"])
+            })
+            .transpose()?
+            .flatten();
+        match settled {
+            Some(crate::acp::AcpClientEvent::TurnSettled {
+                stop_reason: crate::acp::schema::StopReason::EndTurn,
+                ..
+            }) => (Done, None),
+            Some(crate::acp::AcpClientEvent::TurnFailed { message, .. }) => {
+                (NeedsYou, Some(message))
+            }
+            Some(crate::acp::AcpClientEvent::TurnSettled { stop_reason, .. }) => (
+                NeedsYou,
+                Some(format!("Bot turn ended with {stop_reason:?}")),
+            ),
+            Some(_) => (
+                NeedsYou,
+                Some("Bot turn stopped before the hand finished".into()),
+            ),
+            None => {
+                let active = state
+                    .acp
+                    .chat_snapshots()
+                    .into_iter()
+                    .flat_map(|connection| connection.attachments)
+                    .find(|attachment| Some(attachment.session_id.to_string().as_str()) == session)
+                    .and_then(|attachment| attachment.active_turn)
+                    .filter(|turn| {
+                        serde_json::to_value(turn.turn_id).ok().as_ref() == Some(&dispatch["turn"])
+                    });
+                match active {
+                    Some(turn) if turn.state != crate::acp::AcpTurnState::Settled => (Working, None),
+                    Some(turn) if turn.stop_reason == Some(crate::acp::schema::StopReason::EndTurn) => (Done, None),
+                    Some(_) => (NeedsYou, Some("Bot turn stopped before the hand finished".into())),
+                    None => (NeedsYou, Some("Bot turn evidence is unavailable. Check the work before handing it again.".into())),
+                }
+            }
+        }
+    } else {
+        (
+            NeedsYou,
+            Some(
+                "Dispatch was not confirmed. Check the worker's work before handing it again."
+                    .into(),
+            ),
+        )
+    };
+    receipt.state = status;
+    if let Some(reason) = reason {
+        receipt.source_object["error"] = serde_json::json!(reason);
+    } else if let Some(source) = receipt.source_object.as_object_mut() {
+        source.remove("error");
+    }
+    Ok(receipt)
+}
+
+pub(super) fn receipts_in(
+    conn: &Connection,
+    state: &AppState,
+) -> Result<Vec<work::Request>, BotError> {
+    let mut query = conn.prepare("SELECT id FROM bot_requests WHERE json_type(source_json,'$.handPath')='text' ORDER BY id DESC").map_err(store_error)?;
+    let ids = query
+        .query_map([], |row| row.get::<_, i64>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(store_error)?;
+    ids.into_iter()
+        .map(|id| project_receipt(conn, state, work::read_request(conn, &format!("R-{id}"))?))
+        .collect()
+}
+
 fn receipts(
     state: &AppState,
     path: &str,
 ) -> Result<std::collections::BTreeMap<String, work::Request>, BotError> {
     let conn = connect(&db_path())?;
-    let mut query=conn.prepare("SELECT id FROM bot_requests WHERE json_extract(source_json,'$.handPath')=?1 ORDER BY id DESC").map_err(store_error)?;
-    let ids = query
-        .query_map([path], |row| row.get::<_, i64>(0))
-        .map_err(store_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(store_error)?;
     let mut receipts = std::collections::BTreeMap::new();
-    for id in ids {
-        let mut receipt = work::read_request(&conn, &format!("R-{id}"))?;
-        let dispatch = &receipt.source_object["dispatch"];
-        let mut lost_task = None;
-        let status = if dispatch["kind"] == "agent" {
-            // Worker terminal state is not persisted (decision 2026-12-18): the in-memory
-            // task registry is empty after a restart, so a missing task needs the user.
-            dispatch["task"].as_str().map(|id| match state.tasks.get(id) {
-                Some(task) => match task.status {
-                    crate::tasks::TaskStatus::Completed => work::RequestState::Done,
-                    crate::tasks::TaskStatus::Working => work::RequestState::Working,
-                    crate::tasks::TaskStatus::InputRequired
-                    | crate::tasks::TaskStatus::Failed
-                    | crate::tasks::TaskStatus::Cancelled => work::RequestState::NeedsYou,
-                },
-                None => {
-                    lost_task = Some(format!(
-                        "TUIC no longer tracks worker task {id}, probably after a restart. Check the worker's work, then hand it again if needed."
-                    ));
-                    work::RequestState::NeedsYou
-                }
-            })
-        } else if dispatch["kind"] == "bot" {
-            let session_id = dispatch["session"].as_str();
-            let settled = session_id
-                .map(|session| {
-                    history::settled_receipt(&conn, &receipt.bot_id, session, &dispatch["turn"])
-                })
-                .transpose()?
-                .flatten();
-            if let Some(event) = settled {
-                Some(match event {
-                    crate::acp::AcpClientEvent::TurnSettled {
-                        stop_reason: crate::acp::schema::StopReason::EndTurn,
-                        ..
-                    } => work::RequestState::Done,
-                    _ => work::RequestState::NeedsYou,
-                })
-            } else {
-                state
-                    .acp
-                    .chat_snapshots()
-                    .into_iter()
-                    .flat_map(|connection| connection.attachments)
-                    .find(|attachment| {
-                        Some(attachment.session_id.to_string().as_str()) == session_id
-                    })
-                    .and_then(|attachment| attachment.active_turn)
-                    .map(|turn| {
-                        if serde_json::to_value(turn.turn_id).ok().as_ref()
-                            != Some(&dispatch["turn"])
-                            || turn.state != crate::acp::AcpTurnState::Settled
-                        {
-                            work::RequestState::Working
-                        } else if turn.stop_reason == Some(crate::acp::schema::StopReason::EndTurn)
-                        {
-                            work::RequestState::Done
-                        } else {
-                            work::RequestState::NeedsYou
-                        }
-                    })
-            }
-        } else {
-            None
-        };
-        if let Some(status) = status
-            && receipt.state == work::RequestState::Working
-            && status != receipt.state
+    for receipt in receipts_in(&conn, state)? {
+        if receipt.source_object["handPath"] == path
+            && let Some(branch) = receipt.source_object["branch"].as_str()
         {
-            let changed = conn
-                .execute(
-                    "UPDATE bot_requests SET state=?2, source_json=CASE WHEN ?3 IS NULL THEN source_json ELSE json_set(source_json,'$.error',?3) END WHERE id=?1 AND state='working'",
-                    params![
-                        id,
-                        serde_json::to_value(status).map_err(store_error)?.as_str(),
-                        lost_task.as_deref()
-                    ],
-                )
-                .map_err(store_error)?;
-            if let Some(reason) = lost_task
-                && changed == 1
-            {
-                history::append(
-                    &conn,
-                    &receipt.bot_id,
-                    "",
-                    history::HistoryContent::NeedsYou {
-                        reason: format!("{}: {reason}", receipt.reference.id),
-                    },
-                    crate::db::retention::now_ms(),
-                )?;
-            }
-            receipt = work::read_request(&conn, &receipt.reference.id)?;
-        }
-        if let Some(branch) = receipt.source_object["branch"].as_str() {
             receipts.entry(branch.to_owned()).or_insert(receipt);
         }
     }
@@ -262,6 +372,38 @@ pub(crate) async fn execute(
     command: Command,
 ) -> Result<serde_json::Value, BotError> {
     match command {
+        Command::Trail { receipt } => {
+            let state = Arc::clone(state);
+            tokio::task::spawn_blocking(move || {
+                serde_json::to_value(trail_at(&db_path(), &state, &receipt)?).map_err(store_error)
+            })
+            .await
+            .map_err(store_error)?
+        }
+        Command::RecordAnswer {
+            receipt,
+            attempt,
+            question,
+            answerer,
+            text,
+            routed_to_user,
+        } => {
+            let receipt = handoff_attempts::answer_at(
+                &db_path(),
+                &receipt,
+                &attempt,
+                &question,
+                handoff_attempts::Answer {
+                    answerer,
+                    text,
+                    answered_ms: crate::db::retention::now_ms(),
+                    routed_to_user,
+                },
+            )?;
+            crate::boss_attention::changed(state);
+            let receipt = project_receipt(&connect(&db_path())?, state, receipt)?;
+            serde_json::to_value(receipt).map_err(store_error)
+        }
         Command::Targets { path } => tokio::task::spawn_blocking(move || {
             serde_json::to_value(targets(&project(&path)?)?).map_err(store_error)
         })
@@ -348,14 +490,29 @@ pub(crate) async fn execute(
                     path
                 ),
             };
+            let worker_session = uuid::Uuid::new_v4().to_string();
+            let attempt = handoff_attempts::Attempt::new(worker_session.clone());
+            let mut source_object = serde_json::json!({"handPath":project,"cwd":path,"branch":branch,"workItem":reference,"target":target,"engagementNote":engagement_note});
+            source_object["launch"] = serde_json::json!(attempt.id);
+            if bot_target.is_none() {
+                source_object["attempt"] = serde_json::to_value(&attempt).map_err(store_error)?;
+            }
+            state.bots.launching.insert(attempt.id.clone());
+            let _launch = LaunchGuard {
+                launching: &state.bots.launching,
+                id: attempt.id.clone(),
+            };
             let receipt = work::execute_at(
                 &db_path(),
                 work::Command::Create {
                     bot_id: owner.id.clone(),
                     text,
-                    source_object: serde_json::json!({"handPath":project,"cwd":path,"branch":branch,"workItem":reference,"target":target,"engagementNote":engagement_note}),
+                    source_object,
                 },
             )?;
+            if bot_target.is_none() {
+                tracing::info!(source = "bots", receipt = %receipt.reference.id, attempt = %attempt.id, "Hand attempt persisted; dispatch not yet recorded");
+            }
             let handoff = handoff::Handoff {
                 work_item: Some(reference.unwrap_or_else(|| receipt.reference.clone())),
                 engagement_note,
@@ -367,14 +524,15 @@ pub(crate) async fn execute(
                     let (live,turn)=runtime::BotRuntime::submit_bound(state,bot.id.clone(),prompt).await.map_err(|error|error.to_string())?;
                     Ok(serde_json::json!({"kind":"bot","session":live.session_id,"turn":turn}))
                 } else {
-                    let mut request=crate::launch_service::spawn::SpawnRequest::new("Work on the referenced item.".into());
+                    let mut request=crate::launch_service::spawn::SpawnRequest::new(crate::launch_service::spawn::SpawnOrigin::Managed, "Work on the referenced item.".into());
                     request.handoff=handoff;request.agent_type=Some(target.trim_start_matches("agent:").into());request.cwd=Some(path.clone());
-                    let parent=owner.id.clone();let state=state.clone();let session=uuid::Uuid::new_v4().to_string();
+                    let parent=owner.id.clone();let state=state.clone();let session=worker_session;
                     let child=tokio::task::spawn_blocking(move||crate::launch_service::spawn::spawn_with_identity(&state,crate::launch_service::Authority::Internal,&request,None,None,Some((&session,Some(&parent))))).await.map_err(|error|error.to_string())?.map_err(|error|error.to_string())?;
                     Ok(serde_json::json!({"kind":"agent","session":child.session_id,"task":child.task_id}))
                 }
             }.await;
-            let receipt = record_dispatch_at(&db_path(), receipt, result)?;
+            let dispatched = record_dispatch_at(&db_path(), receipt, result);
+            let receipt = project_receipt(&connect(&db_path())?, state, dispatched?)?;
             crate::boss_attention::changed(state);
             serde_json::to_value(receipt).map_err(store_error)
         }
@@ -382,418 +540,4 @@ pub(crate) async fn execute(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Catches: offered profiles cannot dispatch, readiness reads write refusal history,
-    // or definition validation makes a previously saved unsupported harness unrecoverable.
-    #[test]
-    fn hand_targets_report_prerequisites_and_legacy_bots_remain_repairable() {
-        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let _guard = crate::config::set_config_dir_override(root.path().to_owned());
-        std::fs::write(
-            root.path().join("agents.json"),
-            r#"{"agents":{"codex":{"run_configs":[{"name":"worker","command":"codex"}]}}}"#,
-        )
-        .unwrap();
-        let path = db_path();
-        let profile = || {
-            serde_json::to_value(
-                targets("/unregistered")
-                    .unwrap()
-                    .into_iter()
-                    .find(|target| target.id == "agent:worker")
-                    .unwrap(),
-            )
-            .unwrap()
-        };
-        assert_eq!(
-            profile(),
-            serde_json::json!({
-                "id":"agent:worker", "label":"worker", "kind":"agent", "disabled":true,
-                "disabledReason":"Create the Orchestrator bot before handing work to an agent"
-            })
-        );
-        for harness in ["unsupported", "EGO", " ego"] {
-            let mut definition = super::super::tests::input(BotType::Orchestrator);
-            definition.harness = harness.into();
-            assert_eq!(
-                create_at(&path, definition, 1).err().unwrap(),
-                invalid("Bot lifecycle requires the ACP ego harness")
-            );
-        }
-        let bot = create_at(&path, super::super::tests::input(BotType::Orchestrator), 1).unwrap();
-        assert_eq!(
-            profile()["disabledReason"],
-            "Orchestrator: Bot triggers are paused"
-        );
-        let mut definition = bot.definition;
-        definition.triggers_paused = false;
-        update_at(&path, &bot.id, definition.clone(), 2).unwrap();
-        // A saved, unpaused Orchestrator need not already have an ACP connection.
-        assert_eq!(
-            profile(),
-            serde_json::json!({
-                "id":"agent:worker", "label":"worker", "kind":"agent", "disabled":false,
-                "disabledReason":null
-            })
-        );
-        let conn = connect(&path).unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM bot_runtime", [], |row| row
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            history::history_at(&path, &bot.id).unwrap().entries.len(),
-            0
-        );
-        conn.execute(
-            "INSERT INTO bot_runtime(bot_id,fault) VALUES(?1,'History is incomplete')",
-            [&bot.id],
-        )
-        .unwrap();
-        assert_eq!(
-            profile()["disabledReason"],
-            "Orchestrator: History is incomplete"
-        );
-        conn.execute("DELETE FROM bot_runtime WHERE bot_id=?1", [&bot.id])
-            .unwrap();
-        // This document represents an unsupported definition saved before validation existed.
-        conn.execute(
-            "UPDATE bots SET document_json=json_set(document_json,'$.harness','unsupported') WHERE id=?1",
-            [&bot.id],
-        )
-        .unwrap();
-        assert_eq!(
-            get_at(&path, &bot.id).unwrap().definition.harness,
-            "unsupported"
-        );
-        assert_eq!(list_at(&path, false).unwrap().len(), 1);
-        assert_eq!(
-            profile()["disabledReason"],
-            "Orchestrator: Bot lifecycle requires the ACP ego harness"
-        );
-        let legacy = get_at(&path, &bot.id).unwrap();
-        assert_eq!(
-            update_at(&path, &bot.id, legacy.definition, 3)
-                .err()
-                .unwrap(),
-            invalid("Bot lifecycle requires the ACP ego harness")
-        );
-        let repaired = update_at(&path, &bot.id, definition, 4).unwrap();
-        assert_eq!(repaired.definition.harness, "ego");
-        assert_eq!(
-            repaired.definition.current_session_binding.as_deref(),
-            Some("session-1")
-        );
-        assert_eq!(profile()["disabledReason"], serde_json::Value::Null);
-        let bot_target = targets("/unregistered")
-            .unwrap()
-            .into_iter()
-            .find(|target| target.id == format!("bot:{}", bot.id))
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(bot_target).unwrap(),
-            serde_json::json!({
-                "id":format!("bot:{}",bot.id), "label":"orchestrator", "kind":"bot", "disabled":true,
-                "disabledReason":"Bot does not cover this repository"
-            })
-        );
-        conn.execute(
-            "UPDATE bots SET document_json=json_set(document_json,'$.harness','unsupported') WHERE id=?1",
-            [&bot.id],
-        )
-        .unwrap();
-        assert_eq!(delete_at(&path, &bot.id, 5).unwrap().deleted_ms, Some(5));
-        assert_eq!(profile()["disabled"], true);
-    }
-
-    // Catches: a refused dispatch exposes Rust Debug syntax in its receipt and retained history.
-    #[tokio::test]
-    async fn refused_hand_dispatch_returns_readable_receipt_and_history() {
-        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let _guard = crate::config::set_config_dir_override(root.path().to_owned());
-        let state = Arc::new(crate::state::tests_support::make_test_app_state_in(
-            root.path(),
-        ));
-        std::fs::write(
-            root.path().join("agents.json"),
-            r#"{"agents":{"codex":{"run_configs":[{"name":"worker","command":"codex"}]}}}"#,
-        )
-        .unwrap();
-        let bot = create_at(
-            &db_path(),
-            super::super::tests::input(BotType::Orchestrator),
-            1,
-        )
-        .unwrap();
-        let response = execute(
-            &state,
-            Command::Hand {
-                path: root.path().to_string_lossy().into_owned(),
-                target: "agent:worker".into(),
-                work_item: None,
-                branch: Some("feat/review".into()),
-                engagement_note: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(response["state"], "needs_you");
-        assert_eq!(response["sourceObject"]["error"], "Bot triggers are paused");
-        assert_eq!(
-            response["reference"],
-            serde_json::json!({"source":"request", "id":"R-1"})
-        );
-        let entries = history::history_at(&db_path(), &bot.id).unwrap().entries;
-        let reasons: Vec<_> = entries
-            .iter()
-            .filter_map(|entry| match &entry.content {
-                history::HistoryContent::NeedsYou { reason } => Some(reason.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            reasons,
-            ["Bot triggers are paused", "R-1: Bot triggers are paused"]
-        );
-    }
-
-    // Catches: dispatch failure drops a receipt, overwrites its source, or persists mismatched state.
-    #[test]
-    fn hand_receipts_retain_sources_and_dispatch_failures() {
-        let dir = tempfile::Builder::new()
-            .tempdir_in(crate::test_support::test_temp_root())
-            .unwrap();
-        let path = dir.path().join(crate::db::TUIC_DB);
-        let bot = create_at(&path, super::super::tests::input(BotType::Orchestrator), 1).unwrap();
-        let source = serde_json::json!({"handPath":"/repo","branch":"fix/build","target":"agent:worker","workItem":{"source":"issue","id":"42"}});
-        let queued = work::execute_at(
-            &path,
-            work::Command::Create {
-                bot_id: bot.id.clone(),
-                text: "Hand issue 42".into(),
-                source_object: source.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(queued.reference.id, "R-1");
-        let failed =
-            record_dispatch_at(&path, queued, Err("Profile is unavailable".into())).unwrap();
-        assert_eq!(
-            serde_json::to_value(&failed).unwrap(),
-            serde_json::json!({
-                "reference":{"source":"request","id":"R-1"}, "botId":bot.id, "text":"Hand issue 42",
-                "state":"needs_you", "sourceObject":{"handPath":"/repo","branch":"fix/build","target":"agent:worker","workItem":{"source":"issue","id":"42"},"error":"Profile is unavailable"}
-            })
-        );
-        let saved = work::execute_at(&path, work::Command::Get { id: "R-1".into() }).unwrap();
-        assert_eq!(
-            serde_json::to_value(saved).unwrap(),
-            serde_json::to_value(failed).unwrap()
-        );
-        let queued = work::execute_at(
-            &path,
-            work::Command::Create {
-                bot_id: bot.id,
-                text: "Hand branch".into(),
-                source_object: source,
-            },
-        )
-        .unwrap();
-        let dispatched = record_dispatch_at(
-            &path,
-            queued,
-            Ok(serde_json::json!({"kind":"agent","session":"s-1","task":"t-1"})),
-        )
-        .unwrap();
-        assert_eq!(dispatched.reference.id, "R-2");
-        assert_eq!(dispatched.state, work::RequestState::Working);
-        assert_eq!(
-            dispatched.source_object["dispatch"],
-            serde_json::json!({"kind":"agent","session":"s-1","task":"t-1"})
-        );
-    }
-
-    // Catches: after a restart the in-memory task registry is empty and an agent-hand
-    // receipt stays `working` forever instead of asking the user, with no reason shown.
-    #[test]
-    fn agent_hand_with_lost_worker_task_resolves_to_needs_you() {
-        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let _guard = crate::config::set_config_dir_override(root.path().to_owned());
-        let restarted = crate::state::tests_support::make_test_app_state_in(root.path());
-        let bot = create_at(
-            &db_path(),
-            super::super::tests::input(BotType::Orchestrator),
-            1,
-        )
-        .unwrap();
-        let queued = work::execute_at(
-            &db_path(),
-            work::Command::Create {
-                bot_id: bot.id.clone(),
-                text: "Hand branch".into(),
-                source_object: serde_json::json!({"handPath":"/repo","branch":"fix/a"}),
-            },
-        )
-        .unwrap();
-        record_dispatch_at(
-            &db_path(),
-            queued,
-            Ok(serde_json::json!({"kind":"agent","session":"s-1","task":"t-lost"})),
-        )
-        .unwrap();
-        let reason = "TUIC no longer tracks worker task t-lost, probably after a restart. Check the worker's work, then hand it again if needed.";
-        let polled = receipts(&restarted, "/repo").unwrap();
-        assert_eq!(
-            serde_json::to_value(&polled["fix/a"]).unwrap(),
-            serde_json::json!({
-                "reference":{"source":"request","id":"R-1"}, "botId":bot.id, "text":"Hand branch",
-                "state":"needs_you", "sourceObject":{"handPath":"/repo","branch":"fix/a",
-                "dispatch":{"kind":"agent","session":"s-1","task":"t-lost"},"error":reason}
-            })
-        );
-        // A second poll keeps the state and adds no second Needs-you entry.
-        receipts(&restarted, "/repo").unwrap();
-        let reasons: Vec<_> = history::history_at(&db_path(), &bot.id)
-            .unwrap()
-            .entries
-            .into_iter()
-            .filter_map(|entry| match entry.content {
-                history::HistoryContent::NeedsYou { reason } => Some(reason),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(reasons, [format!("R-1: {reason}")]);
-    }
-
-    // Catches: `tuic hand worker --story X` run inside a linked worktree collapses the path to
-    // the main checkout, so the receipt chip lands on the main checkout's branch and the agent
-    // launches there instead of in the worktree that holds the work.
-    #[tokio::test]
-    async fn hand_from_linked_worktree_keeps_the_worktree_branch() {
-        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let _guard = crate::config::set_config_dir_override(root.path().to_owned());
-        let state = Arc::new(crate::state::tests_support::make_test_app_state_in(
-            root.path(),
-        ));
-        std::fs::write(
-            root.path().join("agents.json"),
-            r#"{"agents":{"codex":{"run_configs":[{"name":"worker","command":"codex"}]}}}"#,
-        )
-        .unwrap();
-        // Paused triggers make admission fail, so the hand records a receipt without spawning.
-        create_at(
-            &db_path(),
-            super::super::tests::input(BotType::Orchestrator),
-            1,
-        )
-        .unwrap();
-        let repo = root.path().join("repo");
-        let worktree = root.path().join("repo__wt");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let status = tuic_ipc::process::background_command("git")
-                .current_dir(&repo)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "init"]);
-        git(&[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat/x",
-            worktree.to_str().unwrap(),
-        ]);
-        let receipt = execute(
-            &state,
-            Command::Hand {
-                path: worktree.to_string_lossy().into_owned(),
-                target: "agent:worker".into(),
-                work_item: Some(work::WorkItemRef {
-                    source: work::Source::Story,
-                    id: "S-1".into(),
-                }),
-                branch: None,
-                engagement_note: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(receipt["state"], "needs_you");
-        assert_eq!(receipt["sourceObject"]["branch"], "feat/x");
-        // Production keeps the verbatim Windows spelling here (story 3581-da01).
-        assert_eq!(
-            receipt["sourceObject"]["cwd"],
-            tuic_ipc::paths::canonicalize_verbatim(&worktree)
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
-        );
-        // Production keeps the verbatim Windows spelling here (story 3581-da01).
-        assert_eq!(
-            receipt["sourceObject"]["handPath"],
-            tuic_ipc::paths::canonicalize_verbatim(&repo)
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
-        );
-    }
-
-    // Catches: a misspelled agent profile creates an orphan receipt and Needs-you history.
-    #[tokio::test]
-    async fn unknown_agent_target_creates_no_receipt_or_history() {
-        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let _guard = crate::config::set_config_dir_override(root.path().to_owned());
-        let state = Arc::new(crate::state::tests_support::make_test_app_state_in(
-            root.path(),
-        ));
-        create_at(
-            &db_path(),
-            super::super::tests::input(BotType::Orchestrator),
-            1,
-        )
-        .unwrap();
-        let conn = connect(&db_path()).unwrap();
-        let counts = || {
-            conn.query_row(
-                "SELECT (SELECT COUNT(*) FROM bot_requests), (SELECT COUNT(*) FROM bot_history)",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .unwrap()
-        };
-        let before = counts();
-        let result = execute(
-            &state,
-            Command::Hand {
-                path: root.path().to_string_lossy().into_owned(),
-                target: "agent:missing-profile".into(),
-                work_item: None,
-                branch: Some("feat/x".into()),
-                engagement_note: None,
-            },
-        )
-        .await;
-        assert!(
-            matches!(result, Err(BotError::InvalidInput { error }) if error.contains("missing-profile"))
-        );
-        assert_eq!(counts(), before);
-        assert_eq!(before.0, 0);
-    }
-}
+mod tests;

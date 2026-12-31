@@ -253,8 +253,8 @@ impl GitCmd {
 /// joining would reintroduce exactly the unbounded wait the deadline exists to
 /// prevent. They exit on their own once the last writer closes.
 ///
-/// Not git-specific: the owner probe below runs `lsof` through it, and
-/// `worktree.rs` runs the user's setup scripts through it.
+/// Not git-specific: the owner probe below runs `lsof` through it. Worktree
+/// scripts use [`output_with_deadline_tree`] instead.
 pub fn output_with_deadline(
     cmd: &mut Command,
     timeout: Duration,
@@ -273,7 +273,8 @@ const TREE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// [`output_with_deadline`] for a command that starts processes of its own,
 /// such as a worktree script run through `sh -c` or `cmd /C`.
 ///
-/// A timeout ends the whole process group (Unix) or process tree (Windows). A
+/// A timeout ends the process group (Unix), or uses taskkill /T on Windows
+/// while the shell is alive; descendants of an already-exited parent can survive. A
 /// script that exits while a background job still holds its output returns
 /// after [`TREE_DRAIN_GRACE`] and leaves that job running.
 pub fn output_with_deadline_tree(
@@ -299,7 +300,10 @@ fn kill_tree(child: &mut std::process::Child) {
             let _ = child.try_wait();
             // SAFETY: as above; signal 0 only tests that the group has members.
             let group_gone = unsafe { libc::kill(group, 0) } != 0;
-            if group_gone || Instant::now() >= grace {
+            if group_gone {
+                return;
+            }
+            if Instant::now() >= grace {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -309,12 +313,13 @@ fn kill_tree(child: &mut std::process::Child) {
     }
     #[cfg(windows)]
     {
-        let _ = tuic_ipc::process::background_command("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ =
+            tuic_ipc::process::background_command(tuic_ipc::process::system32_exe("taskkill.exe"))
+                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
     }
     let _ = child.kill();
 }
@@ -420,12 +425,18 @@ fn output_with_input(
                     if tree {
                         kill_tree(&mut child);
                     } else {
-                        // Direct child only: git and `lsof` start nothing that
-                        // has to die with them.
+                        // DEFERRED (2026-12-30) — direct-child deadlines do not
+                        // stop git's credential or SSH helpers. Tree cleanup is
+                        // enabled only for the worktree-script path.
                         let _ = child.kill();
                     }
                     // Reap it, so a timeout never leaves a zombie behind.
                     let _ = child.wait();
+                    // A descendant can leave the group and keep writing. Stop
+                    // retaining its output even when it never closes the pipe.
+                    let drain_by = Some(Instant::now());
+                    out_reader.finish(drain_by);
+                    err_reader.finish(drain_by);
                     return Err(GitError::TimedOut {
                         after: timeout.expect("deadline set"),
                     });

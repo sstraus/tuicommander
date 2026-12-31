@@ -1,0 +1,12 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-2.1.358-native-clipped-3674.tcap","agent":"claude","geometry":[12,120]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":4,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":6,"event":{"type":"status-line","task_name":"Caramelizing","full_line":"· Caramelizing…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":6,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":6,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":14,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":32,"event":{"type":"question","prompt_text":"Which deployment region should be used?","confident":true,"_turn_epoch":0}}
+{"record":32,"event":{"type":"choice-prompt","title":"Which deployment region should be used?","options":[{"key":"↑","label":"Previous option","highlighted":false,"destructive":false},{"key":"↓","label":"Next option","highlighted":false,"destructive":false},{"key":"↵","label":"Select highlighted option","highlighted":false,"destructive":false}],"selection_mode":"navigate-only","dismiss_key":"cancel","_turn_epoch":0}}
+{"record":32,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which deployment region should be used?","confident":true,"last_question":"Which deployment region should be used?","choice_sig":"Which deployment region should be used?|↑,↓,↵","fullscreen":false}}
+{"record":34,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"ring_len":6976}

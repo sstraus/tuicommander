@@ -8,7 +8,7 @@ const WORKERS: &str = "\n## Worker standing directives\n";
 const SECTION_END: &str = "\n## ";
 
 /// The session keeps this value even when an override changes on disk.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContractBinding {
     pub bot_id: String,
@@ -39,60 +39,74 @@ impl LaunchContract {
     }
 }
 
-fn load(config_dir: &Path, bot_type: BotType) -> Result<(String, String), String> {
-    let path = config_dir
-        .join("engagement-contracts")
-        .join(format!("{}.md", bot_type.as_str()));
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match bot_type {
-            BotType::Orchestrator => {
-                include_str!("../../engagement-contracts/orchestrator-contract.md").into()
-            }
-            BotType::Architect => {
-                include_str!("../../engagement-contracts/architect-contract.md").into()
-            }
-        },
-        Err(error) => {
-            return Err(format!(
-                "Cannot read engagement contract {}: {error}",
-                path.display()
-            ));
-        }
-    };
-    let version = format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())));
-    // Machine overrides may use Windows line endings; versions still identify
-    // the original file bytes, while Markdown section selection is platform-neutral.
-    let text = text.replace("\r\n", "\n");
-    for heading in [
-        "Reads",
-        "May do",
-        "Talks to",
-        "Wakes on",
-        "Standing directives",
-        "Worker standing directives",
-    ] {
-        let marker = format!("\n## {heading}\n");
-        let Some((_, section)) = text.split_once(&marker) else {
-            return Err(format!(
-                "Engagement contract {} is missing {heading}",
-                path.display()
-            ));
-        };
-        if section
-            .split(SECTION_END)
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-        {
-            return Err(format!(
-                "Engagement contract {} has an empty {heading}",
-                path.display()
-            ));
-        }
+/// ACP bot workers inherit the process snapshot, not an edited override on disk.
+pub(crate) fn pinned_for_peer(
+    db_path: &Path,
+    peer: &str,
+) -> Result<Option<LaunchContract>, String> {
+    use rusqlite::OptionalExtension;
+    if !db_path.exists() {
+        return Ok(None);
     }
-    Ok((version, text))
+    let saved: Option<String> = super::connect(db_path)
+        .map_err(|error| error.to_string())?
+        .query_row(
+            "SELECT json_extract(r.launch_json, '$.engagement') FROM bot_runtime r JOIN bots b ON b.id=r.bot_id WHERE b.deleted_ms IS NULL AND (b.id=?1 OR json_extract(b.document_json, '$.currentSessionBinding')=?1)",
+            [peer],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    saved
+        .map(|json| {
+            serde_json::from_str(&json)
+                .map_err(|error| format!("Invalid pinned engagement contract: {error}"))
+        })
+        .transpose()
+}
+
+pub(crate) mod editor;
+const HEADINGS: &[&str] = &[
+    "Reads",
+    "May do",
+    "Talks to",
+    "Wakes on",
+    "Standing directives",
+    "Worker standing directives",
+];
+fn default_text(bot_type: BotType) -> &'static str {
+    match bot_type {
+        BotType::Orchestrator => {
+            include_str!("../../engagement-contracts/orchestrator-contract.md")
+        }
+        BotType::Architect => include_str!("../../engagement-contracts/architect-contract.md"),
+    }
+}
+fn override_path(config_dir: &Path, bot_type: BotType) -> std::path::PathBuf {
+    config_dir
+        .join("engagement-contracts")
+        .join(format!("{}.md", bot_type.as_str()))
+}
+fn read_text(config_dir: &Path, bot_type: BotType) -> Result<String, String> {
+    let path = override_path(config_dir, bot_type);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(default_text(bot_type).into())
+        }
+        Err(error) => Err(format!(
+            "Cannot read engagement contract {}: {error}",
+            path.display()
+        )),
+    }
+}
+fn load(config_dir: &Path, bot_type: BotType) -> Result<(String, String), String> {
+    let _edit = editor::EDIT.lock().map_err(|error| error.to_string())?;
+    let text = read_text(config_dir, bot_type)?;
+    editor::validate(&text, &override_path(config_dir, bot_type))?;
+    let version = format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())));
+    Ok((version, text.replace("\r\n", "\n")))
 }
 
 /// Lifecycle launches use the durable bot id before ACP allocates a session id.
@@ -137,7 +151,20 @@ pub(crate) fn for_launch(
             None => return Ok(None),
         },
     };
-    let (version, document) = load(config_dir, bot_type)?;
+    let pinned = if worker {
+        pinned_for_peer(db_path, &bot_id)?
+    } else {
+        None
+    };
+    let (version, document) = match pinned {
+        Some(pinned) => {
+            if parent.is_some_and(|parent| parent.version != pinned.binding.version) {
+                return Err("Worker engagement does not match the parent's pinned contract".into());
+            }
+            (pinned.binding.version, pinned.text)
+        }
+        None => load(config_dir, bot_type)?,
+    };
     let body = if worker {
         document
             .split_once(WORKERS)

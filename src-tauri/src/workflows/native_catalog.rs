@@ -157,14 +157,79 @@ fn object(name: &str, kind: ValueType) -> ObjectSchema {
     }
 }
 
+// Exact bodies captured by release tags. Runtime defaults remain bound to the installed profile.
+const RELEASED_BODIES: &[&str] = &[
+    // v2.1.0: snapshot without evidence enrichment.
+    r#"{"config":{"fields":{}},"execution_policies":["local"],"handler":{"name":"installed.github.pull_request.snapshot","version":1},"id":{"name":"pull_request.snapshot","namespace":"github","version":1},"inputs":{"fields":{"base":{"default":null,"required":true,"value_type":"string"},"head":{"default":null,"required":true,"value_type":"string"},"number":{"default":null,"required":true,"value_type":"integer"},"repository":{"default":null,"required":true,"value_type":"string"}}},"outcomes":["ok","stale"],"outputs":{"fields":{"text":{"default":null,"required":false,"value_type":"string"},"title":{"default":null,"required":false,"value_type":"string"}}},"purpose":"Read one open GitHub pull request at its exact head/base, with the base...head patch","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.0
+    r#"{"config":{"fields":{"policy":{"default":null,"required":false,"value_type":"object"},"request":{"default":null,"required":true,"value_type":"object"},"role":{"default":null,"required":true,"value_type":"string"},"runtime":{"default":{"executable":"//workflow-fixture/bin/model","profile":"fixture-profile"},"required":true,"value_type":"object"},"tools":{"default":{"max_calls":1,"max_concurrency":1,"tools":{}},"required":true,"value_type":"object"}}},"execution_policies":["local"],"handler":{"name":"host.agent.role","version":1},"id":{"name":"role","namespace":"agent","version":1},"inputs":{"fields":{"data":{"default":null,"required":false,"value_type":"object"},"source":{"default":null,"required":true,"value_type":"object"}}},"outcomes":["complete"],"outputs":{"fields":{"report":{"default":null,"required":true,"value_type":"object"}}},"purpose":"Run a scoped role with an exact mediated profile, tools and typed report","required_capabilities":[],"subject":{"fields":{"fields":{"workspace":{"default":null,"required":true,"value_type":"workspace_reference"}}},"required":true},"target":null}"#,
+    // v2.1.0
+    r#"{"config":{"fields":{}},"execution_policies":["local"],"handler":{"name":"installed.github.pull_request.review","version":1},"id":{"name":"pull_request.review","namespace":"github","version":1},"inputs":{"fields":{"base":{"default":null,"required":true,"value_type":"string"},"body":{"default":null,"required":true,"value_type":"string"},"event":{"default":null,"required":true,"value_type":"string"},"head":{"default":null,"required":true,"value_type":"string"},"number":{"default":null,"required":true,"value_type":"integer"},"repository":{"default":null,"required":true,"value_type":"string"}}},"outcomes":["published","stale"],"outputs":{"fields":{"review_id":{"default":null,"required":false,"value_type":"integer"},"url":{"default":null,"required":false,"value_type":"string"}}},"purpose":"Publish one GitHub pull request review pinned to the exact head commit","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.0
+    r#"{"config":{"fields":{}},"execution_policies":["local"],"handler":{"name":"host.approval","version":1},"id":{"name":"approval","namespace":"inbox","version":1},"inputs":{"fields":{"details":{"default":"","required":false,"value_type":"string"},"text":{"default":null,"required":true,"value_type":"string"}}},"outcomes":["complete"],"outputs":{"fields":{"approved":{"default":null,"required":true,"value_type":"boolean"}}},"purpose":"Request an exact local approval in the workflow inbox","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.4
+    r#"{"config":{"fields":{}},"execution_policies":["local"],"handler":{"name":"installed.github.pull_request.check_gate","version":1},"id":{"name":"pull_request.check_gate","namespace":"github","version":1},"inputs":{"fields":{"head":{"default":null,"required":true,"value_type":"string"},"number":{"default":null,"required":true,"value_type":"integer"},"repository":{"default":null,"required":true,"value_type":"string"},"required_checks":{"default":null,"required":true,"value_type":"array"}}},"outcomes":["blocked","passed","stale","timeout","unavailable"],"outputs":{"fields":{"evidence":{"default":null,"required":true,"value_type":"object"}}},"purpose":"Read exact-head GitHub Actions and CircleCI-reported GitHub checks; do not trigger jobs","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.4
+    r#"{"config":{"fields":{}},"execution_policies":["native"],"handler":{"name":"native.agent.worker","version":1},"id":{"name":"agent.worker","namespace":"native","version":1},"inputs":{"fields":{"idle_ms":{"default":null,"required":true,"value_type":"integer"},"name":{"default":null,"required":false,"value_type":"string"},"overall_ms":{"default":null,"required":true,"value_type":"integer"},"prompt":{"default":null,"required":true,"value_type":"string"},"run_config":{"default":null,"required":true,"value_type":"string"},"workspace":{"default":null,"required":true,"value_type":"workspace_reference"}}},"outcomes":["blocked","exit_without_report","failed","idle_without_report","overall_timeout","ready"],"outputs":{"fields":{"receipt":{"default":null,"required":true,"value_type":"object"}}},"purpose":"Run a visible worker and wait for its typed report","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.5
+    r#"{"config":{"fields":{"policy":{"default":null,"required":false,"value_type":"object"},"request":{"default":null,"required":true,"value_type":"object"},"role":{"default":null,"required":true,"value_type":"string"},"runtime":{"default":{"executable":"//workflow-fixture/bin/model","profile":"fixture-profile"},"required":true,"value_type":"object"},"tools":{"default":{"max_calls":1,"max_concurrency":1,"tools":{}},"required":true,"value_type":"object"}}},"execution_policies":["local"],"handler":{"name":"host.agent.role","version":1},"id":{"name":"role","namespace":"agent","version":1},"inputs":{"fields":{"data":{"default":null,"required":false,"value_type":"object"},"source":{"default":null,"required":true,"value_type":"object"}}},"outcomes":["complete","exhausted"],"outputs":{"fields":{"report":{"default":null,"required":true,"value_type":"object"}}},"purpose":"Run a scoped role with an exact mediated profile, tools and typed report","required_capabilities":[],"subject":{"fields":{"fields":{"workspace":{"default":null,"required":true,"value_type":"workspace_reference"}}},"required":true},"target":null}"#,
+    // v2.1.5
+    r#"{"config":{"fields":{}},"execution_policies":["local"],"handler":{"name":"installed.github.pull_request.check_gate","version":1},"id":{"name":"pull_request.check_gate","namespace":"github","version":1},"inputs":{"fields":{"head":{"default":null,"required":true,"value_type":"string"},"number":{"default":null,"required":true,"value_type":"integer"},"repository":{"default":null,"required":true,"value_type":"string"},"required_checks":{"default":null,"required":true,"value_type":"array"}}},"outcomes":["blocked","failed","passed","pending","stale","timeout","unavailable"],"outputs":{"fields":{"evidence":{"default":null,"required":true,"value_type":"object"}}},"purpose":"Read exact-head GitHub Actions and CircleCI-reported GitHub checks; do not trigger jobs","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.5
+    r#"{"config":{"fields":{}},"execution_policies":["local"],"handler":{"name":"installed.github.pull_request.review","version":1},"id":{"name":"pull_request.review","namespace":"github","version":1},"inputs":{"fields":{"base":{"default":null,"required":true,"value_type":"string"},"body":{"default":null,"required":true,"value_type":"string"},"details":{"default":null,"required":false,"value_type":"string"},"event":{"default":null,"required":true,"value_type":"string"},"head":{"default":null,"required":true,"value_type":"string"},"number":{"default":null,"required":true,"value_type":"integer"},"repository":{"default":null,"required":true,"value_type":"string"}}},"outcomes":["declined","published","stale"],"outputs":{"fields":{"review_id":{"default":null,"required":false,"value_type":"integer"},"url":{"default":null,"required":false,"value_type":"string"}}},"purpose":"Publish one GitHub pull request review pinned to the exact head commit","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.5
+    r#"{"config":{"fields":{"timeout_ms":{"default":null,"required":false,"value_type":"integer"}}},"execution_policies":["local"],"handler":{"name":"host.approval","version":1},"id":{"name":"approval","namespace":"inbox","version":1},"inputs":{"fields":{"details":{"default":"","required":false,"value_type":"string"},"text":{"default":null,"required":true,"value_type":"string"}}},"outcomes":["complete","declined","expired"],"outputs":{"fields":{"approved":{"default":null,"required":true,"value_type":"boolean"}}},"purpose":"Request an exact local approval in the workflow inbox","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.5
+    r#"{"config":{"fields":{}},"execution_policies":["native"],"handler":{"name":"native.agent.worker","version":1},"id":{"name":"agent.worker","namespace":"native","version":1},"inputs":{"fields":{"idle_ms":{"default":null,"required":true,"value_type":"integer"},"name":{"default":null,"required":false,"value_type":"string"},"overall_ms":{"default":null,"required":true,"value_type":"integer"},"prompt":{"default":null,"required":true,"value_type":"string"},"run_config":{"default":null,"required":true,"value_type":"string"},"workspace":{"default":null,"required":true,"value_type":"workspace_reference"}}},"outcomes":["agent_error","blocked","exit_without_report","failed","idle_without_report","lost","needs_input","overall_timeout","ready"],"outputs":{"fields":{"receipt":{"default":null,"required":true,"value_type":"object"}}},"purpose":"Run a visible worker and wait for its typed report","required_capabilities":[],"subject":null,"target":null}"#,
+    // v2.1.6
+    r#"{"config":{"fields":{}},"execution_policies":["native"],"handler":{"name":"native.agent.worker","version":1},"id":{"name":"agent.worker","namespace":"native","version":1},"inputs":{"fields":{"idle_ms":{"default":null,"required":true,"value_type":"integer"},"name":{"default":null,"required":false,"value_type":"string"},"overall_ms":{"default":null,"required":true,"value_type":"integer"},"prompt":{"default":null,"required":true,"value_type":"string"},"run_config":{"default":null,"required":true,"value_type":"string"},"stop_on_report":{"default":null,"required":false,"value_type":"boolean"},"workspace":{"default":null,"required":true,"value_type":"workspace_reference"}}},"outcomes":["agent_error","blocked","exit_without_report","failed","idle_without_report","lost","needs_input","overall_timeout","ready"],"outputs":{"fields":{"receipt":{"default":null,"required":true,"value_type":"object"}}},"purpose":"Run a visible worker and wait for its typed report","required_capabilities":[],"subject":null,"target":null}"#,
+    // Exact worker v2 body before runtime selection.
+    r#"{"config":{"fields":{}},"execution_policies":["native"],"handler":{"name":"native.agent.worker","version":1},"id":{"name":"agent.worker","namespace":"native","version":2},"inputs":{"fields":{"idle_ms":{"default":null,"required":true,"value_type":"integer"},"name":{"default":null,"required":false,"value_type":"string"},"overall_ms":{"default":null,"required":true,"value_type":"integer"},"prompt":{"default":null,"required":true,"value_type":"string"},"run_config":{"default":null,"required":true,"value_type":"string"},"stop_on_report":{"default":null,"required":false,"value_type":"boolean"},"workspace":{"default":null,"required":true,"value_type":"workspace_reference"}}},"outcomes":["agent_error","blocked","exit_without_report","failed","idle_without_report","lost","needs_input","overall_timeout","ready"],"outputs":{"fields":{"receipt":{"default":null,"required":true,"value_type":"object"}}},"purpose":"Run a visible worker and wait for its typed report","required_capabilities":[],"subject":null,"target":null}"#,
+];
+
+pub(crate) fn register_builtin(
+    catalog: &mut WorkflowCatalog,
+    latest: ActivityDescriptor,
+) -> Result<(), String> {
+    catalog.register(latest.clone())?;
+    for body in RELEASED_BODIES {
+        let mut released: ActivityDescriptor =
+            serde_json::from_str(body).map_err(|e| e.to_string())?;
+        if released.id.namespace != latest.id.namespace || released.id.name != latest.id.name {
+            continue;
+        }
+        if let Some(runtime) = latest.config.fields.get("runtime") {
+            released
+                .config
+                .fields
+                .insert("runtime".into(), runtime.clone());
+        }
+        if catalog.get(&released.id).is_none() {
+            catalog.register(released)?;
+        } else {
+            catalog.register_released(released)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn pinned_builtin(
+    latest: ActivityDescriptor,
+    pinned: &ActivityDescriptor,
+) -> Result<ActivityDescriptor, String> {
+    let mut catalog = WorkflowCatalog::new();
+    register_builtin(&mut catalog, latest)?;
+    catalog.resolve_descriptor(pinned).cloned()
+}
+
 pub(crate) fn native_operation_catalog() -> Result<WorkflowCatalog, String> {
     let mut catalog = WorkflowCatalog::new();
     for (name, purpose) in OPERATIONS {
-        catalog.register(ActivityDescriptor {
+        let descriptor = ActivityDescriptor {
             id: DescriptorId {
                 namespace: "native".into(),
                 name: (*name).into(),
-                version: 1,
+                version: if *name == "agent.worker" { 3 } else { 1 },
             },
             purpose: (*purpose).into(),
             handler: HandlerRef {
@@ -180,7 +245,8 @@ pub(crate) fn native_operation_catalog() -> Result<WorkflowCatalog, String> {
             inputs: if *name == "agent.worker" {
                 ObjectSchema {
                     fields: [
-                        ("run_config", ValueType::String, true),
+                        ("run_config", ValueType::String, false),
+                        ("runtime", ValueType::Object, false),
                         ("workspace", ValueType::WorkspaceReference, true),
                         ("prompt", ValueType::String, true),
                         ("name", ValueType::String, false),
@@ -248,7 +314,8 @@ pub(crate) fn native_operation_catalog() -> Result<WorkflowCatalog, String> {
             },
             required_capabilities: BTreeSet::new(),
             execution_policies: BTreeSet::from(["native".into()]),
-        })?;
+        };
+        register_builtin(&mut catalog, descriptor)?;
     }
     let mut created = catalog
         .get(&DescriptorId {

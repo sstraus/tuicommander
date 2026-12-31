@@ -26,10 +26,10 @@ impl HostContext for Context {
 }
 pub(super) struct Host {
     denied: AtomicBool,
-    calls: AtomicUsize,
+    pub(super) calls: AtomicUsize,
     panic_on_invoke: AtomicBool,
     reconciliations: AtomicUsize,
-    admitted: parking_lot::Mutex<Vec<BTreeMap<String, Value>>>,
+    pub(super) admitted: parking_lot::Mutex<Vec<BTreeMap<String, Value>>>,
     invalid_result: bool,
     known_failure: bool,
     depths: parking_lot::Mutex<Vec<usize>>,

@@ -329,7 +329,7 @@ mod tests {
     /// Catches ordinary IPC expiry before human entry or consent plus execution.
     #[test]
     fn secret_calls_do_not_expire_before_form_and_child_deadlines() {
-        for (action, seconds) in [("request", 305), ("run", 425)] {
+        for (action, seconds) in [("request", 305), ("run", 455)] {
             assert_eq!(
                 mcp_read_timeout("secret", &json!({"action": action})),
                 Some(std::time::Duration::from_secs(seconds))

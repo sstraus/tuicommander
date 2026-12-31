@@ -23,6 +23,7 @@
 			},
 			"suspicious": {
 				"noExplicitAny": "warn",
+				"noConsole": "error",
 				"noDoubleEquals": "error",
 				"noAssignInExpressions": "off",
 				"noControlCharactersInRegex": "off",
@@ -40,5 +41,18 @@
 				"useLiteralKeys": "off"
 			}
 		}
-	}
+	},
+	"overrides": [
+		{
+			"includes": [
+				"src/dev/**",
+				"src/stores/appLogger.ts",
+				"src/**/__tests__/**",
+				"src/**/__fixtures__/**",
+				"src/**/*.test.ts",
+				"src/**/*.test.tsx"
+			],
+			"linter": { "rules": { "suspicious": { "noConsole": "off" } } }
+		}
+	]
 }

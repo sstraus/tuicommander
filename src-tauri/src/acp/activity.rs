@@ -20,6 +20,8 @@
 //! frame keeps the newer one, so a reconnect cannot bring back a question that
 //! was already answered.
 
+use std::collections::HashMap;
+
 use crate::acp::schema as acp;
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +124,9 @@ impl AcpChatActivity {
 pub(super) struct ActivityTracker {
     tools: Vec<AcpActiveTool>,
     children: Vec<AcpChildActivity>,
+    /// What each open tool call of the turn was given, by call id. An agent can
+    /// ask permission for a call by id alone, after an update that said it.
+    inputs: HashMap<String, serde_json::Value>,
     /// The agent's own word for what it is doing, from `state_update`.
     reported: Reported,
     interrupted: bool,
@@ -139,6 +144,7 @@ impl ActivityTracker {
     /// A new turn starts with no tools and without the last turn's outcome.
     pub(super) fn turn_started(&mut self) {
         self.tools.clear();
+        self.inputs.clear();
         self.interrupted = false;
     }
 
@@ -146,19 +152,43 @@ impl ActivityTracker {
     /// end through `subagent_update`.
     pub(super) fn turn_ended(&mut self, interrupted: bool) {
         self.tools.clear();
+        self.inputs.clear();
         self.interrupted = interrupted;
+    }
+
+    /// What an open tool call was given, when an update said it.
+    pub(super) fn input(&self, tool_call_id: &str) -> Option<&serde_json::Value> {
+        self.inputs.get(tool_call_id)
+    }
+
+    fn remember_input(&mut self, call: &acp::ToolCallUpdate) {
+        let id: &str = call.tool_call_id.0.as_ref();
+        let ended = call.status.value().is_some_and(|status| {
+            !matches!(
+                status,
+                acp::ToolCallStatus::Pending | acp::ToolCallStatus::InProgress
+            )
+        });
+        if ended || call.raw_input.is_null() {
+            self.inputs.remove(id);
+        } else if let Some(input) = call.raw_input.value() {
+            self.inputs.insert(id.to_owned(), input.clone());
+        }
     }
 
     pub(super) fn observe(&mut self, update: &acp::SessionUpdate, turn_running: bool) -> bool {
         match update {
             // v2 has one tool-call frame: an unseen id is the first sight of a
             // call, and `status` is a patch, so an omitted one changes nothing.
-            acp::SessionUpdate::ToolCallUpdate(update) if turn_running => self.tool(
-                update.tool_call_id.0.as_ref(),
-                update.title.value().map(String::as_str),
-                update.status.value().cloned(),
-                update.status.is_null(),
-            ),
+            acp::SessionUpdate::ToolCallUpdate(update) if turn_running => {
+                self.remember_input(update);
+                self.tool(
+                    update.tool_call_id.0.as_ref(),
+                    update.title.value().map(String::as_str),
+                    update.status.value().cloned(),
+                    update.status.is_null(),
+                )
+            }
             acp::SessionUpdate::SubagentUpdate(update) => self.subagent(update),
             acp::SessionUpdate::StateUpdate(state) => {
                 let reported = match state {

@@ -1,0 +1,28 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-2.1.358-question-text-row-3897.tcap","agent":"claude","geometry":[40,104]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":1,"event":{"type":"shell-state","state":"idle","agent_type":"claude"}}
+{"record":1,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":5,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":5,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":200,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":202,"event":{"type":"status-line","task_name":"Marinating","full_line":"· Marinating…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":209,"event":{"type":"shell-state","state":"idle","agent_type":"claude"}}
+{"record":209,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":209,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":211,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":211,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":211,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":213,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":222,"event":{"type":"user-input","content":"","line":17,"_turn_epoch":0}}
+{"record":258,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":278,"event":{"type":"intent","text":"Chiedo la dimensione con la domanda nativa","title":"Size question","_turn_epoch":0}}
+{"record":281,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":281,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":283,"event":{"type":"protocol-question-cleared"}}
+{"record":283,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":283,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":288,"event":{"type":"question","prompt_text":"Which size?","confident":true,"_turn_epoch":0}}
+{"record":288,"event":{"type":"choice-prompt","title":"Which size?","options":[{"key":"1","label":"Small","highlighted":true,"destructive":false},{"key":"2","label":"Large","highlighted":false,"destructive":false},{"key":"3","label":"Type something else","highlighted":false,"destructive":false}],"selection_mode":"navigate-enter","dismiss_key":"cancel","_turn_epoch":0}}
+{"record":288,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which size?","confident":true,"last_question":"Which size?","choice_sig":"Which size?|1,2,3","fullscreen":false}}
+{"record":289,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"ring_len":19554}

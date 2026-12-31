@@ -5,7 +5,7 @@ import { githubStore } from "./github";
 import { repositoriesStore } from "./repositories";
 import { uiStore } from "./ui";
 
-/** Thread sessions kept for recently shown PRs, so switching worktrees back does not re-read. */
+/** Clean thread sessions kept for recently shown PRs; unfinished review work is not evicted. */
 const MAX_CACHED_SESSIONS = 8;
 const sessions = new Map<string, ReviewSession>();
 
@@ -23,8 +23,11 @@ interface PrTrack {
 
 const [target, setTarget] = createSignal<PrTabTarget | null>(null);
 /** Unsent comment drafts per PR, kept in memory across worktree switches. */
-const [drafts, setDrafts] = createStore<Record<string, string>>({});
-const [tracks, setTracks] = createStore<Record<string, PrTrack>>({});
+const [drafts, setDrafts] = createStore<Record<string, string | undefined>>({});
+/** The running or failed send of a PR's comment; absent when nothing runs and the last send succeeded. */
+type PrSend = { busy: true } | { error: string };
+const [sends, setSends] = createStore<Record<string, PrSend | undefined>>({});
+const [tracks, setTracks] = createStore<Record<string, PrTrack | undefined>>({});
 const prKey = (repoPath: string, prNumber: number) => `${repoPath}#${prNumber}`;
 
 /** The branch checked out in the focused worktree. */
@@ -77,7 +80,10 @@ export const prTabStore = {
 		sessions.set(key, session);
 		for (const old of sessions.keys()) {
 			if (sessions.size <= MAX_CACHED_SESSIONS) break;
+			const stale = sessions.get(old)!;
+			if (old === key || stale.drafts().length || stale.submitting() || stale.busyThreads().size) continue;
 			sessions.delete(old);
+			setTracks(old, undefined);
 		}
 		return session;
 	},
@@ -86,7 +92,23 @@ export const prTabStore = {
 		return drafts[prKey(repoPath, prNumber)] ?? "";
 	},
 	setDraft(repoPath: string, prNumber: number, text: string): void {
-		setDrafts(prKey(repoPath, prNumber), text);
+		setDrafts(prKey(repoPath, prNumber), text.length ? text : undefined);
+	},
+	/** True while the PR's comment is being sent. */
+	sending(repoPath: string, prNumber: number): boolean {
+		const send = sends[prKey(repoPath, prNumber)];
+		return !!send && "busy" in send;
+	},
+	/** Why the PR's last comment was not sent; empty when there is no failure. */
+	sendError(repoPath: string, prNumber: number): string {
+		const send = sends[prKey(repoPath, prNumber)];
+		return send && "error" in send ? send.error : "";
+	},
+	setSend(repoPath: string, prNumber: number, send: PrSend | undefined): void {
+		const key = prKey(repoPath, prNumber);
+		// Drop the old state first: a store write merges objects.
+		setSends(key, undefined);
+		if (send) setSends(key, send);
 	},
 	/** When the PR tab last showed this PR; null before the first visit. */
 	lastSeenAt(repoPath: string, prNumber: number): number | null {
@@ -106,3 +128,8 @@ export const prTabStore = {
 		return true;
 	},
 };
+
+/** Read-only retained-entry counts for bounded-state regression tests. */
+export function _prTabCacheSizes(): { sessions: number; tracks: number; drafts: number } {
+	return { sessions: sessions.size, tracks: Object.keys(tracks).length, drafts: Object.keys(drafts).length };
+}

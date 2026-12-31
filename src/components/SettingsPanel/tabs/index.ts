@@ -16,3 +16,4 @@ export { RemoteAccessPanel } from "./services/RemoteAccessPanel";
 export { UpstreamMcpPanel } from "./services/UpstreamMcpPanel";
 export { TelegramTab } from "./TelegramTab";
 export { TerminalTab } from "./TerminalTab";
+export { VaultTab } from "./VaultTab";

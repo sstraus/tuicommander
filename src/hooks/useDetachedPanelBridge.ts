@@ -3,6 +3,7 @@ import { invoke, listen } from "../invoke";
 import { panelRegistry } from "../panelRouter";
 import { stopChatVoice } from "../services/chatVoice";
 import { appLogger } from "../stores/appLogger";
+import { setInboxTab } from "../stores/inboxTab";
 import { uiStore } from "../stores/ui";
 import { isTauri } from "../transport";
 import { createPanelSyncProvider, type PanelAction } from "../utils/panelSync";
@@ -12,6 +13,7 @@ export function useDetachedPanelBridge(
 	onConfigureEgo?: () => void,
 	onConfigureDictation?: () => void,
 	onConfigureAiChat?: () => void,
+	onOpenSettings?: (tab: string) => void,
 ): { restoreDetachedPanels: () => void } {
 	/**
 	 * A panel comes home exactly once. `reattachPanel` emits `panel-action` and
@@ -57,7 +59,7 @@ export function useDetachedPanelBridge(
 			bringPanelHome(panelId);
 			return;
 		}
-		panelRegistry[panelId]?.handleAction?.(action, data);
+		panelRegistry[panelId]?.handleAction?.(action, data, { openSettings: onOpenSettings });
 	}).then((unlisten) => {
 		unlistenAction = unlisten;
 	});
@@ -79,6 +81,14 @@ export function useDetachedPanelBridge(
 
 	const restoreDetachedPanels = () => {
 		if (!isTauri()) return;
+		// Saved by a version that still had the Activity Dashboard: its place is the Agents tab.
+		if (uiStore.isDetached("activity")) {
+			uiStore.clearDetached("activity");
+			if (!uiStore.isDetached("inbox")) {
+				setInboxTab("agents");
+				uiStore.setDetached("inbox", "panel-inbox");
+			}
+		}
 		const panels = { ...uiStore.state.detachedPanels };
 		for (const panelId of Object.keys(panels)) {
 			const adapter = panelRegistry[panelId];

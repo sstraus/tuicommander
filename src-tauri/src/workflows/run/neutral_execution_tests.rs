@@ -683,7 +683,7 @@ fn public_inspection_audits_old_event_even_with_warm_projection() {
     assert!(
         owner
             .store
-            .neutral_inspection_view(id, run.sequence, 1)
+            .neutral_inspection_view(id, run.sequence, 1, None, None)
             .is_err()
     );
 }

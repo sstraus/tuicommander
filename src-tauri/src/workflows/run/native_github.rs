@@ -1,9 +1,12 @@
 //! Account-aware native publication, correlated by the existing exact effect ledger.
+pub(super) mod approval;
+mod artifact;
 mod intent;
 pub(super) mod merge;
-mod push;
+pub(super) mod origin;
+pub(super) mod push;
 mod review;
-mod source;
+pub(super) mod source;
 #[cfg(test)]
 mod source_tests;
 use super::native_git::NativeFailure;
@@ -12,8 +15,9 @@ use super::native_host::NativeBinding;
 use super::neutral_effects::EffectKey;
 use crate::github_pr_api::{PrApi, RepoApi};
 use crate::provider_gateway::contracts::Origin;
+pub(super) use artifact::{receipt, receipts};
 use review::ReviewVerdict;
-pub(super) use review::verify_open_pr;
+pub(super) use review::{pr, verify_open_pr};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,7 +89,8 @@ fn segment(value: &str) -> bool {
         && value != "."
         && value != ".."
 }
-fn branch(value: &str) -> bool {
+/// A branch name that a publication accepts.
+pub(super) fn branch(value: &str) -> bool {
     !value.is_empty() && value.len() <= 200 && value.split('/').all(segment)
 }
 pub(super) fn validate(r: &GitHubRequest) -> Result<(), String> {
@@ -132,7 +137,7 @@ pub(super) fn validate(r: &GitHubRequest) -> Result<(), String> {
     }
     Ok(())
 }
-use review::{branch_head, pr};
+use review::branch_head;
 pub(super) async fn publish(
     bound: &NativeBinding,
     key: &EffectKey,
@@ -168,7 +173,7 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
         merge::require_opt_in(bound, &snapshot.effect(key)?.invocation)?;
     }
     let state = context.authorize(&bound.store, key, handler, original, None)?;
-    context.require_artifact(&r.commit, &r.tree)?;
+    let artifact = artifact::Artifact::read(bound, key, r)?;
     let path = context.workspace_path();
     let origin = if matches!(r.action, GitHubAction::MergePr { .. }) {
         PUBLISH_ORIGIN.current()
@@ -182,12 +187,19 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
         ));
     }
     let source = source::current(&bound.store, &key.fence.run, r)?;
+    artifact.require_remote(&api, bound, key, r).await?;
     let remote = format!("https://{}/{}.git", api.account.host.as_str(), r.repository);
+    // Asked again right before a write: a withdrawn permission stops it.
+    let permit = || {
+        context
+            .authorize(&bound.store, key, handler, original, None)
+            .map(|_| ())
+    };
     let mut number = None;
     let mut url = None;
     match &r.action {
         GitHubAction::PushBranch { branch, pr } => {
-            push::publish(bound, key, r, &api, &remote, branch, pr.as_ref()).await?;
+            push::publish(bound, key, r, &api, &remote, branch, pr.as_ref(), &permit).await?;
         }
         GitHubAction::OpenPr {
             branch,
@@ -201,6 +213,7 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
                 ));
             }
             let body = super::native_publication_recovery::marked(body, key);
+            permit()?;
             let created = crate::github::create_pr_with(&api, title, &body, base, branch, true)
                 .await
                 .map_err(NativeFailure::Uncertain)?;
@@ -214,6 +227,7 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
         GitHubAction::Comment { number: id, body } => {
             let body = super::native_publication_recovery::marked(body, key);
             pr(&api, *id, r).await?;
+            permit()?;
             let created = api
                 .write_preserving_admission(
                     "POST",
@@ -244,6 +258,7 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
             base,
             review: evidence,
         } => {
+            permit()?;
             let observed =
                 review::publish_approved(&api, bound, key, r, *id, body, *verdict, base, evidence)
                     .await?;
@@ -260,17 +275,20 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
                 source.as_ref(),
                 &observed,
             )?;
+            permit()?;
             review::mark_ready(&api, *id, &r.commit, &observed).await?;
             number = Some(*id);
             url = observed["html_url"].as_str().map(str::to_owned);
         }
         GitHubAction::MergePr { number: id } => {
-            let observed = merge::publish(bound, key, r, &api, *id, source.as_ref()).await?;
+            let observed =
+                merge::publish(bound, key, r, &api, *id, source.as_ref(), artifact).await?;
             number = Some(*id);
             url = observed["html_url"].as_str().map(str::to_owned);
         }
         GitHubAction::ClosePr { number: id } => {
             pr(&api, *id, r).await?;
+            permit()?;
             api.write_preserving_admission(
                 "PATCH",
                 &format!("pulls/{id}"),
@@ -291,10 +309,12 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
             if branch_head(&api, branch).await? != r.commit {
                 return Err(NativeFailure::Refused("GitHub delete head differs".into()));
             }
+            let token = api.write_token().await?;
+            permit()?;
             transfer(
                 path,
                 &remote,
-                &api.write_token().await?,
+                &token,
                 Transfer::Delete {
                     branch,
                     commit: &r.commit,
@@ -313,10 +333,10 @@ pub(super) async fn publish_owned<T: Serialize + serde::de::DeserializeOwned + S
         }
     }
     context
-        .authorize(&bound.store, key, handler, original, None)
+        .settle_authorized(&bound.store, key, handler, original)
         .map_err(NativeFailure::Uncertain)?;
-    context
-        .require_artifact(&r.commit, &r.tree)
+    artifact
+        .require_current(bound, key, r)
         .map_err(NativeFailure::Uncertain)?;
     source::current(&bound.store, &key.fence.run, r).map_err(NativeFailure::Uncertain)?;
     Ok(GitHubReceipt {

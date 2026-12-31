@@ -88,10 +88,7 @@ impl RetainedClosure {
         let mut descriptors = BTreeMap::new();
         for publication in std::iter::once(&root).chain(&children) {
             for pin in publication.pins.pins() {
-                descriptors.insert(
-                    pin.id.clone(),
-                    catalog.resolve_pinned(pin, handlers)?.clone(),
-                );
+                descriptors.insert(pin.clone(), catalog.resolve_pinned(pin, handlers)?.clone());
             }
         }
         Ok(Self {

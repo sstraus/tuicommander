@@ -87,6 +87,9 @@ function decodeCellExtrasTrailer(view: DataView, offset: number, wireRows: WireD
 	return offset === view.byteLength;
 }
 
+/** Cell stores may be reused only after all declared readers release this row.
+ * Long-lived independent consumers must snapshot instead (see createFrameDecoder).
+ */
 export interface DecodedRow {
 	index: number;
 	count: number;
@@ -104,18 +107,8 @@ export interface DecodedRow {
 	attrs: Uint8Array;
 }
 
-/**
- * Text of a decoded row, built at most once per row object.
- *
- * A single frame asks the same row for its text several times over — the
- * dirty-row prefilter, the suggest-overlay scan, the file-link scan — and each
- * ask concatenated the whole row character by character. `decodeBinaryFrame`
- * allocates a fresh row (and fresh typed arrays) for every changed row and never
- * mutates one in place, so object identity is a sound cache key: the same object
- * always describes the same cells. A `WeakMap` means a row that scrolls out of
- * the frame takes its entry with it — no eviction policy to get wrong.
- */
-interface RowTextLayout {
+/** Text layouts are immutable snapshots. A fresh row identity gets a fresh layout. */
+export interface RowTextLayout {
 	text: string;
 	/** UTF-16 offset at the start of each cell, plus the row-end sentinel. */
 	utf16Starts: Uint32Array;
@@ -153,14 +146,20 @@ export function rowText(row: DecodedRow): string {
 
 /** Convert a JS UTF-16 string span into the terminal cells it intersects. */
 export function utf16SpanToCellRange(row: DecodedRow, start: number, end: number): [number, number] {
-	const starts = rowTextLayout(row).utf16Starts;
-	const clampedStart = Math.max(0, Math.min(start, starts[row.count]));
-	const clampedEnd = Math.max(clampedStart, Math.min(end, starts[row.count]));
+	return textLayoutSpanToCellRange(rowTextLayout(row), start, end);
+}
+
+/** Interpret an immutable text snapshot without retaining its decoded cell arrays. */
+export function textLayoutSpanToCellRange(layout: RowTextLayout, start: number, end: number): [number, number] {
+	const starts = layout.utf16Starts;
+	const count = starts.length - 1;
+	const clampedStart = Math.max(0, Math.min(start, starts[count]));
+	const clampedEnd = Math.max(clampedStart, Math.min(end, starts[count]));
 
 	let colStart = 0;
-	while (colStart < row.count && starts[colStart + 1] <= clampedStart) colStart++;
+	while (colStart < count && starts[colStart + 1] <= clampedStart) colStart++;
 	let colEnd = colStart;
-	while (colEnd < row.count && starts[colEnd] < clampedEnd) colEnd++;
+	while (colEnd < count && starts[colEnd] < clampedEnd) colEnd++;
 	return [colStart, Math.max(colStart, colEnd)];
 }
 
@@ -557,6 +556,54 @@ export interface CellMetrics {
 	scaledCellHeight: number;
 }
 
+type RowArrays = Pick<DecodedRow, "codepoints" | "fg" | "bg" | "attrs">;
+
+function allocateRowArrays(width: number): RowArrays {
+	return {
+		codepoints: new Uint32Array(width),
+		fg: new Uint32Array(width),
+		bg: new Uint32Array(width),
+		attrs: new Uint8Array(width),
+	};
+}
+
+/**
+ * One terminal owns its decoded storage. A reader must either appear in heldRows
+ * for its entire lifetime or keep an independent snapshot. Decoding is synchronous:
+ * only storage absent from every reader can be written, including projected rows
+ * with a different object identity but the same backing buffer.
+ *
+ * Keep exactly the held storage plus this decode's writes. Unused widths and spare
+ * storage leave on the next decode; there is no timed retirement or guessed limit.
+ * New row objects keep identity-based text caches separate across storage reuse.
+ */
+export function createFrameDecoder(heldRows: () => Iterable<DecodedRow>): typeof decodeBinaryFrame {
+	let owned: RowArrays[] = [];
+	return (buffer, base) => {
+		const held = new Set<ArrayBufferLike>();
+		for (const row of heldRows()) held.add(row.codepoints.buffer);
+		for (const row of base?.values() ?? []) held.add(row.codepoints.buffer);
+		const reusable = new Map<number, RowArrays[]>();
+		const next: RowArrays[] = [];
+		for (const arrays of owned) {
+			if (held.has(arrays.codepoints.buffer)) next.push(arrays);
+			else {
+				const width = arrays.codepoints.length;
+				let bucket = reusable.get(width);
+				if (!bucket) reusable.set(width, (bucket = []));
+				bucket.push(arrays);
+			}
+		}
+		const frame = decodeBinaryFrame(buffer, base, (width) => {
+			const arrays = reusable.get(width)?.pop() ?? allocateRowArrays(width);
+			next.push(arrays);
+			return arrays;
+		});
+		owned = next;
+		return frame;
+	};
+}
+
 /**
  * Decode a binary grid frame from the Rust backend into structured data.
  *
@@ -565,10 +612,14 @@ export interface CellMetrics {
  * of the line from somewhere. Every row this returns is full width, so callers
  * downstream never learn that partial rows exist.
  *
- * Rows are rebuilt, never mutated: `rowTextCache` keys off row identity, and the
- * row it is merging from may still be referenced by the scroll cache.
+ * Rows have fresh identities. A terminal's frame decoder supplies storage that
+ * no reader holds; standalone decodes own freshly allocated arrays.
  */
-export function decodeBinaryFrame(buffer: ArrayBuffer, base?: ReadonlyMap<number, DecodedRow>): DecodedFrame | null {
+export function decodeBinaryFrame(
+	buffer: ArrayBuffer,
+	base?: ReadonlyMap<number, DecodedRow>,
+	takeArrays: (width: number) => RowArrays = allocateRowArrays,
+): DecodedFrame | null {
 	if (buffer.byteLength < HEADER_SIZE) return null;
 
 	const view = new DataView(buffer);
@@ -616,14 +667,6 @@ export function decodeBinaryFrame(buffer: ArrayBuffer, base?: ReadonlyMap<number
 	const focusReporting = (frameFlags & 0x40) !== 0;
 	const bracketedPaste = (frameFlags & 0x80) !== 0;
 
-	// DEFERRED (2026-08-20) — F29, pooling these four typed arrays across frames.
-	// It cannot be done as the audit describes: rows outlive the frame. They are
-	// retained by the scroll `rowCache` (bounded at ROW_CACHE_MAX) and used as
-	// `rowTextCache` WeakMap keys, so a reused buffer would alias a cached row onto
-	// a later frame's cells. The paint half of F29 is already done — gridRenderer
-	// batches font/fillStyle changes and caches every colour and font string — and
-	// its glyph-run batching was deliberately rejected there, because `cellWidth`
-	// is rounded and batched `fillText` runs accumulate sub-pixel cursor drift.
 	const rows: DecodedRow[] = [];
 	const wireRows: WireDecodedRow[] = [];
 	let needsFullFrame = false;
@@ -669,10 +712,13 @@ export function decodeBinaryFrame(buffer: ArrayBuffer, base?: ReadonlyMap<number
 		}
 
 		const width = previous ? previous.count : colCount;
-		const codepoints = previous ? new Uint32Array(previous.codepoints) : new Uint32Array(colCount);
-		const fg = previous ? new Uint32Array(previous.fg) : new Uint32Array(colCount);
-		const bg = previous ? new Uint32Array(previous.bg) : new Uint32Array(colCount);
-		const attrs = previous ? new Uint8Array(previous.attrs) : new Uint8Array(colCount);
+		const { codepoints, fg, bg, attrs } = takeArrays(width);
+		if (previous) {
+			codepoints.set(previous.codepoints);
+			fg.set(previous.fg);
+			bg.set(previous.bg);
+			attrs.set(previous.attrs);
+		}
 		const cellExtras = previous?.cellExtras ? new Map(previous.cellExtras) : undefined;
 		if (cellExtras) {
 			for (let c = startCol; c < Math.min(width, startCol + colCount); c++) cellExtras.delete(c);

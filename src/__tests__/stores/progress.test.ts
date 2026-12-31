@@ -467,28 +467,20 @@ describe("progressStore", () => {
 		expect(store.unreadCount).toBe(0);
 	});
 
-	it("notifies natively for unfocused done and blocked outcomes but not intent or hand-off", async () => {
+	it("notifies only done here and leaves terminal blockers to the question path", async () => {
 		vi.stubGlobal("__TAURI_INTERNALS__", {});
 		const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
 		try {
 			const { createProgressStore } = await import("../../stores/progress");
 			const store = createProgressStore();
 			store.presentLive({ repo_path: "/repo", payload: { entry: entry(31, 100, "done") } });
-			store.presentLive({ repo_path: "/repo", payload: { entry: entry(32, 200, "blocked") } });
+			store.presentLive({ repo_path: "/repo", payload: { entry: { ...entry(32, 200, "blocked"), ptyId: "pty-a" } } });
 			store.presentLive({ repo_path: "/repo", payload: { entry: entry(33, 300, "intent") } });
 			store.presentLive({ repo_path: "/repo", payload: { entry: entry(34, 400, "delegated") } });
-			await vi.waitFor(() => expect(nativeSend).toHaveBeenCalledTimes(2));
-			expect(nativeSend).toHaveBeenCalledWith(
-				expect.objectContaining({
-					title: expect.stringContaining("Repo"),
-					body: "entry 31",
-				}),
-			);
-			expect(nativeSend).toHaveBeenCalledWith(
-				expect.objectContaining({
-					title: expect.stringContaining("Repo"),
-					body: "entry 32",
-				}),
+			await vi.waitFor(() =>
+				expect(nativeSend.mock.calls.map(([notice]) => notice)).toEqual([
+					{ title: "Repo · Progress done", body: "entry 31" },
+				]),
 			);
 		} finally {
 			focus.mockRestore();

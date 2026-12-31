@@ -107,7 +107,6 @@ impl InputLineBuffer {
     }
 
     /// Get current cursor position.
-    #[cfg(test)]
     pub fn cursor_pos(&self) -> usize {
         self.cursor
     }

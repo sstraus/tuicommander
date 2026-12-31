@@ -12,8 +12,14 @@ fn claude_permission_commands_emit_receipts_and_remain_inert_outside_tuic() {
     let output = scratch.path().join("frames");
     let events: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("fixtures/claude_hooks_2627/accept.json")).unwrap();
-    for (index, coarse) in [(1, Some("prompt")), (2, Some("busy")), (3, None), (4, None)] {
-        let event = &events[index];
+    let withdrawn: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/claude_hooks_3755/withdrawn.json")).unwrap();
+    let mut cases: Vec<_> = [(1, Some("prompt")), (2, Some("busy")), (3, None), (4, None)]
+        .into_iter()
+        .map(|(index, coarse)| (&events[index], coarse))
+        .collect();
+    cases.push((&withdrawn[4], None));
+    for (event, coarse) in cases {
         let payload = event.to_string();
         let command = claude_hook_map()
             .into_iter()

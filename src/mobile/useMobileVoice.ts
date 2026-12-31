@@ -1,4 +1,5 @@
-import { type Accessor, createEffect, createSignal, onCleanup } from "solid-js";
+import { type Accessor, createEffect, createSignal, on, onCleanup } from "solid-js";
+import { t } from "../i18n";
 import { appLogger } from "../stores/appLogger";
 import { toastsStore } from "../stores/toasts";
 import { rpc } from "../transport";
@@ -49,6 +50,41 @@ export function useMobileVoice(sessionId: Accessor<string>, enabled: Accessor<bo
 	};
 	const phase = () => (armed() ? store()?.state.handsFree?.phase : undefined);
 
+	// The activation-phrase gate drops a turn without a phase of its own, so only
+	// the counter tells it. The notice stays until a turn gets through the gate.
+	const [notSent, setNotSent] = createSignal(false);
+	createEffect(
+		on(
+			() => {
+				const status = armed() ? store()?.state.handsFree : undefined;
+				return (
+					status && {
+						generation: status.generation,
+						dropped: status.droppedTurns,
+						delivered: status.deliveredTurns,
+						accepted: status.phase === "wake_confirmed" || status.phase === "holding_back",
+					}
+				);
+			},
+			(next, previous) => {
+				if (!next || next.generation !== previous?.generation || next.accepted || next.delivered > previous.delivered)
+					setNotSent(false);
+				else if (next.dropped > previous.dropped) setNotSent(true);
+			},
+		),
+	);
+	/** What to say while a conversation with an activation phrase listens. */
+	const notice = () => {
+		const current = store()?.state;
+		const configured = current?.handsFreeActivationPhrase.trim();
+		if (!configured || !armed() || !current?.handsFree?.listening) return undefined;
+		const phrase = configured[0].toUpperCase() + configured.slice(1);
+		if (notSent()) return t("mobile.voice.notSent", 'Heard, not sent. Start with "{phrase}".', { phrase });
+		return phase() === "waiting" || phase() === "capturing"
+			? t("mobile.voice.sayPhrase", 'Say "{phrase}", then your message.', { phrase })
+			: undefined;
+	};
+
 	async function toggle(): Promise<void> {
 		const current = store();
 		if (!current) return;
@@ -88,6 +124,7 @@ export function useMobileVoice(sessionId: Accessor<string>, enabled: Accessor<bo
 		available,
 		armed,
 		phase,
+		notice,
 		recording: () => arming() || !!store()?.state.handsFree?.armed,
 		toggle,
 		listening: () => store()?.state.handsFreeListening ?? true,

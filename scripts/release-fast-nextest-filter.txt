@@ -1,0 +1,2 @@
+package(tuicommander) & kind(lib) &
+(test(/^plugin_fs::tests::/) | test(/::the_final_frame_carries_the_bytes_held_at_eof$/))

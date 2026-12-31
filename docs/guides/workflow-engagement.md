@@ -55,30 +55,30 @@ For a Fabbrica local candidate, pass the target lock’s `native_operations` arr
 | Goal | Neutral action | Notes |
 | --- | --- | --- |
 | See what exists | `catalog`, `templates`, `list_drafts`, `get_draft` | `catalog` lists activity descriptors (agent role, model request, GitHub PR review, native story and Git steps, Telegram) and published metanodes. |
-| Deliver one story | `start_delivery {story, key}` | The first call installs and publishes "Plan and story delivery". See §5. |
-| List runs of a story | `delivery_runs {story}` | Newest first, with `run_id`, `key`, `status`, `bound`. |
-| Review one PR | `pr_review_targets {pull_request}`, then `start_pr_review {pull_request, binding?}` | `pull_request` is the web URL. Needs a GitHub `pull_request` trigger binding for that repository (a disabled binding counts). Several bindings and no `binding`: 409 with the ids. The same head returns the existing run. |
+| Deliver one story | `start_delivery {story, key, verify_command?}` | Supply the project test command when verification is unconfigured; the first call installs and publishes "Plan and story delivery". See §5. |
+| List runs of a story | `delivery_runs {story}` | Newest first, with `run_id`, `key`, `status`, `bound`, `result`, `reason` (why a blocked run stopped). |
+| Review one PR | `pr_review_targets {pull_request}`, then `start_pr_review {pull_request, binding?}` | `pull_request` is the web URL. Needs a GitHub `pull_request` trigger binding for that repository (a disabled binding counts). Several bindings and no `binding`: 409 with the ids. The same head returns the existing run. A bot adds the project `path` and can start only the review that the Owner allowed. |
 | Run a published draft | `start` | Use the publication from `get_publication`. |
 | Follow a run | `inspect`, `events` | `events` is cursor-ordered. Desktop and SSE also push `workflow-run-changed` as a wake hint. |
 | Unblock a run | `answer`, `operator_answer`, `resolve_mutation` | Only for your own run, see §3. |
-| Stop a run | `cancel` | Sequence-fenced. |
+| Stop a run | `cancel` | Sequence-fenced. A bot can stop only a run that it started itself. |
 | Author | `create_draft`, `update_draft` (`expected_revision`), `validate`, `preview`, `publish`, `clone_publication`, `save_operation`, `save_preset` | The backend validates the graph at publication. A human usually edits in the Designer. |
 
 ## 5. Story delivery in detail
 
-`start_delivery {story: "<story id>", key: "<your key>"}`:
+`start_delivery {story: "<story id>", key: "<your key>", verify_command: ["sh", "-c", "pnpm install --frozen-lockfile && pnpm test"]}`:
 
 1. The run input is a backend snapshot of the story (title, problem, criteria, `file_scope`, plan).
 2. Loop `correction`, at most 3 attempts: **implement** → **verify** → **review**. A rejected `{passed, approved}` pair starts the next attempt with the previous findings.
 3. Only a completed loop reaches **deliver**, which commits once and ends `delivered`. Otherwise the run ends `blocked` without a commit.
-4. Defaults: implementer `ego run --sandbox workspace -`, reviewer `ego run --sandbox ro -` (approves with `APPROVE` on the first line), verification `git diff --check HEAD`. **Set the real project check command in the Designer**; the default only checks whitespace.
+4. Defaults: implementer `ego run --sandbox workspace -`, reviewer `ego run --sandbox ro -` (approves with `APPROVE` on the first line), verification has no default. Supply `verify_command` on first use or for an existing installation without a policy. It runs in a clean checkout and must install its dependencies, as in the example above. Later runs use the pinned command and can omit it. Existing commands and `opt_out` policies are not overwritten. If the root draft has unpublished edits, resolve or publish the named draft in Designer before retrying.
 5. Deliver stages only the paths the implementer changed (inside `file_scope` when the story has one). It refuses when a path changed after review or the index has other staged paths.
-6. Request id `story-delivery:<story>:<key>`. Call `start_delivery` again with the **same key** after a restart: it rebinds and resumes the run at its recorded position. A new key starts a new run.
+6. Request id `story-delivery:<story>:<key>`. Call `start_delivery` again with the **same key** after a restart: it rebinds and resumes the run at its recorded position. A new key starts a new run only when no run of the story is active and no run delivered the story as it is now; otherwise the 409 names that run and its key. A changed story, and a run that ended blocked, cancelled, failed or expired, can start again.
 
 ## 6. Known limits
 
-- **One delivery at a time per project.** Implement and deliver hold the claim `plan-delivery:workspace:<project>` for the whole run, on the shared working tree. A second run shows a resource wait. An isolated checkout per run is deferred. For parallel fixes, keep using one worktree and one managed agent per area.
-- **Delivery commits on the project checkout.** It does not merge branches, protect foreign uncommitted work, or relabel review documents. Those stay with the orchestrator.
+- **One delivery at a time per project.** Implement and deliver hold the claim `plan-delivery:workspace:<project>` for the whole run. A second run shows a resource wait. For parallel fixes, keep using one worktree and one managed agent per area.
+- **Delivery commits on its own branch.** Each run works in its own checkout on `delivery/<story title>-<run>`, from the project `HEAD` or from the result of the finished dependency. The project folder does not change. It does not merge branches or relabel review documents. Those stay with the orchestrator.
 - **Graph runs (`start_graph`, `resume_graph`) and definition file actions** are described in `workflows.md` as MCP `workflow action=run` and `action=definition`. The MCP tool currently exposes only `neutral` (`WORKFLOW_ACTIONS` in `src-tauri/src/mcp_http/mcp_transport_catalogue.rs`). Use desktop IPC or HTTP for them.
 - Scheduled definitions live in the separate `automations` tool. Stories, plans and ideas live in the `story` tool.
 - **MCP run pages are compact.** `events` and `inspection` through MCP show each embedded publication as `{project,id,revision}`; read its definition once with `get_publication`. An `events` command keeps only the fields that differ from its decision. HTTP, IPC and the stored events keep the full documents.

@@ -102,6 +102,66 @@ async fn secret_reads_return_presence_and_missing_vault_never_becomes_unset() {
     assert_eq!(error.code, "secret_unreadable");
 }
 
+// Catches: absent development secrets blocking unrelated settings or losing their
+// recorded presence on save, while a direct read incorrectly reports them unset.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[serial_test::serial]
+async fn development_missing_secrets_refuse_only_their_reads_and_preserve_markers_on_save() {
+    use crate::credentials::Credential::{PushVapidPrivateKey, RelayToken, RemoteSessionToken};
+
+    crate::credentials::reset_test_faults();
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = config::set_config_dir_override(dir.path().to_path_buf());
+    for credential in [PushVapidPrivateKey, RelayToken, RemoteSessionToken] {
+        crate::credentials::delete(credential).unwrap();
+    }
+    let mut released = AppConfig::default();
+    released.services.push.vapid_public_key = "released-public-key".into();
+    released.services.push.vapid_private_key_exists = true;
+    released.services.auth.session_token_exists = true;
+    released.services.relay.token_exists = Some(true);
+    config::save_app_config(released).unwrap();
+    let (_state, service) = service();
+
+    let snapshot = service
+        .get(Target::Machine, "app".into(), vec!["/font_size".into()])
+        .await
+        .unwrap();
+    service
+        .patch(
+            Target::Machine,
+            "app".into(),
+            snapshot.revision,
+            vec![set("/font_size", json!(23))],
+        )
+        .await
+        .unwrap();
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["font_size"], 23);
+    assert_eq!(
+        saved["services"]["push"]["vapid_public_key"],
+        "released-public-key"
+    );
+    assert_eq!(saved["services"]["push"]["vapid_private_key_exists"], true);
+    assert_eq!(saved["services"]["auth"]["session_token_exists"], true);
+    assert_eq!(saved["services"]["relay"]["token_exists"], true);
+    assert_eq!(read(&service).await.values["/font_size"].stored, 23);
+    for (path, credential) in [
+        ("/services/auth/session_token", RemoteSessionToken),
+        ("/services/relay/token", RelayToken),
+        ("/services/push/vapid_private_key", PushVapidPrivateKey),
+    ] {
+        assert_eq!(crate::credentials::get(credential).unwrap(), None);
+        let error = service
+            .get(Target::Machine, "app".into(), vec![path.into()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "secret_unreadable");
+    }
+}
+
 #[cfg(not(feature = "desktop"))]
 #[tokio::test]
 #[serial_test::serial]

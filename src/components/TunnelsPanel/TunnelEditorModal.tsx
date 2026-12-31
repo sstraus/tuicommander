@@ -88,10 +88,11 @@ export function convertForwardType(
 }
 
 export const TunnelEditorModal: Component<TunnelEditorModalProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const isEdit = () => !!props.profile;
 	// Escape-to-close handled centrally (stores/modalStack): closes this modal and
 	// keeps Escape from reaching the terminal underneath.
-	registerModal(props.onClose);
+	registerModal(props.onClose, () => modalRoot);
 
 	const [name, setName] = createSignal(props.profile?.name ?? "");
 	const [host, setHost] = createSignal(props.profile?.host ?? "");
@@ -180,7 +181,7 @@ export const TunnelEditorModal: Component<TunnelEditorModalProps> = (props) => {
 
 	return (
 		<div class={d.overlay} onClick={(e) => e.target === e.currentTarget && props.onClose()}>
-			<div class={d.popover} style={{ width: "520px" }}>
+			<div ref={modalRoot} class={d.popover} style={{ width: "520px" }}>
 				<div class={d.header}>
 					<h4>{isEdit() ? "Edit Tunnel" : "New Tunnel"}</h4>
 				</div>

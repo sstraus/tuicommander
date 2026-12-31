@@ -151,6 +151,67 @@ impl ProgressStore {
         &self.db_path
     }
 
+    pub(crate) fn open_questions(&self) -> Result<Vec<(ProgressEntry, Option<String>)>, String> {
+        let conn = self.connect()?;
+        let mut query = conn
+            .prepare(
+                "SELECT e.id, e.project, e.pty_id, e.created_at_ms, e.text, e.agent_name, c.author
+            FROM entries e JOIN reply_context c ON c.entry_id = e.id
+            WHERE e.kind = 'blocked' AND c.binary_question = 1 AND c.answered = 0 ORDER BY e.id",
+            )
+            .map_err(db_error("prepare open questions"))?;
+        query
+            .query_map([], |row| {
+                Ok((
+                    ProgressEntry {
+                        id: row.get(0)?,
+                        project: row.get(1)?,
+                        pty_id: row.get(2)?,
+                        created_at_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                        text: row.get(4)?,
+                        agent_name: row.get(5)?,
+                        kind: ProgressKind::Blocked,
+                        question: Some(ProgressQuestion::YesNo),
+                        answered: Some(false),
+                        reply_target_available: None,
+                        step: None,
+                        target_pty_id: None,
+                        target_name: None,
+                    },
+                    row.get(6)?,
+                ))
+            })
+            .map_err(db_error("read open questions"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error("decode open questions"))
+    }
+
+    pub(crate) fn last_blocked_is_yes_no(&self, pty: &str) -> Result<bool, String> {
+        self.connect()?
+            .query_row(
+                "SELECT COALESCE(c.binary_question, 0) FROM entries e
+                 LEFT JOIN reply_context c ON c.entry_id = e.id
+                 WHERE e.pty_id = ?1 AND e.kind = 'blocked' ORDER BY e.id DESC LIMIT 1",
+                [pty],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|value| value.unwrap_or(false))
+            .map_err(db_error("read last blocked report"))
+    }
+
+    pub(crate) fn answer_question(&self, id: i64) -> Result<usize, String> {
+        self.connect()?.execute(
+            "UPDATE reply_context SET answered=1 WHERE entry_id=?1 AND binary_question=1 AND answered=0", [id]
+        ).map_err(db_error("answer declared question"))
+    }
+
+    /// Returns how many open questions this answer closed.
+    pub(crate) fn answer_questions(&self, author: &str) -> Result<usize, String> {
+        self.connect()?.execute("UPDATE reply_context SET answered=1 WHERE author=?1 AND binary_question=1 AND answered=0", [author])
+            .map_err(db_error("answer author questions"))
+    }
+
     /// The journal connection, for the Discussion side table (`discussion::store`).
     pub(crate) fn connection(&self) -> Result<Connection, String> {
         self.connect()
@@ -780,7 +841,7 @@ impl ProgressStore {
         tx.execute("INSERT INTO progress_replies (project, request_id, entry_id, payload, delivery) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![project, input.request_id, input.entry_id, payload, if delivery == ProgressReplyDelivery::Delivered { "delivered" } else { "queued" }])
             .map_err(db_error("record progress reply receipt"))?;
-        if input.answer.is_some() {
+        if binary {
             tx.execute(
                 "UPDATE reply_context SET answered = 1 WHERE entry_id = ?1",
                 [input.entry_id],

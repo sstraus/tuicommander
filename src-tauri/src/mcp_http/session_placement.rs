@@ -140,13 +140,13 @@ pub(super) fn declare_worktree(
             .ok_or("Invalid saved terminal configuration")?
             .extend(saved);
     }
-    let changed = crate::config::save_repositories_request(serde_json::json!({
-        "mutationVersion": 1, "repos": [{"id": repo_path, "before": before, "after": after}],
-    }))
+    crate::config::save_and_announce_repositories(
+        state,
+        serde_json::json!({
+            "mutationVersion": 1, "repos": [{"id": repo_path, "before": before, "after": after}],
+        }),
+    )
     .map_err(|e| e.to_string())?;
-    if changed {
-        state.notify_repositories_changed();
-    }
     let payload = WorktreeCreatedPayload {
         repo_path,
         workspace_id,

@@ -2433,7 +2433,25 @@ pub(crate) fn transcribe_utterance(
     language: Option<&str>,
     gates: transcribe::VoiceGates,
 ) -> Result<continuous::Transcript, String> {
+    // The segmenter already held every frame to the RMS floor. Here the same
+    // floor would be compared with a mean that includes the pre-roll and 1.5 s
+    // of closing silence, so a short, quiet sentence opened an utterance and
+    // was then dropped before Whisper heard it (3820-8068).
+    let gates = transcribe::VoiceGates {
+        rms_threshold: 0.0,
+        ..gates
+    };
     let result = transcriber.transcribe(audio, language, gates)?;
+    if let Some(reason) = result.skip_reason.as_deref() {
+        // Up to the colon: a filtered transcript follows it, and what was said
+        // stays out of the INFO log.
+        tracing::info!(
+            source = "dictation",
+            audio_ms = audio.len() * 1_000 / continuous::SAMPLE_RATE as usize,
+            reason = reason.split(':').next().unwrap_or_default(),
+            "Hands-free audio not used"
+        );
+    }
     // A gated segment is not an error and not a message: whisper decided
     // this was not speech, so the utterance is dropped the same way an
     // empty transcript is — and with it goes the language, which would

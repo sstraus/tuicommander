@@ -141,6 +141,63 @@ fn grok_composition() {
     }
 }
 
+/// Catches: a one-shot launch is judged by its missing composer and becomes a
+/// question while it works, or an interactive launch is not judged (#3851-e996).
+#[test]
+fn only_an_interactive_launch_with_a_prompt_expects_a_turn() {
+    for (agent, binary, args, expected) in [
+        (
+            "codex",
+            "/opt/bin/codex",
+            vec!["-c", "a=b", "exec", "task"],
+            false,
+        ),
+        (
+            "codex",
+            "/opt/bin/codex",
+            vec!["-c", "a=b", "review"],
+            false,
+        ),
+        (
+            "codex",
+            "/opt/bin/codex",
+            vec!["-c", "a=b", "resume", "id", "task"],
+            true,
+        ),
+        ("claude", "/opt/bin/claude", vec!["--print", "task"], false),
+        (
+            "claude",
+            "/opt/bin/claude",
+            vec!["--model", "m", "task"],
+            true,
+        ),
+        ("claude", "/bin/sh", vec!["-c", "claude -p task"], false),
+        ("agy", "/opt/bin/agy", vec!["-p", "task"], false),
+        ("agy", "/opt/bin/agy", vec!["-i", "task"], true),
+        ("grok", "/opt/bin/grok", vec!["--single", "task"], false),
+        ("grok", "/opt/bin/grok", vec!["task"], true),
+        ("pi", "/opt/bin/pi", vec!["-p", "task"], false),
+        ("pi", "/opt/bin/pi", vec!["task"], true),
+        ("goose", "/opt/bin/goose", vec!["run", "-t", "task"], false),
+        (
+            "goose",
+            "/opt/bin/goose",
+            vec!["run", "-s", "-t", "task"],
+            true,
+        ),
+        ("ego", "/opt/bin/ego", vec!["run", "task"], false),
+        ("ego", "/opt/bin/ego", vec!["task"], true),
+        ("opencode", "/opt/bin/opencode", vec!["run", "task"], false),
+        ("claude", "/opt/bin/claude", vec!["--resume", "id"], false),
+    ] {
+        assert_eq!(
+            opens_interface_with_prompt(agent, binary, &strings(&args), "task"),
+            expected,
+            "{agent} {args:?}"
+        );
+    }
+}
+
 /// Catches: the instructions env missing on resume or set on opencode run.
 #[test]
 fn opencode_composition() {
@@ -542,10 +599,11 @@ fn waiting_rule_does_not_end_turn_on_background_start() {
         for child in [false, true] {
             for mdkb in [false, true] {
                 let text = effective_text_with(&app, &agents, agent, child, mdkb);
-                // Keep the default playbook under 4 KiB, including MDKB and child scope.
-                if text.len() > 4096 {
+                // Keep the default playbook under 5 KiB, including MDKB and child scope.
+                // Raised from 4 KiB for the chart rule (3601-150c): root text ~4.8 KiB.
+                if text.len() > 5120 {
                     failures.push(format!(
-                        "{agent} child={child} mdkb={mdkb}: launch text exceeds 4 KiB: {} bytes",
+                        "{agent} child={child} mdkb={mdkb}: launch text exceeds 5 KiB: {} bytes",
                         text.len()
                     ));
                 }
@@ -610,4 +668,33 @@ fn managed_child_progress_launch_guidance_uses_parent_mail_not_user_reports() {
             effective_text_with(&app, &agents, agent, false, false).contains("progress type=done")
         );
     }
+}
+
+/// Catches: one launch channel losing the chart rule, or its copy drifting from the others,
+/// so agents in that channel fall back to Mermaid, tables or ASCII art for numbers.
+#[test]
+fn chart_rule_reaches_every_launch_channel() {
+    let (app, agents) = (AppConfig::default(), AgentsConfig::default());
+    let mut missing = Vec::new();
+    for agent in AGENTS {
+        if !effective_text(&app, &agents, agent).contains(CHART_RULE) {
+            missing.push(format!("launch text of {agent}"));
+        }
+    }
+    for (channel, text) in [
+        ("AI Chat defaults", crate::acp::AI_CHAT_DEFAULT_INSTRUCTIONS),
+        (
+            "orchestrator contract",
+            include_str!("../engagement-contracts/orchestrator-contract.md"),
+        ),
+        (
+            "architect contract",
+            include_str!("../engagement-contracts/architect-contract.md"),
+        ),
+    ] {
+        if !text.contains(CHART_RULE) {
+            missing.push(channel.to_string());
+        }
+    }
+    assert!(missing.is_empty(), "chart rule missing in: {missing:?}");
 }

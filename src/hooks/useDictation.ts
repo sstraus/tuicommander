@@ -2,7 +2,7 @@ import { appLogger } from "../stores/appLogger";
 import { dictationStore } from "../stores/dictation";
 import { toastsStore } from "../stores/toasts";
 import { randomUuid } from "../utils/randomId";
-import { captureDictationTarget, type DictationTarget } from "./dictationTarget";
+import { captureDictationTarget, type DictationTarget, isDictationBehindModal } from "./dictationTarget";
 
 /** Transcription result from the Rust backend */
 interface TranscribeResponse {
@@ -16,7 +16,7 @@ interface TranscribeResponse {
 /** Dependencies injected into useDictation */
 export interface DictationDeps {
 	/** A detached chat has no active PTY: transcript focus still targets its composer. */
-	fallbackInput?: () => HTMLTextAreaElement | null;
+	fallbackInput?: () => HTMLElement | null;
 	pty: {
 		write: (sessionId: string, data: string) => Promise<void>;
 	};
@@ -53,6 +53,7 @@ export function useDictation(deps: DictationDeps) {
 	const handleDictationStart = async (source = "hotkey") => {
 		if (!deps.dictation.state.enabled || starting) return;
 		const captured = { id: randomUuid(), target: captureDictationTarget(deps.fallbackInput?.()) };
+		const behindModal = isDictationBehindModal();
 		starting = true;
 		startPromise = (async () => {
 			// The hotkey also stops hands-free; refresh before trusting its cached flag.
@@ -64,6 +65,10 @@ export function useDictation(deps: DictationDeps) {
 			}
 			if (deps.dictation.state.recording || deps.dictation.state.processing || deps.dictation.state.loading)
 				return false;
+			if (behindModal) {
+				deps.setStatusInfo("Dictation: close the dialog, or click a text field in it");
+				return false;
+			}
 			recordingTarget = captured;
 			appLogger.info("dictation", "Dictation target captured", {
 				recordingId: captured.id,

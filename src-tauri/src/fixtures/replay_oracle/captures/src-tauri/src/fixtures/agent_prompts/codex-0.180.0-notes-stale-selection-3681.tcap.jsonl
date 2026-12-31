@@ -1,0 +1,27 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/codex-0.180.0-notes-stale-selection-3681.tcap","agent":"codex","geometry":[40,120]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":5,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":5,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":18,"event":{"type":"shell-state","state":"idle","agent_type":"codex"}}
+{"record":18,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":18,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":32,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":32,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":32,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":40,"event":{"type":"status-line","task_name":"Working","full_line":"• Working (0s • esc to interrupt)","time_info":"0s","token_info":null,"_turn_epoch":0}}
+{"record":44,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":44,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":79,"event":{"type":"question","prompt_text":"| Ask the local scripted question. | workspace","confident":true,"_turn_epoch":0}}
+{"record":79,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"| Ask the local scripted question. | workspace","confident":true,"last_question":"| Ask the local scripted question. | workspace","choice_sig":null,"fullscreen":false}}
+{"record":80,"event":{"type":"choice-prompt","title":"Which region?","options":[{"key":"1","label":"North","highlighted":true,"destructive":false,"hint":"Choose North"},{"key":"2","label":"South","highlighted":false,"destructive":false,"hint":"Choose South"},{"key":"3","label":"East","highlighted":false,"destructive":false,"hint":"Choose East"},{"key":"4","label":"None of the above","highlighted":false,"destructive":false,"hint":"Optionally, add details in notes (tab)"}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":80,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which region?","confident":true,"last_question":null,"choice_sig":"Which region?|1,2,3,4","fullscreen":false}}
+{"record":91,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":91,"event":{"type":"question","prompt_text":"Which region?","confident":true,"_turn_epoch":0}}
+{"record":91,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which region?","confident":true,"last_question":"Which region?","choice_sig":null,"fullscreen":false}}
+{"record":98,"event":{"type":"protocol-question-cleared"}}
+{"record":98,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":98,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"Which region?","choice_sig":null,"fullscreen":false}}
+{"record":99,"event":{"type":"protocol-question-cleared","expected_question_text":"Which region?","_turn_epoch":0}}
+{"record":99,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":107,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"ring_len":23624}

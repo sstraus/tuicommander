@@ -63,11 +63,22 @@ pub(crate) fn install(app: tauri::AppHandle) {
             while stream.recv().await.is_some() {
                 match on_signal(seen.fetch_add(1, Ordering::SeqCst) + 1, code) {
                     Action::RequestExit => {
+                        tracing::info!(
+                            source = "app",
+                            signal = code - 128,
+                            "Exit requested by signal"
+                        );
                         arm_watchdog(code);
                         // An explicit code: `prevent_exit` only vetoes `None`.
                         app.exit(0);
                     }
                     Action::ExitNow(code) => {
+                        tracing::warn!(
+                            source = "app",
+                            signal = code - 128,
+                            "Repeated signal: exiting now"
+                        );
+                        crate::app_logger::flush_logs_on_exit();
                         // Skipping `RunEvent::Exit` must not orphan the browser.
                         let _ = tokio::time::timeout(
                             Duration::from_secs(2),

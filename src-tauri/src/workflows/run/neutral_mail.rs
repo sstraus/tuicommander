@@ -151,18 +151,8 @@ fn render(
         .ok_or("Workflow mail intent event missing")?;
     let content = if kind == "clarification" {
         let Some((key, question)) = question_at(event) else {
-            let records = super::neutral_escalation::list(conn, run)?;
-            let reason = records
-                .iter()
-                .find(|record| record["sequence"] == sequence)
-                .and_then(|record| record["reason"].as_str())
-                .ok_or("Workflow escalation intent missing")?;
-            return Ok(Some((
-                recipient.clone(),
-                format!(
-                    "Workflow {run} needs attention: {reason} (event {sequence}). Inspect the run and use the existing operator API to respond."
-                ),
-            )));
+            let text = super::neutral_escalation::notice(conn, &snapshot, event)?;
+            return Ok(Some((recipient.clone(), text)));
         };
         let Ok(effect) = snapshot.effect(key) else {
             return Ok(None);
@@ -205,8 +195,18 @@ fn render(
             }
         };
         let publication = &snapshot.run.request.publication;
+        let evidence = if super::neutral_escalation::verification_needed(&snapshot) {
+            format!(
+                "\n{}\nThis PR cannot merge. Continue unrelated work; a new head needs a new review.",
+                super::neutral_model_request::untrusted_remote_text(
+                    &super::neutral_escalation::verification_detail(&snapshot)
+                )
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "Workflow {} in project {} {status} at step {}.\nRun: {run} (event {sequence}).\nCall workflow with action=neutral and input={{\"action\":\"inspect\",\"run_id\":\"{run}\"}} for the result.",
+            "Workflow {} in project {} {status} at step {}.\nRun: {run} (event {sequence}).\nCall workflow with action=neutral and input={{\"action\":\"inspect\",\"run_id\":\"{run}\"}} for the result.{evidence}",
             publication.id, publication.project, snapshot.node,
         )
     };

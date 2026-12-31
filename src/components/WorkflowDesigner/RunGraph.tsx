@@ -2,6 +2,7 @@ import { createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
 import { Button } from "../ui/Button";
 import { GRAPH_NODE_HEIGHT, GRAPH_NODE_WIDTH, graphLayout, nodeTitle } from "./neutralGraph";
 import type { NodeState, RunProgress } from "./neutralInspectionTypes";
+import { stateWord } from "./RunList";
 import s from "./WorkflowDesigner.module.css";
 
 type Point = { x: number; y: number };
@@ -164,13 +165,13 @@ export function RunGraph(props: { progress: RunProgress }) {
 								transform={`translate(${layout().positions[id].x},${layout().positions[id].y})`}
 							>
 								<title>
-									{nodeTitle(id, definition(), props.progress.publication.editor.labels)} · {state(id)}
+									{nodeTitle(id, definition(), props.progress.publication.editor.labels)} · {stateWord(state(id))}
 								</title>
 								<rect width={GRAPH_NODE_WIDTH} height={GRAPH_NODE_HEIGHT} rx="5" />
 								<foreignObject x="10" y="0" width={GRAPH_NODE_WIDTH - 20} height={GRAPH_NODE_HEIGHT}>
 									<div class={s.runNodeLabel}>
 										<span>{nodeTitle(id, definition(), props.progress.publication.editor.labels)}</span>
-										<small>{state(id).replaceAll("_", " ")}</small>
+										<small>{stateWord(state(id))}</small>
 									</div>
 								</foreignObject>
 							</g>

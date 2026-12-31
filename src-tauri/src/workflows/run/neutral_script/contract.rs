@@ -2,7 +2,7 @@
 //! instance configuration owns bounded execution policy, never graph routing.
 use super::super::neutral_effects::EffectKey;
 use crate::workflows::catalog::{ActivityDescriptor, ActivityInstance, ReusableTarget};
-use crate::workflows::command::{CommandDefinition, CommandOutput, CommandTarget, Invocation};
+use crate::workflows::command::{CommandDefinition, Invocation};
 use crate::workflows::neutral_api::refusal::SCRIPT_POLICY_INVALID;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -140,18 +140,9 @@ impl ScriptPolicy {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         CommandDefinition {
-            version: 1,
             invocation: invocation.clone(),
-            workspace: "assigned".into(),
-            target: CommandTarget::Local {
-                os: std::env::consts::OS.into(),
-                arch: std::env::consts::ARCH.into(),
-            },
-            resources: vec![],
             secret_refs: references,
-            stdin_artifact: None,
             timeout_secs: policy.timeout_secs,
-            output: CommandOutput::ExitStatus,
         }
         .validate()
         .map_err(invalid_policy)?;

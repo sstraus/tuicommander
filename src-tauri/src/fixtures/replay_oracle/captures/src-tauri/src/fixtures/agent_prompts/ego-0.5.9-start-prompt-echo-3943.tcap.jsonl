@@ -1,0 +1,4 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/ego-0.5.9-start-prompt-echo-3943.tcap","agent":"ego","geometry":[40,136]}
+{"record":0,"event":{"type":"shell-state","state":"busy","agent_type":"ego"}}
+{"record":0,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"ring_len":5024}

@@ -233,3 +233,83 @@ fn codex_stop_does_not_confirm_stale_ready_after_working_screen() {
         Some("working")
     );
 }
+
+/// Catches: a Stop idle held before an approval opens, then confirmed by the
+/// timer while the approval is unanswered. That cleared the wait 1.9 s after it
+/// was raised and mailed the parent a false stop. The incident capture carries
+/// the `state=idle` frame 1.5 s before the dialog; the busy frame of the same
+/// turn precedes the retained interval.
+#[tokio::test]
+async fn codex_held_stop_keeps_an_unanswered_mcp_approval_waiting() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().to_path_buf());
+    let sid = "codex-held-stop-approval";
+    let parent = "codex-held-stop-approval-parent";
+    let (state, silence) = chunk_trace_state(sid);
+    managed_codex_child(&state, sid, parent);
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "codex-0.180.0-mcp-incident-3723.tcap",
+    ))
+    .unwrap();
+    let (rows, cols) = capture.geometry.unwrap();
+    state
+        .grid
+        .vt_log_buffers
+        .get(sid)
+        .unwrap()
+        .lock()
+        .resize(rows, cols);
+    let mut rx = state.event_bus.subscribe();
+    let mut processor = ChunkProcessor::new(None, None);
+    let mut utf8 = Utf8ReadBuffer::new();
+    let mut escapes = EscapeAwareBuffer::new();
+    let mut apply_events = || {
+        while let Ok(event) = rx.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+    };
+
+    processor.process_chunk("\x1b]7770;state=busy\x1b\\", &silence, sid, &state);
+    apply_events();
+    let mut stop_was_held = false;
+    for record in capture
+        .records
+        .iter()
+        .filter(|record| record.direction == crate::pty_capture::CaptureDirection::Output)
+    {
+        let data = escapes.push(utf8.push(&record.data));
+        processor.process_chunk(&data, &silence, sid, &state);
+        apply_events();
+        stop_was_held |= silence.lock().codex_stop_requested_at.is_some();
+    }
+    assert!(stop_was_held, "the capture carries the Stop idle");
+    assert_eq!(
+        state
+            .session_state_with_shell(sid)
+            .unwrap()
+            .agent_state
+            .as_deref(),
+        Some("awaiting_input"),
+        "the approval is open before the timer runs"
+    );
+
+    // The next timer tick after the quiet window, with the dialog still open.
+    if silence.lock().codex_stop_requested_at.is_some() {
+        backdate_stop_request(&silence);
+    }
+    let screen = silence.lock().cached_screen_activity;
+    assert_ne!(screen, AgentScreenActivity::Working);
+    confirm_codex_stop(&state, &silence, sid, screen);
+    apply_events();
+
+    let session = state.session_state_with_shell(sid).unwrap();
+    assert_eq!(session.agent_state.as_deref(), Some("awaiting_input"));
+    assert_eq!(
+        session
+            .choice_prompt
+            .expect("the approval keeps its controls")
+            .title,
+        "Allow the tuicommander MCP server to run tool \"story\"?"
+    );
+    assert_eq!(parent_stop_mails(&state, parent), 0);
+}

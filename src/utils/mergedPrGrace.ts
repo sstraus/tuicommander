@@ -1,10 +1,7 @@
 import { githubStore } from "../stores/github";
+import { mergedActivityAccum } from "../stores/mergedPrActivity";
 import { userActivityStore } from "../stores/userActivity";
 import type { BranchPrStatus } from "../types";
-
-/** Accumulated activity time (ms) per merged PR, keyed by `repoPath:branch:prNumber`.
- *  Tracks how long the user has been active since the merged PR was first seen. */
-const mergedActivityAccum = new Map<string, { ms: number; lastCheck: number }>();
 
 /** Activity-based grace period (ms) before hiding merged PRs */
 export const MERGED_GRACE_MS = 5 * 60 * 1000; // 5 minutes
@@ -30,7 +27,7 @@ export function activePrStatus(repoPath: string, branch: string): BranchPrStatus
 
 		let entry = mergedActivityAccum.get(prKey);
 		if (!entry) {
-			entry = { ms: 0, lastCheck: now };
+			entry = { repoPath, ms: 0, lastCheck: now };
 			mergedActivityAccum.set(prKey, entry);
 		}
 
@@ -50,9 +47,4 @@ export function activePrStatus(repoPath: string, branch: string): BranchPrStatus
 	}
 
 	return pr;
-}
-
-/** Reset merged activity accumulators (for testing) */
-export function _resetMergedActivityAccum(): void {
-	mergedActivityAccum.clear();
 }

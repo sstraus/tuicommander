@@ -28,10 +28,6 @@ import { registerTaskWorkspaceOpener } from "./services/taskNavigation";
 import { editorTabsStore } from "./stores/editorTabs";
 import { getAppTheme } from "./themes";
 
-const ActivityDashboard = lazy(() =>
-	import("./components/ActivityDashboard").then((m) => ({ default: m.ActivityDashboard })),
-);
-
 const TunnelsPanel = lazy(() => import("./components/TunnelsPanel").then((m) => ({ default: m.TunnelsPanel })));
 
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -82,17 +78,17 @@ import { useWorktreeConsolidation } from "./hooks/useWorktreeConsolidation";
 import { useWorktreeSwitchPrompt } from "./hooks/useWorktreeSwitchPrompt";
 import { t } from "./i18n";
 import { invoke, listen } from "./invoke";
-import { activityPanelAdapter } from "./panelAdapters/activity";
 import { aiChatPanelAdapter } from "./panelAdapters/aiChat";
 import { fileBrowserPanelAdapter } from "./panelAdapters/fileBrowser";
 import { gitPanelAdapter } from "./panelAdapters/git";
 import { ideasPanelAdapter } from "./panelAdapters/ideas";
+import { inboxPanelAdapter } from "./panelAdapters/inbox";
 import { markdownPanelAdapter } from "./panelAdapters/markdown";
 import { createMarkdownDocumentPanelAdapter } from "./panelAdapters/markdownDocument";
 import { outlinePanelAdapter } from "./panelAdapters/outline";
 import { storiesPanelAdapter } from "./panelAdapters/stories";
-import { detachPanel, reattachPanel, registerPanel, renderPanelMode, togglePanel } from "./panelRouter";
-import { activityDashboardStore } from "./stores/activityDashboard";
+import { detachPanel, reattachPanel, registerPanel, togglePanel } from "./panelRouter";
+import { renderPanelMode } from "./renderPanelMode";
 import { activityStore } from "./stores/activityStore";
 import { agentConfigsStore } from "./stores/agentConfigs";
 import { appLogger } from "./stores/appLogger";
@@ -134,7 +130,6 @@ const getMaxTabNameLength = () => settingsStore.state.maxTabNameLength;
 /** Detect secondary window mode via URL query param */
 const isSecondaryWindow = () => new URLSearchParams(window.location.search).get("mode") === "secondary";
 
-registerPanel(activityPanelAdapter);
 registerPanel(gitPanelAdapter);
 registerPanel(fileBrowserPanelAdapter);
 registerPanel(markdownPanelAdapter);
@@ -142,6 +137,7 @@ registerPanel(ideasPanelAdapter);
 registerPanel(outlinePanelAdapter);
 registerPanel(storiesPanelAdapter);
 registerPanel(aiChatPanelAdapter);
+registerPanel(inboxPanelAdapter);
 
 const App: Component = () => {
 	// Detached panel mode: full-viewport single panel.
@@ -175,7 +171,6 @@ const App: Component = () => {
 			ui: uiStore,
 			notifications: notificationsStore,
 			activity: activityStore,
-			activityDashboard: activityDashboardStore,
 			repoSettings: repoSettingsStore,
 			repoDefaults: repoDefaultsStore,
 			diffTabs: diffTabsStore,
@@ -455,6 +450,7 @@ const App: Component = () => {
 		() => openSettings("general", SETTINGS_SECTION_EGO),
 		() => openSettings("dictation"),
 		() => openSettings("ai-chat"),
+		(tab) => openSettings(tab),
 	);
 
 	// Notification sounds are now played natively via Rust (rodio) —
@@ -464,6 +460,7 @@ const App: Component = () => {
 		pty,
 		setStatusInfo,
 		handleBranchSelect: gitOps.handleBranchSelect,
+		restoreTabsBesideLive: gitOps.restoreTabsBesideLive,
 		refreshAllBranchStats: gitOps.refreshAllBranchStats,
 		getDefaultFontSize,
 		detectAgents: agentDetection.detectAll,
@@ -478,7 +475,7 @@ const App: Component = () => {
 	useAppearanceSync();
 
 	useActiveTerminalSync();
-	useOpenMarkdownPublication();
+	useOpenMarkdownPublication(terminalLifecycle.closeTerminal);
 
 	useTerminalShellExit(terminalLifecycle.closeTerminal);
 
@@ -994,12 +991,6 @@ const App: Component = () => {
 			/>
 
 			<PromptInspector sessionId={promptInspectorSessionId()} onClose={() => setPromptInspectorSessionId(null)} />
-			{/* Activity dashboard — unmount when closed to release memos/subscriptions */}
-			<Show when={!uiStore.isDetached("activity") && activityDashboardStore.state.isOpen}>
-				<Suspense>
-					<ActivityDashboard onSelect={terminalLifecycle.handleTerminalSelect} />
-				</Suspense>
-			</Show>
 
 			{/* SSH Tunnels panel (experimental) */}
 			<Show when={settingsStore.state.experimentalFeaturesEnabled}>

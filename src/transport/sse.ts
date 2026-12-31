@@ -1,5 +1,7 @@
 import { transportLogger } from "../transportRuntime";
+import { createRetry } from "../utils/createRetry";
 import { randomId } from "../utils/randomId";
+import { clientPlatform, EVENT_STREAM_CLOSED, type EventStream } from "./clientPlatform";
 import type { ResyncReason, SubscribeEventsOptions, Unsubscribe } from "./types";
 
 type Handlers = Record<string, (payload: unknown) => void>;
@@ -14,10 +16,15 @@ interface Consumer {
 // listen() (dictation, speech, settings) competing for the same HTTP/1.1 slots.
 const streams = new Map<string, SharedStream>();
 
+// Three heartbeats of the server (`HEARTBEAT_INTERVAL` in sse_routes.rs, 15 s).
+const SILENCE_MS = 45_000;
+// A timer this late did not run on time: the page was suspended, so it heard nothing.
+const SUSPENDED_MS = 5_000;
+
 class SharedStream {
 	readonly consumers = new Set<Consumer>();
 	private id = randomId("s");
-	private source: EventSource | null = null;
+	private source: EventStream | null = null;
 	private readonly attached = new Set<string>();
 	private covered = new Set<string>();
 	private urlTypes = new Set<string>();
@@ -25,6 +32,8 @@ class SharedStream {
 	private update: object | null = null;
 	private generation = 0;
 	private opened = false;
+	private readonly reopen = createRetry(() => this.ensure());
+	private silence: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(private readonly base: string) {}
 
@@ -57,13 +66,28 @@ class SharedStream {
 		setTimeout(() => {
 			this.queued = false;
 			if (!this.consumers.size) return;
-			if (!this.source || this.source.readyState === EventSource.CLOSED) this.open();
+			if (!this.source || this.source.readyState === EVENT_STREAM_CLOSED) this.open();
 			else this.widen();
 		}, 0);
 	}
 
+	// Only a heartbeat starts this wait, so a server that sends none never causes a new connection.
+	private awaitHeartbeat(): void {
+		clearTimeout(this.silence);
+		const due = Date.now() + SILENCE_MS;
+		this.silence = setTimeout(() => {
+			if (Date.now() - due > SUSPENDED_MS) {
+				this.awaitHeartbeat();
+				return;
+			}
+			transportLogger().debug("network", "SSE stream is silent — opening it again");
+			this.open();
+		}, SILENCE_MS);
+	}
+
 	private open(): void {
 		if (!this.consumers.size) return;
+		clearTimeout(this.silence);
 		this.source?.close();
 		this.id = randomId("s");
 		this.generation++;
@@ -73,11 +97,14 @@ class SharedStream {
 		this.covered = new Set(types);
 		this.urlTypes = new Set(types);
 		this.attached.clear();
-		const source = new EventSource(
+		const source = clientPlatform().openEvents(
 			`${this.base}/events?types=${encodeURIComponent(types.join(","))}&stream_id=${encodeURIComponent(this.id)}`,
 		);
 		this.source = source;
 		this.attach(types);
+		source.addEventListener("heartbeat", () => {
+			if (this.source === source) this.awaitHeartbeat();
+		});
 		source.addEventListener("lagged", () => {
 			for (const consumer of this.consumers) this.notify(consumer, "lagged");
 		});
@@ -87,6 +114,7 @@ class SharedStream {
 			this.generation++;
 			this.covered = new Set(this.urlTypes);
 			this.opened = true;
+			this.reopen.stop();
 			for (const consumer of this.consumers) {
 				consumer.needsResync = true;
 			}
@@ -95,7 +123,11 @@ class SharedStream {
 		source.onerror = () => {
 			if (this.source !== source) return;
 			this.opened = false;
-			transportLogger().debug("network", "SSE connection error — will auto-reconnect");
+			clearTimeout(this.silence);
+			transportLogger().debug("network", "SSE connection error — will reconnect");
+			// The browser reconnects a dropped stream itself, but never one that was refused:
+			// a proxy in front of a restarting app answers 502 and that closes it for good.
+			if (source.readyState === EVENT_STREAM_CLOSED) this.reopen.failed();
 		};
 	}
 
@@ -104,7 +136,7 @@ class SharedStream {
 			if (this.attached.has(type)) continue;
 			this.attached.add(type);
 			const source = this.source;
-			source?.addEventListener(type, ((event: MessageEvent) => {
+			source?.addEventListener(type, (event) => {
 				if (this.source !== source) return;
 				let payload: unknown;
 				try {
@@ -114,7 +146,7 @@ class SharedStream {
 					return;
 				}
 				this.emit(type, payload);
-			}) as EventListener);
+			});
 		}
 	}
 
@@ -172,6 +204,8 @@ class SharedStream {
 		this.consumers.delete(consumer);
 		if (this.consumers.size) return;
 		this.generation++;
+		this.reopen.stop();
+		clearTimeout(this.silence);
 		this.source?.close();
 		this.source = null;
 		streams.delete(this.base);
@@ -179,8 +213,7 @@ class SharedStream {
 }
 
 function backendKey(baseUrl?: string): string {
-	const origin = typeof window !== "undefined" ? window.location.origin : "";
-	return (baseUrl || origin).replace(/\/+$/, "");
+	return (baseUrl || clientPlatform().baseUrl()).replace(/\/+$/, "");
 }
 
 export function subscribeSse(handlers: Handlers, options: SubscribeEventsOptions = {}): Unsubscribe {

@@ -2,108 +2,26 @@ import { createSignal, onCleanup } from "solid-js";
 import { appLogger } from "../stores/appLogger";
 import type { ChatViewWake } from "../stores/chatView";
 import { rpc, subscribeEvents } from "../transport";
-import type { SessionActivity } from "../utils/terminalVisualState";
+import type * as Wire from "../types/phone.gen";
 import { createVisibilityInterval } from "./utils/visibilityInterval";
 
-/** Server-side accumulated state for a session (matches Rust SessionState) */
-export interface SessionState {
-	activity?: SessionActivity;
-	/** Last completed work cycle; a new `sequence` is one completion (#3281-3a0d). */
-	completion?: { sequence: number; duration_ms: number; muted?: boolean };
-	/** Existing backend PTY FIFO size; omitted when empty. */
-	queued_commands?: number;
-	awaiting_input: boolean;
-	question_text?: string;
-	question_confident?: boolean;
-	rate_limited: boolean;
-	retry_after_ms?: number;
-	usage_limit_pct?: number;
-	shell_state?: string;
-	agent_state?: string;
-	background_work?: boolean;
-	abandoned_since_ms?: number;
-	/** Rust SessionState.stalled: working agent silent past the stall threshold. */
-	stalled?: boolean;
-	last_activity_ms: number;
-	agent_type?: string;
-	last_error?: string;
-	agent_intent?: string;
-	current_task?: string;
-	/** Newest live native tool name (Rust SessionState.current_tool). */
-	current_tool?: string;
-	active_sub_tasks?: number;
-	last_prompt?: string;
-	progress?: number;
-	suggested_actions?: string[];
-	slash_menu_items?: SlashMenuItem[];
-	choice_prompt?: ChoicePrompt;
-	/** Structured payload of the live wait (Rust agent_hook_payload::QuestionCard).
-	 *  Present only while awaiting_input belongs to the same native request. */
-	question_card?: QuestionCard;
-}
+/** Fields that every supported host sends. An older host can omit any other field. */
+type FromHost<T, Always extends keyof T> = Pick<T, Always> & Partial<T>;
 
-/** Matches Rust agent_hook_payload::QuestionCard. */
-export interface QuestionCard {
-	request_id: string;
-	kind: "questions" | "plan_approval";
-	questions: {
-		header?: string;
-		question: string;
-		options: { label: string; description?: string }[];
-		multi_select: boolean;
-		free_text: boolean;
-	}[];
-}
+export type SessionState = FromHost<Wire.SessionState, "awaiting_input" | "rate_limited" | "last_activity_ms">;
+export type QuestionCard = Wire.QuestionCard;
+export type SlashMenuItem = Wire.SlashMenuItem;
+export type ChoicePrompt = Wire.ChoicePromptPayload;
+export type ChoiceOption = Wire.ChoiceOption;
 
-/** A single slash command menu item (matches Rust output_parser::SlashMenuItem) */
-export interface SlashMenuItem {
-	command: string;
-	description: string;
-	highlighted: boolean;
-}
-
-/** A numbered choice dialog (edit-confirm, bash-confirm, etc.).
- *  Matches Rust output_parser::ChoicePromptPayload. */
-export interface ChoicePrompt {
-	title: string;
-	options: ChoiceOption[];
-	dismiss_key?: string;
-	amend_key?: string;
-	/** How this agent's dialog accepts a selected option. */
-	selection_mode?: "navigate-only" | "navigate-enter" | "toggle-enter";
-	/** Header of the current question, from the native question payload. */
-	header?: string;
-	/** 1-based position of the current question in a multi-question payload. */
-	question_index?: number;
-	question_count?: number;
-}
-
-/** Single option in a ChoicePrompt. Matches Rust output_parser::ChoiceOption. */
-export interface ChoiceOption {
-	key: string;
-	label: string;
-	highlighted: boolean;
-	destructive: boolean;
-	hint?: string;
-}
-
-/** Session info returned by GET /sessions (matches Rust SessionInfo) */
-export interface SessionInfo {
-	/** Live PTY child PID; omitted when unavailable or exited. */
-	child_pid?: number;
-	session_id: string;
-	/** A completion this phone has not opened yet; derived from agent_state. */
-	unseen?: boolean;
-	cwd: string | null;
-	worktree_path: string | null;
-	worktree_branch: string | null;
-	display_name?: string | null;
-	/** Live agent identity bound to this PTY; a child's parent_session may name it. */
-	tuic_session?: string | null;
-	/** Session (or $TUIC_SESSION) of the agent that spawned this one. */
-	parent_session?: string | null;
+export type SessionInfo = FromHost<
+	Omit<Wire.SessionInfo, "state">,
+	"session_id" | "cwd" | "worktree_path" | "worktree_branch"
+> & {
 	state?: SessionState;
-}
+	/** Client only: a completion this phone has not opened yet; derived from `completion`. */
+	unseen?: boolean;
+};
 
 const POLL_INTERVAL_MS = 3_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -264,13 +182,13 @@ export function useSessions(onRecovered?: () => void) {
 	// which the mobile UI has no handler for.
 	const unsubscribe = subscribeEvents({
 		"chat-view-changed": (payload) => {
-			const { session_id } = payload as { session_id: string };
+			const { session_id } = payload as Wire.ChatViewChangedEvent;
 			for (const wake of chatWakes.get(session_id) ?? []) wake();
 		},
 		"session-created": () => void fetchSessions(),
 		"session-closed": () => void fetchSessions(),
 		"session-state-changed": (payload) => {
-			const { session_id, state } = payload as { session_id: string; state: SessionState };
+			const { session_id, state } = payload as Wire.SessionStateChangedEvent;
 			if (!state || typeof session_id !== "string") return;
 			statesPushedDuringRequest?.set(session_id, state);
 			const unseen = isUnseen(session_id, state);

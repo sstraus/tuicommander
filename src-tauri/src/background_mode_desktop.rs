@@ -147,20 +147,13 @@ pub(super) fn apply_locked(app: &tauri::AppHandle, action: CloseAction, close: &
             let _ = state.event_bus.send(AppEvent::CloseDialog { payload });
         }
         CloseAction::Quit => {
+            tracing::info!(source = "app", "Quit: closing all sessions, then exiting");
             close.quitting = true;
             let app = app.clone();
             let state = app.state::<Arc<AppState>>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = tokio::task::spawn_blocking(move || {
-                    let ids: Vec<String> = state
-                        .session_maps
-                        .sessions
-                        .iter()
-                        .map(|s| s.key().clone())
-                        .collect();
-                    for id in ids {
-                        crate::pty::close_pty_core(&state, &id, false);
-                    }
+                    super::close_sessions_for_quit(&state);
                 })
                 .await
                 {

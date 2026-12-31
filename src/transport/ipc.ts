@@ -1,5 +1,6 @@
 import type { LogLine } from "../mobile/utils/logLine";
 import { getRemoteBaseUrl, getSessionConnection, transportLogger, withRemoteToken } from "../transportRuntime";
+import { socketBaseUrl } from "./clientPlatform";
 import { isTauri } from "./environment";
 import { subscribeSse } from "./sse";
 import type { PtySubscription, SubscribeEventsOptions, SubscribePtyOptions, Unsubscribe, WsParsedEvent } from "./types";
@@ -63,7 +64,6 @@ export async function subscribePty(
 	}
 
 	// Browser mode: WebSocket with JSON framing and auto-reconnect
-	const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
 	const queryFormat = opts.format === "log" ? "log" : opts.stripAnsi ? "text" : null;
 
 	// Track server-side write offset for delta catch-up on reconnect
@@ -183,8 +183,10 @@ export async function subscribePty(
 		const query = params.size > 0 ? `?${params}` : "";
 		const baseUrl = connectionId ? getRemoteBaseUrl(connectionId) : undefined;
 		if (connectionId && !baseUrl) throw new Error(`Remote connection ${connectionId} not connected`);
-		const wsBase = baseUrl ? baseUrl.replace(/^http/, "ws") : `${protocol}//${window.location.host}`;
-		return withRemoteToken(`${wsBase}/sessions/${encodeURIComponent(sessionId)}/stream${query}`, connectionId);
+		return withRemoteToken(
+			`${socketBaseUrl(baseUrl)}/sessions/${encodeURIComponent(sessionId)}/stream${query}`,
+			connectionId,
+		);
 	};
 
 	/** Connect (or reconnect) the WebSocket. */

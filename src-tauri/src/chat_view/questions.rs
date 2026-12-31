@@ -87,7 +87,7 @@ fn rows(agent: Agent, session: &str, line: &str) -> Vec<Row> {
 
 /// The exact transcript of a Claude or Codex terminal: the Codex hook binding,
 /// or the Claude pid registry. Discovery's newest-file heuristic never counts.
-fn exact_source(state: &AppState, sid: &str) -> Option<(Agent, String, PathBuf)> {
+pub(super) fn exact_source(state: &AppState, sid: &str) -> Option<(Agent, String, PathBuf)> {
     let agent_type = state
         .session_maps
         .session_states

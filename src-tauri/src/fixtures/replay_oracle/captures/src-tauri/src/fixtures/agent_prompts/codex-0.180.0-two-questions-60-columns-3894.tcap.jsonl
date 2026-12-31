@@ -1,0 +1,25 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/codex-0.180.0-two-questions-60-columns-3894.tcap","agent":"codex","geometry":[40,60]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":12,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":12,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":40,"event":{"type":"shell-state","state":"idle","agent_type":"codex"}}
+{"record":40,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":40,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":44,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":44,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":44,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":54,"event":{"type":"status-line","task_name":"Working","full_line":"• Working (0s • esc to interrupt)","time_info":"0s","token_info":null,"_turn_epoch":0}}
+{"record":59,"event":{"type":"question","prompt_text":"| Ask me two questions. | proj","confident":true,"_turn_epoch":0}}
+{"record":59,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":59,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":61,"event":{"type":"choice-prompt","title":"Which size?","options":[{"key":"1","label":"Small","highlighted":true,"destructive":false,"hint":"Choose the smaller size."},{"key":"2","label":"Large","highlighted":false,"destructive":false,"hint":"Choose the larger size."},{"key":"3","label":"None of the above","highlighted":false,"destructive":false,"hint":"Optionally, add details in notes (tab)"}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":61,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which size?","confident":true,"last_question":"","choice_sig":"Which size?|1,2,3","fullscreen":false}}
+{"record":67,"event":{"type":"choice-prompt","title":"Which color?","options":[{"key":"1","label":"Red","highlighted":true,"destructive":false,"hint":"Choose the warm color."},{"key":"2","label":"Blue","highlighted":false,"destructive":false,"hint":"Choose the cold color."},{"key":"3","label":"None of the above","highlighted":false,"destructive":false,"hint":"Optionally, add details in notes (tab)"}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":67,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which color?","confident":true,"last_question":"","choice_sig":"Which color?|1,2,3","fullscreen":false}}
+{"record":71,"event":{"type":"choice-prompt","title":"Submit with unanswered questions? 1 unanswered question","options":[{"key":"1","label":"Proceed","highlighted":true,"destructive":false,"hint":"Submit with 1 unanswered question"},{"key":"2","label":"Go back","highlighted":false,"destructive":false,"hint":"Return to the first unanswered question"}],"_turn_epoch":0}}
+{"record":71,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Submit with unanswered questions? 1 unanswered question","confident":true,"last_question":"","choice_sig":"Submit with unanswered questions? 1 unanswered question|1,2","fullscreen":false}}
+{"record":79,"event":{"type":"choice-prompt","title":"Which size?","options":[{"key":"1","label":"Small","highlighted":true,"destructive":false,"hint":"Choose the smaller size."},{"key":"2","label":"Large","highlighted":false,"destructive":false,"hint":"Choose the larger size."},{"key":"3","label":"None of the above","highlighted":false,"destructive":false,"hint":"Optionally, add details in notes (tab)"}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":79,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which size?","confident":true,"last_question":"","choice_sig":"Which size?|1,2,3","fullscreen":false}}
+{"record":83,"event":{"type":"choice-prompt","title":"Which color?","options":[{"key":"1","label":"Red","highlighted":false,"destructive":false,"hint":"Choose the warm color."},{"key":"2","label":"Blue","highlighted":true,"destructive":false,"hint":"Choose the cold color."},{"key":"3","label":"None of the above","highlighted":false,"destructive":false,"hint":"Optionally, add details in notes (tab)"}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":83,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which color?","confident":true,"last_question":"","choice_sig":"Which color?|1,2,3","fullscreen":false}}
+{"ring_len":9457}

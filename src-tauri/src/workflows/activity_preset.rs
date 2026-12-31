@@ -118,15 +118,16 @@ impl WorkflowStore {
         {
             return Err("activity preset identity or content mismatch".into());
         }
-        catalog.resolve_pinned(&preset.descriptor_pin, handlers)?;
-        let closure = CatalogClosure::from_instances(
-            catalog,
-            std::slice::from_ref(&preset.instance),
-            handlers,
-        )?;
-        if !closure.pins().contains(&preset.descriptor_pin) {
+        if preset.instance.descriptor != preset.descriptor_pin.id {
             return Err("activity preset descriptor pin mismatch".into());
         }
+        let mut pinned = WorkflowCatalog::new();
+        pinned.register(
+            catalog
+                .resolve_pinned(&preset.descriptor_pin, handlers)?
+                .clone(),
+        )?;
+        CatalogClosure::from_instances(&pinned, std::slice::from_ref(&preset.instance), handlers)?;
         Ok(preset)
     }
 }

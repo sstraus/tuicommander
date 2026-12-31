@@ -1,6 +1,10 @@
 //! Durable at-most-once composition of workspace allocation and managed PTY spawn.
 //! A checkpoint precedes each side effect. An uncertain checkpoint never retries
 //! that side effect: a retained child is returned, otherwise the receipt blocks.
+//! The launch runs in its own task, so a caller that stops waiting does not leave one
+//! uncertain. Two things do: a failed checkpoint write, and the end of the runtime that
+//! serves the caller. The local socket and the desktop use the process runtime; a TCP
+//! server that restarts (remote access settings) ends its own runtime and its launches.
 use super::Authority;
 use crate::AppState;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -216,7 +220,35 @@ pub(crate) async fn launch(
     execute_request(state, authority, request, Fault::None, require_peer, None).await
 }
 
+/// The server drops a request when its client disconnects. The launch outlives
+/// that drop, and an identical retry waits on the keyed lock for its result.
 async fn execute_request(
+    state: &Arc<AppState>,
+    caller: Authority,
+    request: Request,
+    fault: Fault,
+    require_peer: bool,
+    worker: Option<WorkerRun>,
+) -> Result<Receipt, String> {
+    let state = Arc::clone(state);
+    let (reply, result) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (parent, key) = (
+            request.parent_session_id.clone(),
+            request.idempotency_key.clone(),
+        );
+        let outcome = run_request(&state, caller, request, fault, require_peer, worker).await;
+        // Nobody waits any more: the log is the only place left for the error.
+        if let Err(Err(error)) = reply.send(outcome) {
+            tracing::warn!(parent, key, error, "Launch failed after its client left");
+        }
+    });
+    result
+        .await
+        .map_err(|_| "launch task ended without a result".to_string())?
+}
+
+async fn run_request(
     state: &Arc<AppState>,
     caller: Authority,
     request: Request,
@@ -235,6 +267,8 @@ async fn execute_request(
     if request.name.trim().is_empty() || request.name != request.name.trim() {
         return Err("name must be non-empty with no surrounding whitespace".into());
     }
+    super::spawn::validate_handoff(state, &request.spawn_request)
+        .map_err(|error| error.to_string())?;
     let digest =
         hash(&serde_json::to_vec(&canonical(serde_json::to_value(&request).unwrap())).unwrap());
     let key = launch_key(
@@ -286,6 +320,8 @@ async fn execute_request(
         return Ok(receipt(state, &record));
     }
     if record.stage == "worktree_started" {
+        // Never adopt a worktree on this branch: nothing durable shows that this
+        // launch created it, nor that its setup script finished.
         record.stage = "blocked".into();
         record.reason = Some("worktree_creation_uncertain: inspect repository worktrees; no fallback checkout was used".into());
         journal.save(&key, &mut record)?;
@@ -365,6 +401,14 @@ async fn execute_request(
     #[cfg(test)]
     if fault == Fault::AfterWorktree {
         return Err("injected lost reply after worktree selection".into());
+    }
+    // The worktree and its setup script can take minutes. A child of a parent that closed
+    // meanwhile would report to nobody and could hold a capability the parent did not have.
+    if require_peer && !state.peer_agents.contains_key(&request.parent_session_id) {
+        record.stage = "blocked".into();
+        record.reason = Some("the parent closed during the launch; no child was started".into());
+        journal.save(&key, &mut record)?;
+        return Ok(receipt(state, &record));
     }
     record.stage = "spawn_started".into();
     journal.save(&key, &mut record)?;
@@ -511,4 +555,5 @@ fn receipt(state: &AppState, record: &Record) -> Receipt {
 mod tests;
 
 mod worker;
+mod worker_acp;
 pub(crate) use worker::*;

@@ -212,7 +212,7 @@ pub struct RepoInfo {
 }
 
 /// Diff stats (additions/deletions)
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct DiffStats {
     additions: i32,
     deletions: i32,
@@ -581,49 +581,26 @@ pub async fn get_git_diff(path: String, scope: Option<String>) -> Result<String,
 }
 /// Sync implementation of diff stats retrieval.
 pub fn get_diff_stats_impl(path: &str, scope: Option<&str>) -> DiffStats {
-    let repo_path = PathBuf::from(path);
-    let scope_owned = scope.map(|s| s.to_string());
+    diff_stats_cli(Path::new(path), scope).unwrap_or_default()
+}
 
-    let args = match diff_base_args(&repo_path, &scope_owned) {
-        Ok(a) => a,
-        Err(_) => {
-            return DiffStats {
-                additions: 0,
-                deletions: 0,
-            };
-        }
-    };
-    let mut args = args;
+/// `None` when git did not answer, so that a caller never keeps a zero that nobody measured.
+pub(crate) fn diff_stats_cli(repo_path: &Path, scope: Option<&str>) -> Option<DiffStats> {
+    let mut args = diff_base_args(repo_path, &scope.map(str::to_owned)).ok()?;
     args.push("--shortstat".into());
-
     let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    if let Some(out) = git_cmd(&repo_path).args(&args_str).run_silent() {
-        let mut additions = 0;
-        let mut deletions = 0;
-
-        for part in out.stdout.split(',') {
-            let part = part.trim();
-            if part.contains("insertion") {
-                if let Some(num) = part.split_whitespace().next() {
-                    additions = num.parse().unwrap_or(0);
-                }
-            } else if part.contains("deletion")
-                && let Some(num) = part.split_whitespace().next()
-            {
-                deletions = num.parse().unwrap_or(0);
-            }
+    let out = git_cmd(repo_path).args(&args_str).run_silent()?;
+    let mut stats = DiffStats::default();
+    for part in out.stdout.split(',') {
+        let part = part.trim();
+        let count = || part.split_whitespace().next()?.parse().ok();
+        if part.contains("insertion") {
+            stats.additions = count().unwrap_or(0);
+        } else if part.contains("deletion") {
+            stats.deletions = count().unwrap_or(0);
         }
-
-        return DiffStats {
-            additions,
-            deletions,
-        };
     }
-
-    DiffStats {
-        additions: 0,
-        deletions: 0,
-    }
+    Some(stats)
 }
 
 /// Get diff stats (additions/deletions) for a repository
@@ -1092,7 +1069,7 @@ pub struct BranchDetail {
     /// The stored base branch name, if any
     pub base_branch: Option<String>,
     /// Remote git pushes a local branch to (honours `pushRemote`); `None` when
-    /// none is configured or the branch tracks a local branch.
+    /// none is configured; `Some(".")` means this repository.
     pub push_remote: Option<String>,
     /// Remote to fetch for this row: a local branch's upstream remote, or the
     /// remote a remote-tracking row belongs to.
@@ -1213,52 +1190,72 @@ pub fn get_branches_detail_impl(path: &Path) -> Result<Vec<BranchDetail>, String
         })
         .collect();
 
-    apply_base_ahead_behind_and_sort(path, &mut branches);
+    apply_base_ahead_behind_and_sort(path, &mut branches)?;
     Ok(branches)
 }
 
 /// Fill each row's configured remotes. Read from git's configuration because a
 /// tracking ref such as `team/fork/mirror/main` cannot be split reliably.
-fn apply_branch_remotes(path: &Path, branches: &mut [BranchDetail]) {
+fn apply_branch_remotes(path: &Path, branches: &mut [BranchDetail]) -> Result<(), String> {
     let sep = BRANCH_FIELD_SEP;
-    let format = format!(
-        "--format=%(refname){sep}%(push:remotename){sep}%(upstream:remotename){sep}%(upstream:remoteref)"
-    );
-    // "." is git's name for this repository: a branch tracking a local one.
-    let remote = |value: &str| (!value.is_empty() && value != ".").then(|| value.to_string());
-    let mut configured = std::collections::HashMap::new();
-    match git_cmd(path)
+    let format = format!("--format=%(refname){sep}%(push:remotename)");
+    let remote = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    let mut pushes = HashMap::new();
+    let out = git_cmd(path)
         .args(["for-each-ref", &format, "refs/heads/"])
         .run()
-    {
-        Ok(out) => {
-            for line in out.stdout.lines() {
-                let mut parts = line.split(BRANCH_FIELD_SEP);
-                let (Some(refname), Some(push), Some(fetch), Some(fetch_ref)) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let Some(name) = refname.strip_prefix("refs/heads/") else {
-                    continue;
-                };
-                let fetch = remote(fetch);
-                let fetch_ref = fetch
-                    .is_some()
-                    .then(|| fetch_ref.to_string())
-                    .filter(|value| !value.is_empty());
-                configured.insert(name.to_string(), (remote(push), fetch, fetch_ref));
-            }
+        .map_err(|error| format!("cannot read branch push remotes: {error}"))?;
+    for line in out.stdout.lines() {
+        let Some((refname, push)) = line.split_once(BRANCH_FIELD_SEP) else {
+            return Err("invalid branch push remote response".into());
+        };
+        if let Some(name) = refname.strip_prefix("refs/heads/") {
+            pushes.insert(name.to_string(), remote(push));
         }
-        Err(error) => tracing::warn!(%error, "cannot read branch remotes"),
     }
-    let mut remotes: Vec<String> = match git_cmd(path).args(["remote"]).run() {
-        Ok(out) => out.stdout.lines().map(str::to_string).collect(),
+
+    // A resolved tracking ref can be absent for local or URL remotes even
+    // though branch.<name>.merge is configured. Preserve that configuration.
+    let config = match git_cmd(path)
+        .args([
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^branch\..*\.(remote|merge)$",
+        ])
+        .run()
+    {
+        Ok(out) => out.stdout,
+        Err(crate::git_cli::GitError::NonZeroExit { code: Some(1), .. }) => String::new(),
         Err(error) => {
-            tracing::warn!(%error, "cannot list remotes");
-            Vec::new()
+            return Err(format!(
+                "cannot read branch tracking configuration: {error}"
+            ));
         }
     };
+    let mut fetches = HashMap::<String, (Option<String>, Option<String>)>::new();
+    for entry in config.split_terminator('\0') {
+        let Some((key, value)) = entry.split_once('\n') else {
+            return Err("invalid branch tracking configuration response".into());
+        };
+        let Some((name, field)) = key
+            .strip_prefix("branch.")
+            .and_then(|key| key.rsplit_once('.'))
+        else {
+            continue;
+        };
+        let fields = fetches.entry(name.to_string()).or_default();
+        match field {
+            "remote" => fields.0 = remote(value),
+            "merge" => fields.1 = remote(value),
+            _ => {}
+        }
+    }
+    let out = git_cmd(path)
+        .args(["remote"])
+        .run()
+        .map_err(|error| format!("cannot list remotes: {error}"))?;
+    let mut remotes: Vec<String> = out.stdout.lines().map(str::to_string).collect();
     // Longest first, so `team/fork` wins over a remote named `team`.
     remotes.sort_by_key(|name| std::cmp::Reverse(name.len()));
 
@@ -1273,20 +1270,26 @@ fn apply_branch_remotes(path: &Path, branches: &mut [BranchDetail]) {
                         .is_some_and(|rest| rest.starts_with('/'))
                 })
                 .cloned();
-        } else if let Some((push, fetch, fetch_ref)) = configured.remove(&branch.name) {
-            branch.push_remote = push;
-            branch.fetch_remote = fetch;
-            branch.fetch_ref = fetch_ref;
+        } else {
+            branch.push_remote = pushes.remove(&branch.name).flatten();
+            if let Some((fetch, fetch_ref)) = fetches.remove(&branch.name) {
+                branch.fetch_remote = fetch;
+                branch.fetch_ref = fetch_ref;
+            }
         }
     }
+    Ok(())
 }
 
 /// Backend-agnostic tail for `branches_detail`: fill remotes, and base
 /// ahead/behind for local branches that have a `tuicommander-base` set, then sort (main first, then
 /// alphabetical). Routed through the GitReads port so it auto-upgrades with the
 /// ahead/behind backend. Shared by the CLI and gix adapters for byte parity.
-pub fn apply_base_ahead_behind_and_sort(path: &Path, branches: &mut [BranchDetail]) {
-    apply_branch_remotes(path, branches);
+pub fn apply_base_ahead_behind_and_sort(
+    path: &Path,
+    branches: &mut [BranchDetail],
+) -> Result<(), String> {
+    apply_branch_remotes(path, branches)?;
     let path_str = path.to_string_lossy();
     // One `git config --get-regexp` for all branch bases, not one subprocess
     // per local branch.
@@ -1312,6 +1315,7 @@ pub fn apply_base_ahead_behind_and_sort(path: &Path, branches: &mut [BranchDetai
         (false, true) => std::cmp::Ordering::Greater,
         _ => a.name.cmp(&b.name),
     });
+    Ok(())
 }
 
 /// Parse `ahead` or `behind` count from a `%(upstream:track)` string.
@@ -4965,6 +4969,9 @@ filename test.txt
         git(&["config", "branch.main.remote", "team/fork"]);
         git(&["config", "branch.main.merge", "refs/heads/main"]);
         git(&["branch", "lone", "main"]);
+        git(&["branch", "local", "main"]);
+        git(&["config", "branch.local.remote", "."]);
+        git(&["config", "branch.local.merge", "refs/heads/main"]);
 
         let branches = get_branches_detail_impl(&repo_root).expect("branch details");
         let row = |name: &str| {
@@ -4985,6 +4992,10 @@ filename test.txt
             )
         );
         assert_eq!(row("lone"), (None, None, None));
+        assert_eq!(
+            row("local"),
+            (Some("."), Some("."), Some("refs/heads/main"))
+        );
         assert_eq!(
             row("team/fork/mirror/main"),
             (None, Some("team/fork"), None)

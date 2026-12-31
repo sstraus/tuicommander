@@ -32,21 +32,21 @@ const MAX_OPTIONS: usize = 16;
 /// Characters kept of a header, an option label or an option description.
 const MAX_LABEL_CHARS: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CardKind {
     Questions,
     PlanApproval,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct CardOption {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct CardQuestion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
@@ -58,7 +58,7 @@ pub(crate) struct CardQuestion {
 }
 
 /// One normalized question or plan approval of one native request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct QuestionCard {
     /// The native request id: a tool call id or an ego question item.
     pub request_id: String,
@@ -299,6 +299,52 @@ pub(crate) fn apply(snapshot: &mut crate::state::SessionState) {
         }
     }
     snapshot.question_card = Some((*card).clone());
+}
+
+/// The phone's existing single-question fallback, separate from native selector/wait state.
+pub(crate) fn phone_choice_prompt(
+    state: &crate::state::SessionState,
+) -> Option<ChoicePromptPayload> {
+    if state.choice_prompt.is_some()
+        || state.agent_type.as_deref() != Some("ego")
+        || !state.awaiting_input
+    {
+        return None;
+    }
+    let card = state
+        .wait_card
+        .as_ref()
+        .filter(|c| state.wait_request.as_deref() == Some(c.request_id.as_str()))?;
+    let question = card
+        .questions
+        .first()
+        .filter(|_| card.questions.len() == 1)?;
+    if card.kind != CardKind::Questions || question.multi_select || question.options.is_empty() {
+        return None;
+    }
+    Some(ChoicePromptPayload {
+        command: None,
+        dialog_id: Some(card.request_id.clone()),
+        title: question.question.clone(),
+        options: question
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| crate::output_parser::ChoiceOption {
+                key: (i + 1).to_string(),
+                label: o.label.clone(),
+                hint: o.description.clone(),
+                highlighted: i == 0,
+                destructive: false,
+            })
+            .collect(),
+        selection_mode: Some(crate::output_parser::ChoiceSelectionMode::NavigateEnter),
+        dismiss_key: Some("cancel".into()),
+        amend_key: None,
+        header: None,
+        question_index: None,
+        question_count: None,
+    })
 }
 
 #[cfg(test)]

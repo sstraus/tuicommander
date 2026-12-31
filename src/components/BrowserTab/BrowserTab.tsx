@@ -90,6 +90,7 @@ export const BrowserTab: Component<{ tab: BrowserTabData; onClose?: () => void; 
 	const [agentControl, setAgentControl] = createSignal(false);
 	const [design, setDesign] = createSignal<DesignView>({ armed: false, cards: [] });
 	const [designError, setDesignError] = createSignal<string>();
+	const [designClosed, setDesignClosed] = createSignal(false);
 	const [select, setSelect] = createSignal<Pending<"select_open">>();
 	const [dialog, setDialog] = createSignal<Pending<"dialog">>();
 	const [menu, setMenu] = createSignal<{ x: number; y: number }>();
@@ -178,6 +179,7 @@ export const BrowserTab: Component<{ tab: BrowserTabData; onClose?: () => void; 
 				return;
 			case "design":
 				setDesignError(ev.error);
+				if (ev.armed) setDesignClosed(false);
 				return setDesign({ armed: ev.armed, cards: ev.cards });
 			case "closed":
 				return markClosed(ev.reason);
@@ -303,6 +305,12 @@ export const BrowserTab: Component<{ tab: BrowserTabData; onClose?: () => void; 
 		{ label: t("browserTab.menu.copyUrl", "Copy page URL"), action: copyUrl },
 	];
 	const deviceWidth = () => DEVICES.find((d) => d.id === device())?.width || 0;
+	/** Hide the panel and stop picking. The cards stay in the backend; Pick shows them again. */
+	const closeDesign = () => {
+		setDesignClosed(true);
+		const id = backendId();
+		if (id && design().armed) browserDesign(id, { op: "arm", on: false }).then(setDesign, () => {});
+	};
 	const failed = () => phase() === "no-browser" || phase() === "error" || phase() === "closed";
 
 	return (
@@ -373,6 +381,7 @@ export const BrowserTab: Component<{ tab: BrowserTabData; onClose?: () => void; 
 					title={t("browserTab.design.pick", "Pick an element")}
 					onClick={() => {
 						const id = backendId();
+						setDesignClosed(false);
 						if (id) browserDesign(id, { op: "arm", on: !design().armed }).then(setDesign, () => {});
 					}}
 				>
@@ -532,26 +541,30 @@ export const BrowserTab: Component<{ tab: BrowserTabData; onClose?: () => void; 
 						</Show>
 					</div>
 				</div>
-				<Show when={backendId() && (design().armed || design().cards.length > 0 || designError())}>
-					<DesignPanel tabId={backendId() as string} view={design()} error={designError()} onView={setDesign} />
+				<Show when={backendId() && !designClosed() && (design().armed || design().cards.length > 0 || designError())}>
+					<DesignPanel
+						tabId={backendId() as string}
+						view={design()}
+						error={designError()}
+						onView={setDesign}
+						onClose={closeDesign}
+					/>
 				</Show>
 			</div>
-			<div class={s.strip}>
-				<Show when={ready()}>
-					{(r) => (
-						<>
-							<span class={s.ok}>● {r().browser}</span>
-							<span>
-								{viewport().width} × {viewport().height} @{viewport().dpr}x
-							</span>
-							<span>{t("browserTab.paused", "paused when hidden")}</span>
-							<Show when={r().downloadsDir}>
-								<span class={s.stripEnd}>Downloads → {r().downloadsDir}</span>
-							</Show>
-						</>
-					)}
-				</Show>
-			</div>
+			<Show when={ready()}>
+				{(r) => (
+					<div class={s.strip}>
+						<span class={s.ok}>● {r().browser}</span>
+						<span>
+							{viewport().width} × {viewport().height} @{viewport().dpr}x
+						</span>
+						<span>{t("browserTab.paused", "paused when hidden")}</span>
+						<Show when={r().downloadsDir}>
+							<span class={s.stripEnd}>Downloads → {r().downloadsDir}</span>
+						</Show>
+					</div>
+				)}
+			</Show>
 			<ContextMenu
 				items={menuItems()}
 				x={menu()?.x ?? 0}

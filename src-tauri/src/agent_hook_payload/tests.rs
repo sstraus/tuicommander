@@ -37,6 +37,8 @@ fn screen_option(key: &str, label: &str) -> ChoiceOption {
 
 fn screen_prompt(title: &str, labels: &[&str]) -> ChoicePromptPayload {
     ChoicePromptPayload {
+        command: None,
+        dialog_id: None,
         title: title.into(),
         options: labels
             .iter()

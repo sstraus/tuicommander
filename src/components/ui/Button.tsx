@@ -5,6 +5,7 @@ import s from "./FormControls.module.css";
 type ButtonBaseProps = JSX.ButtonHTMLAttributes<HTMLButtonElement> & {
 	variant?: "primary" | "secondary" | "ghost" | "hint" | "danger" | "removalToggle";
 	size?: "default" | "compact";
+	wrap?: boolean;
 	/** Status-only toggles can omit the selected border without hiding keyboard focus. */
 	pressedIndicator?: "border" | "none";
 };
@@ -22,6 +23,7 @@ export function Button(props: ButtonProps) {
 		"classList",
 		"variant",
 		"size",
+		"wrap",
 		"pressedIndicator",
 		"geometry",
 		"shape",
@@ -37,6 +39,7 @@ export function Button(props: ButtonProps) {
 			class={cx(
 				s.control,
 				s.button,
+				local.wrap && s.wrapButton,
 				local.pressedIndicator === "none" && s.noPressedIndicator,
 				!(local.shape === "icon" && local.circular) && s[local.variant ?? "secondary"],
 				local.shape !== "icon" && local.size === "compact" && s.compact,

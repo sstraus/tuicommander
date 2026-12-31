@@ -1,6 +1,7 @@
 import { type Accessor, createEffect, onCleanup, Show } from "solid-js";
 import { t } from "../../i18n";
 import { closeDialogStore } from "../../stores/closeDialog";
+import { registerModal } from "../../stores/modalStack";
 import { Button } from "../ui/Button";
 import qd from "./QuitDialog.module.css";
 
@@ -9,7 +10,7 @@ export function useCloseDialogKeyCapture(visible: Accessor<boolean>, cancel: () 
 	createEffect(() => {
 		if (!visible()) return;
 		const handler = (event: KeyboardEvent) => {
-			if (event.key !== "Escape" && event.key !== "Enter") return;
+			if (event.key !== "Enter") return;
 			event.preventDefault();
 			event.stopPropagation();
 			event.stopImmediatePropagation();
@@ -23,12 +24,17 @@ export function useCloseDialogKeyCapture(visible: Accessor<boolean>, cancel: () 
 export function CloseDialog() {
 	const state = closeDialogStore.state;
 	const cancel = () => void closeDialogStore.answer("cancel");
+	let modalRoot: HTMLDivElement | undefined;
 	useCloseDialogKeyCapture(() => state.request !== null, cancel);
+	createEffect(() => {
+		if (state.request) registerModal(cancel, () => modalRoot);
+	});
 	const ask = () => state.request?.kind === "ask";
 	return (
 		<Show when={state.request}>
 			<div class={qd.overlay} onClick={cancel}>
 				<div
+					ref={modalRoot}
 					class={qd.dialog}
 					role="dialog"
 					aria-modal="true"

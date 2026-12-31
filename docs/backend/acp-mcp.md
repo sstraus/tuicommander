@@ -3,7 +3,13 @@
 How an AI Chat session reaches the `tuicommander` MCP server; part of
 [ACP Client for ego](acp.md).
 
-Every attended session is given one MCP server named `tuicommander`.
+Every attended session is given one MCP server named `tuicommander`, except
+a Codex bot, which uses the established `tuicommander_bot` name.
+
+Desktop and daemon install the ACP MCP host as the first shared background
+service, before bot restoration can open a connection. Each connection captures
+that host once. HTTP listener startup and restart do not install or replace it.
+New, load and resume requests use the same `AcpManager::granted` server selection.
 
 **Priority: MCP-over-ACP** (Boss, 2026-11-29, story 3255-b9ed). When the agent
 advertises `capabilities.session.mcp.acp` (ego 0.4.25 and later), the session
@@ -33,6 +39,45 @@ Recorded from ego 0.4.25 with the recorder answering through the installed
 tuic-bridge: `recordings/acp-mcp.rec.jsonl` (a `repo` call),
 `recordings/acp-mcp-cancel.rec.jsonl` (a held call and `session/cancel`).
 
+## Adapter exclusions and setup diagnostics
+
+The shared v2 launcher does not change this grant policy. Startup notices and
+tool-call updates received before `session/new` answers are retained only for
+the exact session id in a successful response (up to 16 updates of 16 KiB each
+per pending setup). Other session output remains excluded. This preserves an
+adapter's MCP policy failure in the transcript instead of losing it during setup.
+A refused MCP request missing `sessionId` also sets the connection capability
+snapshot's `mcpMissingSessionId` diagnostic, rendered explicitly in AI Chat; it
+never relaxes the refusal.
+
+Unpaid probes on December 19, 2026 found Codex ACP 2.16.1 excluded the offered
+`tuicommander` server because its own configuration already defined that name
+(for a bot, see [the Codex bot server name](#codex-bot-server-name)).
+Claude ACP 0.118.1 attempted `server/discover` without `sessionId` and therefore
+meets the existing `-32602` refusal above. Both created a session with model and
+mode options; no paid prompt or tool call was sent. Successful tool discovery and
+execution are not claimed. Neither account policy nor the host boundary was
+changed; changing the latter requires the normal explicit security approval.
+
+### Codex bot server name
+
+codex-acp drops an offered server whose name the Codex configuration already has.
+A Codex bot is therefore offered the server as `tuicommander_bot`, with the same
+`serverId` and host-issued origin. Every other connection keeps `tuicommander`.
+
+TUIC also switches the configured `tuicommander` server off for the Codex process,
+through the `CODEX_CONFIG` variable that codex-acp reads. It merges the entry into a
+value that the bot's run configuration or the TUIC environment already sets, and
+refuses the launch when that value is not a JSON object. It neither reads nor changes
+the user's Codex files. Limit: Codex refuses to start when the user wrote the
+`tuicommander` entry with a `url` instead of a command.
+
+The host's native-tool permission rule applies only to Auto (reviewed) bots on ego;
+a Codex bot keeps its normal permission path.
+See [Bot tool permission contract](bot-tool-permissions.md).
+
+### stdio transport
+
 An agent that does not advertise `session.mcp.acp` (any ego before 0.4.25)
 gets the stdio transport below. There is no http transport: the opt-in loopback
 listener, its per-connection bearer credential and the `ai_chat_mcp_http` setting
@@ -42,7 +87,8 @@ port in any configuration. An agent that advertises `mcp.http` and not
 
 **stdio through the installed `tuic-bridge`** (Boss, 2026-11-29). The
 entry is `{"type":"stdio","name":"tuicommander","command":"<config_dir>/mcp-bridge/<sha256>/tuic-bridge","env":[TUIC_SESSION, TUIC_SOCKET, TUIC_APP_INSTANCE?, TUIC_CONFIG_DIR]}`:
-the same content-addressed bridge copy agent configs name, the peer id as
+the same content-addressed bridge copy agent configs name (bot entries use their
+fresh connection name instead of `tuicommander`), the peer id as
 `TUIC_SESSION`, and the socket this instance bound. It opens no network surface.
 `acp_mcp::install` gives the manager a `StdioBridgeSource` that resolves the
 installed copy at each `session/new`; a workflow-mediated connection gets no
@@ -64,6 +110,26 @@ the peer id ego was launched under (its `TUIC_SESSION`), and sends every request
 through `mcp_post` - the same handler, tool registry and collapsed surface as
 HTTP `/mcp`.
 
+### Live bot bridge scope
+
+For `story`, `workflow` and `voice`, a stdio bridge bound through `TUIC_SESSION`
+to a live TUIC bot uses that bot's identity. The shared resolver checks the
+retained bot record and the ACP manager's current live connection on each call.
+An unknown, deleted or stopped bot does not gain access from an old MCP binding.
+No per-start secret is added. Native MCP-over-ACP channels keep their exact
+connection and generation check; terminal and external caller rules do not change.
+
+Bot story calls still require an explicit registered repository. Bot workflow
+calls keep the existing selected-project rules and the Owner's delivery permissions;
+recognizing the caller grants no push or merge permission. Voice still requires
+that exact conversation to be the armed voice target.
+
+An agent can also load a TUIC server from its own configuration. That entry and
+TUIC's session entry can both be visible: an isolated agy recording on
+2026-12-29 showed `tuicommander` and `tuicommander_820c3278`, both reaching the
+same instance and bot. TUIC does not edit the user's agent configuration to remove
+one. The program's suffix selection was not established by that recording.
+
 Two resources exist only on the MCP-over-ACP connection (its `initialize`/`server/discover`
 add `"resources":{"subscribe":true}`; HTTP `/mcp` does not):
 
@@ -74,9 +140,13 @@ add `"resources":{"subscribe":true}`; HTTP `/mcp` does not):
 
 `resources/subscribe {uri}` opts in; a subscribed resource gets one
 `notifications/resources/updated {uri}` per 250 ms burst, and the workspace only
-when its content changed. Mail also wakes an **idle** ego: two seconds after the
-first message of a burst, if any of it is still unread and no turn is running on
-the connection, `wake_idle_peer` sends one `session/prompt` carrying
-`PEER_MAIL_WAKE`. A busy ego hears about mail at its next tool boundary through
-`resources/updated` instead.
+when its content changed. The attended ACP connection owns the mail watcher,
+independent of MCP transport. Two seconds after the first message of a burst,
+if any mail is still unread and no turn is running, `wake_idle_peer` sends one
+`session/prompt` carrying `PEER_MAIL_WAKE`. The same path serves MCP over ACP
+and the stdio bridge, checks retained mail on connection and idle attachment,
+and retries unread mail after a busy turn settles. It stops with the ACP
+connection; an MCP link reconnect does not create another watcher. Resource
+notifications remain specific to MCP over ACP. See
+[bot report delivery](agent-state-detection.md#delivery-to-an-orchestrator-bot).
 

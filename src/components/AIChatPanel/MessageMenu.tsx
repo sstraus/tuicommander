@@ -206,6 +206,7 @@ export const MessageMenu: Component<{
 						}}
 						aria-label="Comment on this message"
 						value={comment()}
+						readOnly={pending()}
 						onInput={(event) => setComment(event.currentTarget.value)}
 						autofocus
 					/>

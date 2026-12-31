@@ -1,0 +1,6 @@
+.table { width: 100%; border-collapse: collapse; font-size: var(--font-md); }
+.table th { padding: 4px 12px 8px 0; border-bottom: 1px solid var(--border); color: var(--fg-muted); font-size: var(--font-sm); font-weight: 600; text-align: left; white-space: nowrap; }
+.table td { padding: 12px 12px 12px 0; border-bottom: 1px solid var(--border); vertical-align: top; line-height: 1.5; color: var(--fg-secondary); }
+.table td:last-child { white-space: nowrap; }
+.table tr:last-child td { border-bottom: 0; }
+.table .name { color: var(--fg-primary); font-family: var(--font-mono); overflow-wrap: anywhere; }

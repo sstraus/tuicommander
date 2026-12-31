@@ -1,0 +1,16 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/opencode-2.5.1-mini-44-columns-3910.tcap","agent":"opencode","geometry":[24,44]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":31,"event":{"type":"shell-state","state":"busy","agent_type":"opencode"}}
+{"record":31,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":115,"event":{"type":"question","prompt_text":"Permission required\n# Shell command\n$ echo done > out.txt","confident":true,"_turn_epoch":0}}
+{"record":115,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Permission required\n# Shell command\n$ echo done > out.txt","confident":true,"last_question":"Permission required\n# Shell command\n$ echo done > out.txt","choice_sig":null,"fullscreen":false}}
+{"record":119,"event":{"type":"question","prompt_text":"Always allow\nThis will always allow the following\npatterns for this project.\n- echo *","confident":true,"_turn_epoch":0}}
+{"record":119,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Always allow\nThis will always allow the following\npatterns for this project.\n- echo *","confident":true,"last_question":"Always allow\nThis will always allow the following\npatterns for this project.\n- echo *","choice_sig":null,"fullscreen":false}}
+{"record":122,"event":{"type":"question","prompt_text":"Permission required\n# Shell command\n$ echo done > out.txt","confident":true,"_turn_epoch":0}}
+{"record":122,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Permission required\n# Shell command\n$ echo done > out.txt","confident":true,"last_question":"Permission required\n# Shell command\n$ echo done > out.txt","choice_sig":null,"fullscreen":false}}
+{"record":127,"event":{"type":"question","prompt_text":"Reject permission\nTell OpenCode what to do differently","confident":true,"_turn_epoch":0}}
+{"record":127,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Reject permission\nTell OpenCode what to do differently","confident":true,"last_question":"Reject permission\nTell OpenCode what to do differently","choice_sig":null,"fullscreen":false}}
+{"record":129,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Reject permission\nTell OpenCode what to do differently","confident":true,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":131,"event":{"type":"protocol-question-cleared","expected_question_text":"Reject permission\nTell OpenCode what to do differently","_turn_epoch":0}}
+{"record":131,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"ring_len":26880}

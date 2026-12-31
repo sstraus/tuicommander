@@ -18,18 +18,22 @@ fn scratch() -> tempfile::TempDir {
 /// tests that use it: on Windows they are compiled out and `-D warnings` rejects the dead helper.
 #[cfg(unix)]
 fn spawn_blocked(exe: &Path) -> Child {
-    tuic_ipc::process::background_command(exe)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+    with_stall_note(&format!("spawn {}", exe.display()), || {
+        tuic_ipc::process::background_command(exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    })
 }
 
 #[cfg(unix)]
 fn reap(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+    with_stall_note(&format!("kill and reap owned pid {}", child.id()), || {
+        let _ = child.kill();
+        let _ = child.wait();
+    });
 }
 
 #[test]
@@ -114,95 +118,44 @@ fn an_installed_copy_runs_under_any_name_without_being_killed() {
     let dir = scratch();
     for name in ["claude", "bash", "codex", "git", "direnv", "tuic-remote"] {
         let exe = tuic_test_support::install_identity_probe(dir.path(), name);
-        let status = tuic_ipc::process::background_command(&exe)
-            .arg("--print")
-            .status()
-            .unwrap();
+        let status = with_stall_note(&format!("run {} --print", exe.display()), || {
+            tuic_test_support::probe_stall_phase(&format!("status: spawn {}", exe.display()));
+            let mut child = tuic_ipc::process::background_command(&exe)
+                .arg("--print")
+                .spawn()
+                .unwrap();
+            tuic_test_support::probe_stall_phase(&format!(
+                "status: wait for child pid={}",
+                child.id()
+            ));
+            let status = child.wait().unwrap();
+            tuic_test_support::probe_stall_phase("status: wait complete");
+            status
+        });
         assert_eq!(status.signal(), None, "{name} was killed: {status:?}");
         assert!(status.success(), "{name}: {status:?}");
     }
 }
 
+/// Report the operation that has not returned, without attributing its cause.
 #[cfg(unix)]
-#[test]
-fn install_makes_an_executable_at_a_nested_path_and_leaves_no_staging_file() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = scratch();
-    let exe = tuic_test_support::install_identity_probe(dir.path(), "claude/versions/2.1.5");
-    assert_eq!(exe, dir.path().join("claude/versions/2.1.5"));
-    let mode = std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o755);
-    assert_eq!(
-        std::fs::read(&exe).unwrap(),
-        std::fs::read(tuic_test_support::identity_probe_bin()).unwrap()
-    );
-    let entries: Vec<_> = std::fs::read_dir(exe.parent().unwrap())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(entries, vec![std::ffi::OsString::from("2.1.5")]);
-}
-
-/// Re-installing over a probe that is still running replaces the file, not
-/// its pages: the running process survives and the path names a new inode
-/// holding the probe.
-///
-/// Exactly one fresh executable is exec'd here. Each first exec of a new
-/// inode pays exec-time scanning, which a backlog under a full parallel run
-/// can stretch past nextest's 120 s kill (src-tauri/AGENTS.md, "A freshly
-/// written executable"). That the new copy runs is already
-/// `an_installed_copy_runs_under_any_name_without_being_killed`'s subject.
-#[cfg(unix)]
-#[test]
-fn reinstalling_over_a_running_probe_leaves_it_running() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let dir = scratch();
-    let exe = tuic_test_support::install_identity_probe(dir.path(), "claude");
-    let first_inode = std::fs::metadata(&exe).unwrap().ino();
-    let mut running = spawn_with_stall_note(&exe);
-    let again = tuic_test_support::install_identity_probe(dir.path(), "claude");
-    assert_eq!(again, exe);
-    let replaced = std::fs::metadata(&again).unwrap();
-    assert_ne!(
-        replaced.ino(),
-        first_inode,
-        "reinstall rewrote the running file in place instead of renaming a new one over it"
-    );
-    assert_eq!(replaced.permissions().mode() & 0o777, 0o755);
-    assert_eq!(
-        std::fs::read(&again).unwrap(),
-        std::fs::read(tuic_test_support::identity_probe_bin()).unwrap()
-    );
-    assert!(
-        running.try_wait().unwrap().is_none(),
-        "the running probe died when its file was replaced"
-    );
-    reap(running);
-}
-
-/// [`spawn_blocked`], printing a diagnosis if the exec has not returned after
-/// 20 s. It never fails the test: nextest's bound still decides, but its
-/// TIMEOUT report then names exec-time scanning instead of a probe hang.
-#[cfg(unix)]
-fn spawn_with_stall_note(exe: &Path) -> Child {
+fn with_stall_note<T>(phase: &str, operation: impl FnOnce() -> T) -> T {
+    tuic_test_support::probe_stall_phase(phase);
     let (done, waiting) = std::sync::mpsc::channel::<()>();
-    let path = exe.display().to_string();
+    let phase = phase.to_owned();
     let note = std::thread::spawn(move || {
-        if waiting
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
-        {
-            eprintln!(
-                "exec of the freshly installed probe {path} has not returned after 20 s: \
-                 exec-time scanning of a new inode (src-tauri/AGENTS.md, \"A freshly \
-                 written executable\"), not a probe bug"
-            );
+        if matches!(
+            waiting.recv_timeout(std::time::Duration::from_secs(20)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            eprintln!("identity probe operation has not returned after 20 s: {phase}");
         }
     });
-    let child = spawn_blocked(exe);
+    let result = operation();
     drop(done);
     note.join().unwrap();
-    child
+    tuic_test_support::probe_stall_phase("operation: complete");
+    result
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -231,10 +184,23 @@ fn the_os_reports_the_installed_path_as_the_process_executable() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn ps_output(ps: &Path, args: &[&str]) -> std::process::Output {
-    tuic_ipc::process::background_command(ps)
-        .args(args)
-        .output()
-        .unwrap()
+    with_stall_note(&format!("output {} {args:?}", ps.display()), || {
+        tuic_test_support::probe_stall_phase("output: spawn with piped stdout/stderr");
+        let child = tuic_ipc::process::background_command(ps)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        tuic_test_support::probe_stall_phase(&format!(
+            "output: collect/wait for child pid={}",
+            child.id()
+        ));
+        let output = child.wait_with_output().unwrap();
+        tuic_test_support::probe_stall_phase("output: collect/wait complete");
+        output
+    })
 }
 
 /// Installed as `ps`, the probe answers `-p <pid> -o comm=` with the pid's

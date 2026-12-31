@@ -1,0 +1,588 @@
+.control {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
+	width: 100%;
+}
+.actions {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.hint {
+	color: var(--fg-muted);
+}
+.error {
+	color: var(--error);
+	margin: 0;
+}
+.commands,
+.queue {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	max-height: 240px;
+	overflow: auto;
+}
+button[data-control-layout="row"].command {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	text-align: left;
+	padding: 8px;
+	color: var(--fg-primary);
+	background: var(--bg-secondary);
+	border: 0;
+	cursor: pointer;
+}
+button[data-control-layout="row"].command[aria-selected="true"] {
+	background: var(--bg-highlight);
+}
+.attachments {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.attachment {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+.attachment img {
+	max-width: 96px;
+	max-height: 72px;
+	object-fit: contain;
+}
+.queueItem {
+	display: flex;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 8px;
+	border-bottom: 1px solid var(--border);
+}
+
+.field {
+	display: contents;
+}
+.editor {
+	min-height: var(--control-height);
+	max-height: 40vh;
+	overflow: auto;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md, 4px);
+	background: var(--bg-tertiary);
+}
+.editor:focus-within {
+	border-color: var(--accent);
+	outline: 1px solid var(--accent);
+}
+.editor :global(.cm-editor) {
+	font-size: 13px;
+}
+.editor :global(.cm-content) {
+	padding: 8px 12px;
+	font-family: var(--font-mono);
+	caret-color: var(--accent);
+}
+.editor :global(.cm-focused) {
+	outline: none;
+}
+.editor :global(.cm-scroller) {
+	overflow: auto;
+}
+
+.context {
+	position: relative;
+}
+.contextPopup {
+	position: absolute;
+	bottom: 100%;
+	left: 0;
+	z-index: 25;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 12px;
+	min-width: 240px;
+	background: var(--bg-secondary);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md, 4px);
+	box-shadow: var(--shadow-dropdown);
+}
+
+.editorBody,
+.editorContents {
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+@media (min-width: 601px) {
+	.control[data-overlay] .editorBody {
+		position: relative;
+		min-height: var(--control-height, 36px);
+	}
+	.control[data-overlay] .editorContents {
+		position: absolute;
+		bottom: 0;
+		left: 0;
+		right: 0;
+		background: var(--bg-primary);
+	}
+	.control[data-overlay]:not(:focus-within) .editorContents {
+		max-height: 100%;
+		overflow: hidden;
+	}
+}
+
+.control[data-mobile] {
+	flex-direction: row;
+	align-items: flex-end;
+	flex-wrap: wrap;
+	gap: 2px;
+}
+.control[data-mobile] .editorBody {
+	flex: 1 1 0;
+}
+/* One row: menu, field with the microphone inside, then Send in the right gutter. */
+.control[data-mobile] .send {
+	margin-left: 2px;
+}
+.control[data-mobile] .hostActions {
+	flex-basis: 100%;
+}
+/* The waiting messages are above the row, as wide as the row; one line for each message. */
+.control[data-mobile] > .queue {
+	flex: 1 0 100%;
+	box-sizing: border-box;
+	gap: 0;
+	max-height: 176px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-secondary);
+	font-size: var(--font-sm);
+}
+.control[data-mobile] > .queue > .actions {
+	justify-content: space-between;
+	flex-wrap: nowrap;
+	padding-left: 12px;
+}
+.control[data-mobile] .queueItem {
+	align-items: center;
+	padding: 0 0 0 12px;
+	border: 0;
+}
+.control[data-mobile] .queueItem > :first-child {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.control[data-mobile] .queueItem > .actions {
+	flex-shrink: 0;
+	flex-wrap: nowrap;
+	gap: 0;
+}
+/* Notices and attachments stay above the field, so Send always aligns with it. */
+.control[data-mobile] .field {
+	order: 1;
+	display: flex;
+	align-items: flex-end;
+	min-width: 0;
+	padding-right: 2px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-tertiary);
+}
+.control[data-mobile] .field:has(.editor:focus-within) {
+	border-color: var(--accent);
+}
+.control[data-mobile] .editor {
+	flex: 1;
+	min-width: 0;
+	min-height: 36px;
+	max-height: 112.5px;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	outline: none;
+}
+.control[data-mobile] .editor :global(.cm-editor) {
+	font-size: 15px;
+}
+.control[data-mobile] .editor:focus-within :global(.cm-editor) {
+	/* Keep the native focused size at the iOS auto-zoom threshold. */
+	font-size: 16px;
+}
+.control[data-mobile] .editor :global(.cm-content) {
+	padding: 7.5px 2px 7.5px 4px;
+	line-height: 1.3;
+}
+.control[data-mobile] .editor :global(.cm-line) {
+	padding: 0;
+}
+.control[data-mobile] .editor :global(.cm-placeholder) {
+	color: var(--fg-muted);
+	opacity: 0.5;
+}
+
+.hostActions[data-embedded] {
+	flex-direction: column;
+	align-items: stretch;
+	flex-wrap: nowrap;
+	min-width: 0;
+}
+.hostActions[data-embedded] .contextPopup {
+	position: static;
+	min-width: 0;
+	box-shadow: none;
+}
+.hostActions[data-embedded] .settingsSummary {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+/* Only a card and a row put their commands beside the field. */
+.fieldRow {
+	display: contents;
+}
+
+/* Lists of both desktop layouts: one compact line for each entry. */
+.control[data-layout] .commands {
+	gap: 0;
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	background: var(--bg-primary);
+}
+.control[data-layout] button[data-control-layout="row"].command {
+	flex-direction: column;
+	flex-wrap: nowrap;
+	align-items: flex-start;
+	flex-shrink: 0;
+	gap: 3px;
+	padding: 8px 10px;
+	background: transparent;
+}
+.control[data-layout] button[data-control-layout="row"].command[aria-selected="true"] {
+	background: var(--bg-highlight);
+}
+.control[data-layout] .command span {
+	color: var(--fg-secondary);
+	font-size: var(--font-xs);
+}
+.control[data-layout] .queue {
+	--control-height: 22px;
+	--control-padding-x: 6px;
+	--control-font-size: var(--font-xs);
+	gap: 0;
+	flex-shrink: 0;
+	max-height: 156px;
+	border-top: 1px solid var(--border);
+	background: var(--bg-secondary);
+	font-size: var(--font-xs);
+}
+.control[data-layout] .queue:has([data-prompt-images]) {
+	max-height: min(50vh, 440px);
+}
+.control[data-layout] .queue > .actions {
+	justify-content: space-between;
+	padding: 3px 12px;
+}
+.control[data-layout] .queueItem {
+	align-items: center;
+	padding: 2px 12px;
+	border: 0;
+}
+.control[data-layout] .queueItem .actions {
+	flex-shrink: 0;
+	flex-wrap: nowrap;
+	gap: 4px;
+}
+
+.queued {
+	--control-font-size: var(--font-xs);
+	gap: 4px;
+	color: var(--fg-muted);
+}
+.queued:hover,
+.queued[aria-expanded="true"] {
+	color: var(--fg-primary);
+}
+.queued svg {
+	transition: transform 0.12s ease-out;
+}
+.queued[aria-expanded="true"] svg {
+	transform: rotate(180deg);
+}
+
+.control[data-layout="bar"] .error {
+	margin: 0;
+	padding: 4px 12px;
+	font-size: var(--font-xs);
+	font-family: var(--font-ui);
+}
+
+/* Card: repository line, field with its commands, information line. */
+.control[data-layout="card"] {
+	flex-shrink: 0;
+	width: auto;
+	margin: 6px 8px 8px;
+	padding: 6px;
+	gap: 6px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	background: var(--bg-secondary);
+}
+.header {
+	composes: toolbar from "../ui/FormControls.module.css";
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+}
+.park {
+	margin-left: auto;
+}
+.repository {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.repository strong {
+	color: var(--fg-primary);
+	font-weight: 600;
+}
+.control[data-inline] > .hostActions,
+.header .hostActions {
+	--control-height: 22px;
+	--control-padding-x: 6px;
+	--control-font-size: var(--font-xs);
+	--control-icon-height: 22px;
+	--control-radius: var(--radius-sm);
+	gap: 4px;
+	min-width: 0;
+	color: var(--fg-secondary);
+	font-size: var(--font-xs);
+}
+.header .hostActions .actions {
+	flex-wrap: nowrap;
+	gap: 4px;
+	min-width: 0;
+}
+.control[data-inline] > .hostActions {
+	flex-wrap: nowrap;
+	justify-content: space-between;
+	padding: 0 6px;
+}
+.control[data-inline] > .hostActions > * {
+	flex-shrink: 0;
+}
+.control[data-inline] > .hostActions > :last-child {
+	flex-shrink: 1;
+	min-width: 0;
+}
+/* The settings stay at the right also when they are the only item. */
+.control[data-layout="row"] > .hostActions > :last-child {
+	margin-left: auto;
+}
+.control[data-inline] .settingsSummary {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.metaCommands {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+}
+.control[data-inline] summary {
+	cursor: pointer;
+	list-style: none;
+}
+.control[data-inline] summary::-webkit-details-marker {
+	display: none;
+}
+.control[data-inline] .fieldRow {
+	display: flex;
+	align-items: flex-end;
+	gap: 6px;
+	min-width: 0;
+}
+.control[data-inline] .field {
+	display: flex;
+	flex: 1;
+	min-width: 0;
+}
+.control[data-inline] .editor {
+	box-sizing: border-box;
+	flex: 1;
+	min-width: 0;
+	max-height: calc(var(--control-height, 36px) * 3);
+	border-radius: var(--radius-lg);
+}
+.control[data-inline] .editor:focus-within {
+	outline: none;
+	box-shadow: inset 0 0 0 1px var(--accent);
+}
+.control[data-inline] .editor :global(.cm-content) {
+	padding: 8px 0;
+	font-family: var(--font-ui);
+}
+.control[data-inline] .editor :global(.cm-scroller) {
+	font-family: var(--font-ui);
+	line-height: 18px;
+}
+.control[data-inline] .editor :global(.cm-line) {
+	padding: 0 8px;
+}
+.control[data-inline] .editor :global(.cm-placeholder) {
+	color: var(--fg-muted);
+}
+.control[data-inline] .queue {
+	order: -1;
+	border: 1px solid var(--border);
+	border-radius: 4px;
+}
+.inlineActions {
+	display: flex;
+	flex-shrink: 0;
+	align-items: center;
+	gap: 4px;
+	min-height: var(--control-height, 36px);
+}
+@media (min-width: 601px) {
+	.inlineActions .quietIcon {
+		width: 26px;
+		min-width: 26px;
+	}
+}
+.control[data-inline] .attachment:has(img) {
+	position: relative;
+	width: 56px;
+	height: 56px;
+	overflow: hidden;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+}
+.control[data-inline] .attachment img {
+	width: 100%;
+	height: 100%;
+	max-width: none;
+	max-height: none;
+	object-fit: cover;
+}
+.control[data-inline] .attachment:has(img) button {
+	--control-icon-height: 22px;
+	position: absolute;
+	top: 2px;
+	right: 2px;
+	background: var(--bg-secondary);
+}
+
+/* Row: the queue count is below the field, as high as the information line of a card. */
+.control[data-layout="row"] {
+	gap: 6px;
+}
+.queueLine {
+	--control-height: 22px;
+	--control-padding-x: 6px;
+	display: flex;
+	align-items: center;
+}
+.queueLine:empty {
+	display: none;
+}
+
+/* Bar: full-width field, then one line of key hints and icons. */
+.control[data-layout="bar"],
+.control[data-layout="bar"] .editorContents {
+	gap: 0;
+}
+.control[data-layout="bar"] .editor {
+	box-sizing: border-box;
+	flex-shrink: 0;
+	max-height: 96px;
+	border: 0;
+	border-radius: 0;
+	outline: none;
+	background: var(--bg-primary);
+}
+.control[data-layout="bar"] .editor :global(.cm-editor) {
+	min-height: var(--control-height, 36px);
+}
+@media (min-width: 601px) {
+	/* The unfocused panel shows one row; the editor keeps and scrolls the whole draft. */
+	.control[data-layout="bar"][data-overlay]:not(:focus-within) .editor {
+		max-height: var(--control-height, 36px);
+	}
+}
+.bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 4px 8px 4px 12px;
+	border-top: 1px solid var(--border);
+	color: var(--fg-muted);
+	font-family: var(--font-ui);
+	font-size: var(--font-xs);
+	user-select: none;
+}
+.legend {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+}
+.legend span {
+	display: flex;
+	flex-shrink: 0;
+	align-items: center;
+	gap: 4px;
+}
+.legend kbd {
+	display: inline-block;
+	padding: 0 5px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-tertiary);
+	font-family: var(--font-ui);
+	font-size: var(--font-xs);
+	line-height: 16px;
+}
+/* The terminal panel is the container: a split can be narrow in a wide window. */
+@container (max-width: 640px) {
+	.legend {
+		display: none;
+	}
+}
+.barActions {
+	--control-font-size: var(--font-xs);
+	display: flex;
+	flex-shrink: 0;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+	margin-left: auto;
+}
+.divider {
+	flex-shrink: 0;
+	width: 1px;
+	height: 14px;
+	margin: 0 2px;
+	background: var(--border);
+}
+.barActions .quiet {
+	color: var(--fg-muted);
+}
+.barActions .quiet:hover {
+	color: var(--fg-primary);
+}

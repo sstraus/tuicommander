@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { acpTranscript } from "../../stores/acpTranscript";
+import { acpTranscript, createAcpTranscript } from "../../stores/acpTranscript";
 import type { AcpClientEvent, AcpStreamFrame } from "../../types/acp";
 
 const SESSION = "01932d5e-0000-7000-8000-0000000000aa";
@@ -35,6 +35,26 @@ function text(body: string) {
 beforeEach(() => {
 	sequence = 0;
 	acpTranscript.reset();
+});
+
+// Two views replay the same session and chunks; resetting one must leave the other intact.
+it("keeps independent transcript owners isolated for the same session", () => {
+	const tab = createAcpTranscript();
+	const dialog = createAcpTranscript();
+	const frames = [
+		update({ sessionUpdate: "agent_message_chunk", content: text("One ") }),
+		update({ sessionUpdate: "agent_message_chunk", content: text("reply") }),
+	];
+	for (const view of [tab, dialog]) for (const frame of frames) view.applyFrame(frame);
+	expect([tab.entries(SESSION), dialog.entries(SESSION)]).toEqual([
+		[{ id: "e1", kind: "agent", text: "One reply" }],
+		[{ id: "e1", kind: "agent", text: "One reply" }],
+	]);
+	dialog.clear(SESSION);
+	expect([tab.entries(SESSION), dialog.entries(SESSION)]).toEqual([
+		[{ id: "e1", kind: "agent", text: "One reply" }],
+		[],
+	]);
 });
 
 it("does not complete first-reply setup on a stopped partial reply or a silent turn", () => {

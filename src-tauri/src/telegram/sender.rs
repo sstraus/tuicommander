@@ -21,7 +21,7 @@ impl ReplyTarget {
 const SEND_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Runtime {
-    fn live_sender(&self, peer: &str) -> bool {
+    pub(super) fn live_sender(&self, peer: &str) -> bool {
         if !self.state.peer_agents.contains_key(peer) {
             return false;
         }
@@ -31,6 +31,21 @@ impl Runtime {
                     .state
                     .session_state_with_shell(&pty)
                     .is_some_and(|s| s.agent_type.is_some());
+        }
+        // A suspended agent keeps its address, and an AI Chat its identity, while
+        // nothing runs that can read a message.
+        if self.state.hibernated_peers.contains(peer) {
+            return false;
+        }
+        if crate::acp_chat::registered_ai_chat_peers(&self.state)
+            .iter()
+            .any(|chat| chat == peer)
+        {
+            return self
+                .state
+                .acp
+                .latest_live_peer(&[peer.to_owned()])
+                .is_some();
         }
         // Closed managed PTYs can retain their session snapshot briefly; they
         // are not external/headerless peers just because the live PTY is gone.

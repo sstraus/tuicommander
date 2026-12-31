@@ -1,4 +1,4 @@
-import { type Component, lazy, Suspense } from "solid-js";
+import { type Component, createSignal, lazy, Suspense } from "solid-js";
 import {
 	type BrowserTab as BrowserTabData,
 	type ClaudeUsageTab as ClaudeUsageTabData,
@@ -9,6 +9,7 @@ import {
 	mdTabsStore,
 	type PrDiffTab as PrDiffTabData,
 } from "../../stores/mdTabs";
+import { RetainedPanel } from "../RetainedPanel";
 
 const ClaudeUsageDashboard = lazy(() =>
 	import("../ClaudeUsageDashboard").then((module) => ({ default: module.ClaudeUsageDashboard })),
@@ -36,17 +37,29 @@ const PrDiffTab = lazy(() => import("../PrDiffTab").then((module) => ({ default:
 /** Renders the correct component for a given MdTab type. Shared between TerminalArea and PaneTree. */
 export const MdTabContent: Component<{ tab: MdTabData; onClose: () => void; visible?: () => boolean }> = (props) => {
 	const tab = props.tab;
+	const visible = () => props.visible?.() ?? true;
+	const [retainMarkdown, setRetainMarkdown] = createSignal(false);
+	let scrollTop = 0;
 	return (
 		<Suspense>
 			{(() => {
 				if (tab.type === "claude-usage")
-					return <ClaudeUsageDashboard sessionId={() => (props.tab as ClaudeUsageTabData).sessionId} />;
+					return (
+						<ClaudeUsageDashboard
+							visible={props.visible}
+							sessionId={() => (props.tab as ClaudeUsageTabData).sessionId}
+						/>
+					);
 				if (tab.type === "codex-usage")
-					return <CodexUsageDashboard sessionId={() => (props.tab as CodexUsageTabData).sessionId} />;
+					return (
+						<CodexUsageDashboard visible={props.visible} sessionId={() => (props.tab as CodexUsageTabData).sessionId} />
+					);
 				if (tab.type === "grok-usage")
-					return <GrokUsageDashboard sessionId={() => (props.tab as GrokUsageTabData).sessionId} />;
+					return (
+						<GrokUsageDashboard visible={props.visible} sessionId={() => (props.tab as GrokUsageTabData).sessionId} />
+					);
 				if (tab.type === "github-ops") return <GithubOpsDashboard repoPath={(tab as GithubOpsTabData).repoPath} />;
-				if (tab.type === "command-overview") return <CommandOverview />;
+				if (tab.type === "command-overview") return <CommandOverview visible={props.visible} />;
 				if (tab.type === "browser")
 					return <BrowserTab tab={tab as BrowserTabData} onClose={props.onClose} visible={props.visible} />;
 				if (tab.type === "bot") return <BotWorkspace botId={tab.botId} visible={props.visible} />;
@@ -67,7 +80,20 @@ export const MdTabContent: Component<{ tab: MdTabData; onClose: () => void; visi
 					);
 				}
 				if (tab.type === "html-preview") return <HtmlPreviewTab tab={tab} onClose={props.onClose} />;
-				return <MarkdownTab tab={tab} onClose={props.onClose} />;
+				return (
+					<RetainedPanel visible={visible()} retain={retainMarkdown()}>
+						<MarkdownTab
+							tab={tab}
+							onClose={props.onClose}
+							visible={visible}
+							onRetainChange={setRetainMarkdown}
+							initialScrollTop={scrollTop}
+							onSaveScroll={(top) => {
+								scrollTop = top;
+							}}
+						/>
+					</RetainedPanel>
+				);
 			})()}
 		</Suspense>
 	);

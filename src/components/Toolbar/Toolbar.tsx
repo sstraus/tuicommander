@@ -114,6 +114,9 @@ export function prTypeSeverity(type: PrNotificationType): LastItemSeverity {
 	}
 }
 
+/** The sidebar owns the Needs you words and count; the pill shows only the icon of such a notice. */
+const isNeedsYouNotice = (item: ActivityItem) => item.title.endsWith("Needs you");
+
 /** Severity that colors the last-item pill, by source kind. */
 export function lastItemSeverity(src: LastItemSource): LastItemSeverity {
 	switch (src.kind) {
@@ -499,7 +502,10 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 									title={(() => {
 										const v = src();
 										if (v.kind === "update") return `Update to v${v.version}`;
-										if (v.kind === "activity") return v.item.title;
+										if (v.kind === "activity")
+											return isNeedsYouNotice(v.item) && v.item.subtitle
+												? `${v.item.title}: ${v.item.subtitle}`
+												: v.item.title;
 										return v.notif.branch;
 									})()}
 								>
@@ -517,7 +523,9 @@ export const Toolbar: Component<ToolbarProps> = (props) => {
 										{(as) => (
 											<>
 												<span class={s.lastItemIcon} innerHTML={as.item.icon} />
-												<span class={s.lastItemTitle}>{as.item.title}</span>
+												<Show when={!isNeedsYouNotice(as.item)}>
+													<span class={s.lastItemTitle}>{as.item.title}</span>
+												</Show>
 											</>
 										)}
 									</Show>

@@ -1,0 +1,10 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-2.1.358-background-subagent-3814.tcap","agent":"claude","geometry":[40,120]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":4,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":7,"event":{"type":"status-line","task_name":"Simmering","full_line":"· Simmering…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":7,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":7,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":14,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":41,"event":{"type":"agent-block","action":"start","line":12,"_turn_epoch":0}}
+{"record":177,"event":{"type":"status-line","task_name":"Cooking","full_line":"✽ Cooking…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"ring_len":24647}

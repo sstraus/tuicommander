@@ -1,19 +1,8 @@
 use parking_lot::Mutex;
-use portable_pty::{CommandBuilder, PtySize};
 use serde::Serialize;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "desktop")]
-use tauri::{AppHandle, State};
-use uuid::Uuid;
-
-use crate::pty::spawn_reader_thread;
-use crate::state::{
-    AgentConfig, AppState, OUTPUT_RING_BUFFER_CAPACITY, OutputRingBuffer, PtyConfig, PtySession,
-    VT_LOG_BUFFER_CAPACITY,
-};
 
 // resolve_cli and has_cli are now in crate::cli — re-export for backwards compatibility
 use crate::cli::has_cli;
@@ -594,7 +583,8 @@ pub(crate) struct AgentBinaryDetection {
 
 #[derive(Default)]
 struct ScreenProbeState {
-    known: Option<bool>,
+    settled: bool,
+    argument: Option<&'static str>,
     retry_after: Option<std::time::Instant>,
     warned: bool,
 }
@@ -791,6 +781,7 @@ fn resolve_probe_executable_from_dirs(
     given.to_path_buf()
 }
 
+/// The argument that keeps this installed CLI out of the alternate screen.
 /// Probe the configured CLI with a bounded, single-flight help request. A
 /// timeout is final for this binary version; quick inconclusive exits can be
 /// retried after a short cooldown.
@@ -798,7 +789,7 @@ fn resolve_probe_executable_from_dirs(
 // capture fixtures (story 939-475b): recording them launches a TUIC binary,
 // which can rewrite the user's agent MCP configs until the mcp-config-guard
 // fix (story 949-0421) lands. Capture them right after that landing.
-pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
+pub(crate) fn screen_argument(agent_type: &str, path: &str) -> Option<&'static str> {
     let binary_name = std::path::Path::new(agent_type)
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
@@ -808,9 +799,7 @@ pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
         .strip_suffix(".exe")
         .or_else(|| binary_name.strip_suffix(".cmd"))
         .unwrap_or(&binary_name);
-    let Some((flag, _)) = crate::agent_hook_launch::screen_policy(binary_name) else {
-        return false;
-    };
+    let (flag, _) = crate::agent_hook_launch::screen_policy(binary_name)?;
     type Entry = Arc<Mutex<ScreenProbeState>>;
     static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Entry>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
@@ -830,14 +819,14 @@ pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
         .or_insert_with(|| Arc::new(Mutex::new(ScreenProbeState::default())))
         .clone();
     let mut state = entry.lock();
-    if let Some(known) = state.known {
-        return known;
+    if state.settled {
+        return state.argument;
     }
     if state
         .retry_after
         .is_some_and(|at| std::time::Instant::now() < at)
     {
-        return false;
+        return None;
     }
     let mut cmd = agent_probe_command(executable.to_str().unwrap_or(path));
     cmd.arg("--help");
@@ -863,9 +852,14 @@ pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
                 String::from_utf8_lossy(&output.stderr)
             );
             if help_advertises_flag(&help, crate::agent_hook_launch::screen_flag_option(flag)) {
-                Ok(true)
+                Ok(Some(flag))
             } else if output.status.success() && !help.trim().is_empty() {
-                Ok(false)
+                let mini = crate::agent_hook_launch::OPENCODE_MINI_COMMAND;
+                Ok((binary_name == "opencode"
+                    && help
+                        .lines()
+                        .any(|line| line.split_whitespace().next() == Some(mini)))
+                .then_some(mini))
             } else {
                 Err(format!(
                     "--help exited {:?}: {}",
@@ -880,13 +874,14 @@ pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
         }
     };
     match result {
-        Ok(supported) => {
-            state.known = Some(supported);
-            supported
+        Ok(argument) => {
+            state.settled = true;
+            state.argument = argument;
+            argument
         }
         Err(error) => {
             if timed_out {
-                state.known = Some(false);
+                state.settled = true;
             } else {
                 state.retry_after =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
@@ -901,9 +896,13 @@ pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
                 );
                 state.warned = true;
             }
-            false
+            None
         }
     }
+}
+
+pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
+    screen_argument(agent_type, path).is_some()
 }
 
 /// Agent binaries TUIC knows how to launch — the Rust-side mirror of `AGENTS` in
@@ -911,7 +910,9 @@ pub(crate) fn supports_no_alt_screen(agent_type: &str, path: &str) -> bool {
 /// here is invisible to an orchestrator even when it is installed.
 pub(crate) const KNOWN_AGENT_BINARIES: &[&str] = &[
     "claude",
+    "claude-agent-acp",
     "codex",
+    "codex-acp",
     "agy",
     "grok",
     "opencode",
@@ -934,6 +935,14 @@ pub(crate) fn is_known_agent_type(agent_type: &str) -> bool {
 
 /// Detect any agent binary location
 pub(crate) fn detect_agent_binary_sync(binary: String) -> AgentBinaryDetection {
+    if binary.is_empty() {
+        return AgentBinaryDetection {
+            path: None,
+            version: None,
+            supports_no_alt_screen: false,
+        };
+    }
+
     let direct_path = std::path::Path::new(&binary);
     if direct_path.is_absolute() && direct_path.is_file() {
         return AgentBinaryDetection {
@@ -1000,7 +1009,7 @@ pub(crate) fn detect_agent_binary_sync(binary: String) -> AgentBinaryDetection {
     {
         let listed = String::from_utf8_lossy(&output.stdout);
         let path = preferred_agent_path(&listed).unwrap_or("").to_string();
-        if !path.is_empty() && std::path::Path::new(&path).exists() {
+        if !path.is_empty() && std::path::Path::new(&path).is_file() {
             let version = get_binary_version(&path);
             let supports_no_alt_screen = supports_no_alt_screen(&binary, &path);
             return AgentBinaryDetection {
@@ -1013,7 +1022,7 @@ pub(crate) fn detect_agent_binary_sync(binary: String) -> AgentBinaryDetection {
 
     // Fall back to known locations
     for candidate in &candidates {
-        if !candidate.is_empty() && std::path::Path::new(candidate).exists() {
+        if !candidate.is_empty() && std::path::Path::new(candidate).is_file() {
             let version = get_binary_version(candidate);
             return AgentBinaryDetection {
                 path: Some(candidate.clone()),
@@ -1071,7 +1080,27 @@ pub(crate) async fn detect_all_agent_binaries(
 }
 
 /// Fast binary detection: path lookup only, no version check.
-fn detect_binary_path_only(binary: &str) -> AgentBinaryDetection {
+pub(crate) fn detect_binary_path_only(binary: &str) -> AgentBinaryDetection {
+    if binary.is_empty() {
+        return AgentBinaryDetection {
+            path: None,
+            version: None,
+            supports_no_alt_screen: false,
+        };
+    }
+
+    // `where` rejects an absolute path; `which` accepts one and checks its execute bit.
+    #[cfg(windows)]
+    if std::path::Path::new(binary).is_absolute() {
+        return AgentBinaryDetection {
+            path: std::path::Path::new(binary)
+                .is_file()
+                .then(|| binary.to_owned()),
+            version: None,
+            supports_no_alt_screen: false,
+        };
+    }
+
     let home = dirs::home_dir()
         .unwrap_or_default()
         .to_string_lossy()
@@ -1127,7 +1156,7 @@ fn detect_binary_path_only(binary: &str) -> AgentBinaryDetection {
     {
         let listed = String::from_utf8_lossy(&output.stdout);
         let path = preferred_agent_path(&listed).unwrap_or("").to_string();
-        if !path.is_empty() && std::path::Path::new(&path).exists() {
+        if !path.is_empty() && std::path::Path::new(&path).is_file() {
             return AgentBinaryDetection {
                 path: Some(path),
                 version: None,
@@ -1137,7 +1166,7 @@ fn detect_binary_path_only(binary: &str) -> AgentBinaryDetection {
     }
 
     for candidate in &candidates {
-        if !candidate.is_empty() && std::path::Path::new(candidate).exists() {
+        if !candidate.is_empty() && std::path::Path::new(candidate).is_file() {
             return AgentBinaryDetection {
                 path: Some(candidate.clone()),
                 version: None,
@@ -1208,6 +1237,28 @@ pub(crate) fn default_prompt_args(agent_type: &str) -> Option<Vec<String>> {
     Some(args.iter().map(|s| s.to_string()).collect())
 }
 
+/// The option that must stand before a task appended to the caller's `args`, from the
+/// agent's own template. `None` for a positional prompt, for an unknown agent, and when
+/// `args` already end with an option that takes the task (`agy --print`).
+pub(crate) fn prompt_option(agent_type: &str, args: &[String]) -> Option<String> {
+    const TAKE_TASK: &[&str] = &[
+        "-i",
+        "--prompt-interactive",
+        "-p",
+        "--print",
+        "--prompt",
+        "-t",
+        "--text",
+    ];
+    let template = default_prompt_args(agent_type)?;
+    let task = template.iter().position(|arg| arg == "{prompt}")?;
+    let option = template[..task].last().filter(|arg| arg.starts_with('-'))?;
+    let given = args
+        .last()
+        .is_some_and(|arg| TAKE_TASK.contains(&arg.as_str()));
+    (!given).then(|| option.clone())
+}
+
 /// Agents whose positional argv cannot carry the task for an orchestrated
 /// spawn (verified live, story 091):
 /// - codex 0.142: the positional prompt only PREFILLS the interactive TUI input
@@ -1233,222 +1284,6 @@ pub(crate) async fn detect_claude_binary() -> Result<String, String> {
         "Claude binary not found. Install with: npm install -g @anthropic-ai/claude-code"
             .to_string()
     })
-}
-
-/// Spawn an agent in a PTY
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub(crate) async fn spawn_agent(
-    _app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    pty_config: PtyConfig,
-    mut agent_config: AgentConfig,
-) -> Result<String, String> {
-    agent_config.prompt = agent_config.handoff.prompt(&agent_config.prompt, None)?;
-    // Determine binary path - use provided path, detect by type, or fall back to claude
-    let binary_path = if let Some(ref path) = agent_config.binary_path {
-        let expanded = crate::cli::expand_tilde(path);
-        let p = std::path::Path::new(&expanded);
-        if !p.is_absolute() {
-            return Err("binary_path must be an absolute path".to_string());
-        }
-        if !p.is_file() {
-            return Err("binary_path does not point to an existing file".to_string());
-        }
-        expanded
-    } else if let Some(ref agent_type) = agent_config.agent_type {
-        let detection = detect_agent_binary(agent_type.clone()).await;
-        detection
-            .path
-            .ok_or_else(|| format!("Agent binary '{agent_type}' not found"))?
-    } else {
-        detect_claude_binary().await?
-    };
-
-    let session_id = Uuid::new_v4().to_string();
-    if !pty_config.restored {
-        crate::agent_capabilities::save_root(
-            &state.data_dir,
-            pty_config.tuic_session.as_deref().unwrap_or(&session_id),
-        )?;
-    }
-
-    let attachment_dir =
-        crate::attachments::prepare_session_directory(&state.data_dir, "pty", &session_id)?;
-
-    let spawn_binary_path = binary_path.clone();
-    let spawn_agent_config = agent_config.clone();
-    let spawn_pty_config = pty_config.clone();
-    let state_for_env = state.inner().clone();
-    let session_id_for_env = session_id.clone();
-    let spawn_tuic_session = pty_config.tuic_session.clone();
-    let launch_receipt = Arc::new(Mutex::new(None));
-    let captured_receipt = Arc::clone(&launch_receipt);
-    let (pair, child) = crate::pty::spawn_pty_pair_with_retry_async(
-        PtySize {
-            rows: pty_config.rows,
-            cols: pty_config.cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        },
-        move || {
-            // Build agent command
-            let mut cmd = CommandBuilder::new(crate::windows_launch::resolve_launch_program(
-                &spawn_binary_path,
-                std::env::var_os("PATH").as_deref(),
-            ));
-            crate::pty::sanitize_pty_parent_env(&mut cmd);
-
-            let mut launch_args = Vec::new();
-            if let Some(ref args) = spawn_agent_config.args {
-                launch_args.extend(args.iter().cloned());
-            } else {
-                // Default Claude-style args for backward compatibility
-                if spawn_agent_config.print_mode {
-                    launch_args.push("--print".to_string());
-                }
-
-                if let Some(ref format) = spawn_agent_config.output_format {
-                    launch_args.push("--output-format".to_string());
-                    launch_args.push(format.clone());
-                }
-
-                if let Some(ref model) = spawn_agent_config.model {
-                    launch_args.push("--model".to_string());
-                    launch_args.push(model.clone());
-                }
-
-                // Add prompt
-                launch_args.push(spawn_agent_config.prompt.clone());
-            }
-            let agent_type = spawn_agent_config.agent_type.as_deref().unwrap_or("claude");
-            let final_args = crate::agent_hook_launch::launch_args(
-                agent_type,
-                &spawn_binary_path,
-                &launch_args,
-                &crate::config::config_dir(),
-                &attachment_dir,
-            );
-            crate::launch_instructions::apply_env(
-                &mut cmd,
-                agent_type,
-                &launch_args,
-                &crate::config::config_dir(),
-            );
-            *captured_receipt.lock() = Some(crate::prompt_receipt::PromptReceipt::capture(
-                &spawn_agent_config.prompt,
-                "TUIC spawn_agent",
-                &final_args,
-                spawn_agent_config
-                    .cwd
-                    .as_deref()
-                    .or(spawn_pty_config.cwd.as_deref()),
-                false,
-            ));
-            for arg in final_args {
-                cmd.arg(arg);
-            }
-
-            if let Some(ref cwd) = spawn_agent_config.cwd {
-                cmd.cwd(crate::cli::expand_tilde(cwd));
-            } else if let Some(ref cwd) = spawn_pty_config.cwd {
-                cmd.cwd(crate::cli::expand_tilde(cwd));
-            }
-
-            crate::pty::apply_agent_screen_env(&mut cmd, &spawn_pty_config.env);
-            // Inject env flags (feature flags configured in Settings → Agents)
-            for (key, value) in &spawn_pty_config.env {
-                cmd.env(key, value);
-            }
-            crate::pty::bind_pty_identity(
-                &state_for_env,
-                &mut cmd,
-                &session_id_for_env,
-                spawn_tuic_session.as_deref(),
-            );
-            cmd
-        },
-    )
-    .await?;
-
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| format!("Failed to get PTY writer: {e}"))?;
-
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| format!("Failed to get PTY reader: {e}"))?;
-
-    let mut session_state = crate::state::SessionState {
-        spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
-        ..Default::default()
-    };
-    session_state.seed_configured_agent(agent_config.agent_type.clone());
-    session_state.hook_instrumented = crate::pty::hook_instrumented_for(
-        &crate::config::load_agents_config(),
-        agent_config.agent_type.as_deref(),
-    );
-    state
-        .session_maps
-        .session_states
-        .insert(session_id.clone(), session_state);
-
-    // Store session (master handle kept for resize support)
-    let paused = Arc::new(AtomicBool::new(false));
-    state.session_maps.sessions.insert(
-        session_id.clone(),
-        Mutex::new(PtySession {
-            launch_receipt: launch_receipt.lock().take(),
-            writer: Arc::new(Mutex::new(writer)),
-            master: pair.master,
-            _child: child,
-            paused: paused.clone(),
-            worktree: None,
-            initial_cwd: agent_config.cwd.clone(),
-            cwd: agent_config.cwd.clone(),
-            display_name: None,
-            display_name_is_custom: false,
-            display_name_from_spawn: false,
-            is_remote: false,
-            shell: binary_path.clone(),
-        }),
-    );
-    crate::prompt_receipt::adopt_mcp_instructions(&state, &session_id);
-    state.metrics.total_spawned.fetch_add(1, Ordering::Relaxed);
-    state
-        .metrics
-        .active_sessions
-        .fetch_add(1, Ordering::Relaxed);
-
-    // Create ring buffer and VT log buffer for this session
-    state.session_maps.output_buffers.insert(
-        session_id.clone(),
-        Mutex::new(OutputRingBuffer::new(OUTPUT_RING_BUFFER_CAPACITY)),
-    );
-    state.grid.vt_log_buffers.insert(
-        session_id.clone(),
-        Mutex::new(state.new_vt_log_buffer(
-            pty_config.rows,
-            pty_config.cols,
-            VT_LOG_BUFFER_CAPACITY,
-        )),
-    );
-    state
-        .session_maps
-        .last_output_ms
-        .insert(session_id.clone(), std::sync::atomic::AtomicU64::new(0));
-
-    spawn_reader_thread(
-        reader,
-        paused,
-        session_id.clone(),
-        state.inner().clone(),
-        None,
-    );
-
-    Ok(session_id)
 }
 
 #[cfg(test)]
@@ -1760,9 +1595,52 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
+        const CHILD: &str = "TUIC_BINARY_DETECTION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+            let bin = home.path().join(".local/bin");
+            std::fs::create_dir_all(bin.join("directory")).unwrap();
+            std::fs::write(bin.join("regular-file"), "").unwrap();
+            let output = tuic_ipc::process::background_command(&path)
+                .args([
+                    "--exact",
+                    "agent::tests::direct_agent_binary_path_is_detected_without_using_path_search",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("PATH", &bin)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "detection child failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
         let detected = detect_agent_binary_sync(path.clone());
         assert_eq!(detected.path.as_deref(), Some(path.as_str()));
         assert!(!detected.supports_no_alt_screen);
+
+        for binary in ["", "directory", "missing-file"] {
+            assert_eq!(detect_agent_binary_sync(binary.to_owned()).path, None);
+            assert_eq!(detect_binary_path_only(binary).path, None);
+        }
+        #[cfg(not(windows))]
+        {
+            let expected = dirs::home_dir().unwrap().join(".local/bin/regular-file");
+            for detected in [
+                detect_agent_binary_sync("regular-file".to_owned()),
+                detect_binary_path_only("regular-file"),
+            ] {
+                assert_eq!(detected.path, Some(expected.to_string_lossy().into_owned()));
+            }
+        }
     }
 
     /// The MCP/HTTP detect surface reports KNOWN_AGENT_BINARIES verbatim, so an agent added to

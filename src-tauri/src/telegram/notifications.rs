@@ -9,81 +9,11 @@ pub(super) fn notice(event: &AppEvent, pty: &str) -> Option<String> {
     if entry["ptyId"].as_str()? != pty {
         return None;
     }
-    if !matches!(entry["type"].as_str()?, "done" | "blocked") {
+    if entry["type"].as_str()? != "done" {
         return None;
     }
     let text = entry["text"].as_str()?;
     (!text.is_empty()).then(|| text.to_owned())
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    // Catches: another peer's outcome leaks to the phone, intent becomes a
-    // completed reply, or authored language/whitespace is rewritten.
-    #[tokio::test]
-    async fn notices_keep_bound_authored_language_and_ignore_other_progress() {
-        use crate::telegram::tests::{FakeServer, PEER, setup};
-        use axum::http::StatusCode;
-        let (_dir, paths) = setup();
-        let server = FakeServer::start(vec![
-            (StatusCode::OK, json!({"ok":true,"result":{"message_id":7}})),
-            (StatusCode::OK, json!({"ok":true,"result":{"message_id":8}})),
-        ])
-        .await;
-        let runtime = crate::telegram::tests::outbound_tests::runtime(paths, server.address).await;
-        crate::state::tests_support::insert_dummy_session(&runtime.state, PEER);
-        crate::test_support::agent_session(&runtime.state, PEER, crate::pty::SHELL_IDLE);
-        let state = runtime.state.clone();
-        let (commands, receive) = tokio::sync::mpsc::channel(1);
-        let worker = tokio::spawn(runtime.run(receive));
-        // Let the worker subscribe; a native command reply is the readiness barrier.
-        let (reply, done) = tokio::sync::oneshot::channel();
-        commands
-            .send(crate::telegram::runtime::Command::Update {
-                value: json!({}),
-                reply,
-            })
-            .await
-            .unwrap();
-        done.await.unwrap().unwrap();
-        for (pty, kind) in [
-            ("other", "done"),
-            (PEER, "intent"),
-            (PEER, "done"),
-            (PEER, "blocked"),
-        ] {
-            state
-                .event_bus
-                .send(AppEvent::ProgressRecorded {
-                    repo_path: "repo".into(),
-                    payload: json!({"entry":{"id":7,"ptyId":pty,"type":kind,"text":" Finito.\n"}}),
-                })
-                .unwrap();
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while server.requests().len() < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("runtime did not deliver bound progress");
-        drop(commands);
-        worker.await.unwrap();
-        let (_, session) = state.session_maps.sessions.remove(PEER).unwrap();
-        let mut session = session.lock();
-        session._child.kill().unwrap();
-        session._child.wait().unwrap();
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        for (method, body) in requests {
-            assert!(method.ends_with("sendMessage"));
-            assert_eq!(body["chat_id"], 1111111);
-            assert_eq!(body["text"], " Finito.\n");
-        }
-    }
 }
 
 /// Use the existing registration and allowlisted destination; never register on behalf of a run.
@@ -224,18 +154,12 @@ mod automation_tests {
 
 /// Owner and trigger runs have no registered PTY; use the installed bot and its
 /// existing allowlisted destination, just as workflow Telegram activities do.
-pub(crate) fn workflow_notice(
-    store: crate::workflows::RunStore,
-    run: String,
-    sequence: i64,
-    reason: String,
-) {
+pub(crate) fn workflow_notice(store: crate::workflows::RunStore, run: String, sequence: i64) {
     if let Some(sender) = super::runtime::HANDLE.get() {
         let _ = sender.try_send(super::runtime::Command::WorkflowNotice {
             store,
             run,
             sequence,
-            reason,
         });
     }
 }
@@ -246,12 +170,19 @@ impl super::runtime::Runtime {
         store: &crate::workflows::RunStore,
         run: &str,
         sequence: i64,
-        reason: &str,
     ) {
         if !self.enabled() {
             return;
         }
         let Ok(chat) = self.destination() else { return };
+        // Before the claim: a claimed notice without a text would be lost.
+        let text = match store.escalation_notice(run, sequence) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(source="workflows", %error, "Cannot read workflow Telegram notice");
+                return;
+            }
+        };
         match store.claim_escalation_notice(run, sequence) {
             Ok(true) => {}
             Ok(false) => return,
@@ -260,31 +191,10 @@ impl super::runtime::Runtime {
                 return;
             }
         }
-        let text = format!(
-            "Workflow {run} needs attention: {reason} (event {sequence}). Inspect the run and use the existing operator API to respond."
-        );
         if self.outbound.send(chat, &text, None).await.is_ok()
             && let Err(error) = store.settle_escalation_notice(run, sequence)
         {
             tracing::warn!(source="workflows", %error, "Cannot settle workflow Telegram notice");
         }
     }
-}
-
-/// Loopback transport fixture for cross-module workflow escalation tests.
-#[cfg(all(test, unix))]
-pub(crate) async fn deliver_workflow_notice_for_test(
-    store: &crate::workflows::RunStore,
-    run: &str,
-    sequence: i64,
-    reason: &str,
-) -> Vec<(String, serde_json::Value)> {
-    let (_dir, paths) = crate::telegram::tests::setup();
-    let server = crate::telegram::tests::FakeServer::start(vec![]).await;
-    let mut runtime = crate::telegram::tests::outbound_tests::runtime(paths, server.address).await;
-    // Trigger runs have no registered agent; the bot's configured destination owns delivery.
-    runtime.clear_registration();
-    runtime.workflow_notice(store, run, sequence, reason).await;
-    runtime.workflow_notice(store, run, sequence, reason).await;
-    server.requests()
 }

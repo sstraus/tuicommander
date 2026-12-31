@@ -1,6 +1,7 @@
 import { createSignal, Show } from "solid-js";
 import { randomUuid } from "../../utils/randomId";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { Input } from "../ui/Input";
 import { Textarea } from "../ui/Textarea";
 import type { JsonValue } from "./catalogTypes";
@@ -93,10 +94,14 @@ export function StartRun(props: {
 							<Textarea value={subject()} onInput={(event) => setSubject(event.currentTarget.value)} />
 						</label>
 					</Show>
-					<details class={s.rawRun}>
-						<summary>
-							Limits · {activations()} activations · {concurrency()} concurrent · {minutes()} minutes
-						</summary>
+					<Disclosure
+						class={s.rawRun}
+						summary={
+							<>
+								Limits · {activations()} activations · {concurrency()} concurrent · {minutes()} minutes
+							</>
+						}
+					>
 						<div class={s.startRun}>
 							<label>
 								Max activations
@@ -126,7 +131,7 @@ export function StartRun(props: {
 								/>
 							</label>
 						</div>
-					</details>
+					</Disclosure>
 				</Show>
 			</div>
 		</section>

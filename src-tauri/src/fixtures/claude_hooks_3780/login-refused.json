@@ -1,0 +1,56 @@
+{
+  "missing": [
+    {
+      "session_id": "78586600-22ab-4a99-91a8-de6834d2cb42",
+      "transcript_path": "/Users/recorded.agent/Gits/.tmp/3780-f90b/probe/claude-none/cfg/projects/-Users-recorded-agent-Gits--tmp-3780-f90b-probe-claude-none-ws/78586600-22ab-4a99-91a8-de6834d2cb42.jsonl",
+      "cwd": "/Users/recorded.agent/Gits/.tmp/3780-f90b/probe/claude-none/ws",
+      "prompt_id": "850bd7f8-4a53-4b1a-b682-a0881dd6a364",
+      "permission_mode": "bypassPermissions",
+      "hook_event_name": "UserPromptSubmit",
+      "prompt": "say hi"
+    },
+    {
+      "session_id": "78586600-22ab-4a99-91a8-de6834d2cb42",
+      "transcript_path": "/Users/recorded.agent/Gits/.tmp/3780-f90b/probe/claude-none/cfg/projects/-Users-recorded-agent-Gits--tmp-3780-f90b-probe-claude-none-ws/78586600-22ab-4a99-91a8-de6834d2cb42.jsonl",
+      "cwd": "/Users/recorded.agent/Gits/.tmp/3780-f90b/probe/claude-none/ws",
+      "prompt_id": "850bd7f8-4a53-4b1a-b682-a0881dd6a364",
+      "effort": {
+        "level": "medium"
+      },
+      "model": "claude-opus-5-6",
+      "context_window": {
+        "context_window_size": 1000000
+      },
+      "hook_event_name": "StopFailure",
+      "error": "authentication_failed",
+      "last_assistant_message": "Not logged in · Please run /login"
+    }
+  ],
+  "expired": [
+    {
+      "session_id": "dfa488bb-0da8-44ce-a848-a1c305abf56a",
+      "transcript_path": "/Users/recorded.agent/Gits/.tmp/3780-f90b/probe/claude-expired401/home/projects/-Users-recorded-agent-Gits--tmp-3780-f90b-probe-claude-expired401-ws/dfa488bb-0da8-44ce-a848-a1c305abf56a.jsonl",
+      "cwd": "/Users/recorded.agent/Gits/.tmp/3780-f90b/probe/claude-expired401/ws",
+      "prompt_id": "51d4540d-83f3-44e3-8b92-1696b26a5318",
+      "permission_mode": "bypassPermissions",
+      "hook_event_name": "UserPromptSubmit",
+      "prompt": "say hi"
+    },
+    {
+      "session_id": "dfa488bb-0da8-44ce-a848-a1c305abf56a",
+      "transcript_path": "/Users/recorded.agent/Gits/.tmp/3780-f90b/probe/claude-expired401/home/projects/-Users-recorded-agent-Gits--tmp-3780-f90b-probe-claude-expired401-ws/dfa488bb-0da8-44ce-a848-a1c305abf56a.jsonl",
+      "cwd": "/Users/recorded.agent/Gits/.tmp/3780-f90b/probe/claude-expired401/ws",
+      "prompt_id": "51d4540d-83f3-44e3-8b92-1696b26a5318",
+      "effort": {
+        "level": "medium"
+      },
+      "model": "claude-opus-5-6",
+      "context_window": {
+        "context_window_size": 1000000
+      },
+      "hook_event_name": "StopFailure",
+      "error": "authentication_failed",
+      "last_assistant_message": "Please run /login · API Error: 401 invalid credential"
+    }
+  ]
+}

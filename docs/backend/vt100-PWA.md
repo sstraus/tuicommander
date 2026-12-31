@@ -247,7 +247,8 @@ Removes Claude Code's TUI footer (separator, status bar, permissions line, promp
 
 2. **Prompt line** — starts with `❯`, `>`, `> `
 
-Takes the **higher anchor** (closer to content), extends upward past empty/separator lines, truncates.
+Takes the **higher anchor** (closer to content), extends upward past empty/separator lines and the task list, truncates.
+`keep_tool_results()` then puts back the `⎿` rows that are tool results (`User declined the tool call`, `Interrupted`). Tips and tasks stay cut. Parsers use the cutoff without this step.
 
 ### `write_to_session()` — Slash Mode Tracking
 
@@ -318,7 +319,7 @@ Used for all PTY input: typed characters, escape sequences (arrow keys), control
 
 Renders combined log history + current screen with auto-scroll management.
 
-**Text wrapping strategy:** `reflowDisplayLines()` joins prose rows that the agent hard-wrapped before they reached the phone. It estimates the agent's wrap width from the widest row in a contiguous prose run; `LogLine.cols` provides a lower-bound gate because Claude may wrap near 80 columns inside a much wider PTY. Short lines, paragraph breaks, lists, indented code, and box drawing stay separate. The browser then wraps the joined paragraph once at the phone width. Normal text uses `pre-wrap`; consecutive box-drawing lines stay in scrollable `tableBlock` containers with `white-space: pre` and `overflow-x: auto`. The rendering helpers live in `src/mobile/utils/logLine.ts`.
+**Text wrapping strategy:** `reflowDisplayLines()` first joins exact terminal soft wraps without changing their text. A display-only second pass joins hard-wrapped prompt, response and list-item continuations, including nested items. Two rows join only when the preceding row plus the next word reaches both the run's widest row and the layout edge: `LogLine.cols - 4` for prompts, `min(LogLine.cols - 4, 78)` for other text. This supports prose wrapped near 80 columns inside a wider PTY without treating every longest row as wrap evidence. A new prompt, response or list item starts a separate block. Blank rows, fenced or standalone four-space code, tables, tool results and recognized shell output stay separate. A new prompt or response resets an unmatched fence. Rows with CJK or fullwidth content stay unjoined by the second pass: it does not measure terminal cells or insert spaces into that content. The browser wraps each joined block at the phone width with its content indentation. Normal text uses `pre-wrap`; consecutive box-drawing lines stay in scrollable `tableBlock` containers with `white-space: pre` and `overflow-x: auto`. The rendering helpers live in `src/mobile/utils/logLine.ts`.
 
 **Initialization:**
 1. HTTP fetch: `GET /sessions/{id}/output?format=log`

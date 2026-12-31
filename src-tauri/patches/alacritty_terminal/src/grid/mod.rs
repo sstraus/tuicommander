@@ -390,14 +390,6 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             return;
         }
 
-        // Update display offset when not pinned to active area. A control
-        // scroll adds nothing to history, so a user who is scrolled back must
-        // stay where they are — shifting them would move the viewport under a
-        // buffer that did not grow.
-        if self.display_offset != 0 && source == ScrollSource::Overflow {
-            self.display_offset = min(self.display_offset + positions, self.max_scroll_limit);
-        }
-
         let discarded = positions.saturating_sub(self.max_scroll_limit - self.history_size());
         let evicts_predecessor = region.start == 0
             && source == ScrollSource::Overflow
@@ -437,6 +429,14 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             let screen_lines = self.screen_lines() as i32;
             for i in (region.end.0..screen_lines).rev().map(Line::from) {
                 self.raw.swap(i, i - positions);
+            }
+
+            // Update display offset when not pinned to active area. Only this
+            // branch adds history: a control scroll or a region with fixed top
+            // lines must leave a scrolled-back viewport where it is, or the
+            // offset passes the history size (backport of upstream 32edde84).
+            if self.display_offset != 0 {
+                self.display_offset = min(self.display_offset + positions, self.history_size());
             }
         } else {
             // Rotate lines without moving anything into history.

@@ -66,20 +66,51 @@ or the marker. A failed launch can retain this preparation receipt.
 **Pause** stops scheduled launches; **Resume** enables them. **Run now** works
 while paused, bypasses precheck, obeys capacity and overlap, and leaves the
 scheduled cursor unchanged. A skip receipt is shown as a skip, not as a launch.
-The list shows next-run time and last status; recent history shows saved run
-statuses and reasons. **Delete** asks for confirmation and keeps saved history.
+The list groups automations by health: **Needs attention**, **Overdue**, **Healthy**,
+and **Paused**, with counts and a strip of up to seven recorded outcomes, newest first.
+Select an automation to see its recent runs. The latest failed run appears in a
+highlighted panel above the compact history table. Each history row retains its
+automation name and cause-targeted **Fix** action; the opened row is highlighted. Repair actions wrap to fit a
+phone screen. **Edit** opens its settings.
+Each run shows the automation name, readable outcome and a plain explanation.
+On mobile, tapping an automation in **Needs you** opens the same saved run detail
+from any screen.
+One **Fix** action opens the relevant run configuration, maximum duration, precheck
+repository, or schedule control. When the cause needs investigation, Fix opens the owning
+live session or the saved output and technical error instead. Deleted automations
+never offer Fix, Retry, or a settings editor. On a phone, choose an automation from
+the list to open its detail, and use **Back to automations** to return. Fix does not retry or save changes automatically. **Delete** asks for confirmation and keeps saved history.
 
 Errors stay visible and failed saves retain the draft. **Refresh** retries a
 failed list load. Escape closes the dialog and Tab stays inside it.
 
 ## Needs-you and failure notices
 
-Desktop and phone **Needs you** notices show the last successful run as secondary
-metadata, with compact **Retry** and **Dismiss** actions. Retry uses Run Now.
+When the agent reports that its login is unavailable, the run stops and fails
+before its maximum duration. The notice names the saved profile, for example
+`Login unavailable for saved profile 'Work'. Sign in with that profile, then retry`.
+TUICommander does not sign in, retry the run or change a credential. This works for
+Claude, Codex and ego. An ego login that expires during a run can still wait. Claude needs its native status signals. A run without the
+signal, or with another agent, ends as before, at the latest at its maximum duration.
+
+When a provider error ends the turn of a Claude or Grok agent, the run also stops and
+fails, with the error kind of the agent as its reason, for example
+`The agent ended its turn with an error: rate_limit`. Grok gives no kind, so its reason
+is `unknown`. While TUICommander has a retry due for the error, the run stays open.
+
+Desktop and phone **Needs you** notices have the compact actions **Retry** and
+**Dismiss**. A small × marks a notice that you can dismiss. On the desktop it becomes
+the **Dismiss** button when the pointer or the keyboard focus is on the row; on the
+phone, tap the ×. The desktop also shows the last successful run. Retry uses Run Now.
 Dismiss hides only the displayed run's current attention state; it does not delete
-the run or its history, pause the automation, or hide later failures. A status
-change on the same run makes it eligible for attention again, and a newer run
+the run or its history, pause the automation, or hide later failures. A newer run
 supersedes it. Other open clients refresh after a successful dismissal.
+**Trigger error** means that the automation could not launch its agent, bot or
+workflow. **Run failed** and **Run timed out** mean that the launch succeeded and the
+run then failed or reached its maximum duration. A run that waits for your answer has
+no notice of its own: the question of its agent, bot or workflow is the one item.
+The time on a notice is the saved time when the run failed or timed out. A reload or another device shows the same time.
+Dismissed, replaced and deleted-definition failures leave the Inbox too. Run history is unchanged.
 
 An agent-created run that ends `unknown` (for example the agent went idle after a provider error) sends the creator one `automation_run_unknown` message with `run_id`, `session_id` (the session to resume) and `last_error` (the last output line mentioning an error).
 
@@ -95,7 +126,8 @@ Open a live workflow question from **Agents → Needs you** in the sidebar. For
 history, open the toolbar bell and select **Workflows** to find run events,
 including outcomes after the creator session closes. Select the event to open
 the saved run, including its status, output and owning session. Editing uses the current saved definition, not the historical run snapshot.
-The run stays available after its definition is deleted, with no definition editor. **Open owning
+Opening a run automatically shows its saved detail, name and repository above the history. The complete history loads in newest-first order, with the opened run highlighted in its original chronological position. Refresh reloads the opened run status and full saved output while keeping its detail visible.
+The run stays available after its definition is deleted, with a read-only history notice and no definition editor. **Open owning
 session** is disabled when the session no longer has a terminal tab.
 
 Native alerts use **Notifications** → **Enabled** and the existing **Question**
@@ -191,9 +223,19 @@ tab after confirmed completion** in the Automations editor. The optional boolean
 defaults to `false`. Create and update accept the same field over MCP, HTTP and
 desktop IPC, and store it in `automations.json` and the immutable run snapshot.
 
+A run of an agent is `completed` when the agent reports `done`, its process ends with
+exit code 0, or it ends its turn without a report. A turn counts as ended after 15
+seconds without a new turn; the run changes at the next check, at most 30 seconds later.
+The run stays open while the agent asks a question, runs background work (for Claude also
+a background subagent), has queued input or unread agent mail, or still has a live child
+agent. A refused turn is not an end. A question that the agent reported as blocked stays
+open after its turn ends, until your answer reaches the agent. Mail from other agents still
+wakes it meanwhile and does not close the question. Your answer to a permission dialog does
+not close it either.
+
 Only a positively confirmed `completed` run closes its recorded session through
 the existing session-close path and tab countdown. Failed, unknown, timed-out,
-interrupted and `needs_you` runs do not trigger this option. Idle is not completion.
+interrupted and `needs_you` runs do not trigger this option.
 The option never removes a worktree or branch and never closes sibling sessions
 in an existing checkout. Worktree removal remains a separate explicit
 `cleanup_worktree` action with its existing safety checks.
@@ -206,6 +248,9 @@ lifecycle notices do not count). A line submitted to the run session after
 completion, by a human or a coordinator, means the session was taken over: the
 deferred close is cancelled and the session stays open. The pending close lives
 in memory only; after a restart nothing closes the session.
+
+The close also waits while you have an unsent draft in the terminal of the run. The run
+itself is already completed.
 
 ## Timezone selection
 
@@ -303,3 +348,5 @@ starts/body substitution; the high-water sequence prevents repeated starts from
 captured deliveries; HTTPS prevents credential/data disclosure in transit;
 escaping and data framing keep payload text out of the instruction channel.
 Framing is not a guarantee of model obedience.
+
+Deleting an automation removes its failure from **Needs you**, including Retry. Its saved runs remain readable in run history.

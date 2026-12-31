@@ -22,6 +22,7 @@ export interface HelpPanelProps {
 type HelpView = "main" | "shortcuts" | "legend";
 
 export const HelpPanel: Component<HelpPanelProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [view, setView] = createSignal<HelpView>("main");
 	// Copy the version string to the clipboard (issue #101) — the nightly version
 	// is tedious to transcribe into bug reports, and text selection + Ctrl+C did
@@ -53,13 +54,16 @@ export const HelpPanel: Component<HelpPanelProps> = (props) => {
 			return;
 		}
 
-		registerModal(() => {
-			if (view() !== "main") {
-				setView("main");
-			} else {
-				props.onClose();
-			}
-		});
+		registerModal(
+			() => {
+				if (view() !== "main") {
+					setView("main");
+				} else {
+					props.onClose();
+				}
+			},
+			() => modalRoot,
+		);
 	});
 
 	const subViewTitle = () => {
@@ -76,7 +80,12 @@ export const HelpPanel: Component<HelpPanelProps> = (props) => {
 	return (
 		<Show when={props.visible}>
 			<div class={s.overlay} onClick={props.onClose}>
-				<div class={s.panel} classList={{ [s.panelWide]: view() !== "main" }} onClick={(e) => e.stopPropagation()}>
+				<div
+					ref={modalRoot}
+					class={s.panel}
+					classList={{ [s.panelWide]: view() !== "main" }}
+					onClick={(e) => e.stopPropagation()}
+				>
 					<div class={s.header}>
 						<Show when={view() !== "main"} fallback={<h2>{t("helpPanel.title", "Help")}</h2>}>
 							<Button

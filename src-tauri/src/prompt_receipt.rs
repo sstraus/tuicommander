@@ -27,6 +27,12 @@ pub struct PromptSection {
 pub struct PromptReceipt {
     pub sections: Vec<PromptSection>,
     pub capture_limited: bool,
+    /// The exact task argument, removed from the command that resumes the agent.
+    #[serde(skip)]
+    pub(crate) brief_arg: Option<String>,
+    /// How TUIC launched the agent, for the command that resumes it, or why it is not saved.
+    #[serde(skip)]
+    pub(crate) saved_launch: Option<Result<crate::agent_session::SavedLaunch, &'static str>>,
 }
 
 impl PromptSection {

@@ -108,6 +108,8 @@ export interface AcpConnectionSettlement {
  * so a boolean config option is never rendered even though the wire type allows one.
  */
 export interface AcpCapabilitySnapshot {
+	authentication?: "authenticated" | "needs_login" | "unknown";
+	mcpMissingSessionId?: boolean;
 	protocol: unknown;
 	load: boolean;
 	list: boolean;
@@ -143,6 +145,12 @@ export interface EgoCompactResponse {
 		| { kind: "published_durability_uncertain"; diagnostic: string };
 }
 
+/** `extension`: the compaction has ended. `command`: the agent runs its own `/compact` as `turnId`,
+ * and its `compaction_update` reports the result. */
+export type AcpCompactReceipt =
+	| ({ route: "extension" } & EgoCompactResponse)
+	| { route: "command"; sessionId: AcpSessionId; turnId: AcpTurnId };
+
 export interface AcpTurnSnapshot {
 	turnId: AcpTurnId;
 	state: AcpTurnState;
@@ -151,7 +159,7 @@ export interface AcpTurnSnapshot {
 }
 
 export interface AcpUsageSnapshot {
-	context: unknown | null;
+	context: { used: number; size: number; cost?: { currency: string; amount: number } | null } | null;
 	endTurn: unknown | null;
 }
 
@@ -232,6 +240,8 @@ export interface AcpConnectionSnapshot {
 // ---------------------------------------------------------------------------
 
 export interface AcpAvailableCommand {
+	/** Only `command` is a slash command. */
+	type?: string;
 	name: string;
 	description: string;
 	input?: { hint: string } | null;
@@ -301,10 +311,21 @@ export interface AcpRequestPermissionRequest {
 	description?: string | null;
 	/**
 	 * ACP v2: what the permission is for — `tool_call`, `command`, or a type
-	 * this client has never seen, which gets the generic prompt.
+	 * this client has never seen, which gets the generic prompt. For a
+	 * `tool_call` the backend adds the `rawInput` that an earlier update gave.
 	 */
 	subject?: unknown;
 	options: AcpPermissionOption[];
+	/** `it.straus.tuicommander/mcpCall` holds the {@link AcpMcpCall} that the backend read. */
+	_meta?: Record<string, unknown> | null;
+}
+
+/** The MCP call of a permission request, in one shape for every program. */
+export interface AcpMcpCall {
+	/** Absent when the program does not name the server on its own. */
+	server?: string;
+	tool: string;
+	arguments: Record<string, unknown>;
 }
 
 /**
@@ -404,6 +425,8 @@ export type AcpClientEvent =
 			code?: number;
 			data?: unknown;
 	  }
+	/** A resume asked for before the pause boundary was sent at the boundary and failed. */
+	| { kind: "turnResumeFailed"; error: AcpClientError }
 	| { kind: "permissionRequested"; requestId: AcpHostRequestId; request: AcpRequestPermissionRequest }
 	| {
 			kind: "permissionSettled";

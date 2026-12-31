@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 #[derive(Clone)]
 pub(crate) struct AcceptedReport {
-    report: AgentReport,
+    launch_work_item: Option<crate::bots::work::WorkItemRef>,
+    report: Option<AgentReport>,
     at: u64,
     message_id: String,
     binding: Option<(String, Option<u64>)>,
@@ -22,7 +23,7 @@ pub(crate) struct Reports {
     failed_input: Mutex<HashMap<String, u64>>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub(crate) struct AgentReportView {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,11 +66,13 @@ impl Reports {
                 .session_maps
                 .session_states
                 .get(&pty)
-                .map(|s| s.turn_epoch);
-            (pty, epoch)
+                .map(|s| s.turn_epoch)
+                .unwrap_or(0);
+            (pty, Some(epoch))
         });
         AcceptedReport {
-            report,
+            launch_work_item: None,
+            report: Some(report),
             at: 0,
             message_id: String::new(),
             binding,
@@ -94,25 +97,92 @@ impl Reports {
             .unwrap_or_default()
             .as_millis() as u64;
         accepted.message_id = message_id.into();
+        if let Some(previous) = reports.get(peer)
+            && previous.binding.as_ref().map(|(pty, _)| pty)
+                == accepted.binding.as_ref().map(|(pty, _)| pty)
+            && accepted.report.as_ref().is_some_and(|report| {
+                report.state == ReportState::Progress
+                    && (report.work_item.is_none() || report.work_item == previous.launch_work_item)
+            })
+        {
+            accepted.launch_work_item = previous.launch_work_item.clone();
+        }
         reports.insert(peer.into(), accepted);
     }
 
-    /// Reuse the report's assignment binding; a new PTY input must not inherit an old work item.
+    /// Progress keeps the process assignment unless it names another item.
+    /// Other reports end it; report references retain their input-epoch scope.
+    pub(crate) fn seed_work_item(
+        &self,
+        peer: &str,
+        pty: &str,
+        work_item: Option<&crate::bots::work::WorkItemRef>,
+    ) {
+        if let Some(work_item) = work_item {
+            self.reports
+                .lock()
+                .entry(peer.into())
+                .or_insert_with(|| AcceptedReport {
+                    launch_work_item: Some(work_item.clone()),
+                    report: None,
+                    at: 0,
+                    message_id: String::new(),
+                    binding: Some((pty.into(), None)),
+                });
+        }
+    }
+
+    /// The last typed report of this peer says that it waits.
+    pub(crate) fn last_is_waiting(&self, peer: &str) -> bool {
+        self.reports
+            .lock()
+            .get(peer)
+            .and_then(|accepted| accepted.report.as_ref())
+            .is_some_and(|report| report.state == ReportState::Waiting)
+    }
+
+    /// Retained for the parent's post-mortem notice, not a live ownership claim.
+    pub(crate) fn last_work_item(
+        &self,
+        state: &AppState,
+        peer: &str,
+    ) -> Option<crate::bots::work::WorkItemRef> {
+        let accepted = self.reports.lock().get(peer).cloned()?;
+        Self::current_work_item(state, accepted)
+    }
+
+    fn current_work_item(
+        state: &AppState,
+        accepted: AcceptedReport,
+    ) -> Option<crate::bots::work::WorkItemRef> {
+        if accepted.binding.as_ref().is_some_and(|(pty, epoch)| {
+            epoch.is_some_and(|epoch| {
+                state
+                    .session_maps
+                    .session_states
+                    .get(pty)
+                    .map(|s| s.turn_epoch)
+                    != Some(epoch)
+            })
+        }) {
+            return accepted.launch_work_item;
+        }
+        accepted
+            .report
+            .and_then(|report| report.work_item)
+            .or(accepted.launch_work_item)
+    }
+
+    /// Reuse the assignment binding; a new PTY input must not inherit an old report.
     pub(crate) fn work_item(
         &self,
         state: &AppState,
         peer: &str,
     ) -> Option<crate::bots::work::WorkItemRef> {
         let accepted = self.reports.lock().get(peer).cloned()?;
-        if let Some((pty, epoch)) = accepted.binding {
+        if let Some((pty, _)) = &accepted.binding {
             if state.live_pty_for_peer(peer).as_deref() != Some(pty.as_str())
-                || state
-                    .session_maps
-                    .session_states
-                    .get(&pty)
-                    .map(|s| s.turn_epoch)
-                    .unwrap_or(0)
-                    != epoch.unwrap_or(0)
+                || state.session_maps.exit_codes.contains_key(pty)
             {
                 return None;
             }
@@ -123,7 +193,7 @@ impl Reports {
         {
             return None;
         }
-        accepted.report.work_item
+        Self::current_work_item(state, accepted)
     }
 
     pub(crate) fn view(
@@ -134,7 +204,9 @@ impl Reports {
         snapshot: Option<&crate::state::SessionState>,
     ) -> AgentReportView {
         let mut view = AgentReportView::default();
-        if let Some(accepted) = peer.and_then(|peer| self.reports.lock().get(peer).cloned()) {
+        if let Some(accepted) = peer.and_then(|peer| self.reports.lock().get(peer).cloned())
+            && let Some(report) = accepted.report
+        {
             // Match both the live assignment (PTY) and its submitted-input epoch.
             // An absent initial accumulator is epoch zero, not a timestamp guess.
             view.report_at = Some(accepted.at);
@@ -145,7 +217,7 @@ impl Reports {
                 .as_ref()
                 .is_some_and(|(id, turn)| id == pty && turn.unwrap_or(0) == epoch)
             {
-                view.report = Some(accepted.report);
+                view.report = Some(report);
                 view.report_at = Some(accepted.at);
                 view.report_message_id = Some(accepted.message_id);
             }
@@ -201,6 +273,11 @@ impl Reports {
                     ),
                 "blocked",
                 "report_blocked",
+            ),
+            (
+                snapshot.is_some_and(|s| s.provider_recovery.is_some()),
+                "recovering",
+                "provider_recovery",
             ),
             (
                 snapshot.is_some_and(|s| s.queued_commands > 0),

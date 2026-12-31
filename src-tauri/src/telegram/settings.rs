@@ -86,8 +86,27 @@ pub(crate) fn paths() -> Result<Paths, Error> {
 
 #[cfg(not(test))]
 pub(crate) fn paths() -> Result<Paths, Error> {
-    let home = dirs::home_dir().ok_or(Error::Config)?;
-    Ok(Paths::new(home.join(".config/tuic-telegram")))
+    paths_for(
+        crate::app_instance::current_app_instance(),
+        &crate::config::config_dir(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+/// The default instance keeps the per-user setup that the desktop and the daemon
+/// share. A named instance keeps its setup in its own profile, so it cannot read or
+/// change the bot of the daily app.
+fn paths_for(
+    instance: &crate::app_instance::AppInstance,
+    config_dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<Paths, Error> {
+    let directory = if instance.is_default() {
+        home.ok_or(Error::Config)?.join(".config/tuic-telegram")
+    } else {
+        config_dir.join("telegram")
+    };
+    Ok(Paths::new(directory))
 }
 
 #[derive(Serialize, Deserialize)]

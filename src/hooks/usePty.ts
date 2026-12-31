@@ -68,7 +68,7 @@ export interface QueuedCommand {
 	 */
 	kind: "user_command" | "notice" | "initial_prompt";
 	/** Intentional hold; waiting for idle will not deliver this entry. */
-	held_reason?: "codex_verified_thread_unavailable";
+	held_reason?: "codex_verified_thread_unavailable" | "question_changed";
 	/**
 	 * Steer stops the current request before submitting the selected prompt.
 	 * Absent: this harness does not support forced steering.

@@ -24,7 +24,6 @@
             "dismiss_failure",
             "run",
             "list_runs",
-            "activity_alerts",
             "summary",
             "preview",
             "preview_definition",
@@ -411,7 +410,8 @@
             "request",
             "run",
             "remove",
-            "put"
+            "put",
+            "list"
           ]
         },
         "fields": {
@@ -449,32 +449,6 @@
             "type": "string"
           },
           "description": "Write-only values in names order (put)"
-        },
-        "references": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "name": {
-                "type": "string",
-                "description": "Env var name in the child"
-              },
-              "op": {
-                "type": "string",
-                "description": "op://vault/item/field, resolved now with the 1Password CLI"
-              },
-              "account": {
-                "type": "string",
-                "description": "1Password account shorthand (op only)"
-              }
-            },
-            "required": [
-              "name",
-              "op"
-            ],
-            "additionalProperties": false
-          },
-          "description": "put: resolve references instead of taking values; the reply carries names only"
         },
         "scope": {
           "type": "string",
@@ -703,8 +677,7 @@
       },
       "required": [
         "action"
-      ],
-      "description": " Action-specific requirements (checked by the server before dispatch): [{\"if\":{\"properties\":{\"action\":{\"enum\":[\"submit\",\"force_retry\",\"input\",\"output\",\"status\",\"wait\",\"resize\",\"rename\",\"keep_open\",\"suspend\",\"close\",\"kill\",\"pause\",\"resume\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"session_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"submit\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"input\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"rename\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"name\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"keep_open\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"enabled\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"declare_worktree\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"worktree_path\"]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"input\"}},\"required\":[\"action\"]},\"then\":{\"anyOf\":[{\"required\":[\"input\"]},{\"required\":[\"special_key\"]},{\"required\":[\"pty_description\"]}]}}]"
+      ]
     },
     "agent": {
       "type": "object",
@@ -728,11 +701,12 @@
           "description": "Opaque byte-budget page token; repeat with same action and target. Concatenate chunk values, then parse JSON. Expires after 300s or eviction."
         },
         "action": {
-          "type": "string",
-          "description": "One of: launch, spawn, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, question, help",
+          "description": "One of: launch, spawn, quotas, quota_refresh, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, question, help",
           "enum": [
             "launch",
             "spawn",
+            "quotas",
+            "quota_refresh",
             "list_run_configs",
             "register",
             "list_peers",
@@ -746,7 +720,8 @@
             "task_cancel",
             "question",
             "help"
-          ]
+          ],
+          "type": "string"
         },
         "idempotency_key": {
           "type": "string",
@@ -811,8 +786,7 @@
           "description": "launch: spawn options; cwd/name/keep_open belong to the transaction, not here.",
           "properties": {
             "prompt": {
-              "type": "string",
-              "description": "Task prompt for the agent"
+              "type": "string"
             },
             "pty_description": {
               "type": [
@@ -837,16 +811,14 @@
               "description": "false (default): visible tab, observable via inbox; true: headless, no tab"
             },
             "output_format": {
-              "type": "string",
-              "description": "Output format, e.g. 'json'"
+              "type": "string"
             },
             "agent_type": {
               "type": "string",
               "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"
             },
             "binary_path": {
-              "type": "string",
-              "description": "Override agent binary path"
+              "type": "string"
             },
             "args": {
               "type": "array",
@@ -857,13 +829,11 @@
             },
             "rows": {
               "type": "integer",
-              "description": "Terminal rows",
               "minimum": 1,
               "maximum": 500
             },
             "cols": {
               "type": "integer",
-              "description": "Terminal cols",
               "minimum": 1,
               "maximum": 500
             },
@@ -895,52 +865,36 @@
               "maxLength": 4000
             }
           },
-          "not": {
-            "anyOf": [
-              {
-                "required": [
-                  "action"
-                ]
-              },
-              {
-                "required": [
-                  "name"
-                ]
-              },
-              {
-                "required": [
-                  "keep_open"
-                ]
-              },
-              {
-                "required": [
-                  "cwd"
-                ]
-              },
-              {
-                "required": [
-                  "parent_session_id"
-                ]
-              },
-              {
-                "required": [
-                  "idempotency_key"
-                ]
-              }
-            ]
-          },
           "anyOf": [
             {
               "required": [
                 "prompt"
-              ]
+              ],
+              "properties": {
+                "prompt": {}
+              }
             },
             {
               "required": [
                 "work_item"
+              ],
+              "properties": {
+                "work_item": {}
+              }
+            }
+          ],
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "action",
+                "name",
+                "keep_open",
+                "cwd",
+                "parent_session_id",
+                "idempotency_key"
               ]
             }
-          ]
+          }
         },
         "timeout_ms": {
           "type": "integer",
@@ -1047,7 +1001,7 @@
           "required": [
             "state"
           ],
-          "description": "Optional report; message required. waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress never overrides stage. work_item={source:story|plan|issue|pr|request,id} identifies crew work.",
+          "description": "Optional report; message required. work_item={source:story|plan|issue|pr|request,id} identifies crew work.",
           "properties": {
             "state": {
               "type": "string",
@@ -1234,12 +1188,55 @@
           "description": "Separate engagement note, at most 4000 Unicode characters.",
           "type": "string",
           "maxLength": 4000
+        },
+        "key": {
+          "required": [
+            "owner",
+            "provider",
+            "credential"
+          ],
+          "type": "object",
+          "properties": {
+            "owner": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "credential": {
+              "type": "string"
+            },
+            "profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "connection": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
         "action"
-      ],
-      "description": " Action-specific requirements (checked by the server before dispatch): [{\"if\":{\"properties\":{\"action\":{\"enum\":[\"send\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"to\",\"message\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"subscribe\",\"ack\",\"unsubscribe\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"subscription_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"ack\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"cursor\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"task_get\",\"task_cancel\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"task_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"question\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"question\"]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"launch\"}},\"required\":[\"action\"]},\"then\":{\"oneOf\":[{\"properties\":{\"action\":{},\"launch_id\":{}},\"required\":[\"launch_id\"],\"additionalProperties\":false},{\"properties\":{\"action\":{},\"idempotency_key\":{\"pattern\":\"\\\\S\"},\"parent_session_id\":{},\"name\":{\"pattern\":\"^\\\\S(?:[\\\\s\\\\S]*\\\\S)?$\"},\"keep_open\":{},\"workspace\":{},\"spawn\":{}},\"required\":[\"idempotency_key\",\"parent_session_id\",\"name\",\"keep_open\",\"workspace\",\"spawn\"],\"additionalProperties\":false}]}}]"
+      ]
     },
     "remote": {
       "title": "RemoteAction",
@@ -1278,12 +1275,17 @@
       "properties": {
         "action": {
           "type": "string",
-          "description": "One of: list, add, active, status, branch_integrations, branch_integration, safe_worktrees, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, archived_list, archived_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings, work_item, work_item_act, help",
+          "description": "One of: list, add, active, status, github_issues, pull_requests, pull_request, pull_request_reviews, commit, branch_integrations, branch_integration, safe_worktrees, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, archived_list, archived_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings, work_item, work_item_act, help",
           "enum": [
             "list",
             "add",
             "active",
             "status",
+            "github_issues",
+            "pull_requests",
+            "pull_request",
+            "pull_request_reviews",
+            "commit",
             "branch_integrations",
             "branch_integration",
             "safe_worktrees",
@@ -1442,12 +1444,30 @@
             }
           },
           "additionalProperties": false
+        },
+        "number": {
+          "type": "integer"
+        },
+        "review_id": {
+          "description": "Read one published review by id, otherwise a page of reviews.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "page": {
+          "description": "One-based page, default 1; each page contains at most 100 reviews.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "git_ref": {
+          "type": "string"
+        },
+        "include_diff": {
+          "type": "boolean"
         }
       },
       "required": [
         "action"
-      ],
-      "description": " Action-specific requirements (checked by the server before dispatch): [{\"if\":{\"properties\":{\"action\":{\"enum\":[\"add\",\"branch_integrations\",\"branch_integration\",\"safe_worktrees\",\"worktree_list\",\"worktree_lifecycle\",\"worktree_create\",\"worktree_remove\",\"archived_list\",\"archived_remove\",\"orphan_cleanup_answer\",\"branch_delete\",\"progress_list\",\"get_settings\",\"set_settings\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"path\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"set_settings\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"settings\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"branch_integration\",\"worktree_lifecycle\",\"branch_delete\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"branch\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"orphan_cleanup_answer\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"decision\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"work_item_act\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"operation\"]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"worktree_remove\"}},\"required\":[\"action\"]},\"then\":{\"anyOf\":[{\"required\":[\"branch\"]},{\"required\":[\"worktree_path\"]}]}}]"
+      ]
     },
     "story": {
       "required": [
@@ -1525,6 +1545,10 @@
               "$ref": "#/$defs/StoryPatch"
             }
           ]
+        },
+        "path": {
+          "type": "string",
+          "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
         },
         "plan_id": {
           "type": "string"
@@ -2073,16 +2097,23 @@
       "title": "WorkflowToolAction",
       "description": "The grouped wire contract reuses the service inputs and their owners.",
       "properties": {
+        "input": {
+          "type": "object",
+          "description": "Action payload. The server returns typed field errors for invalid input."
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "action": {
           "type": "string",
           "enum": [
             "neutral"
           ],
           "description": "Select the action. Its required fields are described by the tool; the server validates the complete action contract before dispatch."
-        },
-        "input": {
-          "type": "object",
-          "description": "Action payload. The server returns typed field errors for invalid input."
         }
       },
       "type": "object"
@@ -2266,8 +2297,7 @@
       },
       "required": [
         "action"
-      ],
-      "description": " Action-specific requirements (checked by the server before dispatch): [{\"if\":{\"properties\":{\"action\":{\"enum\":[\"design_start\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"session_id\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"design_stop\",\"design_reload\",\"design_navigate\",\"design_screenshot\",\"design_errors\",\"design_eval\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"repo_path\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"design_navigate\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"url\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"design_eval\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"script\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"tab\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"id\",\"title\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"toast\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"title\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"screenshot\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"id\"]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"tab\"}},\"required\":[\"action\"]},\"then\":{\"oneOf\":[{\"required\":[\"html\"]},{\"required\":[\"url\"]}]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"confirm\"}},\"required\":[\"action\"]},\"then\":{\"anyOf\":[{\"required\":[\"title\"]},{\"required\":[\"proposalId\"]}]}}]"
+      ]
     },
     "custom": {
       "type": "object",
@@ -3560,8 +3590,7 @@
           "type": "boolean",
           "description": "viewport: drop the emulation and return to the tab size"
         }
-      },
-      "description": " Action-specific requirements (checked by the server before dispatch): [{\"if\":{\"properties\":{\"action\":{\"enum\":[\"click\",\"fill\",\"hover\",\"focus\",\"check\",\"select_option\",\"upload\",\"text\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"ref\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"navigate\",\"open\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"url\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"select\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"tab\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"press\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"key\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"type\",\"insert_text\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"text\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"upload\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"paths\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"drag\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"from\",\"to\"]}},{\"if\":{\"properties\":{\"action\":{\"enum\":[\"mouse\"]}},\"required\":[\"action\"]},\"then\":{\"required\":[\"x\",\"y\"]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"viewport\"}},\"required\":[\"action\"]},\"then\":{\"anyOf\":[{\"required\":[\"reset\"]},{\"required\":[\"width\",\"height\"]}]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"fill\"}},\"required\":[\"action\"]},\"then\":{\"anyOf\":[{\"required\":[\"value\"]},{\"required\":[\"secret\"]}]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"eval\"}},\"required\":[\"action\"]},\"then\":{\"anyOf\":[{\"required\":[\"function\"]},{\"required\":[\"script\"]}]}},{\"if\":{\"properties\":{\"action\":{\"const\":\"wait\"}},\"required\":[\"action\"]},\"then\":{\"anyOf\":[{\"required\":[\"text\"]},{\"required\":[\"url\"]},{\"required\":[\"selector\"]},{\"required\":[\"load\"]}]}}]"
+      }
     }
   },
   "validating": {
@@ -3589,7 +3618,6 @@
             "dismiss_failure",
             "run",
             "list_runs",
-            "activity_alerts",
             "summary",
             "preview",
             "preview_definition",
@@ -3976,7 +4004,8 @@
             "request",
             "run",
             "remove",
-            "put"
+            "put",
+            "list"
           ]
         },
         "fields": {
@@ -4014,32 +4043,6 @@
             "type": "string"
           },
           "description": "Write-only values in names order (put)"
-        },
-        "references": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "name": {
-                "type": "string",
-                "description": "Env var name in the child"
-              },
-              "op": {
-                "type": "string",
-                "description": "op://vault/item/field, resolved now with the 1Password CLI"
-              },
-              "account": {
-                "type": "string",
-                "description": "1Password account shorthand (op only)"
-              }
-            },
-            "required": [
-              "name",
-              "op"
-            ],
-            "additionalProperties": false
-          },
-          "description": "put: resolve references instead of taking values; the reply carries names only"
         },
         "scope": {
           "type": "string",
@@ -4433,11 +4436,12 @@
           "description": "Opaque byte-budget page token; repeat with same action and target. Concatenate chunk values, then parse JSON. Expires after 300s or eviction."
         },
         "action": {
-          "type": "string",
-          "description": "One of: launch, spawn, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, question, help",
+          "description": "One of: launch, spawn, quotas, quota_refresh, list_run_configs, register, list_peers, send, inbox, wait, subscribe, ack, unsubscribe, task_get, task_cancel, question, help",
           "enum": [
             "launch",
             "spawn",
+            "quotas",
+            "quota_refresh",
             "list_run_configs",
             "register",
             "list_peers",
@@ -4451,7 +4455,8 @@
             "task_cancel",
             "question",
             "help"
-          ]
+          ],
+          "type": "string"
         },
         "idempotency_key": {
           "type": "string",
@@ -4516,8 +4521,7 @@
           "description": "launch: spawn options; cwd/name/keep_open belong to the transaction, not here.",
           "properties": {
             "prompt": {
-              "type": "string",
-              "description": "Task prompt for the agent"
+              "type": "string"
             },
             "pty_description": {
               "type": [
@@ -4542,16 +4546,14 @@
               "description": "false (default): visible tab, observable via inbox; true: headless, no tab"
             },
             "output_format": {
-              "type": "string",
-              "description": "Output format, e.g. 'json'"
+              "type": "string"
             },
             "agent_type": {
               "type": "string",
               "description": "Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"
             },
             "binary_path": {
-              "type": "string",
-              "description": "Override agent binary path"
+              "type": "string"
             },
             "args": {
               "type": "array",
@@ -4562,13 +4564,11 @@
             },
             "rows": {
               "type": "integer",
-              "description": "Terminal rows",
               "minimum": 1,
               "maximum": 500
             },
             "cols": {
               "type": "integer",
-              "description": "Terminal cols",
               "minimum": 1,
               "maximum": 500
             },
@@ -4600,52 +4600,36 @@
               "maxLength": 4000
             }
           },
-          "not": {
-            "anyOf": [
-              {
-                "required": [
-                  "action"
-                ]
-              },
-              {
-                "required": [
-                  "name"
-                ]
-              },
-              {
-                "required": [
-                  "keep_open"
-                ]
-              },
-              {
-                "required": [
-                  "cwd"
-                ]
-              },
-              {
-                "required": [
-                  "parent_session_id"
-                ]
-              },
-              {
-                "required": [
-                  "idempotency_key"
-                ]
-              }
-            ]
-          },
           "anyOf": [
             {
               "required": [
                 "prompt"
-              ]
+              ],
+              "properties": {
+                "prompt": {}
+              }
             },
             {
               "required": [
                 "work_item"
+              ],
+              "properties": {
+                "work_item": {}
+              }
+            }
+          ],
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "action",
+                "name",
+                "keep_open",
+                "cwd",
+                "parent_session_id",
+                "idempotency_key"
               ]
             }
-          ]
+          }
         },
         "timeout_ms": {
           "type": "integer",
@@ -4752,7 +4736,7 @@
           "required": [
             "state"
           ],
-          "description": "Optional report; message required. waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress never overrides stage. work_item={source:story|plan|issue|pr|request,id} identifies crew work.",
+          "description": "Optional report; message required. work_item={source:story|plan|issue|pr|request,id} identifies crew work.",
           "properties": {
             "state": {
               "type": "string",
@@ -4939,6 +4923,50 @@
           "description": "Separate engagement note, at most 4000 Unicode characters.",
           "type": "string",
           "maxLength": 4000
+        },
+        "key": {
+          "required": [
+            "owner",
+            "provider",
+            "credential"
+          ],
+          "type": "object",
+          "properties": {
+            "owner": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "credential": {
+              "type": "string"
+            },
+            "profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "connection": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "options": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -5029,25 +5057,6 @@
           "if": {
             "properties": {
               "action": {
-                "enum": [
-                  "question"
-                ]
-              }
-            },
-            "required": [
-              "action"
-            ]
-          },
-          "then": {
-            "required": [
-              "question"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "action": {
                 "const": "launch"
               }
             },
@@ -5058,28 +5067,29 @@
           "then": {
             "oneOf": [
               {
+                "additionalProperties": false,
                 "properties": {
                   "action": {},
                   "launch_id": {}
                 },
                 "required": [
                   "launch_id"
-                ],
-                "additionalProperties": false
+                ]
               },
               {
+                "additionalProperties": false,
                 "properties": {
                   "action": {},
                   "idempotency_key": {
                     "pattern": "\\S"
                   },
-                  "parent_session_id": {},
+                  "keep_open": {},
                   "name": {
                     "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
                   },
-                  "keep_open": {},
-                  "workspace": {},
-                  "spawn": {}
+                  "parent_session_id": {},
+                  "spawn": {},
+                  "workspace": {}
                 },
                 "required": [
                   "idempotency_key",
@@ -5088,9 +5098,27 @@
                   "keep_open",
                   "workspace",
                   "spawn"
-                ],
-                "additionalProperties": false
+                ]
               }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "enum": [
+                  "quota_refresh"
+                ]
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "key"
             ]
           }
         }
@@ -5152,12 +5180,17 @@
       "properties": {
         "action": {
           "type": "string",
-          "description": "One of: list, add, active, status, branch_integrations, branch_integration, safe_worktrees, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, archived_list, archived_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings, work_item, work_item_act, help",
+          "description": "One of: list, add, active, status, github_issues, pull_requests, pull_request, pull_request_reviews, commit, branch_integrations, branch_integration, safe_worktrees, worktree_list, worktree_lifecycle, worktree_create, worktree_remove, archived_list, archived_remove, orphan_cleanup_answer, branch_delete, progress_list, get_settings, set_settings, work_item, work_item_act, help",
           "enum": [
             "list",
             "add",
             "active",
             "status",
+            "github_issues",
+            "pull_requests",
+            "pull_request",
+            "pull_request_reviews",
+            "commit",
             "branch_integrations",
             "branch_integration",
             "safe_worktrees",
@@ -5316,6 +5349,25 @@
             }
           },
           "additionalProperties": false
+        },
+        "number": {
+          "type": "integer"
+        },
+        "review_id": {
+          "description": "Read one published review by id, otherwise a page of reviews.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "page": {
+          "description": "One-based page, default 1; each page contains at most 100 reviews.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "git_ref": {
+          "type": "string"
+        },
+        "include_diff": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -5456,6 +5508,94 @@
                   "worktree_path"
                 ]
               }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "github_issues"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "path"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "pull_requests"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "path"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "pull_request"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "number",
+              "path"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "pull_request_reviews"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "number",
+              "path"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "commit"
+              }
+            },
+            "required": [
+              "action"
+            ]
+          },
+          "then": {
+            "required": [
+              "git_ref",
+              "path"
             ]
           }
         }
@@ -5885,6 +6025,10 @@
             "action": {
               "type": "string",
               "const": "backend_status"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "required": [
@@ -5899,6 +6043,10 @@
             "action": {
               "type": "string",
               "const": "open_story_count"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "required": [
@@ -5916,6 +6064,10 @@
             "action": {
               "type": "string",
               "const": "set_backend"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -5937,6 +6089,10 @@
             "action": {
               "type": "string",
               "const": "approve_connector"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -5962,6 +6118,10 @@
             "action": {
               "type": "string",
               "const": "add_idea"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -5977,6 +6137,10 @@
             "action": {
               "type": "string",
               "const": "list_ideas"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "required": [
@@ -5997,6 +6161,10 @@
             "action": {
               "type": "string",
               "const": "update_idea"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6019,6 +6187,10 @@
             "action": {
               "type": "string",
               "const": "create_plan"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6045,6 +6217,10 @@
             "action": {
               "type": "string",
               "const": "update_plan"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6066,6 +6242,10 @@
             "action": {
               "type": "string",
               "const": "list_plans"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6080,6 +6260,10 @@
             "action": {
               "type": "string",
               "const": "list_plan_sources"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "required": [
@@ -6098,6 +6282,10 @@
             "action": {
               "type": "string",
               "const": "add_plan_source"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6115,6 +6303,10 @@
             "action": {
               "type": "string",
               "const": "get_plan"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6132,6 +6324,10 @@
             "action": {
               "type": "string",
               "const": "plan_state"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6149,6 +6345,10 @@
             "action": {
               "type": "string",
               "const": "plan_view"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6164,6 +6364,10 @@
             "action": {
               "type": "string",
               "const": "summary"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "required": [
@@ -6184,6 +6388,10 @@
             "action": {
               "type": "string",
               "const": "filtered_plan_view"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6207,6 +6415,10 @@
             "action": {
               "type": "string",
               "const": "project_story_view"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6231,6 +6443,10 @@
             "action": {
               "type": "string",
               "const": "create_story"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6256,6 +6472,10 @@
             "action": {
               "type": "string",
               "const": "update_story"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6324,6 +6544,10 @@
             "action": {
               "type": "string",
               "const": "list_stories"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6358,6 +6582,10 @@
             "action": {
               "type": "string",
               "const": "add_note"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6378,6 +6606,10 @@
             "action": {
               "type": "string",
               "const": "list_notes"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6399,6 +6631,10 @@
             "action": {
               "type": "string",
               "const": "archive_story"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6421,6 +6657,10 @@
             "action": {
               "type": "string",
               "const": "unarchive_story"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6443,6 +6683,10 @@
             "action": {
               "type": "string",
               "const": "archive_plan"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6465,6 +6709,10 @@
             "action": {
               "type": "string",
               "const": "unarchive_plan"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6483,6 +6731,10 @@
             "action": {
               "type": "string",
               "const": "story_archive_history"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6500,6 +6752,10 @@
             "action": {
               "type": "string",
               "const": "plan_archive_history"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6517,6 +6773,10 @@
             "action": {
               "type": "string",
               "const": "get_story"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6539,6 +6799,10 @@
             "action": {
               "type": "string",
               "const": "available_transitions"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6557,6 +6821,10 @@
             "action": {
               "type": "string",
               "const": "transition_history"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6583,6 +6851,10 @@
             "action": {
               "type": "string",
               "const": "add_dependency"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6611,6 +6883,10 @@
             "action": {
               "type": "string",
               "const": "remove_dependency"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6636,6 +6912,10 @@
             "action": {
               "type": "string",
               "const": "claim"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -6663,6 +6943,10 @@
             "action": {
               "type": "string",
               "const": "transition"
+            },
+            "path": {
+              "type": "string",
+              "description": "Bot callers must select an absolute registered repository path. Other callers use their bound project."
             }
           },
           "additionalProperties": false,
@@ -7321,6 +7605,17 @@
                 "credential_reference": {
                   "type": "string"
                 },
+                "merge_grant": {
+                  "description": "Owner-approved merge authority for this project and exact repository.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/StandingGrant"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "action": {
                   "type": "string",
                   "const": "start_factory"
@@ -7334,7 +7629,7 @@
               ]
             },
             {
-              "description": "Run the plan and story delivery workflow for one story; the same key\nresumes that run instead of starting another.",
+              "description": "Run the plan and story delivery workflow for one story; the same key\nresumes that run instead of starting another. The reviewed commit stays on\na new local branch: nothing is pushed and no pull request is opened,\nunless the Owner turned that on for the Orchestrator in this project.\nThe delivery_limit reply then has `limit.publish: true`; without that\nfield it is off. When on, a start by the Orchestrator pushes the branch and\nopens its pull request, or updates the one named in `pull_request`.\n`publish: false` disables GitHub publication for this run only. Omit it to\nuse the standing permission; true is refused. A `target_branch` still\ngets the commit by a local merge, even with `publish: false`.",
               "type": "object",
               "properties": {
                 "story": {
@@ -7343,9 +7638,44 @@
                 "key": {
                   "type": "string"
                 },
+                "verify_command": {
+                  "description": "Project test command, required when verification is unconfigured and pinned for later runs. Runs in a clean checkout and must install its dependencies; for example [\"sh\",\"-c\",\"pnpm install --frozen-lockfile && pnpm test\"].",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "target_branch": {
+                  "description": "Owner only, on the first start of a project: the local target branch, as in delivery_limit.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pull_request": {
+                  "description": "Bots only, when the Owner allows the publication: correct this open pull request of the repository instead of opening a new one.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/PullRequestCorrection"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "action": {
                   "type": "string",
                   "const": "start_delivery"
+                },
+                "publish": {
+                  "description": "Disable GitHub publication for this run only; never changes the standing grant or local target-branch integration. True is refused; omitted preserves existing behavior.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
                 }
               },
               "additionalProperties": false,
@@ -7358,12 +7688,62 @@
             {
               "type": "object",
               "properties": {
+                "allow": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "verify_command": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": null
+                },
+                "action": {
+                  "type": "string",
+                  "const": "delivery_limit"
+                },
+                "target_branch": {
+                  "description": "Local branch that a delivery merges its reviewed commit into; it is never pushed. Absent keeps the setting, an empty string removes it. Used with allow; publishes a new revision that the Owner must allow.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "expected_revision": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "description": "Displayed publication revision; 0 means not installed. Required when allowing.",
+                  "default": null
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "action"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
                 "story": {
                   "type": "string"
                 },
                 "action": {
                   "type": "string",
                   "const": "delivery_runs"
+                },
+                "include_policy": {
+                  "description": "Include project identity and the standing delivery/publication policy, even with no runs. Bots can read only their own granted project. Default keeps the run-array reply.",
+                  "type": "boolean"
                 }
               },
               "additionalProperties": false,
@@ -7451,6 +7831,11 @@
               "properties": {
                 "run_id": {
                   "type": "string"
+                },
+                "full": {
+                  "description": "MCP only: include the full snapshot and event page instead of progress.",
+                  "type": "boolean",
+                  "default": false
                 },
                 "after_sequence": {
                   "description": "Absent: read from the first event.",
@@ -9763,6 +10148,31 @@
             "limits"
           ]
         },
+        "PullRequestCorrection": {
+          "description": "A delivery that adds one reviewed commit to the branch of an open pull request.",
+          "type": "object",
+          "properties": {
+            "number": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "head": {
+              "description": "The full head commit that the review or the checks examined. Another head refuses the start.",
+              "type": "string"
+            },
+            "findings": {
+              "description": "What to correct, as the review or the failed checks report it.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "number",
+            "head",
+            "findings"
+          ]
+        },
         "EffectKey": {
           "type": "object",
           "properties": {
@@ -10014,6 +10424,13 @@
         {
           "type": "object",
           "properties": {
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
             "input": {
               "$ref": "#/$defs/NeutralAction"
             },

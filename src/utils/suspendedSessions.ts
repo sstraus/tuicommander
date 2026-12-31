@@ -16,6 +16,32 @@ export interface SuspendedSession {
 	name: string | null;
 }
 
+/** The one tab of a session, for every event or list row that announces it. A tab that has the
+ *  same identity but no PTY takes the session: it was suspended, or it was restored here and
+ *  another client opened it first. A second tab would start the conversation twice and replace
+ *  the chosen name with an automatic one. An external tab that counts down to its removal is gone. */
+export function bindSessionTab(sessionId: string, tuicSession?: string | null): string | undefined {
+	const bound = terminalsStore.getTerminalForSession(sessionId);
+	if (bound || !tuicSession) return bound ?? undefined;
+	const id = terminalsStore.getIds().find((candidate) => {
+		const tab = terminalsStore.get(candidate);
+		const closing = tab?.isExternallyCreated && tab.shellState === "exited";
+		return tab?.tuicSession === tuicSession && !tab.sessionId && !closing;
+	});
+	const tab = id && terminalsStore.get(id);
+	if (!tab) return undefined;
+	terminalsStore.setSessionId(id, sessionId);
+	terminalsStore.update(
+		id,
+		tab.suspended
+			? // The shell starts before the agent and must not erase the session id to resume.
+				{ suspended: false, resumePending: tab.agentType !== null }
+			: // The client that opened the PTY types the launch command and closes the tab.
+				{ isExternallyCreated: true, shellState: null, pendingInitCommand: null },
+	);
+	return id;
+}
+
 /** Render the backend record; it remains authoritative across document recreation. */
 export function adoptSuspendedSession(record: SuspendedSession, fontSize: number): string {
 	const existing = terminalsStore.getIds().find((id) => {

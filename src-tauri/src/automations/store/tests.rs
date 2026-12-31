@@ -231,6 +231,7 @@ fn saved_reports_bound_each_stream_and_keep_definition_snapshot_and_launch_point
             &run.id,
             RunStatus::Completed,
             RunDetails {
+                cause_code: None,
                 target_binding: None,
                 task_id: Some("task-1".into()),
                 session_id: Some("session-1".into()),
@@ -586,7 +587,7 @@ fn output_budget_keeps_pty_tail_without_reversing_reports_or_prechecks() {
 }
 
 // Catches: failure pagination hides a trigger, last success comes from another
-// definition, or a successful retry leaves the old failure in Needs you.
+// definition, a skipped tick hides a failure, or a successful retry leaves it in Needs you.
 #[test]
 fn attention_failures_follow_latest_run_and_keep_last_success() {
     let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
@@ -628,20 +629,36 @@ fn attention_failures_follow_latest_run_and_keep_last_success() {
             4,
         )
         .unwrap();
-    let failures = store.attention_failures().unwrap();
+    let failures = store.attention_failures(&[definition()]).unwrap();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].0.id, failed.id);
     assert_eq!(failures[0].0.reason.as_deref(), Some("fixture failure"));
     assert_eq!(failures[0].1, Some(2));
-    let retry = store
+    let skipped = store
         .reserve(&definition(), RunTrigger::Manual, 5)
         .unwrap()
         .unwrap();
-    assert_eq!(store.attention_failures().unwrap().len(), 0);
     store
-        .transition(&retry.id, RunStatus::Completed, RunDetails::default(), 6)
+        .transition(
+            &skipped.id,
+            RunStatus::SkippedPrecheck,
+            RunDetails::default(),
+            6,
+        )
         .unwrap();
-    assert_eq!(store.attention_failures().unwrap().len(), 0);
+    let failures = store.attention_failures(&[definition()]).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0.id, failed.id);
+    assert_eq!(failures[0].1, Some(2));
+    let retry = store
+        .reserve(&definition(), RunTrigger::Manual, 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.attention_failures(&[definition()]).unwrap().len(), 0);
+    store
+        .transition(&retry.id, RunStatus::Completed, RunDetails::default(), 8)
+        .unwrap();
+    assert_eq!(store.attention_failures(&[definition()]).unwrap().len(), 0);
 }
 
 // Catches: dismissing a failure notice hides later distinct failures, accepts a
@@ -693,41 +710,103 @@ fn dismissed_failure_hides_only_that_occurrence() {
     );
     let first = fail(1, "first");
     store.dismiss_attention(&first.id, 10).unwrap();
-    assert_eq!(store.attention_failures().unwrap().len(), 0);
+    assert_eq!(store.attention_failures(&[definition()]).unwrap().len(), 0);
     assert_eq!(store.get(&first.id).unwrap().status, RunStatus::Failed);
     let second = fail(20, "second");
-    let shown = store.attention_failures().unwrap();
+    let shown = store.attention_failures(&[definition()]).unwrap();
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].0.id, second.id);
     assert!(store.dismiss_attention("missing", 30).is_err());
 }
 
-// Catches: dismissing a run's needs-you notice also hiding that run's later failure,
-// because the dismissal flag survives the transition to a terminal failure.
+// Catches: deleted definitions keep an actionable failure, or hiding that failure deletes history.
 #[test]
-fn dismissed_needs_you_notice_does_not_hide_the_same_runs_later_failure() {
-    let (_dir, owner) = owner();
+fn attention_failures_require_an_existing_definition_and_preserve_history() {
+    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let owner = RunOwner::acquire_at(&dir.path().join("runs.sqlite3"), 1).unwrap();
     let store = owner.store();
-    let run = manual(store, 1);
-    store
-        .transition(&run.id, RunStatus::Running, RunDetails::default(), 2)
-        .unwrap();
-    store
-        .transition(&run.id, RunStatus::NeedsYou, RunDetails::default(), 3)
-        .unwrap();
-    store.dismiss_attention(&run.id, 4).unwrap();
-    assert_eq!(
-        store.attention_failures().unwrap(),
-        Vec::<(AutomationRun, Option<i64>)>::new()
+    let definitions = crate::automations::definitions::DefinitionStore::at_path(
+        dir.path().join("automations.json"),
     );
-    store
-        .transition(&run.id, RunStatus::Failed, RunDetails::default(), 5)
-        .unwrap();
-    let shown: Vec<String> = store
-        .attention_failures()
+    let definition = definition();
+    definitions.create(definition.clone()).unwrap();
+    let failed = store
+        .reserve(&definition, RunTrigger::Manual, 1)
         .unwrap()
-        .into_iter()
-        .map(|(failure, _)| failure.id)
-        .collect();
-    assert_eq!(shown, vec![run.id]);
+        .unwrap();
+    store
+        .transition(&failed.id, RunStatus::Failed, RunDetails::default(), 2)
+        .unwrap();
+    let before = store
+        .attention_failures(&definitions.load().unwrap().definitions)
+        .unwrap();
+    definitions.remove(&definition.id).unwrap();
+    let after = store
+        .attention_failures(&definitions.load().unwrap().definitions)
+        .unwrap();
+    let history = store.history(Some(&definition.id), 10, 0).unwrap();
+    assert_eq!(
+        serde_json::json!({
+            "present": before.iter().map(|(run, _)| run.status).collect::<Vec<_>>(),
+            "deleted": after.iter().map(|(run, _)| run.status).collect::<Vec<_>>(),
+            "history": history.iter().map(|run| run.status).collect::<Vec<_>>(),
+            "saved_run_readable": store.get(&failed.id).unwrap().id == failed.id,
+        }),
+        serde_json::json!({
+            "present": ["failed"], "deleted": [], "history": ["failed"],
+            "saved_run_readable": true,
+        }),
+    );
+}
+
+// Catches: a notice without the saved run times, so the client shows its own clock, or an
+// execution timeout or input request reported as a failed launch.
+#[test]
+fn attention_notice_carries_saved_times_and_separates_launch_from_execution() {
+    let notice = |launched: bool, status: RunStatus| {
+        let (_dir, owner) = owner();
+        let store = owner.store();
+        let run = manual(store, 1_000);
+        store.claim_dispatch(&run.id, 2_000).unwrap().unwrap();
+        if launched {
+            let details = RunDetails {
+                session_id: Some("pty-1".into()),
+                ..Default::default()
+            };
+            store
+                .transition(&run.id, RunStatus::Running, details, 3_000)
+                .unwrap();
+        }
+        store
+            .transition(&run.id, status, RunDetails::default(), 9_000)
+            .unwrap();
+        let (failure, last_success) = store.attention_failures(&[definition()]).unwrap().remove(0);
+        let item = serde_json::to_value(crate::boss_attention::automation_item(
+            failure,
+            last_success,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(item["target"]["startedMs"], 2_000);
+        assert_eq!(item["target"]["sinceMs"], 9_000);
+        format!(
+            "{} | {}",
+            item["kind"].as_str().unwrap(),
+            item["title"].as_str().unwrap()
+        )
+    };
+    assert_eq!(
+        [
+            notice(true, RunStatus::TimedOut),
+            notice(true, RunStatus::Failed),
+            notice(false, RunStatus::Failed),
+            notice(false, RunStatus::TimedOut),
+        ],
+        [
+            "run_timed_out | Review › Run timed out",
+            "run_failed | Review › Run failed",
+            "trigger_error | Review › Trigger failed",
+            "trigger_error | Review › Trigger failed",
+        ]
+    );
 }

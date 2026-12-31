@@ -645,3 +645,48 @@ async fn cancelling_a_spaced_write_releases_its_in_flight_quota() {
         "cancelled write retained quota"
     );
 }
+
+// Catches: an opaque host refusal, a countdown rounded down to zero, or a
+// refusal that extends the pause instead of allowing recovery at its deadline.
+#[tokio::test]
+async fn host_backoff_reports_remaining_pause_and_allows_recovery() {
+    let (gw, clock, t) = setup();
+    for _ in 0..3 {
+        t.push_reply(Err(TransportError::Timeout));
+        assert_eq!(
+            gw.execute(current("/rate_limit"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "transport: timed out"
+        );
+    }
+    let expected = |seconds| {
+        format!(
+            "transport: Requests to api.github.com are paused after repeated connection failures; retry in {seconds}s. The next request after this delay will try the network again"
+        )
+    };
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(
+        gw.execute(current("/rate_limit"))
+            .await
+            .unwrap_err()
+            .to_string(),
+        expected(5)
+    );
+    clock.advance(Duration::from_millis(4998));
+    assert_eq!(
+        gw.execute(current("/rate_limit"))
+            .await
+            .unwrap_err()
+            .to_string(),
+        expected(1)
+    );
+    clock.advance(Duration::from_millis(1));
+    t.push_reply(Ok(wire(200, None, None, "recovered")));
+    let response = gw.execute(current("/rate_limit")).await.unwrap();
+    assert_eq!(
+        (response.status, response.body),
+        (200, Bytes::from_static(b"recovered"))
+    );
+}

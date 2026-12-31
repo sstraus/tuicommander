@@ -39,7 +39,7 @@ async fn deletion_with_forgotten_connection_preserves_history_and_retention() {
     assert!(list_at(&path, false).unwrap().is_empty());
     assert_eq!(list_at(&path, true).unwrap().len(), 1);
     assert_eq!(
-        serde_json::to_value(history_at(&path, &bot.id).unwrap().entries).unwrap(),
+        serde_json::to_value(history_at(&path, &bot.id, Some(1)).unwrap().entries).unwrap(),
         serde_json::json!([{
             "seq": 1, "sessionId": "session-1", "createdMs": 2,
             "kind": "needsYou", "reason": "Keep the design decision"

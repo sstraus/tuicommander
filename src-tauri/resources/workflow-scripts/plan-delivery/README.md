@@ -1,9 +1,10 @@
 # Plan delivery script resources
 
-These files contain the exact version-1 Python source for the four saved
+These files contain the exact version-1 Python source for the saved
 `delivery` operations. `implement.py` invokes the implementer, `verify.py` runs
 the configured check command, `review.py` invokes the reviewer, and `deliver.py`
-commits the reviewed changes or returns a refusal. Each file is standalone:
+commits the reviewed changes or returns a refusal. `merge.py` is installed only when the
+project has a local target branch: it merges the reviewed commit into it and never pushes. Each file is standalone:
 execution receives JSON on stdin, writes one versioned result to stdout, and
 uses stderr for diagnostics. The common prelude is repeated to preserve the
 existing source bytes and to avoid a live import from the workspace at runtime.
@@ -12,7 +13,7 @@ them can change files or create a Git commit.
 
 ## Packaging boundary
 
-- Desktop: `src-tauri/tauri.conf.json` lists all four files in `bundle.resources`.
+- Desktop: `src-tauri/tauri.conf.json` lists all five files in `bundle.resources`.
   Tauri places the listed paths under its resource directory. On macOS this is
   `TUICommander.app/Contents/Resources`, included in the app bundle and its
   updater archive. The website's macOS installer extracts that whole archive.
@@ -37,8 +38,8 @@ unit. In the installed layout, the daemon and bridge are at its root beside
 `resources/workflow-scripts/plan-delivery/`. The daemon resolves resources
 relative to its executable, not its working directory or the project.
 
-On first installation of the workflow in a project, the daemon reads all four
-packaged files, checks their version-1 SHA-256 hashes, and captures the UTF-8
+On first installation of the workflow in a project, the daemon reads the four
+packaged files of the default workflow, checks their version-1 SHA-256 hashes, and captures the UTF-8
 source in the ordinary pinned script descriptors. Existing published installs
 and resumed runs do not revisit the files. A partial or corrupted package is
 an error, not a reason to substitute script text. An entirely absent script

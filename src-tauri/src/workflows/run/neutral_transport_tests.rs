@@ -16,7 +16,7 @@ async fn neutral_transport_draft_roundtrip_preserves_mapping_keys_and_project_re
     let (project, _source, definition) = source();
     let path = project
         .path()
-        .canonical_path()
+        .canonicalize_verbatim()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -81,7 +81,7 @@ async fn neutral_transport_catalog_publication_preview_keep_native_authority() {
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonical_path()
+        .canonicalize_verbatim()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -179,12 +179,6 @@ async fn neutral_transport_catalog_publication_preview_keep_native_authority() {
             .iter()
             .any(|d| d["path"] == "/definition/input_bindings/0/value")
     );
-    if std::env::var_os("TUIC_NEUTRAL_FIXTURE_CAPTURE").is_some() {
-        println!(
-            "WER015_AUTHORING_FIXTURE={}",
-            json!({"provenance":"Observed neutral authoring services with internal host.increment fixture; not production native provider or external service evidence","project":path,"catalog":discovered,"draft":draft,"updated_draft":changed,"publication":pinned,"clone":clone,"preview":preview,"validation":validation})
-        );
-    }
 }
 
 // Catches: production host installation misses the existing owner, neutral wait
@@ -196,7 +190,7 @@ async fn neutral_transport_owner_emits_wait_and_result_cursors_and_retains_inspe
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonical_path()
+        .canonicalize_verbatim()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -264,19 +258,6 @@ async fn neutral_transport_owner_emits_wait_and_result_cursors_and_retains_inspe
     )
     .unwrap();
     assert_eq!(page["value"][0]["sequence"], 2);
-    if std::env::var_os("TUIC_NEUTRAL_FIXTURE_CAPTURE").is_some() {
-        let catalog = call(&state, &path, json!({"action":"catalog"})).unwrap();
-        let publication = call(
-            &state,
-            &path,
-            json!({"action":"get_publication","id":id,"revision":1}),
-        )
-        .unwrap();
-        println!(
-            "WER015_ENGINE_FIXTURE={}",
-            json!({"provenance":"Observed real neutral engine ledger with internal host.increment fixture; not production native provider or external service evidence","project":path,"catalog":catalog,"publication":publication,"inspection":finished})
-        );
-    }
 }
 
 fn script_source_request(source: Value) -> Value {
@@ -305,7 +286,7 @@ async fn script_authoring_test_recipe_runs_only_the_published_source_with_scoped
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let root = project.path().canonical_path().unwrap();
+    let root = project.path().canonicalize_verbatim().unwrap();
     let path = root.to_str().unwrap();
     let state = state();
     let owner = RuntimeOwner::acquire(&config.path().join("workflow_runs.sqlite3")).unwrap();
@@ -431,7 +412,7 @@ fn script_source_authoring_pins_exact_versions_after_file_changes() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let root = project.path().canonical_path().unwrap();
+    let root = project.path().canonicalize_verbatim().unwrap();
     let path = root.to_str().unwrap();
     let file = root.join("transform.sh");
     let marker = root.join("unexpected-execution");
@@ -506,7 +487,7 @@ async fn script_source_authoring_reports_http_source_and_contract_refusals() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let root = project.path().canonical_path().unwrap();
+    let root = project.path().canonicalize_verbatim().unwrap();
     std::fs::write(root.join("large.sh"), "#".repeat(32_769)).unwrap();
     std::fs::write(root.join("binary.sh"), [0xff]).unwrap();
     let state = state();
@@ -718,7 +699,7 @@ async fn neutral_publish_returns_the_existing_revision_and_codes_races_as_confli
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonical_path()
+        .canonicalize_verbatim()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -772,7 +753,7 @@ async fn neutral_transport_author_proposes_then_saves_the_digest_it_returned() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
     let (project, source, definition) = source();
-    let path = tuic_ipc::paths::canonical_path(project.path())
+    let path = tuic_ipc::paths::canonicalize_verbatim(project.path())
         .unwrap()
         .to_string_lossy()
         .into_owned();

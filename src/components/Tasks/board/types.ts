@@ -22,7 +22,7 @@ export interface TasksBoardProps {
 	onUpdated?(result: WorkItemActionResult): void;
 	onOpen?(reference: WorkItemRef): void;
 	/** Extra per-card controls supplied by the host; the board does not know what they do. */
-	cardActions?(card: BoardCard): JSX.Element;
+	cardActions?(card: BoardCard, moveItems: (close: () => void) => JSX.Element): JSX.Element;
 }
 export const cardKey = (reference: WorkItemRef): string =>
 	JSON.stringify([reference.providerId, reference.accountId, reference.id]);

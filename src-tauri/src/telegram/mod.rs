@@ -4,11 +4,15 @@ mod backoff;
 mod callbacks;
 mod config;
 mod inbound;
+pub(crate) mod kept;
+#[cfg(test)]
+mod last_sender_tests;
 mod mail;
 mod native;
 mod notifications;
 mod offset;
 mod outbound;
+pub(crate) mod questions;
 pub(crate) mod recent;
 mod registration;
 mod runtime;
@@ -22,7 +26,10 @@ mod tool;
 mod workflow;
 pub(crate) use native::start;
 pub(crate) use notifications::workflow_notice;
-pub(crate) use tool::{definition as tool_definition, handle as handle_tool};
+pub(crate) use tool::{
+    definition as tool_definition, handle as handle_tool,
+    input_requirements as tool_input_requirements,
+};
 pub(crate) use workflow::execute as workflow_execute;
 
 pub(crate) use api::BotApi;
@@ -107,6 +114,3 @@ pub(crate) use notifications::automation_notice;
 
 #[cfg(test)]
 mod streaming_tests;
-
-#[cfg(all(test, unix))]
-pub(crate) use notifications::deliver_workflow_notice_for_test;

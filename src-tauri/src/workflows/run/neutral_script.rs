@@ -4,12 +4,11 @@ mod contract;
 mod descriptor;
 pub(crate) use descriptor::script_descriptor;
 #[cfg(test)]
-mod descriptor_fixture_tests;
-#[cfg(test)]
 mod environment_tests;
 #[cfg(test)]
 mod fixtures;
 mod process;
+pub(super) use process::short_explanation;
 #[cfg(all(test, unix))]
 mod resource_tests;
 #[cfg(test)]
@@ -89,6 +88,15 @@ impl ScriptAdapter {
             }
             Err(reason) => reason,
         };
+        // What the original attempt said about its stop is the evidence to check.
+        // It stays at the end, the part that a short notice shows.
+        let diagnostic = match effect.observation.as_ref().map(|o| &o.outcome) {
+            Some(EffectOutcome::Uncertain { diagnostic: said }) if said.contains(&diagnostic) => {
+                said.clone()
+            }
+            Some(EffectOutcome::Uncertain { diagnostic: said }) => format!("{diagnostic}\n{said}"),
+            _ => diagnostic,
+        };
         EffectObservation {
             outcome: EffectOutcome::Uncertain { diagnostic },
             stopped,
@@ -96,7 +104,7 @@ impl ScriptAdapter {
     }
 
     pub fn original_stopped(&self, effect: &NeutralEffect) -> Result<(), String> {
-        super::check::original_process_gone(&self.runs_db, &owner(effect))
+        original_stopped(&self.runs_db, effect)
     }
 
     pub fn forget_original(&self, effect: &NeutralEffect) {
@@ -109,6 +117,23 @@ impl ScriptAdapter {
         // its actual stop independently when execute_process returns.
         self.reconcile(effect)
     }
+}
+
+/// The step failed before any process entered, even for a mutation.
+pub(super) fn not_started(diagnostic: String) -> EffectObservation {
+    EffectObservation {
+        outcome: EffectOutcome::Completed {
+            result: NeutralResult::Failed { diagnostic },
+        },
+        stopped: true,
+    }
+}
+
+pub(super) fn original_stopped(
+    runs_db: &std::path::Path,
+    effect: &NeutralEffect,
+) -> Result<(), String> {
+    super::check::original_process_gone(runs_db, &owner(effect))
 }
 
 fn owner(effect: &NeutralEffect) -> String {

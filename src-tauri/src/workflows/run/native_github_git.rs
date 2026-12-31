@@ -7,6 +7,13 @@ pub(super) enum Transfer<'a> {
     #[cfg(test)]
     Fetch(&'a str),
     Inspect(&'a str),
+    /// Only the objects of a branch: no ref, tag or `FETCH_HEAD` changes.
+    Objects(&'a str),
+    /// Only the remote-tracking ref of a branch, as `git fetch <remote>` sets it.
+    Track {
+        branch: &'a str,
+        remote: &'a str,
+    },
     Create {
         branch: &'a str,
         commit: &'a str,
@@ -107,6 +114,27 @@ pub(super) fn transfer_args(remote: &str, action: Transfer<'_>) -> Vec<String> {
             "fetch".into(),
             "--no-tags".into(),
             "--depth=1".into(),
+            "--".into(),
+            remote.into(),
+            format!("refs/heads/{branch}"),
+        ],
+        Transfer::Track {
+            branch,
+            remote: name,
+        } => vec![
+            "fetch".into(),
+            "--no-tags".into(),
+            "--no-recurse-submodules".into(),
+            "--no-write-fetch-head".into(),
+            "--".into(),
+            remote.into(),
+            format!("+refs/heads/{branch}:refs/remotes/{name}/{branch}"),
+        ],
+        Transfer::Objects(branch) => vec![
+            "fetch".into(),
+            "--no-tags".into(),
+            "--no-recurse-submodules".into(),
+            "--no-write-fetch-head".into(),
             "--".into(),
             remote.into(),
             format!("refs/heads/{branch}"),

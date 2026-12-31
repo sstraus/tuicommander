@@ -28,12 +28,16 @@ pub(crate) async fn dispatch(
 
 fn action(state: &Arc<AppState>, request: &serde_json::Value) -> Result<serde_json::Value, String> {
     match request["action"].as_str().unwrap_or_default() {
-        "list" => serde_json::to_value(suspended_sessions::list()?).map_err(|e| e.to_string()),
+        "list" => {
+            serde_json::to_value(suspended_sessions::list_ended(state)?).map_err(|e| e.to_string())
+        }
         "resolve_resume" => {
             let input =
                 serde_json::from_value::<crate::session_resume::ResumeRequest>(request.clone())
                     .map_err(|e| e.to_string())?;
-            let resolution = crate::session_resume::resolve(&input);
+            let parent =
+                crate::pty::recorded_pty_parent(state, input.tuic_session.as_deref(), None);
+            let resolution = crate::session_resume::resolve(&input.with_parent(state, parent));
             #[cfg(windows)]
             let resolution = {
                 let shell = crate::pty::resolve_shell(crate::config::load_app_config().shell);
@@ -68,19 +72,43 @@ fn action(state: &Arc<AppState>, request: &serde_json::Value) -> Result<serde_js
             let identity = request["tuicSession"]
                 .as_str()
                 .ok_or("tuicSession is required")?;
-            suspended_sessions::remove(identity)?;
-            state.hibernated_peers.remove(identity);
+            forget(state, identity)?;
             Ok(serde_json::json!({"ok": true}))
         }
         "resume" => {
             let identity = request["tuicSession"]
                 .as_str()
                 .ok_or("tuicSession is required")?;
-            let session_id = crate::session_wake::ensure_live(state, identity)?;
+            let session_id = crate::session_wake::resume_for_user(state, identity)?;
             Ok(serde_json::json!({"ok": true, "session_id": session_id}))
         }
         _ => Err("Unknown suspended session action".into()),
     }
+}
+
+/// End a suspended session for good. Returns false when no suspended session had
+/// this identity, for example because a resume won the lock.
+pub(super) fn forget(state: &Arc<AppState>, identity: &str) -> Result<bool, String> {
+    use crate::launch_service::session::{SUSPENDED_CLOSED, emit_session_closed};
+    // Serialized with resume, so a record ends once: here or in its new PTY.
+    let _guard = state.suspend_lock.lock();
+    let ended = suspended_sessions::list_ended(state)?.remove(identity);
+    // Without a match the record can belong to a resume that is not proven yet.
+    if let Some(record) = &ended {
+        suspended_sessions::remove(identity)?;
+        state.hibernated_peers.remove(identity);
+        crate::pty::publish_suspended_session_end(state, record);
+        emit_session_closed(
+            state,
+            identity,
+            SUSPENDED_CLOSED,
+            record.agent_type.as_deref(),
+        );
+    }
+    if state.live_pty_for_peer(identity).is_none() {
+        super::retire_peer(state, identity, false);
+    }
+    Ok(ended.is_some())
 }
 
 pub(super) async fn action_http(

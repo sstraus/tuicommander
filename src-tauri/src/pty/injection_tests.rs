@@ -674,7 +674,7 @@ fn exited_payload(child: &str) -> serde_json::Value {
 }
 
 #[test]
-fn lifecycle_summary_carries_every_event_in_the_window() {
+fn lifecycle_summary_carries_only_parent_notices_in_the_window() {
     let state = crate::state::tests_support::make_test_app_state();
     let parent = "parent-summary";
     state.push_agent_inbox(
@@ -706,19 +706,7 @@ fn lifecycle_summary_carries_every_event_in_the_window() {
     )
     .expect("a lifecycle-only window must summarize");
 
-    assert!(
-        summary.contains("child agent 8c261794 is now idle"),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("child agent 9d3728a5 exited (exit 0)"),
-        "{summary}"
-    );
-    assert!(
-        !summary.contains("action=inbox"),
-        "a self-acknowledging notice must not send the reader to the inbox: {summary}"
-    );
-    assert_eq!(summary.lines().count(), 1, "must stay one composer line");
+    assert_eq!(summary, "[TUIC] child agent 9d3728a5 exited (exit 0)");
 }
 
 #[test]
@@ -827,7 +815,7 @@ fn oversize_lifecycle_summary_falls_back_to_the_generic_wake() {
                 &format!("tuic-auto-{index}"),
                 &child,
                 index + 1,
-                idle_payload(&child),
+                exited_payload(&child),
             ),
         );
     }
@@ -974,8 +962,13 @@ fn child_idle_stays_in_the_inbox_without_waking_the_parent() {
 }
 
 #[cfg(unix)]
-fn child_awaiting_input(child: &str) -> serde_json::Value {
-    serde_json::json!({"type": "state_change", "state": "awaiting_input", "session_id": child})
+fn child_question(state: &AppState, child: &str) -> serde_json::Value {
+    let mut snapshot = state.session_maps.session_states.get_mut(child).unwrap();
+    snapshot.awaiting_input = true;
+    snapshot.wait_request = Some("question".into());
+    snapshot.question_text = Some("Continue?".into());
+    serde_json::json!({"type":"child_question", "state":"blocked_dialog", "session_id":child,
+        "question_id":"question", "question":"Continue?"})
 }
 
 // Catches: lifecycle notices queued behind a busy parent replayed, one per
@@ -986,7 +979,7 @@ fn queued_question_notice_for_a_closed_child_is_never_typed_into_the_parent() {
     let state = crate::state::tests_support::make_test_app_state();
     let (parent, child) = ("parent-closed-child", "724ab6a4-closed-child");
     let bytes = busy_parent_with_child(&state, parent, child);
-    notify_parent(&state, child, child_awaiting_input(child));
+    notify_parent(&state, child, child_question(&state, child));
     assert_eq!(
         queued_texts(&state, parent).len(),
         1,
@@ -1015,9 +1008,9 @@ fn queued_question_notice_for_a_closed_child_is_never_typed_into_the_parent() {
     flush_pending_injections_blocking(&state, parent);
 
     let written = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-    assert!(
-        !written.contains("is now awaiting_input"),
-        "a question notice for a closed child reached the parent: {written:?}"
+    assert_eq!(
+        written, "",
+        "a question notice for a closed child reached the parent"
     );
     assert_eq!(queued_texts(&state, parent), Vec::<String>::new());
 }
@@ -1031,11 +1024,11 @@ fn repeated_child_question_notices_queue_one_parent_wake_and_exit_supersedes_the
     let (parent, child) = ("parent-repeated-question", "7f7d9f98-repeated-question");
     busy_parent_with_child(&state, parent, child);
     for _ in 0..3 {
-        notify_parent(&state, child, child_awaiting_input(child));
+        notify_parent(&state, child, child_question(&state, child));
     }
     assert_eq!(
         queued_texts(&state, parent),
-        vec!["[TUIC] child agent 7f7d9f98 is now awaiting_input".to_string()]
+        vec!["[TUIC] child agent 7f7d9f98 asks: Continue? — read the child_question mail; keep this attempt open".to_string()]
     );
 
     notify_parent(&state, child, exited_payload(child));
@@ -1043,6 +1036,47 @@ fn repeated_child_question_notices_queue_one_parent_wake_and_exit_supersedes_the
         queued_texts(&state, parent),
         vec!["[TUIC] child agent 7f7d9f98 exited (exit 0)".to_string()]
     );
+}
+
+// Catches: validating a queued child question re-entering the same DashMap shard.
+#[cfg(unix)]
+#[test]
+fn child_question_flush_returns_when_parent_and_child_queues_share_a_shard() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let parent = "same-shard-parent";
+    state
+        .pending_injections
+        .insert(parent.into(), Default::default());
+    let child = {
+        let _parent_queue = state.pending_injections.get_mut(parent).unwrap();
+        (0..65_536)
+            .map(|index| format!("collisio-child-{index}"))
+            .find(|candidate| {
+                matches!(
+                    state.pending_injections.try_get(candidate),
+                    dashmap::try_result::TryResult::Locked
+                )
+            })
+            .expect("a child key sharing the parent's queue shard")
+    };
+    let bytes = busy_parent_with_child(&state, parent, &child);
+
+    notify_parent(&state, &child, child_question(&state, &child));
+    assert_eq!(
+        queued_texts(&state, parent),
+        vec![
+            "[TUIC] child agent collisio asks: Continue? — read the child_question mail; keep this attempt open"
+        ]
+    );
+    state
+        .session_maps
+        .session_states
+        .get_mut(&child)
+        .unwrap()
+        .awaiting_input = false;
+    flush_pending_injections_blocking(&state, parent);
+    assert_eq!(queued_texts(&state, parent), Vec::<String>::new());
+    assert_eq!(*bytes.lock().unwrap(), Vec::<u8>::new());
 }
 
 #[test]
@@ -1596,8 +1630,8 @@ fn a_prompt_that_lands_after_the_warning_closes_the_loop() {
     state.pending_initial_prompts.insert(
         child_id.to_string(),
         crate::state::PendingInitialPrompt {
-            prompt: "review the draft".to_string(),
             notified: true,
+            ..crate::state::PendingInitialPrompt::new("review the draft")
         },
     );
     state
@@ -1669,8 +1703,8 @@ fn unconfirmed_initial_prompt_leaves_pending_and_is_not_retyped() {
     state.pending_initial_prompts.insert(
         child_id.to_string(),
         crate::state::PendingInitialPrompt {
-            prompt: "review the draft".to_string(),
             notified: true,
+            ..crate::state::PendingInitialPrompt::new("review the draft")
         },
     );
     state
@@ -2744,6 +2778,37 @@ fn a_voice_turn_is_held_by_a_confident_question() {
         0,
         "held, not queued"
     );
+}
+
+/// Catches: the spoken answer to a declared question is held like the answer to a
+/// dialog, or it is typed and leaves the question open.
+#[cfg(all(unix, feature = "dictation"))]
+#[test]
+fn a_voice_turn_answers_a_declared_question() {
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    agent_session(&state, "voice-answer", SHELL_IDLE);
+    let bytes = insert_recording_session(&state, "voice-answer");
+    let mut events = state.event_bus.subscribe();
+    state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+        session_id: "voice-answer".into(),
+        parsed: serde_json::json!({"type": "question", "confident": true,
+            "source": "progress-blocked", "prompt_text": "Which colour?"})
+        .into(),
+    });
+    let mut question = || {
+        while let Ok(event) = events.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+        let session = state.session_state_with_shell("voice-answer").unwrap();
+        session.awaiting_input.then_some(session.question_text)
+    };
+    assert_eq!(question(), Some(Some("Which colour?".into())));
+    assert_eq!(
+        write_voice_turn(&state, "voice-answer", "blue"),
+        Ok(VoiceWrite::Written)
+    );
+    assert_eq!(*bytes.lock().unwrap(), b"\x15blue\r");
+    assert_eq!(question(), None);
 }
 
 /// A draft in the composer holds the turn: the Ctrl-U that opens every write
@@ -3823,10 +3888,27 @@ fn unknown_spawn_root_role_refuses_submit_and_mail_wake() {
 #[tokio::test]
 async fn exec_root_agent_exit_clears_identity_and_refuses_submit_and_mail() {
     use std::io::Write;
+    let phase = Arc::new(std::sync::Mutex::new("constructing app state"));
+    let watched_phase = Arc::clone(&phase);
+    let (finished, waiting) = std::sync::mpsc::channel::<()>();
+    let stall_note = std::thread::spawn(move || {
+        if matches!(
+            waiting.recv_timeout(std::time::Duration::from_secs(20)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            eprintln!(
+                "exec-root exit test still in phase after 20 s: {}",
+                *watched_phase.lock().unwrap()
+            );
+        }
+    });
+    let set_phase = |value| *phase.lock().unwrap() = value;
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
     let sid = "exec-root-agent-exit";
+    set_phase("starting foreground identity probe");
     let _probe =
         crate::test_support::ForegroundIdentityProbe::shell_root(state.clone(), sid, "claude");
+    set_phase("refreshing foreground identity");
     assert_eq!(
         refresh_session_agent(&state, sid).as_deref(),
         Some("claude")
@@ -3841,14 +3923,17 @@ async fn exec_root_agent_exit_clears_identity_and_refuses_submit_and_mail() {
             .as_deref(),
         Some("claude")
     );
+    set_phase("checking live submission readiness");
     assert!(
         should_inject_now(&state, sid),
         "the live exec'd agent must receive input"
     );
+    set_phase("starting accumulator and native reader");
     crate::state::AppState::spawn_session_state_accumulator(state.clone());
     _probe.start_reader();
     // The probe's actual cat image exits normally on terminal EOF. The recorded
     // writer remains untouched; use its native master solely to end our process.
+    set_phase("writing native terminal EOF");
     {
         let entry = state.session_maps.sessions.get(sid).unwrap();
         let session = entry.lock();
@@ -3862,11 +3947,13 @@ async fn exec_root_agent_exit_clears_identity_and_refuses_submit_and_mail() {
     // Do not wait for the child while holding the session mutex: the native
     // reader needs that lock before it can drain macOS PTY output and see EOF.
     // Native reader EOF now owns lifecycle publication and process cleanup.
+    set_phase("waiting for native exit and session-state removal");
     while state.session_maps.session_states.contains_key(sid)
         || state.session_maps.sessions.contains_key(sid)
     {
         tokio::task::yield_now().await;
     }
+    set_phase("checking post-exit input rejection");
     assert_eq!(refresh_session_agent(&state, sid), None);
     assert!(!should_inject_now(&state, sid));
     assert!(matches!(
@@ -3876,6 +3963,8 @@ async fn exec_root_agent_exit_clears_identity_and_refuses_submit_and_mail() {
             ..
         }
     ));
+    drop(finished);
+    stall_note.join().unwrap();
 }
 
 /// Catches: concurrent retries both append, or identical text with a new key is discarded.
@@ -4037,6 +4126,241 @@ mod submit_confirmation {
             1,
             "a turn that ran must not get a second Enter"
         );
+    }
+
+    /// Catches: the first prompt of a spawned Codex typed into the composer that
+    /// Codex draws while it still loads, which ends in "Agent input was not
+    /// confirmed" for a prompt that Codex accepts later (#3836-a7d9).
+    #[cfg(unix)]
+    #[test]
+    fn first_codex_prompt_waits_for_the_first_state_report() {
+        replay_first_codex_prompt("codex-first-prompt-3836", false);
+    }
+
+    /// Catches: the 30-second delivery warning ends the wait while a startup dialog
+    /// is open, so the prompt is typed when the dialog closes, before the first
+    /// report of Codex, and is lost (#3851-e996).
+    #[cfg(unix)]
+    #[test]
+    fn first_codex_prompt_waits_for_the_state_report_after_a_startup_dialog() {
+        replay_first_codex_prompt("codex-first-prompt-3851", true);
+    }
+
+    #[cfg(unix)]
+    fn replay_first_codex_prompt(sid: &str, after_dialog: bool) {
+        let (state, bytes) = idle_agent("codex", sid, b"");
+        let silence = state.session_maps.silence_states.get(sid).unwrap().clone();
+        let mut alerts = state.event_bus.subscribe();
+        state.pending_initial_prompts.insert(
+            sid.into(),
+            crate::state::PendingInitialPrompt::new("do the task"),
+        );
+        state
+            .pending_injections
+            .entry(sid.into())
+            .or_default()
+            .push_back(crate::state::PendingInjection::initial_prompt(
+                "do the task",
+            ));
+        let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+            "codex-0.169-stop-hook-continuation-3160.tcap",
+        ))
+        .unwrap();
+        let output: Vec<String> = capture
+            .records
+            .iter()
+            .filter(|record| record.direction == crate::pty_capture::CaptureDirection::Output)
+            .map(|record| String::from_utf8_lossy(&record.data).into_owned())
+            .collect();
+        let first = |report: &str| {
+            output
+                .iter()
+                .position(|chunk| chunk.contains(report))
+                .expect("recorded report")
+        };
+        let idle = first("\x1b]7501;state=idle");
+        let working = first("\x1b]7501;state=working");
+        assert!(idle < working);
+
+        // The composer is on screen, but Codex has reported nothing yet.
+        let (rows, cols) = capture.geometry.unwrap();
+        {
+            let grid = state.grid.vt_log_buffers.get(sid).unwrap();
+            let mut vt = grid.lock();
+            vt.resize(rows, cols);
+            for chunk in &output[..idle] {
+                vt.process(chunk.as_bytes());
+            }
+            assert_eq!(
+                detect_agent_screen_activity(Some("codex"), &vt.screen_rows()),
+                AgentScreenActivity::Ready
+            );
+        }
+        if after_dialog {
+            state
+                .managed_first_run
+                .insert(sid.into(), crate::state::ManagedFirstRun::default());
+            silence.lock().cached_screen_activity = AgentScreenActivity::Ready;
+            {
+                let mut pending = state.pending_initial_prompts.get_mut(sid).unwrap();
+                pending.notified = true;
+                pending.dialog = crate::state::StartupDialogHold::Open;
+            }
+            first_turn::watch_startup_screen(&state, sid);
+            flush_pending_injections_blocking(&state, sid);
+            assert_eq!(String::from_utf8_lossy(&bytes.lock().unwrap()), "");
+            // The composer is stable again; only the report is missing.
+            state.pending_initial_prompts.get_mut(sid).unwrap().dialog =
+                crate::state::StartupDialogHold::ClosedAt(
+                    std::time::Instant::now() - 2 * AGENT_READY_CONFIRM,
+                );
+        }
+        flush_pending_injections_blocking(&state, sid);
+        assert_eq!(String::from_utf8_lossy(&bytes.lock().unwrap()), "");
+        assert_eq!(queued_command_count(&state, sid), 1);
+
+        let mut reader = ChunkProcessor::new(None, None);
+        reader.process_chunk(&output[idle], &silence, sid, &state);
+        std::thread::scope(|scope| {
+            scope.spawn(|| flush_pending_injections_blocking(&state, sid));
+            wait_for_enter(&bytes);
+            reader.process_chunk(&output[working], &silence, sid, &state);
+        });
+        let written = String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
+        assert_eq!(written.matches("do the task").count(), 1, "{written:?}");
+        assert_eq!(confirmation_toasts(&mut alerts), 0, "false failure toast");
+        assert!(!state.pending_initial_prompts.contains_key(sid));
+    }
+
+    /// Catches: a wrapped status line makes the ready composer of a Codex child look
+    /// like an unread startup screen, so its first prompt is never typed and a false
+    /// question appears (#3869-8477).
+    #[cfg(unix)]
+    #[test]
+    fn first_codex_prompt_is_typed_above_a_wrapped_footer() {
+        let three_rows = json_fixture_rows("codex-0.180.0-three-row-footer-3869.json");
+        type_first_prompt_after_idle_report("codex", &three_rows);
+        type_first_prompt_after_idle_report("codex", &with_a_fourth_footer_row(&three_rows));
+    }
+
+    /// Catches: a ready composer that the OpenCode adapter does not read counts as a
+    /// startup dialog, so the first prompt is refused after the idle report and a
+    /// false question appears (#3872-991a).
+    #[cfg(unix)]
+    #[test]
+    fn first_opencode_prompt_is_typed_when_its_composer_is_not_read() {
+        let mut rows = json_fixture_rows("opencode-2.5.1-mini-composer-3872.json");
+        // Constructed: a status row that the adapter does not read.
+        *rows.last_mut().unwrap() = "Build · m1 · Fake · ctrl+p".to_owned();
+        type_first_prompt_after_idle_report("opencode", &rows);
+    }
+
+    /// A quiet child of `agent` whose screen `rows` show a ready composer: no
+    /// question, and the queued first prompt is typed once after an idle report.
+    #[cfg(unix)]
+    fn type_first_prompt_after_idle_report(agent: &str, rows: &[String]) {
+        let sid = "first-prompt-after-idle-report";
+        let (state, bytes) = idle_agent(agent, sid, b"");
+        let silence = state.session_maps.silence_states.get(sid).unwrap().clone();
+        let mut events = state.event_bus.subscribe();
+        state.managed_first_run.insert(
+            sid.into(),
+            crate::state::ManagedFirstRun {
+                expects_first_turn: true,
+                ..Default::default()
+            },
+        );
+        state.pending_initial_prompts.insert(
+            sid.into(),
+            crate::state::PendingInitialPrompt::new("do the task"),
+        );
+        state
+            .pending_injections
+            .entry(sid.into())
+            .or_default()
+            .push_back(crate::state::PendingInjection::initial_prompt(
+                "do the task",
+            ));
+        let screen = {
+            let grid = state.grid.vt_log_buffers.get(sid).unwrap();
+            let mut vt = grid.lock();
+            vt.resize(24, 132);
+            vt.process(format!("\x1b[2J\x1b[H{}", rows.join("\r\n")).as_bytes());
+            vt.screen_rows()
+        };
+        {
+            let mut silence = silence.lock();
+            silence.cached_screen_activity = detect_agent_screen_activity(Some(agent), &screen);
+            silence.last_output_at = std::time::Instant::now() - SILENCE_QUESTION_THRESHOLD;
+        }
+
+        first_turn::watch_startup_screen(&state, sid);
+
+        let mut reader = ChunkProcessor::new(None, None);
+        reader.process_chunk(
+            &format!("\x1b]7501;state=idle:app={agent}\x1b\\"),
+            &silence,
+            sid,
+            &state,
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| flush_pending_injections_blocking(&state, sid));
+            wait_for_enter(&bytes);
+            reader.process_chunk(
+                &format!("\x1b]7501;state=working:app={agent}\x1b\\"),
+                &silence,
+                sid,
+                &state,
+            );
+        });
+        let written = String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
+        assert_eq!(written.matches("do the task").count(), 1, "{written:?}");
+        assert!(!state.pending_initial_prompts.contains_key(sid));
+        let questions: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                crate::state::AppEvent::PtyParsed { parsed, .. }
+                    if parsed["type"] == "question" =>
+                {
+                    Some(parsed["prompt_text"].to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(questions, Vec::<String>::new());
+    }
+
+    /// Catches: a Codex that never reports its state waits 30 seconds for its first
+    /// prompt, or a Codex that reports does not wait (#3836-a7d9).
+    #[test]
+    fn only_a_codex_that_reports_its_state_holds_the_first_prompt() {
+        let held = [
+            "codex-0.159-long-brief-swallowed-enter.tcap",
+            "codex-headless-short-20261008.tcap", // 0.160.0
+            "codex-enforced-open-2075.tcap",      // 0.162.1
+            "codex-enforced-hook-idle-2075.tcap", // 0.163.0
+            "codex-0.169-stop-hook-continuation-3160.tcap",
+            "codex-0.180.0-login-rejected-3780.tcap",
+        ]
+        .map(|name| {
+            let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(name)).unwrap();
+            let (rows, cols) = capture.geometry.unwrap_or((41, 128));
+            let mut vt = VtLogBuffer::new(rows, cols, 1000);
+            let banner = capture
+                .records
+                .iter()
+                .filter(|record| record.direction == crate::pty_capture::CaptureDirection::Output)
+                .find_map(|record| {
+                    vt.process(&record.data);
+                    let screen = vt.screen_rows();
+                    screen
+                        .iter()
+                        .any(|row| row.contains("OpenAI Codex"))
+                        .then_some(screen)
+                })
+                .expect("recorded start banner");
+            codex_banner_reports_start(&banner)
+        });
+        assert_eq!(held, [false, false, false, true, true, true]);
     }
 
     /// Catches: a Claude hook busy that is gone again (Stop hook ran) before the
@@ -4406,12 +4730,7 @@ fn queued_user_reply_resumes_progress_blocked_in_fifo_order() {
             crate::state::tests_support::apply_replay_event(&state, &event);
         }
         assert!(
-            !state
-                .session_maps
-                .session_states
-                .get(sid)
-                .unwrap()
-                .awaiting_input,
+            !state.session_state_with_shell(sid).unwrap().awaiting_input,
             "a delivered user reply retracts the progress-owned wait"
         );
         flush_pending_injections_blocking(&state, sid);
@@ -4423,8 +4742,8 @@ fn queued_user_reply_resumes_progress_blocked_in_fifo_order() {
     }
 }
 
-/// Catches: allowing a progress reply also bypasses a native question, a draft,
-/// an uncertain delivery, or an older server notice at the shared FIFO head.
+/// Catches: allowing a progress reply also bypasses a native question, a draft
+/// or an uncertain delivery.
 #[cfg(unix)]
 #[test]
 fn queued_progress_reply_preserves_other_delivery_gates() {
@@ -4433,8 +4752,6 @@ fn queued_progress_reply_preserves_other_delivery_gates() {
         "native_before_progress",
         "draft",
         "uncertain",
-        "notice",
-        "initial_prompt",
         "unconfirmed",
     ] {
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
@@ -4475,18 +4792,6 @@ fn queued_progress_reply_preserves_other_delivery_gates() {
                     .lock()
                     .injection_delivery_uncertain = true
             }
-            "notice" | "initial_prompt" => {
-                let head = if gate == "notice" {
-                    crate::state::PendingInjection::notice("older server notice")
-                } else {
-                    crate::state::PendingInjection::initial_prompt("older task prompt")
-                };
-                state
-                    .pending_injections
-                    .entry(sid.into())
-                    .or_default()
-                    .push_back(head);
-            }
             "unconfirmed" => state
                 .session_maps
                 .silence_states
@@ -4502,12 +4807,7 @@ fn queued_progress_reply_preserves_other_delivery_gates() {
             "{gate} must still block delivery"
         );
         assert!(
-            state
-                .session_maps
-                .session_states
-                .get(sid)
-                .unwrap()
-                .awaiting_input,
+            state.session_state_with_shell(sid).unwrap().awaiting_input,
             "{gate} must not clear the outstanding wait"
         );
         assert_eq!(
@@ -4678,6 +4978,42 @@ fn steer_interrupts_each_working_harness_before_delivering_owner_text() {
         let remaining = list_queued_commands(&state, sid);
         assert_eq!(remaining.len(), 1, "{agent}");
         assert_eq!(remaining[0].text, "older", "{agent}");
+    }
+}
+
+// Catches: urgent mail or queued Send now writes Escape instead of ego's
+// negotiated busy steer, revoking the interrupted turn's background wake.
+#[cfg(unix)]
+#[test]
+fn ego_busy_steer_uses_negotiated_control_enter() {
+    for user_command in [false, true] {
+        let state = crate::state::tests_support::make_test_app_state();
+        let sid = "ego-busy-steer";
+        busy_agent_session(&state, sid);
+        {
+            let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
+            session.agent_type = Some("ego".into());
+            session.agent_state = Some("working".into());
+        }
+        // ego's reedline KittyProtocolGuard enables DISAMBIGUATE_ESCAPE_CODES.
+        let mut vt = VtLogBuffer::new(24, 80, 1000);
+        vt.process(b"\x1b[>1u");
+        state.grid.vt_log_buffers.insert(sid.into(), Mutex::new(vt));
+        let bytes = insert_recording_session(&state, sid);
+        let result = if user_command {
+            enqueue_user_command(&state, sid, "owner correction", None).unwrap();
+            let id = list_queued_commands(&state, sid)[0].id;
+            send_queued_command_now(&state, sid, id).map(|_| ())
+        } else {
+            deliver_interrupting_mail(&state, sid, "owner correction").map_err(str::to_string)
+        };
+        assert_eq!(result, Ok(()), "user_command={user_command}");
+        assert_eq!(
+            *bytes.lock().unwrap(),
+            b"\x15owner correction\x1b[13;5u",
+            "user_command={user_command}"
+        );
+        assert!(list_queued_commands(&state, sid).is_empty());
     }
 }
 
@@ -5205,66 +5541,6 @@ fn send_now_delivers_a_compose_command_to_an_agent_that_refused_its_turn() {
     assert!(list_queued_commands(&state, sid).is_empty());
 }
 
-/// Catches: the busy-to-idle edge of a refused turn (ego `error=` then
-/// `state=error`) tells the parent its child is "idle", so the parent never
-/// learns that the child failed or why (#3013-b714).
-#[tokio::test]
-async fn a_refused_turn_tells_the_parent_error_with_the_message() {
-    let state = Arc::new(crate::state::tests_support::make_test_app_state());
-    let child = "ego-refused-child";
-    let parent = "ego-refused-parent";
-    busy_agent_session(&state, child);
-    state
-        .session_maps
-        .session_states
-        .get_mut(child)
-        .unwrap()
-        .agent_type = Some("ego".into());
-    state
-        .session_maps
-        .session_parent
-        .insert(child.to_string(), parent.to_string());
-    state.agent_inbox.entry(parent.to_string()).or_default();
-    // The reader parses OSC frames through the session's terminal grid.
-    state
-        .grid
-        .vt_log_buffers
-        .insert(child.into(), Mutex::new(VtLogBuffer::new(30, 100, 1000)));
-    let silence = state
-        .session_maps
-        .silence_states
-        .get(child)
-        .unwrap()
-        .clone();
-    let mut processor = ChunkProcessor::new(None, None);
-    // Wire shape of a refused ego turn: native busy, the message, then error.
-    processor.process_chunk("\x1b]7770;state=busy\x07", &silence, child, &state);
-    processor.process_chunk(
-        "\x1b]7770;error=the history carries x, this model refuses it\x07\x1b]7770;state=error\x07",
-        &silence,
-        child,
-        &state,
-    );
-
-    let notices: Vec<serde_json::Value> = state
-        .agent_inbox
-        .get(parent)
-        .unwrap()
-        .iter()
-        .map(|m| serde_json::from_str(&m.content).unwrap())
-        .collect();
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert_eq!(notices[0]["state"], "error", "{notices:?}");
-    assert_eq!(
-        notices[0]["error"],
-        "the history carries x, this model refuses it"
-    );
-    assert_eq!(
-        describe_lifecycle_payload(child, &notices[0]),
-        "child agent ego-refu refused its turn (error): the history carries x, this model refuses it"
-    );
-}
-
 /// Story 3015. Catches: TUIC's own mail wake (its echo moves the output ring)
 /// or the busy hook of the previous turn read as the turn the mail started.
 #[test]
@@ -5373,11 +5649,11 @@ fn initial_prompt_timeout_notice_reaches_a_parent_whose_identity_differs_from_it
     }
 }
 
-// Catches either parent route treating a Codex completion notice as permission to type
+// Catches either parent route treating a Codex exit notice as permission to type
 // or treating that notice as an acknowledgement of the original lifecycle mail.
 #[cfg(unix)]
 #[test]
-fn codex_automatic_child_completion_stays_unread_without_pty_writes() {
+fn codex_automatic_child_exit_stays_unread_without_pty_writes() {
     for orchestrator in [false, true] {
         let state = crate::state::tests_support::make_test_app_state();
         let child = "codex-lifecycle-child";
@@ -5397,18 +5673,671 @@ fn codex_automatic_child_completion_stays_unread_without_pty_writes() {
         if orchestrator {
             state.orchestrator_peers.insert(parent.into());
         }
-        let payload =
-            serde_json::json!({"type":"state_change", "state":"completed", "turn_epoch":7});
+        let payload = exited_payload(child);
         let dispatch = enqueue_state_change_to_parent(&state, child, payload.clone()).unwrap();
         dispatch_parent_lifecycle(&state, dispatch);
         reevaluate_orchestrator_mail_wake(&state, parent);
         assert!(
             bytes.lock().unwrap().is_empty(),
-            "child completion wrote to the Codex PTY"
+            "child exit wrote to the Codex PTY"
         );
         assert_eq!(
             state.agent_inbox.get(parent).unwrap()[0].content,
             payload.to_string()
         );
+    }
+}
+
+/// N2 parent-delivery seam: a pending mail must not hide an explicit refusal.
+#[cfg(unix)]
+#[tokio::test]
+async fn blocked_child_reporting_queued_refusal_retries_then_reports() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().to_owned());
+    let state = Arc::new(crate::state::tests_support::make_test_app_state_in(
+        root.path(),
+    ));
+    let child = "queued-refusal-child";
+    let bytes = insert_recording_session(&state, child);
+    agent_session(&state, child, SHELL_IDLE);
+    state
+        .session_maps
+        .session_parent
+        .insert(child.into(), "parent".into());
+    state.peer_agents.insert(
+        child.into(),
+        crate::state::PeerAgent {
+            tuic_session: child.into(),
+            mcp_session_id: "fixture".into(),
+            name: "worker".into(),
+            project: None,
+            registered_at: 1,
+        },
+    );
+    state.pending_injections.insert(
+        child.into(),
+        std::collections::VecDeque::from([crate::state::PendingInjection::notice(PEER_MAIL_WAKE)]),
+    );
+    // A provider backoff flag must not bypass the existing refused-turn retry.
+    state
+        .session_maps
+        .session_states
+        .get_mut(child)
+        .unwrap()
+        .rate_limited = true;
+    // Input to this delivery seam is the published refused-turn snapshot, not parser text.
+    state
+        .session_maps
+        .session_states
+        .get_mut(child)
+        .unwrap()
+        .agent_error = true;
+    state
+        .session_maps
+        .session_states
+        .get_mut(child)
+        .unwrap()
+        .last_error = Some("Connection lost mid-response".into());
+    let reports = || {
+        state.agent_inbox.get("parent").map_or(Vec::new(), |mail| {
+            mail.iter()
+                .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+                .filter(|m| m["type"] == "child_report")
+                .collect::<Vec<_>>()
+        })
+    };
+    crate::agent_health::report_stops(&state, 0, &mut || Some(vec![]));
+    crate::agent_health::report_stops(&state, 60_000, &mut || Some(vec![]));
+    wait_for_injection_queue();
+    assert_eq!(
+        reports()
+            .iter()
+            .map(|r| (r["state"].clone(), r["recovery"].clone()))
+            .collect::<Vec<_>>(),
+        vec![(serde_json::json!("error"), serde_json::json!("retry"))]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bytes.lock().unwrap())
+            .matches("continue")
+            .count(),
+        1
+    );
+    // Refusal after that one retry, while the parent mail is still queued.
+    state
+        .session_maps
+        .shell_states
+        .get(child)
+        .unwrap()
+        .store(SHELL_IDLE, std::sync::atomic::Ordering::Release);
+    state
+        .session_maps
+        .session_states
+        .get_mut(child)
+        .unwrap()
+        .agent_error = true;
+    crate::agent_health::report_stops(&state, 61_000, &mut || Some(vec![]));
+    crate::agent_health::report_stops(&state, 76_000, &mut || Some(vec![]));
+    wait_for_injection_queue();
+    assert_eq!(
+        reports()
+            .iter()
+            .map(|r| r["recovery"].clone())
+            .collect::<Vec<_>>(),
+        vec![serde_json::json!("retry"), serde_json::json!("exhausted")]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bytes.lock().unwrap())
+            .matches("continue")
+            .count(),
+        1
+    );
+}
+
+/// N2 identity handoff: a process exit must respect the resumed peer's RESULT.
+#[cfg(unix)]
+#[tokio::test]
+async fn blocked_child_reporting_resumed_result_suppresses_dead_report() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().to_owned());
+    let state = Arc::new(crate::state::tests_support::make_test_app_state_in(
+        root.path(),
+    ));
+    insert_recording_session(&state, "new-pty");
+    agent_session(&state, "new-pty", SHELL_IDLE);
+    state
+        .session_maps
+        .live_pty_by_tuic_session
+        .insert("stable-child".into(), "new-pty".into());
+    state
+        .session_maps
+        .session_parent
+        .insert("new-pty".into(), "parent".into());
+    state
+        .session_maps
+        .session_parent
+        .insert("stable-child".into(), "parent".into());
+    state.peer_agents.insert(
+        "stable-child".into(),
+        crate::state::PeerAgent {
+            tuic_session: "stable-child".into(),
+            mcp_session_id: "fixture".into(),
+            name: "worker".into(),
+            project: None,
+            registered_at: 1,
+        },
+    );
+    state.push_agent_inbox(
+        "parent",
+        crate::state::AgentMessage {
+            id: "result".into(),
+            from_tuic_session: "stable-child".into(),
+            from_name: "worker".into(),
+            content: "RESULT finished".into(),
+            timestamp: 1,
+            report: None,
+            delivered_via_channel: false,
+        },
+    );
+    // The reader's exit path unbinds the stable peer before it publishes the exit.
+    // Without a session entry the publication runs on this thread.
+    state.session_maps.sessions.remove("new-pty");
+    mark_session_exited("new-pty", &state);
+    wait_for_injection_queue();
+    let reports: Vec<_> = state
+        .agent_inbox
+        .get("parent")
+        .unwrap()
+        .iter()
+        .filter(|m| m.content.contains("child_report"))
+        .map(|m| m.content.clone())
+        .collect();
+    assert_eq!(reports, Vec::<String>::new());
+}
+
+/// F1: the production reader preserves report identity through EOF and teardown.
+#[tokio::test]
+async fn blocked_child_reporting_reader_exit_preserves_identity() {
+    for (result, caller_stop, expected) in [(false, false, 1), (true, false, 0), (false, true, 0)] {
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let sid = "reader-child";
+        let peer = "stable-reader-child";
+        agent_session(&state, sid, SHELL_BUSY);
+        state.bind_live_pty(peer, sid);
+        state
+            .session_maps
+            .session_parent
+            .insert(sid.into(), "parent".into());
+        // Mail is addressed by stable identity, so its parent edge must use it too.
+        state
+            .session_maps
+            .session_parent
+            .insert(peer.into(), "parent".into());
+        if result {
+            state.push_agent_inbox(
+                "parent",
+                crate::state::AgentMessage {
+                    id: "result".into(),
+                    from_tuic_session: peer.into(),
+                    from_name: "worker".into(),
+                    content: "RESULT finished".into(),
+                    timestamp: 1,
+                    report: None,
+                    delivered_via_channel: false,
+                },
+            );
+        }
+        if caller_stop {
+            state
+                .session_maps
+                .exit_reasons
+                .insert(sid.into(), "killed".into());
+        }
+        let mut inbox = state.subscribe_agent_inbox("parent");
+        spawn_reader_thread(
+            Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+            Arc::new(AtomicBool::new(false)),
+            sid.into(),
+            state.clone(),
+            Some(peer.into()),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let exited = state.agent_inbox.get("parent").is_some_and(|mail| {
+                    mail.iter().any(|message| {
+                        serde_json::from_str::<serde_json::Value>(&message.content)
+                            .is_ok_and(|value| value["state"] == "exited")
+                    })
+                });
+                if exited {
+                    break;
+                }
+                inbox.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("reader must publish its exit");
+        let reports: Vec<serde_json::Value> = state
+            .agent_inbox
+            .get("parent")
+            .unwrap()
+            .iter()
+            .filter_map(|message| serde_json::from_str(&message.content).ok())
+            .filter(|value: &serde_json::Value| value["type"] == "child_report")
+            .collect();
+        assert_eq!(
+            reports.len(),
+            expected,
+            "result={result}, caller_stop={caller_stop}: {reports:?}"
+        );
+        if expected == 1 {
+            assert_eq!(
+                (
+                    reports[0]["state"].clone(),
+                    reports[0]["tuic_session"].clone()
+                ),
+                (serde_json::json!("dead"), serde_json::json!(peer))
+            );
+        }
+    }
+}
+
+// N2: raw lifecycle mail remains readable without a second parent turn.
+#[test]
+fn child_event_dispatch_retains_raw_mail_and_types_only_its_notice() {
+    for (payload, expected) in [
+        (
+            serde_json::json!({"type":"state_change","state":"idle"}),
+            None,
+        ),
+        (
+            serde_json::json!({"type":"state_change","state":"error","error":"model refused the history","obligation_open":true}),
+            None,
+        ),
+        (
+            serde_json::json!({"type":"state_change","state":"awaiting_input"}),
+            None,
+        ),
+        (
+            serde_json::json!({"type":"state_change","state":"recovering"}),
+            None,
+        ),
+        (
+            serde_json::json!({"type":"state_change","state":"recovery-ended"}),
+            None,
+        ),
+        (
+            serde_json::json!({"type":"child_report","state":"dead"}),
+            Some(
+                "[TUIC] child agent child stopped without a RESULT or BLOCKED report (dead) — read the child_report mail",
+            ),
+        ),
+        (
+            serde_json::json!({"type":"state_change","state":"exited","exit_reason":"idle_close"}),
+            None,
+        ),
+        (
+            serde_json::json!({"type":"state_change","state":"exited","exit_code":1}),
+            Some("[TUIC] child agent child exited (exit 1)"),
+        ),
+        (
+            serde_json::json!({"type":"state_change","state":"exited","exit_code":1,"dead_report":true}),
+            None,
+        ),
+        (
+            serde_json::json!({"type":"state_change","state":"closed"}),
+            Some("[TUIC] child agent child is now closed"),
+        ),
+        (
+            serde_json::json!({"type":"child_report","state":"error","recovery":"retry"}),
+            None,
+        ),
+        (
+            serde_json::json!({"type":"child_report","state":"error","recovery":"exhausted"}),
+            Some(
+                "[TUIC] child agent child stopped without a RESULT or BLOCKED report (error) — read the child_report mail",
+            ),
+        ),
+        (
+            serde_json::json!({"type":"child_report","state":"recovering","recovery":"continuing"}),
+            Some(
+                "[TUIC] child agent child has been in provider recovery for five minutes; retries continue — read the child_report mail for the start and provider error",
+            ),
+        ),
+        (
+            serde_json::json!({"type":"child_question","question":"Approve?"}),
+            Some(
+                "[TUIC] child agent child asks: Approve? — read the child_question mail; keep this attempt open",
+            ),
+        ),
+    ] {
+        let state = crate::state::tests_support::make_test_app_state();
+        state
+            .session_maps
+            .session_parent
+            .insert("child".into(), "parent".into());
+        let notice = enqueue_state_change_to_parent(&state, "child", payload.clone());
+        assert_eq!(
+            notice.map(|n| n.framed),
+            expected.map(str::to_owned),
+            "{payload}"
+        );
+        let inbox = state.agent_inbox.get("parent").unwrap();
+        let retained: Vec<serde_json::Value> = inbox
+            .iter()
+            .map(|m| serde_json::from_str(&m.content).unwrap())
+            .collect();
+        assert_eq!(retained, vec![payload]);
+    }
+}
+
+// Catches: a coordinator wake that types only "exited" and acknowledges the
+// whole window, so the owed-report mail of the dead child is never announced.
+#[test]
+fn exit_with_an_owed_report_sends_the_coordinator_to_its_inbox() {
+    let state = crate::state::tests_support::make_test_app_state();
+    let parent = "parent-owed-exit";
+    for (id, timestamp, payload) in [
+        (
+            "tuic-auto-dead",
+            10,
+            serde_json::json!({"type":"child_report","state":"dead","session_id":SUMMARY_CHILD}),
+        ),
+        ("tuic-auto-exit", 20, exited_payload(SUMMARY_CHILD)),
+    ] {
+        state.push_agent_inbox(
+            parent,
+            lifecycle_inbox_message(id, SUMMARY_CHILD, timestamp, payload),
+        );
+    }
+
+    assert_eq!(
+        summarize_lifecycle_group(
+            &state,
+            parent,
+            crate::state::OrchestratorWakeGroup {
+                observed_through: 0,
+                wake_through: 20,
+            },
+        ),
+        None
+    );
+}
+
+// Catches: a child that already mailed its parent, kept working and was then
+// refused. No stop report is due, so the raw edge is the only possible notice.
+#[test]
+fn refused_turn_after_a_report_still_types_a_parent_notice() {
+    use crate::agent_health::{Obligation, Owed};
+    for (status, unknown) in [
+        (Owed::Reported, false),
+        (Owed::Settled, false),
+        (Owed::Blocked, false),
+        (Owed::Open, true),
+    ] {
+        let state = crate::state::tests_support::make_test_app_state();
+        state
+            .session_maps
+            .session_parent
+            .insert("child".into(), "parent".into());
+        let mut obligation = Obligation::open("task");
+        obligation.status = status;
+        obligation.unknown = unknown;
+        state.child_obligations.insert("child".into(), obligation);
+        let notice = enqueue_state_change_to_parent(
+            &state,
+            "child",
+            serde_json::json!({"type":"state_change","state":"error","session_id":"child","error":"usage limit"}),
+        );
+        assert_eq!(
+            notice.map(|notice| notice.framed),
+            Some("[TUIC] child agent child ended its turn with an error: usage limit".into())
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_turn_tells_the_parent_error_with_the_message() {
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let child = "ego-refused-child";
+    let parent = "ego-refused-parent";
+    busy_agent_session(&state, child);
+    state
+        .session_maps
+        .session_states
+        .get_mut(child)
+        .unwrap()
+        .agent_type = Some("ego".into());
+    state
+        .session_maps
+        .session_parent
+        .insert(child.to_string(), parent.to_string());
+    state.agent_inbox.entry(parent.to_string()).or_default();
+    // The reader parses OSC frames through the session's terminal grid.
+    state
+        .grid
+        .vt_log_buffers
+        .insert(child.into(), Mutex::new(VtLogBuffer::new(30, 100, 1000)));
+    let silence = state
+        .session_maps
+        .silence_states
+        .get(child)
+        .unwrap()
+        .clone();
+    let mut processor = ChunkProcessor::new(None, None);
+    // Wire shape of a refused ego turn: native busy, the message, then error.
+    processor.process_chunk("\x1b]7770;state=busy\x07", &silence, child, &state);
+    processor.process_chunk(
+        "\x1b]7770;error=the history carries x, this model refuses it\x07\x1b]7770;state=error\x07",
+        &silence,
+        child,
+        &state,
+    );
+
+    let notices: Vec<serde_json::Value> = state
+        .agent_inbox
+        .get(parent)
+        .unwrap()
+        .iter()
+        .map(|m| serde_json::from_str(&m.content).unwrap())
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["state"], "error", "{notices:?}");
+    assert_eq!(
+        notices[0]["error"],
+        "the history carries x, this model refuses it"
+    );
+}
+
+/// Catches: a native answer sent without Enter stays in the tracked composer, so the
+/// idle agent refuses submit and mail never wakes it; or the answer erases a real draft.
+#[cfg(all(unix, feature = "desktop"))]
+#[tokio::test]
+async fn native_choice_answers_never_become_a_composer_draft() {
+    let approval = serde_json::json!({"title":"Do you want to proceed?",
+        "dismiss_key":"cancel", "amend_key":"amend", "options":[
+            {"key":"1", "label":"Yes", "highlighted":true, "destructive":false},
+            {"key":"2", "label":"No", "highlighted":false, "destructive":true}]});
+    let mut checkboxes = approval.clone();
+    checkboxes["selection_mode"] = "toggle-enter".into();
+    let approval_signature =
+        r#"[null,"Do you want to proceed?",null,"cancel",[["1","Yes"],["2","No"]]]"#;
+    let checkbox_signature =
+        r#"[null,"Do you want to proceed?","toggle-enter","cancel",[["1","Yes"],["2","No"]]]"#;
+    let card_signature =
+        r#"["ask-1","Choose readiness","navigate-enter","cancel",[["1","Ready"],["2","Wait"]]]"#;
+    let card = serde_json::json!({"kind":"question", "question":{"prompt":"Choose readiness",
+        "mode":"single", "options":[{"id":"ready","label":"Ready"},{"id":"wait","label":"Wait"}],
+        "free_text":false}});
+    let (none, approval) = (None, Some(&approval));
+    let checkboxes = Some(&checkboxes);
+    for (name, agent, prompt, signature, before, parts, expected) in [
+        (
+            "approval",
+            "claude",
+            approval,
+            Some(approval_signature),
+            "",
+            vec!["1"],
+            "",
+        ),
+        (
+            "denial",
+            "claude",
+            approval,
+            Some(approval_signature),
+            "",
+            vec!["2"],
+            "",
+        ),
+        (
+            "approval typed in the terminal",
+            "claude",
+            approval,
+            None,
+            "",
+            vec!["1"],
+            "",
+        ),
+        (
+            "grok approval",
+            "grok",
+            approval,
+            Some(approval_signature),
+            "",
+            vec!["1"],
+            "",
+        ),
+        (
+            "ego approval",
+            "ego",
+            approval,
+            Some(approval_signature),
+            "",
+            vec!["1"],
+            "",
+        ),
+        (
+            "checkbox digit",
+            "claude",
+            checkboxes,
+            Some(checkbox_signature),
+            "",
+            vec!["2"],
+            "",
+        ),
+        (
+            "checkbox digit typed in the terminal, then cancelled",
+            "claude",
+            checkboxes,
+            None,
+            "",
+            vec!["2", "\x1b"],
+            "",
+        ),
+        (
+            "checkbox space",
+            "ego",
+            checkboxes,
+            Some(checkbox_signature),
+            "",
+            vec![" "],
+            "",
+        ),
+        (
+            "ego question card",
+            "ego",
+            none,
+            Some(card_signature),
+            "",
+            vec!["2"],
+            "",
+        ),
+        (
+            "draft kept by the dialog",
+            "claude",
+            approval,
+            Some(approval_signature),
+            "keep me",
+            vec!["1"],
+            "keep me",
+        ),
+        (
+            "digit typed in the composer",
+            "claude",
+            none,
+            None,
+            "",
+            vec!["1"],
+            "1",
+        ),
+        (
+            "digit appended to a draft",
+            "claude",
+            none,
+            None,
+            "step ",
+            vec!["1"],
+            "step 1",
+        ),
+    ] {
+        for desktop in [true, false] {
+            let state = Arc::new(crate::state::tests_support::make_test_app_state());
+            let sid = "native-answer";
+            let written = insert_recording_session(&state, sid);
+            busy_agent_session(&state, sid);
+            crate::mcp_http::session::write_pty_input(&state, sid, before).unwrap();
+            written.lock().unwrap().clear();
+            let turn = {
+                let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
+                session.agent_type = Some(agent.into());
+                session.choice_prompt =
+                    prompt.map(|prompt| serde_json::from_value(prompt.clone()).unwrap());
+                session.awaiting_input = signature.is_some() || prompt.is_some();
+                if signature == Some(card_signature) {
+                    session.wait_request = Some("ask-1".into());
+                    session.wait_card = Some(Arc::new(
+                        crate::agent_hook_payload::ego_card("ask-1", &card).unwrap(),
+                    ));
+                }
+                session.turn_epoch
+            };
+            if desktop {
+                write_pty_parts_off_thread(
+                    state.clone(),
+                    sid.into(),
+                    parts.iter().map(|part| part.to_string()).collect(),
+                    signature.map(str::to_string),
+                )
+                .await
+                .unwrap();
+            } else {
+                crate::mcp_http::session::write_pty_input_parts_expected(
+                    &state, sid, &parts, signature,
+                )
+                .unwrap();
+            }
+            let draft = state
+                .session_maps
+                .input_buffers
+                .get(sid)
+                .unwrap()
+                .lock()
+                .content();
+            assert_eq!(
+                (
+                    String::from_utf8(written.lock().unwrap().clone()).unwrap(),
+                    draft.as_str(),
+                    has_partial_user_input(&state, sid),
+                    state
+                        .session_maps
+                        .session_states
+                        .get(sid)
+                        .unwrap()
+                        .turn_epoch,
+                ),
+                (parts.concat(), expected, !expected.is_empty(), turn),
+                "{name}, desktop={desktop}"
+            );
+        }
     }
 }

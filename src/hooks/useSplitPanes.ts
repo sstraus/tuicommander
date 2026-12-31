@@ -2,6 +2,7 @@ import { createSignal } from "solid-js";
 import { globalWorkspaceStore } from "../stores/globalWorkspace";
 import { type PaneLayoutState, paneLayoutStore } from "../stores/paneLayout";
 import { terminalsStore } from "../stores/terminals";
+import { forgetSavedTerminal } from "../utils/savedTabs";
 
 let refitTimer: ReturnType<typeof setTimeout> | null = null;
 let focusRaf = 0;
@@ -91,6 +92,7 @@ export function useSplitPanes() {
 		if (group) {
 			for (const tab of group.tabs) {
 				if (tab.type === "terminal") {
+					forgetSavedTerminal(tab.id);
 					terminalsStore.remove(tab.id);
 				}
 			}

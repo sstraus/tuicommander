@@ -3,7 +3,7 @@ import { type Component, For, type JSX, Show } from "solid-js";
 import type { WorkItemBoardColumn } from "../../../types/work-items.gen";
 import { Button } from "../../ui/Button";
 import s from "./board.module.css";
-import { CardMoveMenu } from "./CardMoveMenu";
+import { CardMenu, CardMoveItems } from "./CardMenu";
 import { type BoardCard, cardKey } from "./types";
 
 interface BoardLaneProps {
@@ -19,7 +19,8 @@ interface BoardLaneProps {
 	onMove(card: BoardCard, column: string): void;
 	onPointerDown(event: PointerEvent, card: BoardCard): void;
 	onOpen?(card: BoardCard): void;
-	cardActions?(card: BoardCard): JSX.Element;
+	/** Draws the card menu; the move entries go inside it. */
+	cardActions?(card: BoardCard, moveItems: (close: () => void) => JSX.Element): JSX.Element;
 }
 export const BoardLane: Component<BoardLaneProps> = (props) => {
 	let scroll: HTMLDivElement | undefined;
@@ -28,7 +29,7 @@ export const BoardLane: Component<BoardLaneProps> = (props) => {
 			return props.cards.length;
 		},
 		getScrollElement: () => scroll ?? null,
-		estimateSize: () => 196,
+		estimateSize: () => 84,
 		overscan: 3,
 		getItemKey: (index) => {
 			const card = props.cards[index];
@@ -56,52 +57,61 @@ export const BoardLane: Component<BoardLaneProps> = (props) => {
 					<For each={virtualizer.getVirtualItems()}>
 						{(row) => {
 							const card = () => props.cards[row.index];
+							const moveItems = (entry: BoardCard) => (close: () => void) => (
+								<Show when={!props.pending(cardKey(entry.item.reference))}>
+									<CardMoveItems
+										card={entry}
+										columns={props.columns}
+										columnId={props.column.id}
+										canMove={props.canMove}
+										onMove={props.onMove}
+										close={close}
+									/>
+								</Show>
+							);
 							return (
 								<Show when={card()}>
 									{(entry) => (
 										<article
+											ref={(element) =>
+												queueMicrotask(() => element.isConnected && virtualizer.measureElement(element))
+											}
+											data-index={row.index}
 											class={s.card}
 											data-board-card={entry().item.key}
 											aria-label={entry().item.key}
 											aria-busy={props.pending(cardKey(entry().item.reference))}
-											style={{ position: "absolute", top: `${row.start}px`, height: `${row.size}px`, width: "100%" }}
+											style={{ position: "absolute", top: `${row.start}px`, width: "100%" }}
 											onPointerDown={(event) => props.onPointerDown(event, entry())}
 										>
 											<div class={s.cardHead}>
 												<Button variant="ghost" type="button" class={s.key} onClick={() => props.onOpen?.(entry())}>
 													{entry().item.key}
 												</Button>
-												{props.cardActions?.(entry())}
+												{props.cardActions?.(entry(), moveItems(entry())) ?? (
+													<CardMenu itemKey={entry().item.key}>{moveItems(entry())}</CardMenu>
+												)}
 											</div>
 											<span class={s.title}>{entry().item.title}</span>
-											<div class={s.metadata}>
-												<For each={entry().item.assignees}>
-													{(user) => (
-														<span class={s.assignee} title={user.name}>
-															{user.name}
-														</span>
-													)}
-												</For>
-												<For each={entry().item.labels}>
-													{(label) => (
-														<span class={s.label} title={label.name}>
-															{label.name}
-														</span>
-													)}
-												</For>
-											</div>
-											<Show
-												when={props.pending(cardKey(entry().item.reference))}
-												fallback={
-													<CardMoveMenu
-														card={entry()}
-														columns={props.columns}
-														columnId={props.column.id}
-														canMove={props.canMove}
-														onMove={props.onMove}
-													/>
-												}
-											>
+											<Show when={entry().item.assignees.length || entry().item.labels.length}>
+												<div class={s.metadata}>
+													<For each={entry().item.assignees}>
+														{(user) => (
+															<span class={s.assignee} title={user.name}>
+																{user.name}
+															</span>
+														)}
+													</For>
+													<For each={entry().item.labels}>
+														{(label) => (
+															<span class={s.label} title={label.name}>
+																{label.name}
+															</span>
+														)}
+													</For>
+												</div>
+											</Show>
+											<Show when={props.pending(cardKey(entry().item.reference))}>
 												<span class={s.pending}>Moving {entry().item.key}…</span>
 											</Show>
 										</article>

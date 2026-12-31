@@ -35,6 +35,7 @@ fn named_instance_cli_reaches_its_socket_and_override_wins() {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let request = tuic_test_support::read_http_request(&mut stream).unwrap();
                         seen.push(request.request_line);
                         let body = r#"[{"marker":"named-instance"}]"#;

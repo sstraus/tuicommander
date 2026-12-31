@@ -2,20 +2,26 @@ use super::*;
 
 impl RunStore {
     /// One current failure per definition, with last success from the same ledger.
+    /// Deleted definitions have no actionable failure; their run history stays readable.
     /// A later run supersedes it; reading does not retry or recover execution.
-    pub(crate) fn attention_failures(&self) -> Result<Vec<(AutomationRun, Option<i64>)>, String> {
+    /// A run that waits for the user is not listed: the question that it waits on
+    /// has its own item (terminal, progress, bot or workflow).
+    pub(crate) fn attention_failures(
+        &self,
+        definitions: &[AutomationDefinition],
+    ) -> Result<Vec<(AutomationRun, Option<i64>)>, String> {
         let conn = self.connect()?;
         let mut query = conn.prepare(
             "WITH ranked AS (
                 SELECT *,ROW_NUMBER() OVER (PARTITION BY automation_id ORDER BY created_ms DESC,id DESC) AS position
-                FROM automation_runs
+                FROM automation_runs WHERE status NOT IN ('skipped_precheck','skipped_overlap','skipped_concurrency','skipped_expired','skipped_missed','skipped_filtered','skipped_duplicate')
              ) SELECT snapshot_json,
                 (SELECT MAX(finished_ms) FROM automation_runs success
                  WHERE success.automation_id=ranked.automation_id AND success.status='completed')
-             FROM ranked WHERE position=1 AND status IN ('failed','timed_out','needs_you')
+             FROM ranked WHERE position=1 AND status IN ('failed','timed_out')
              AND json_extract(snapshot_json,'$.attention_dismissed_ms') IS NULL"
         ).map_err(error)?;
-        query
+        let failures = query
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
             })
@@ -24,7 +30,15 @@ impl RunStore {
                 let (json, last_success) = row.map_err(error)?;
                 Ok((decode(json)?, last_success))
             })
-            .collect()
+            .collect::<Result<Vec<(AutomationRun, Option<i64>)>, String>>()?;
+        Ok(failures
+            .into_iter()
+            .filter(|(run, _)| {
+                definitions
+                    .iter()
+                    .any(|definition| definition.id == run.definition.id)
+            })
+            .collect())
     }
 
     /// Hide one displayed failure from Needs You. The run, its definition and history stay.
@@ -34,7 +48,7 @@ impl RunStore {
             .execute(
                 "UPDATE automation_runs
                  SET snapshot_json=json_set(snapshot_json,'$.attention_dismissed_ms',?2)
-                 WHERE id=?1 AND status IN ('failed','timed_out','needs_you')",
+                 WHERE id=?1 AND status IN ('failed','timed_out')",
                 params![run_id, now_ms],
             )
             .map_err(error)?;
@@ -44,40 +58,6 @@ impl RunStore {
             ));
         }
         Ok(())
-    }
-
-    /// All failures completed in the elapsed 24-hour window, independent of history pages.
-    pub fn activity_alerts(&self, now_ms: i64) -> Result<Vec<AutomationActivityAlert>, String> {
-        let conn = self.connect()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id,json_extract(snapshot_json,'$.definition.name'),status,finished_ms
-             FROM automation_runs WHERE status IN ('failed','timed_out')
-             AND finished_ms>=?1 AND finished_ms<=?2 ORDER BY finished_ms DESC,id DESC",
-            )
-            .map_err(error)?;
-        stmt.query_map(
-            params![now_ms.saturating_sub(SummaryWindow::Day.millis()), now_ms],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
-        )
-        .map_err(error)?
-        .map(|row| {
-            let (id, name, status, at_ms) = row.map_err(error)?;
-            Ok(AutomationActivityAlert {
-                id,
-                name,
-                at_ms,
-                status: serde_json::from_value(serde_json::Value::String(status)).map_err(error)?,
-            })
-        })
-        .collect()
     }
 
     /// Read newest-first pages, preserving history when definitions no longer exist.

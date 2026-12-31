@@ -2,9 +2,8 @@
 //! protocol (`docs/backend/story-backend-protocol.md`) over stdio.
 //!
 //! `ExternalBackend` owns the process. It starts the adapter on the first call,
-//! restarts it with backoff after a failure, and binds every change cursor to
-//! the process generation, so a cursor from before a restart is answered with
-//! `RescanRequired`. Every transport failure is `AdapterError::Unavailable`:
+//! restarts it with backoff after a failure. Every transport failure is
+//! `AdapterError::Unavailable`:
 //! there is no fallback to another store.
 
 pub(crate) mod binding;
@@ -178,32 +177,6 @@ pub(crate) enum ApplyOp {
     },
 }
 
-/// An adapter cursor, valid only for the process generation that issued it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChangeCursor {
-    generation: u64,
-    token: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Changes {
-    Changed {
-        ids: Vec<String>,
-        cursor: ChangeCursor,
-    },
-    /// The caller must reread everything, then continue from `cursor`.
-    RescanRequired { cursor: ChangeCursor },
-}
-
-#[derive(Deserialize)]
-struct RawChanges {
-    #[serde(default)]
-    rescan_required: bool,
-    #[serde(default)]
-    changed: Vec<String>,
-    cursor: String,
-}
-
 #[derive(Debug)]
 struct RpcError {
     code: i64,
@@ -303,8 +276,7 @@ fn read_replies(stdout: impl BufRead, pending: &Pending) {
             tracing::warn!(target: "story_adapter", "ignoring non-JSON adapter line");
             continue;
         };
-        // Notifications (no id) such as `changed` are hints only; polling
-        // `changes` stays correct without them.
+        // Ignore notifications: repository watcher invalidations cover watch paths.
         let Some(id) = message.get("id").and_then(Value::as_u64) else {
             continue;
         };
@@ -352,7 +324,6 @@ fn backoff(failures: u32) -> Duration {
 struct State {
     conn: Option<Connection>,
     info: Option<AdapterInfo>,
-    generation: u64,
     failures: u32,
     retry_at: Option<Instant>,
 }
@@ -431,31 +402,6 @@ impl ExternalBackend {
         self.typed("append_note", json!({ "id": id, "text": text }))
     }
 
-    /// `None`, or a cursor from an earlier adapter process, yields `RescanRequired`.
-    pub fn changes(&self, cursor: Option<&ChangeCursor>) -> Result<Changes, AdapterError> {
-        let mut state = lock(&self.state);
-        self.ensure(&mut state)?;
-        let generation = state.generation;
-        let token = cursor
-            .filter(|cursor| cursor.generation == generation)
-            .map(|cursor| cursor.token.clone());
-        let stale = token.is_none();
-        let raw: RawChanges =
-            decode(self.call(&mut state, "changes", json!({ "cursor": token }))?)?;
-        let cursor = ChangeCursor {
-            generation,
-            token: raw.cursor,
-        };
-        Ok(if stale || raw.rescan_required {
-            Changes::RescanRequired { cursor }
-        } else {
-            Changes::Changed {
-                ids: raw.changed,
-                cursor,
-            }
-        })
-    }
-
     /// The watch paths of the running adapter; `None` when no process runs.
     pub fn running_watch_paths(&self) -> Option<Vec<PathBuf>> {
         let state = lock(&self.state);
@@ -512,7 +458,6 @@ impl ExternalBackend {
                 )));
             }
         }
-        state.generation += 1;
         let mut conn = Connection::spawn(&self.command, &self.project_root)
             .map_err(|reason| self.fail(state, reason))?;
         let params = json!({ "protocol": PROTOCOL_VERSION, "project_root": self.project_root });
@@ -552,15 +497,6 @@ impl ExternalBackend {
             state.failures
         );
         AdapterError::Unavailable(reason)
-    }
-
-    /// Kills the adapter process without telling the backend, like a crash.
-    #[cfg(test)]
-    fn kill_adapter_for_test(&self) {
-        if let Some(conn) = lock(&self.state).conn.as_mut() {
-            let _ = conn.child.kill();
-            let _ = conn.child.wait();
-        }
     }
 }
 

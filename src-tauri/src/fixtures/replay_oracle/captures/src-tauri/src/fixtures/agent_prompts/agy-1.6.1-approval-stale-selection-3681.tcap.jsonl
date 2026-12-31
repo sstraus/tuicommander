@@ -1,0 +1,28 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/agy-1.6.1-approval-stale-selection-3681.tcap","agent":"agy","geometry":[40,100]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":4,"event":{"type":"progress","state":4,"value":100,"_turn_epoch":0}}
+{"record":6,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":6,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":7,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":7,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":8,"event":{"type":"choice-prompt","title":"Do you trust the contents of this project?","options":[{"key":"1","label":"Yes, I trust this folder","highlighted":true,"destructive":false},{"key":"2","label":"No, exit","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","_turn_epoch":0}}
+{"record":8,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you trust the contents of this project?","confident":true,"last_question":"","choice_sig":"Do you trust the contents of this project?|1,2","fullscreen":false}}
+{"record":11,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":11,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":11,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":14,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":14,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":14,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":25,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":25,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":25,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":52,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":150,"event":{"type":"progress","state":4,"value":100,"_turn_epoch":0}}
+{"record":150,"event":{"type":"choice-prompt","title":"Run this command? touch made.txt","options":[{"key":"1","label":"Yes, run command","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and always allow in this conversation for commands that start with 'touch'","highlighted":false,"destructive":false},{"key":"3","label":"Yes, and always allow for commands that start with 'touch' (Persist to settings.json)","highlighted":false,"destructive":false},{"key":"4","label":"No, cancel","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":150,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Run this command? touch made.txt","confident":true,"last_question":"","choice_sig":"Run this command? touch made.txt|1,2,3,4","fullscreen":false}}
+{"record":157,"event":{"type":"protocol-question-cleared"}}
+{"record":157,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":157,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":157,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":157,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"ring_len":17907}

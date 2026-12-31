@@ -45,6 +45,7 @@ export type AppBootstrapOptions = InitOptions & {
 		okLabel?: string;
 		cancelLabel?: string;
 		kind: "info" | "warning";
+		defaultButton: "none";
 	}) => Promise<boolean>;
 };
 
@@ -109,6 +110,7 @@ function offerCliInstall(confirm: AppBootstrapOptions["confirm"]): void {
 					"• Works as a tmux replacement (tuic alias)\n\n" +
 					"Install to /usr/local/bin/tuic? (You can always install later from Settings.)",
 				kind: "info",
+				defaultButton: "none",
 			});
 			if (confirmed) {
 				invoke("install_cli").catch((error) => appLogger.error("app", "CLI install failed", error));
@@ -169,7 +171,7 @@ export async function runAppBootstrap(options: AppBootstrapOptions): Promise<voi
 	offerCliInstall(confirm);
 	initDeepLinkHandler({
 		openSettings,
-		confirm: (title, message) => confirm({ title, message, kind: "warning" }),
+		confirm: (title, message) => confirm({ title, message, kind: "warning", defaultButton: "none" }),
 		onInstallError: (message) => appLogger.error("plugin", message),
 		openRepoPath,
 	});

@@ -544,7 +544,7 @@ async fn session_prompt(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PromptBody>,
 ) -> Response {
-    if let Some(turn_id) = body.steer_turn_id {
+    if body.steer_turn_id.is_some() {
         let Ok(caller) = caller else {
             return StatusCode::FORBIDDEN.into_response();
         };
@@ -554,50 +554,19 @@ async fn session_prompt(
         {
             return refusal.into_response();
         }
-        if body.suggestion.is_some() {
-            return answer::<crate::acp::AcpTurnId>(Err(AcpClientError::invalid_input(
-                "A suggested reply cannot steer a turn",
-            )));
-        }
-        return answer(
-            state
-                .acp
-                .steer_submission(
-                    connection_id,
-                    session_id,
-                    turn_id,
-                    body.prompt,
-                    body.viewed_repo,
-                    body.idempotency_key,
-                )
-                .await,
-        );
-    }
-    if let Some(suggestion) = body.suggestion {
-        return answer(
-            state
-                .acp
-                .choose_suggested_reply(
-                    connection_id,
-                    session_id,
-                    body.prompt,
-                    body.viewed_repo,
-                    suggestion,
-                )
-                .await,
-        );
     }
     answer(
-        state
-            .acp
-            .prompt_submission(
-                connection_id,
-                session_id,
-                body.prompt,
-                body.viewed_repo,
-                body.idempotency_key,
-            )
-            .await,
+        crate::acp_commands::submit_prompt(
+            &state,
+            connection_id,
+            session_id,
+            body.prompt,
+            body.viewed_repo,
+            body.idempotency_key,
+            body.suggestion,
+            body.steer_turn_id,
+        )
+        .await,
     )
 }
 

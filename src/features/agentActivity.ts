@@ -1,12 +1,16 @@
 /**
  * Built-in ticker: how many agent sessions are working and how many are idle.
- * Counts come from the per-session agent state TUIC already tracks.
+ * Counts come from the per-session agent state TUIC already tracks. While the sidebar,
+ * and with it Needs you, is hidden, it also tells how many items wait for an answer.
  */
 
 import { createEffect, createRoot } from "solid-js";
-import { activityDashboardStore } from "../stores/activityDashboard";
+import { t } from "../i18n";
+import { inboxStore } from "../stores/inbox";
+import { openInboxTab } from "../stores/inboxTab";
 import { statusBarTicker } from "../stores/statusBarTicker";
 import { terminalsStore } from "../stores/terminals";
+import { uiStore } from "../stores/ui";
 import { terminalActivityOf } from "../utils/terminalActivityOf";
 import { isWorkingActivity, type TerminalActivity } from "../utils/terminalVisualState";
 
@@ -45,11 +49,12 @@ export function initAgentActivity(): void {
 	dispose = createRoot((disposeRoot) => {
 		createEffect(() => {
 			const sessions = terminalsStore.getIds().flatMap((id) => {
-				const t = terminalsStore.get(id);
-				return t ? [{ agentType: t.agentType, activity: terminalActivityOf(id) }] : [];
+				const term = terminalsStore.get(id);
+				return term ? [{ agentType: term.agentType, activity: terminalActivityOf(id) }] : [];
 			});
 			const counts = countAgentSessions(sessions);
-			if (counts.working + counts.idle === 0) {
+			const toAnswer = uiStore.state.sidebarVisible ? 0 : inboxStore.answerCount();
+			if (counts.working + counts.idle + toAnswer === 0) {
 				statusBarTicker.removeMessage(TICKER_ID, FEATURE_ID);
 				return;
 			}
@@ -58,9 +63,10 @@ export function initAgentActivity(): void {
 				pluginId: FEATURE_ID,
 				label: "Agents",
 				text: formatAgentCounts(counts),
+				attention: toAnswer > 0 ? t("statusBar.toAnswer", "{count} to answer", { count: String(toAnswer) }) : undefined,
 				priority: TICKER_PRIORITY,
 				ttlMs: 0,
-				onClick: activityDashboardStore.open,
+				onClick: () => openInboxTab(toAnswer > 0 ? "inbox" : "agents"),
 			});
 		});
 		return disposeRoot;

@@ -1,4 +1,4 @@
-import { type Component, createEffect, createSignal, on, onCleanup, Show } from "solid-js";
+import { type Component, createEffect, createSignal, onCleanup, Show } from "solid-js";
 import { type GrokUsageApiResponse, grokPeriodLabel } from "../../features/grokUsage";
 import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
@@ -21,7 +21,10 @@ export function formatPeriodEnd(value: string | null | undefined): string {
 	return Number.isNaN(date.valueOf()) ? value : date.toLocaleString();
 }
 
-export const GrokUsageDashboard: Component<{ sessionId?: string | (() => string | undefined) }> = (props) => {
+export const GrokUsageDashboard: Component<{
+	sessionId?: string | (() => string | undefined);
+	visible?: () => boolean;
+}> = (props) => {
 	const selectedSessionId = () => (typeof props.sessionId === "function" ? props.sessionId() : props.sessionId);
 	const [hostUsage, setUsage] = createSignal<GrokUsageApiResponse | null>(null);
 	const [error, setError] = createSignal<string | null>(null);
@@ -33,38 +36,38 @@ export const GrokUsageDashboard: Component<{ sessionId?: string | (() => string 
 		const detail = providerQuotaStore.viewForAgent(sessionId, "grok")?.snapshot?.detail;
 		return detail?.provider === "grok" ? (detail.response as GrokUsageApiResponse) : null;
 	};
-	createEffect(
-		on(selectedSessionId, (sessionId) => {
-			let disposed = false;
-			setUsage(null);
-			setError(null);
-			setLoading(true);
-			const refresh = async () => {
-				try {
-					if (sessionId) {
-						await providerQuotaStore.start();
-					} else {
-						const response = await invoke<GrokUsageApiResponse>("get_grok_usage_api");
-						if (!disposed) setUsage(response);
-					}
-					if (!disposed) setError(null);
-				} catch (reason) {
-					if (disposed) return;
-					const message = String(reason);
-					setError(message);
-					appLogger.warn("network", "Grok usage fetch failed", message);
-				} finally {
-					if (!disposed) setLoading(false);
+	createEffect(() => {
+		if (props.visible?.() === false) return;
+		const sessionId = selectedSessionId();
+		let disposed = false;
+		setUsage(null);
+		setError(null);
+		setLoading(true);
+		const refresh = async () => {
+			try {
+				if (sessionId) {
+					await providerQuotaStore.start();
+				} else {
+					const response = await invoke<GrokUsageApiResponse>("get_grok_usage_api");
+					if (!disposed) setUsage(response);
 				}
-			};
-			void refresh();
-			const timer = setInterval(() => void refresh(), 5 * 60 * 1000);
-			onCleanup(() => {
-				disposed = true;
-				clearInterval(timer);
-			});
-		}),
-	);
+				if (!disposed) setError(null);
+			} catch (reason) {
+				if (disposed) return;
+				const message = String(reason);
+				setError(message);
+				appLogger.warn("network", "Grok usage fetch failed", message);
+			} finally {
+				if (!disposed) setLoading(false);
+			}
+		};
+		void refresh();
+		const timer = setInterval(() => void refresh(), 5 * 60 * 1000);
+		onCleanup(() => {
+			disposed = true;
+			clearInterval(timer);
+		});
+	});
 
 	return (
 		<div class={s.dashboard}>

@@ -1,10 +1,12 @@
 import { t } from "../../i18n";
 import type { RunStatus } from "./contract";
 
-export function runOutcome(status: RunStatus): string {
+export function runOutcome(status: RunStatus, includeDelivery = true): string {
 	switch (status) {
 		case "completed":
-			return t("automations.noReport", "Completed · no notification");
+			return includeDelivery
+				? t("automations.noReport", "Completed · no notification")
+				: t("automations.completed", "Completed");
 		case "failed":
 			return t("automations.failed", "Failed");
 		case "timed_out":

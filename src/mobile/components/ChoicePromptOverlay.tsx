@@ -8,13 +8,19 @@ interface ChoicePromptOverlayProps {
 	disabled?: boolean;
 	embedded?: boolean;
 	onSelect: (key: string) => void;
+	/** The finger went down on the sheet. Its click can arrive after the dialog changed. */
+	onPress?: () => void;
 }
 
 /** Overlay that surfaces an agent's choice dialog as tappable buttons. The
  *  caller follows the backend's selection mode when sending PTY keys. */
 export function ChoicePromptOverlay(props: ChoicePromptOverlayProps) {
 	return (
-		<div class={styles.dropup} classList={{ [styles.embedded]: props.embedded }}>
+		<div
+			class={styles.dropup}
+			classList={{ [styles.embedded]: props.embedded }}
+			onPointerDown={() => props.onPress?.()}
+		>
 			<Show when={props.prompt.header || props.prompt.question_count}>
 				<div class={styles.context}>
 					<Show when={props.prompt.header}>
@@ -28,6 +34,7 @@ export function ChoicePromptOverlay(props: ChoicePromptOverlayProps) {
 				</div>
 			</Show>
 			<div class={styles.title}>{props.prompt.title}</div>
+			<Show when={props.prompt.command}>{(command) => <div class={styles.command}>{command()}</div>}</Show>
 			<For each={props.prompt.options}>
 				{(option) => (
 					<button

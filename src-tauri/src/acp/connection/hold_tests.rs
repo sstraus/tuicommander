@@ -50,6 +50,7 @@ fn late_pending_hold_reply_cannot_reopen_a_paused_turn() {
             Attached {
                 session_id: session_id.clone(),
                 config_options: None,
+                available_commands: Vec::new(),
                 profile_warnings: Vec::new(),
                 forked: false,
                 config_pending: false,
@@ -67,7 +68,7 @@ fn late_pending_hold_reply_cannot_reopen_a_paused_turn() {
         }
         let cursor = journal.bounds().1 + 1;
         let (reply, mut receipt) = oneshot::channel();
-        actor.settle_hold(&session_id, Ok(pending.clone()), reply);
+        actor.settle_hold(&session_id, Ok(pending.clone()), Some(reply));
         assert_eq!(receipt.try_recv().unwrap().unwrap(), pending);
         let events = journal.page(cursor, None, None).unwrap().events;
         if boundary_first {
@@ -84,7 +85,7 @@ fn late_pending_hold_reply_cannot_reopen_a_paused_turn() {
         }
 
         let (reply, mut receipt) = oneshot::channel();
-        actor.settle_hold(&session_id, Ok(released.clone()), reply);
+        actor.settle_hold(&session_id, Ok(released.clone()), Some(reply));
         assert_eq!(receipt.try_recv().unwrap().unwrap(), released);
         assert_eq!(published.lock()[0].state, AcpAttachmentState::Idle);
     }

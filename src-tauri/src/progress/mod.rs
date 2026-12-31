@@ -1,6 +1,6 @@
 mod flow;
 mod model;
-mod ownership;
+pub(crate) mod ownership;
 mod service;
 mod store;
 

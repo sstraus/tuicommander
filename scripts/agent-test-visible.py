@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# DEFERRED (2026-12-20) — obsolete since story 3606: the agent-test window is
+# never presented, so this observer fails by design. Removal waits for Boss.
 """Authorized macOS native regression, not part of the unattended test suite.
 
 Observe the real agent-test window through its own Unix socket, then stop it.

@@ -51,6 +51,56 @@ fn repo(root: &std::path::Path) -> PathBuf {
     repo
 }
 
+/// A repository setup script that stops until the test opens it, so a test can act while
+/// a launch creates its worktree. The timeout is a hang bound, not a latency assertion.
+#[cfg(unix)]
+struct SetupGate {
+    started: PathBuf,
+    release: PathBuf,
+}
+#[cfg(unix)]
+impl SetupGate {
+    fn install(root: &std::path::Path) -> Self {
+        let gate = Self {
+            started: root.join("setup.started"),
+            release: root.join("setup.release"),
+        };
+        assert!(
+            tuic_ipc::process::background_command("mkfifo")
+                .arg(&gate.release)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let defaults = crate::config::RepoDefaultsConfig {
+            setup_script: format!(
+                "printf started > '{}'; read release < '{}'",
+                gate.started.display(),
+                gate.release.display()
+            ),
+            ..Default::default()
+        };
+        crate::config::save_repo_defaults(crate::config::RepoDefaultsConfig::default(), defaults)
+            .unwrap();
+        gate
+    }
+    async fn reached(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !self.started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("setup did not reach its gate");
+    }
+    async fn open(self) {
+        tokio::task::spawn_blocking(move || std::fs::write(self.release, b"release\n"))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 // Catches: retry after workspace checkpoint allocates another checkout or starts in the parent.
 #[cfg(unix)]
 #[tokio::test]
@@ -378,6 +428,150 @@ async fn launch_transaction_missing_brief_receipt_stays_unknown() {
     close(&state, &child);
 }
 
+/// Reports that the server dropped the request, which hyper does on a client disconnect.
+#[cfg(unix)]
+struct RequestDropped(std::sync::Arc<tokio::sync::Notify>);
+#[cfg(unix)]
+impl Drop for RequestDropped {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+// Catches: a client that stops waiting ends the launch after its worktree exists, and
+// the identical retry only reports an uncertain worktree (#3817-96a8).
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_survives_a_client_that_disconnects_during_worktree_creation() {
+    use tokio::io::AsyncWriteExt as _;
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().join("config"));
+    let repo = repo(root.path());
+    let gate = SetupGate::install(root.path());
+    let state = state();
+    let mut request = request();
+    request["workspace"] = json!({"repo_path":repo, "branch":"feat/slow-launch"});
+
+    let dropped = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = dropped.clone();
+    let router =
+        crate::mcp_http::build_router(state.clone(), false, true).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let signal = signal.clone();
+                async move {
+                    let _dropped = RequestDropped(signal);
+                    next.run(request).await
+                }
+            },
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let body = request.to_string();
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST /agents/launch HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // The order is: setup entered -> client gone -> request dropped by the server ->
+    // setup released -> identical retry.
+    gate.reached().await;
+    drop(client);
+    let request_dropped =
+        tokio::time::timeout(std::time::Duration::from_secs(60), dropped.notified()).await;
+    gate.open().await;
+    request_dropped.expect("the server kept the request of a client that left");
+
+    let retry = execute(&state, addr().into(), &request).await;
+    let mut other = request.clone();
+    other["idempotency_key"] = json!("another-launch");
+    let other = execute(&state, addr().into(), &other).await;
+    let children: Vec<String> = state
+        .session_maps
+        .sessions
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
+    for child in &children {
+        close(&state, child);
+    }
+    server.abort();
+    assert_eq!(retry["status"], "prompt_delivered", "{retry}");
+    assert_eq!(children, [retry["session_id"].as_str().unwrap()]);
+    let worktrees =
+        tuic_git::worktree::get_worktree_paths(repo.to_string_lossy().into_owned()).unwrap();
+    let created: Vec<_> = worktrees
+        .values()
+        .filter(|workspace| workspace.branch == "feat/slow-launch")
+        .map(|workspace| workspace.path.as_str())
+        .collect();
+    assert_eq!(created, [retry["workspace_path"].as_str().unwrap()]);
+    assert_eq!(
+        other["status"], "blocked",
+        "another launch took the worktree: {other}"
+    );
+}
+
+// Catches: a parent that closes during worktree creation still gets a child, which can
+// then hold a capability that the parent did not have.
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_starts_no_child_for_a_parent_that_closed_during_setup() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().join("config"));
+    let repo = repo(root.path());
+    let gate = SetupGate::install(root.path());
+    let state = state();
+    let mut request = request();
+    request["workspace"] = json!({"repo_path":repo, "branch":"feat/orphan-launch"});
+    let (launch_state, launch_request) = (state.clone(), request.clone());
+    let launch =
+        tokio::spawn(async move { execute(&launch_state, addr().into(), &launch_request).await });
+    gate.reached().await;
+    state.peer_agents.remove(PARENT);
+    gate.open().await;
+    let first = launch.await.unwrap();
+    let retry = execute(&state, addr().into(), &request).await;
+    let children = state.session_maps.sessions.len();
+    for child in state
+        .session_maps
+        .sessions
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect::<Vec<_>>()
+    {
+        close(&state, &child);
+    }
+    assert_eq!(children, 0, "{first}");
+    assert_eq!(first["status"], "blocked");
+    assert_eq!(
+        first["reason"],
+        "the parent closed during the launch; no child was started"
+    );
+    let worktrees =
+        tuic_git::worktree::get_worktree_paths(repo.to_string_lossy().into_owned()).unwrap();
+    assert!(
+        worktrees
+            .values()
+            .any(|workspace| first["workspace_path"] == workspace.path),
+        "the receipt must name the kept worktree: {first}"
+    );
+    assert_eq!(retry["reason"], first["reason"]);
+}
+
 // Catches: a worktree exists but its checkpoint was lost, so retry allocates/falls back.
 #[cfg(unix)]
 #[tokio::test]
@@ -599,7 +793,10 @@ async fn application_launch_records_and_stops_without_a_transport() {
         spawn_request: crate::launch_service::spawn::SpawnRequest {
             binary_path: Some("/bin/sh".into()),
             args: Some(vec!["-c".into(), "exec cat".into(), "{prompt}".into()]),
-            ..crate::launch_service::spawn::SpawnRequest::new("perform task".into())
+            ..crate::launch_service::spawn::SpawnRequest::new(
+                crate::launch_service::spawn::SpawnOrigin::Managed,
+                "perform task".into(),
+            )
         },
     };
     let launched = launch(&state, Authority::Internal, request, false)
@@ -660,25 +857,7 @@ async fn gated_launch_allows_unrelated_receipts_and_excludes_duplicate_child() {
     let journal = Journal(state.data_dir.join(crate::db::TUIC_DB));
     let before = journal.by_key(&key_b).unwrap().unwrap();
 
-    let started = root.path().join("setup.started");
-    let release = root.path().join("setup.release");
-    assert!(
-        tuic_ipc::process::background_command("mkfifo")
-            .arg(&release)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let defaults = crate::config::RepoDefaultsConfig {
-        setup_script: format!(
-            "printf started > '{}'; read release < '{}'",
-            started.display(),
-            release.display()
-        ),
-        ..Default::default()
-    };
-    crate::config::save_repo_defaults(crate::config::RepoDefaultsConfig::default(), defaults)
-        .unwrap();
+    let gate = SetupGate::install(root.path());
     let input = Request {
         idempotency_key: "gated-a".into(),
         parent_session_id: "application-test".into(),
@@ -694,7 +873,10 @@ async fn gated_launch_allows_unrelated_receipts_and_excludes_duplicate_child() {
         spawn_request: crate::launch_service::spawn::SpawnRequest {
             binary_path: Some("/bin/sh".into()),
             args: Some(vec!["-c".into(), "exec cat".into(), "{prompt}".into()]),
-            ..crate::launch_service::spawn::SpawnRequest::new("perform task".into())
+            ..crate::launch_service::spawn::SpawnRequest::new(
+                crate::launch_service::spawn::SpawnOrigin::Managed,
+                "perform task".into(),
+            )
         },
     };
     let first_state = Arc::clone(&state);
@@ -703,15 +885,9 @@ async fn gated_launch_allows_unrelated_receipts_and_excludes_duplicate_child() {
         tokio::spawn(
             async move { launch(&first_state, Authority::Internal, first_input, false).await },
         );
-    // This is a setup/hang bound, not a latency assertion. The oracle below is
-    // ordered events: script entry -> B's receipt -> release -> A's child.
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while !started.exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("setup did not reach its gate");
+    // The oracle below is ordered events: script entry -> B's receipt -> release ->
+    // A's child.
+    gate.reached().await;
     let second_state = Arc::clone(&state);
     let second =
         tokio::spawn(async move { launch(&second_state, Authority::Internal, input, false).await });
@@ -731,10 +907,7 @@ async fn gated_launch_allows_unrelated_receipts_and_excludes_duplicate_child() {
     .await;
     // Always release the real setup process, including when the regression
     // causes the receipt hang bound to expire.
-    tokio::task::spawn_blocking(move || std::fs::write(release, b"release\n"))
-        .await
-        .unwrap()
-        .unwrap();
+    gate.open().await;
     let first = first.await.unwrap().unwrap();
     let second = second.await.unwrap().unwrap();
     let children = state.session_maps.sessions.len();
@@ -888,4 +1061,280 @@ async fn execute_scoped(
     execute_request(state, caller, request, fault, require_peer, None)
         .await
         .map(|receipt| json!(receipt))
+}
+
+// Catches: spawn/launch lose the reference until a report, story readers confuse it
+// with a claim, an exit loses it, or a stale report falls back to the launch item.
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_work_item_projects_before_reports_and_report_replaces_it() {
+    use crate::stories::{NewPlan, NewStory, StoryAction, StoryCommand, StoryOrigin, StoryStore};
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().join("config"));
+    let project = repo(root.path());
+    let project = project.to_str().unwrap();
+    let state = state();
+    std::fs::create_dir_all(crate::config::repository_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        crate::config::repository_file(),
+        serde_json::to_vec(&json!({
+            "repos":{(project):{"workspaces":{"main":{"worktreePath":project}}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let subdir = std::path::Path::new(project).join("src");
+    std::fs::create_dir(&subdir).unwrap();
+    let store = StoryStore::open().unwrap();
+    let plan = store
+        .create_plan(NewPlan {
+            project: project.into(),
+            title: "Work".into(),
+            source: "plans/work.md".into(),
+        })
+        .unwrap();
+    let story = store
+        .create_story(NewStory {
+            plan_id: plan.id.clone(),
+            title: "Assigned work".into(),
+            criteria: vec!["Done".into()],
+            priority: 2,
+            story_type: None,
+            origin: StoryOrigin::Native,
+            file_scope: vec![],
+        })
+        .unwrap();
+    store
+        .transition(&story.id, story.revision, StoryCommand::StartManual)
+        .unwrap();
+    let item = json!({"source":"story", "id":story.id});
+    let bot = crate::bots::create_at(
+        &crate::db::path(crate::db::TUIC_DB),
+        serde_json::from_value(json!({
+            "name":"Build Bot", "botType":"orchestrator", "harness":"ego",
+            "runConfig":{"name":"bot", "command":"ego", "args":["acp"], "model":"model-a"},
+            "repositoryScope":"all_registered_read_write", "notesFolder":"/notes",
+            "triggersPaused":false, "contractVersion":"1"
+        }))
+        .unwrap(),
+        1,
+    )
+    .unwrap();
+
+    for mode in ["spawn", "launch", "ready"] {
+        let worker_name = match mode {
+            "spawn" => "direct-child",
+            "launch" => "stable-child",
+            _ => "ready-child",
+        };
+        let child = if mode == "launch" {
+            let mut input = request();
+            input["workspace"]["existing_path"] = json!(project);
+            input["spawn"]["work_item"] = item.clone();
+            let result = execute(&state, addr().into(), &input).await;
+            assert!(result.get("error").is_none(), "{result}");
+            result["session_id"].as_str().unwrap().to_owned()
+        } else {
+            let result = crate::mcp_http::mcp_transport_session_agent::handle_agent_unified(
+                &state,
+                addr(),
+                &json!({"action":"spawn", "name":worker_name,
+                    "binary_path":"/bin/sh", "args":["-c", "exec cat", "{prompt}"],
+                    "cwd":project, "prompt":"Work", "work_item":item, "keep_open":true}),
+                Some("launch-tests"),
+            );
+            assert!(result.get("error").is_none(), "{result}");
+            result["session_id"].as_str().unwrap().to_owned()
+        };
+        // Contract membership and the configured agent are projection inputs,
+        // independent of the shell process used for the launch boundary here.
+        {
+            let mut session = state.session_maps.session_states.get_mut(&child).unwrap();
+            session.engagement_contract = Some(crate::bots::contracts::ContractBinding {
+                bot_id: bot.id.clone(),
+                bot_type: crate::bots::BotType::Orchestrator,
+                version: "1".into(),
+                worker: true,
+            });
+            session.seed_configured_agent(Some("codex".into()));
+        }
+        let workspace =
+            serde_json::to_value(crate::bots::workspace::project(&state, bot.clone()).unwrap())
+                .unwrap();
+        assert_eq!(workspace["crew"][0]["workItem"], story.id, "{mode}");
+        let attention = crate::bots::sidebar::rows_at(
+            &crate::db::path(crate::db::TUIC_DB),
+            &[],
+            std::slice::from_ref(&bot),
+            crate::bots::sidebar::workers(&state),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(attention).unwrap()[0]["children"][0]["reference"],
+            item,
+            "{mode}"
+        );
+        let read = || {
+            serde_json::to_value(
+                crate::stories::story_action_for_session(
+                    &state,
+                    project,
+                    StoryAction::GetStory {
+                        story_id: story.id.clone(),
+                    },
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let expected_workers = json!([{"tuicSession":child, "name":worker_name}]);
+        assert_eq!(read()["value"]["workers"], expected_workers);
+        // Catches: list/view projections lose a live worker launched inside a repo subdirectory.
+        state.peer_agents.get_mut(&child).unwrap().project =
+            Some(subdir.to_string_lossy().into_owned());
+        for action in [
+            json!({"action":"list_stories", "plan_id":plan.id}),
+            json!({"action":"plan_view", "plan_id":plan.id}),
+            json!({"action":"filtered_plan_view", "plan_id":plan.id, "filter":{}}),
+            json!({"action":"project_story_view", "filter":{}}),
+        ] {
+            let wire = serde_json::to_value(
+                crate::stories::story_action_for_session(
+                    &state,
+                    project,
+                    serde_json::from_value(action.clone()).unwrap(),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let stories = if action["action"] == "list_stories" {
+                &wire["value"]
+            } else {
+                &wire["value"]["stories"]
+            };
+            assert_eq!(stories[0]["workers"], expected_workers, "{action}");
+        }
+        assert_eq!(read()["value"]["claimSession"], Value::Null);
+        assert_eq!(read()["value"]["status"], "in_progress");
+        assert!(
+            state
+                .agent_reports
+                .view(
+                    &state,
+                    &child,
+                    Some(&child),
+                    state.session_maps.session_states.get(&child).as_deref()
+                )
+                .report
+                .is_none()
+        );
+        // Initial prompt submission must not discard the spawn reference.
+        crate::pty::record_submitted_line(&state, &child, "begin".into(), -1);
+        assert_eq!(
+            serde_json::to_value(state.agent_reports.work_item(&state, &child)).unwrap(),
+            item
+        );
+        // Catches: progress with an omitted or unchanged reference erases the launch obligation.
+        let progress = |reference: Value, report_state: &str| {
+            state.push_agent_inbox(
+                PARENT,
+                crate::state::AgentMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    from_tuic_session: child.clone(),
+                    from_name: "worker".into(),
+                    content: "Progress".into(),
+                    timestamp: 1,
+                    delivered_via_channel: false,
+                    report: Some(
+                        serde_json::from_value(
+                            json!({"state":report_state, "work_item":reference}),
+                        )
+                        .unwrap(),
+                    ),
+                },
+            );
+        };
+        for reference in [Value::Null, item.clone()] {
+            progress(reference, "progress");
+            assert_eq!(
+                serde_json::to_value(state.agent_reports.work_item(&state, &child)).unwrap(),
+                item
+            );
+            crate::pty::record_submitted_line(&state, &child, "continue".into(), -1);
+            assert_eq!(
+                serde_json::to_value(state.agent_reports.work_item(&state, &child)).unwrap(),
+                item
+            );
+            let identity = crate::agent_health::ChildReportIdentity::for_exit(&state, &child);
+            assert_eq!(serde_json::to_value(identity.work_item).unwrap(), item);
+            assert_eq!(read()["value"]["workers"], expected_workers);
+        }
+        if mode == "launch" {
+            let replacement = json!({"source":"issue", "id":"I-2"});
+            progress(replacement.clone(), "progress");
+            assert_eq!(
+                serde_json::to_value(state.agent_reports.work_item(&state, &child)).unwrap(),
+                replacement
+            );
+            assert!(read()["value"].get("workers").is_none());
+            crate::pty::record_submitted_line(&state, &child, "next task".into(), -1);
+            assert_eq!(state.agent_reports.work_item(&state, &child), None);
+            progress(Value::Null, "progress");
+            assert_eq!(state.agent_reports.work_item(&state, &child), None);
+        }
+        if mode == "ready" {
+            progress(Value::Null, "ready");
+            assert_eq!(state.agent_reports.work_item(&state, &child), None);
+            crate::pty::record_submitted_line(&state, &child, "after final".into(), -1);
+            assert_eq!(state.agent_reports.work_item(&state, &child), None);
+        }
+        if mode == "spawn" {
+            let identity = crate::agent_health::ChildReportIdentity::for_exit(&state, &child);
+            crate::agent_health::report_exit(&state, &child, Some(1), &identity);
+            let notice = state
+                .agent_inbox
+                .get(PARENT)
+                .unwrap()
+                .iter()
+                .filter_map(|message| serde_json::from_str::<Value>(&message.content).ok())
+                .find(|notice| notice["type"] == "child_report" && notice["session_id"] == child)
+                .unwrap();
+            assert_eq!(notice["work_item"], item);
+        }
+        close(&state, &child);
+        // Catches: explicit teardown sends an exited notice without the open work item.
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let notice = state.agent_inbox.get(PARENT).and_then(|inbox| {
+                    inbox
+                        .iter()
+                        .filter_map(|message| serde_json::from_str::<Value>(&message.content).ok())
+                        .find(|notice| notice["state"] == "exited" && notice["session_id"] == child)
+                });
+                if let Some(notice) = notice {
+                    break notice;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("exit notice");
+        assert_eq!(
+            notice["work_item"],
+            if mode == "spawn" {
+                item.clone()
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(
+            store.get_story(&story.id).unwrap().status,
+            crate::stories::StoryStatus::InProgress
+        );
+        assert!(read()["value"].get("workers").is_none());
+        // Closed worker state is retained for post-mortem views, not a live crew member.
+        state.session_maps.session_states.remove(&child);
+    }
 }

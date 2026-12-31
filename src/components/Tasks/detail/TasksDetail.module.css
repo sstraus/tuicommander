@@ -2,16 +2,15 @@
 .detail[hidden] { display: none; }
 /* Loading and empty states sit in the middle of the pane, not in its corner. */
 .placeholder { margin: auto; padding: 24px; color: var(--fg-muted); font-size: var(--font-sm, 12px); text-align: center; }
-.header { padding: 16px; background: var(--bg-secondary); border-bottom: 1px solid var(--border); }
+.header { padding: 16px 16px 4px; background: var(--bg-secondary); border-bottom: 1px solid var(--border); }
 .header h2 { font-size: var(--font-xl, 18px); margin: 12px 0; overflow-wrap: anywhere; }
-.identity, .toolbar, .statusRow, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.identity { color: var(--fg-secondary); }
+.identity, .statusRow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.identity {
+ composes: toolbar from "../../ui/FormControls.module.css"; color: var(--fg-secondary); }
+.close { margin-left: auto; }
 .key { color: var(--accent-hover); font-family: var(--font-mono); font-weight: 600; }
-.toolbar {
- composes: toolbar from "../../ui/FormControls.module.css"; margin-top: 12px; }
-/* Same toolbar density as the header row: every header button has one size. */
-.actions {
- composes: toolbar from "../../ui/FormControls.module.css"; margin-top: 12px; }
+/* The toolbar line spans the header, as in the PR and issue panels. */
+.header > [data-testid="panel-toolbar"] { margin: 12px -16px 0; }
 .workflow { margin-top: 8px; }
 .metadata { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; color: var(--fg-secondary); }
 .label { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 2px 8px; font-size: var(--font-sm, 12px); }
@@ -48,7 +47,8 @@
 .error { color: var(--error); padding: 12px 16px; margin: 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 .error button { margin-left: 8px; }
 @container (max-width: 600px) {
-	.header, .content { padding: 12px; }
+	.header { padding: 12px 12px 4px; }
+	.content { padding: 12px; }
 	.statusRow { align-items: flex-start; }
 }
 .fieldGroup { margin-bottom: 24px; }

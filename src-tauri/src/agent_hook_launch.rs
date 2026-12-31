@@ -39,6 +39,36 @@ pub(crate) static SCREEN_POLICIES: &[(&str, &str, Option<&str>)] = &[
     ("agy", r#"--settings={"altScreenMode":"never"}"#, None),
 ];
 
+/// OpenCode 2.5 replaced the `--mini` flag with this subcommand.
+pub(crate) const OPENCODE_MINI_COMMAND: &str = "mini";
+
+/// Root options that consume a value in the recorded OpenCode 2026-10-14 and
+/// 2.5.1 help. Shared with the three shell wrappers.
+pub(crate) const OPENCODE_VALUE_OPTIONS: &str = "--log-level|--port|--hostname|--mdns-domain|--cors|-m|--model|-s|--session|-p|--prompt|--agent|--replay-limit|--server";
+
+/// Root options that `opencode mini` 2.5.1 rejects or answers with other output.
+pub(crate) const OPENCODE_ROOT_ONLY_OPTIONS: &str =
+    "--auto|--help|-h|--version|-v|--wizard|--completions";
+
+/// `opencode mini` takes options only: 2.5.1 rejects a project directory, and
+/// another subcommand must stay first.
+fn opencode_mini_accepts(args: &[String]) -> bool {
+    let mut takes_value = false;
+    args.iter().all(|arg| {
+        if std::mem::take(&mut takes_value) {
+            return true;
+        }
+        takes_value = OPENCODE_VALUE_OPTIONS
+            .split('|')
+            .any(|option| option == arg);
+        arg.starts_with('-')
+            && arg != "--"
+            && !OPENCODE_ROOT_ONLY_OPTIONS
+                .split('|')
+                .any(|option| option == arg)
+    })
+}
+
 /// The option a screen flag sets (`--settings` for `--settings={...}`).
 pub(crate) fn screen_flag_option(flag: &str) -> &str {
     flag.split_once('=').map_or(flag, |(option, _)| option)
@@ -301,23 +331,6 @@ fn ego_permission_args(config: &crate::config::AgentsConfig, args: &[String]) ->
 }
 
 /// Structured launches: status integration, then the marker instructions.
-pub(crate) fn launch_args(
-    agent_type: &str,
-    binary_path: &str,
-    args: &[String],
-    config_dir: &Path,
-    attachment_dir: &Path,
-) -> Vec<String> {
-    launch_args_for(
-        agent_type,
-        binary_path,
-        args,
-        config_dir,
-        attachment_dir,
-        false,
-    )
-}
-
 pub(crate) fn launch_args_for(
     agent_type: &str,
     binary_path: &str,
@@ -451,6 +464,30 @@ fn with_claude_attachment_settings(
     args
 }
 
+/// The TUIC options of an ego child, for its spawn and for its resume: writes the
+/// bridge server file in `dir`, then applies [`managed_ego_args`].
+pub(crate) fn managed_ego_launch_args(
+    binary_path: &str,
+    args: Vec<String>,
+    trust: bool,
+    dir: &Path,
+    inherited: &[&str],
+) -> Result<Vec<String>, String> {
+    let server_file = crate::agent_mcp::write_ego_bridge_server(dir, inherited)?;
+    if server_file.is_none() {
+        tracing::warn!(
+            dir = %dir.display(),
+            "no tuic-bridge binary: the ego child gets no TUICommander MCP server"
+        );
+    }
+    Ok(managed_ego_args(
+        binary_path,
+        args,
+        trust,
+        server_file.as_deref(),
+    ))
+}
+
 /// Workspace trust and the TUICommander MCP server for an ego child that TUIC
 /// launches. Without trust the child stops at ego's trust question; without the
 /// server it cannot mail its parent. A caller's own trust or `--mcp` choice wins.
@@ -544,7 +581,7 @@ fn augment_launch(
         agent_type,
         args,
         result,
-        crate::agent::supports_no_alt_screen(agent_type, binary_path),
+        crate::agent::screen_argument(agent_type, binary_path),
     )
 }
 
@@ -571,7 +608,7 @@ pub(crate) fn build_agent_launch_args(
         agent_type,
         args,
         args.to_vec(),
-        crate::agent::supports_no_alt_screen(agent_type, binary_path),
+        crate::agent::screen_argument(agent_type, binary_path),
     )
 }
 
@@ -613,12 +650,13 @@ fn add_screen_flag(
     agent_type: &str,
     args: &[String],
     mut result: Vec<String>,
-    supported: bool,
+    argument: Option<&str>,
 ) -> Vec<String> {
-    if let Some(screen_flag) = screen_flag_candidate(agent_type, args)
-        && supported
+    if let Some(argument) = argument
+        && screen_flag_candidate(agent_type, args).is_some()
+        && (argument != OPENCODE_MINI_COMMAND || opencode_mini_accepts(args))
     {
-        result.insert(0, screen_flag.to_string());
+        result.insert(0, argument.to_string());
     }
     result
 }
@@ -1326,6 +1364,40 @@ mod tests {
         );
     }
 
+    // Catches: OpenCode 2.5.1 starts in the alternate screen, or an argument
+    // that `opencode mini` rejects stops the launch.
+    #[cfg(unix)]
+    #[test]
+    fn opencode_with_a_mini_subcommand_starts_in_it() {
+        let script = crate::test_support::fake_ssh_script(
+            "screen-opencode-2-5-1",
+            &format!(
+                "cat <<'HELP'\n{}\nHELP",
+                include_str!("../tests/fixtures/agent-help/opencode-2.5.1.txt")
+            ),
+            "",
+        );
+        let launch = |args: &str| {
+            let args: Vec<String> = args.split_whitespace().map(Into::into).collect();
+            build_agent_launch_args("opencode", &script.to_string_lossy(), &args).join(" ")
+        };
+        for (args, expected) in [
+            ("", "mini"),
+            ("-c --standalone", "mini -c --standalone"),
+            ("--model fake/m1 -p hi", "mini --model fake/m1 -p hi"),
+            ("mini -c", "mini -c"),
+            ("run task", "run task"),
+            ("session list", "session list"),
+            ("--print-logs serve", "--print-logs serve"),
+            ("project", "project"),
+            ("-- project", "-- project"),
+            ("--auto", "--auto"),
+            ("--version", "--version"),
+        ] {
+            assert_eq!(launch(args), expected, "opencode {args}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn per_agent_screen_setting_disables_the_structured_flag() {
@@ -1375,17 +1447,17 @@ mod tests {
     fn screen_flags_are_placed_before_subcommands_only_when_supported() {
         let args = vec!["resume".to_string(), "abc".to_string()];
         assert_eq!(
-            add_screen_flag("codex", &args, args.clone(), true),
+            add_screen_flag("codex", &args, args.clone(), Some("--no-alt-screen")),
             ["--no-alt-screen", "resume", "abc"]
         );
-        assert_eq!(add_screen_flag("codex", &args, args.clone(), false), args);
+        assert_eq!(add_screen_flag("codex", &args, args.clone(), None), args);
         let args = vec!["--model".to_string(), "fast".to_string()];
         assert_eq!(
-            add_screen_flag("grok", &args, args.clone(), true),
+            add_screen_flag("grok", &args, args.clone(), Some("--no-alt-screen")),
             ["--no-alt-screen", "--model", "fast"]
         );
         assert_eq!(
-            add_screen_flag("opencode", &args, args.clone(), true),
+            add_screen_flag("opencode", &args, args.clone(), Some("--mini")),
             ["--mini", "--model", "fast"]
         );
     }
@@ -1393,9 +1465,15 @@ mod tests {
     #[test]
     fn screen_flags_respect_existing_flags_and_subcommands() {
         let args = vec!["--no-alt-screen".to_string()];
-        assert_eq!(add_screen_flag("codex", &args, args.clone(), true), args);
+        assert_eq!(
+            add_screen_flag("codex", &args, args.clone(), Some("--no-alt-screen")),
+            args
+        );
         let args = vec!["run".to_string(), "task".to_string()];
-        assert_eq!(add_screen_flag("opencode", &args, args.clone(), true), args);
+        assert_eq!(
+            add_screen_flag("opencode", &args, args.clone(), Some("--mini")),
+            args
+        );
     }
 
     /// Gated with its only caller, which is unix-only because the hooks it
@@ -1619,12 +1697,13 @@ mod attachment_grant_tests {
     fn attachment_launch_grants_ego_read_only_directory() {
         let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let directory = root.path().join("attachments/pty-ego");
-        let args = super::launch_args(
+        let args = super::launch_args_for(
             "ego",
             "ego",
             &["--sandbox=workspace".into()],
             root.path(),
             &directory,
+            false,
         );
         assert!(args.contains(&format!("--read-only-dir={}", directory.display())));
         assert!(args.contains(&"--sandbox=workspace".into()));
@@ -1636,12 +1715,13 @@ mod attachment_grant_tests {
         let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let directory = root.path().join("attachments/pty-ego");
         for verb in ["run", "resume"] {
-            let args = super::launch_args(
+            let args = super::launch_args_for(
                 "ego",
                 "ego",
                 &[verb.into(), "--sandbox=ro".into(), "task".into()],
                 root.path(),
                 &directory,
+                false,
             );
             assert_eq!(args[0], verb, "the ego subcommand must precede its options");
             assert_eq!(args[1], format!("--read-only-dir={}", directory.display()));
@@ -1658,7 +1738,8 @@ mod attachment_grant_tests {
         let directory = root.path().join("attachments/pty-granted");
         let only_grant = json!([directory.to_string_lossy()]);
         for args in [vec![], vec!["--resume".to_string(), "old".to_string()]] {
-            let args = super::launch_args("claude", "claude", &args, root.path(), &directory);
+            let args =
+                super::launch_args_for("claude", "claude", &args, root.path(), &directory, false);
             assert!(
                 !args.iter().any(|arg| arg.starts_with("--add-dir")),
                 "{args:?}"
@@ -1681,12 +1762,13 @@ mod attachment_grant_tests {
             crate::agent_hook::HookTransport::host().is_some()
         );
         // A caller's own settings own the launch; TUIC adds nothing to them.
-        let own = super::launch_args(
+        let own = super::launch_args_for(
             "claude",
             "claude",
             &["--settings".into(), "mine.json".into()],
             root.path(),
             &directory,
+            false,
         );
         assert!(
             own.windows(2)
@@ -1706,12 +1788,13 @@ mod attachment_grant_tests {
             ("grok", None),
             ("ego", Some("--read-only-dir")),
         ] {
-            let args = super::launch_args(
+            let args = super::launch_args_for(
                 agent,
                 agent,
                 &[],
                 root.path(),
                 &root.path().join("attachments/pty-granted"),
+                false,
             );
             if let Some(flag) = flag {
                 assert!(

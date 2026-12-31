@@ -12,7 +12,7 @@ use super::WorkflowStore;
 use super::catalog::WorkflowCatalog;
 use super::neutral_admission::NeutralAdmissionService;
 use crate::state::AppState;
-use model::{CatalogView, NeutralAction, NeutralReply, PublicationView};
+use model::{CatalogView, NeutralAction, NeutralReply, PublicationView, UnreadablePublication};
 use std::sync::Arc;
 
 use super::neutral_host::NeutralCatalogHost;
@@ -22,7 +22,7 @@ fn publication_list(
     project: &str,
     catalog: &WorkflowCatalog,
     host: &dyn NeutralCatalogHost,
-) -> Result<Vec<PublicationView>, String> {
+) -> Result<(Vec<PublicationView>, Vec<UnreadablePublication>), String> {
     let conn = store.connect()?;
     let mut query=conn.prepare("SELECT id,revision FROM neutral_workflow_publications WHERE project=?1 ORDER BY id,revision").map_err(|e| e.to_string())?;
     let refs = query
@@ -33,13 +33,22 @@ fn publication_list(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let handlers = host.registry().available_handlers();
-    refs.into_iter()
-        .map(|(id, revision)| {
-            store
-                .get_neutral_publication(project, &id, revision, catalog, &handlers)
-                .and_then(|p| store.neutral_publication_view(p))
-        })
-        .collect()
+    let mut readable = Vec::new();
+    let mut unreadable = Vec::new();
+    for (id, revision) in refs {
+        match store
+            .get_neutral_publication(project, &id, revision, catalog, &handlers)
+            .and_then(|p| store.neutral_publication_view(p))
+        {
+            Ok(publication) => readable.push(publication),
+            Err(reason) => unreadable.push(UnreadablePublication {
+                id,
+                revision,
+                reason,
+            }),
+        }
+    }
+    Ok((readable, unreadable))
 }
 
 pub(crate) fn catalog_reply(
@@ -48,9 +57,26 @@ pub(crate) fn catalog_reply(
     catalog: &WorkflowCatalog,
     host: &dyn NeutralCatalogHost,
 ) -> Result<NeutralReply, String> {
+    let registry = host.registry();
+    let (catalog, operations) = store.load_project_catalog(project, catalog, &registry)?;
+    let (metanodes, unreadable_metanodes) = publication_list(store, project, &catalog, host)?;
+    let usable = |descriptor: &&super::catalog::ActivityDescriptor| {
+        !matches!(&descriptor.target, Some(super::catalog::ReusableTarget::Subflow { publication })
+            if publication.reference.project == project && unreadable_metanodes.iter().any(|row| row.id == publication.reference.id
+                && row.revision == publication.reference.revision))
+    };
+    for descriptor in operations.iter().filter(usable) {
+        store.check_reusable_operation(project, descriptor, &catalog, &registry)?;
+    }
     Ok(NeutralReply::Catalog(CatalogView {
-        activities: catalog.descriptors().cloned().collect(),
-        metanodes: publication_list(store, project, catalog, host)?,
+        activities: catalog.descriptors().filter(usable).cloned().collect(),
+        latest_activities: catalog
+            .latest_descriptors()
+            .filter(usable)
+            .cloned()
+            .collect(),
+        metanodes,
+        unreadable_metanodes,
     }))
 }
 
@@ -62,6 +88,13 @@ pub(crate) fn neutral_action(
 ) -> Result<NeutralReply, String> {
     if !crate::fs::is_absolute_on_any_platform(project) {
         return Err(refusal::PROJECT_NOT_ABSOLUTE.into());
+    }
+    // The item of an ended run can outlive its checkout, for example a removed
+    // worktree. `run_action` compares the project with the one that the run records.
+    if matches!(action, NeutralAction::DismissEndedRun { .. })
+        && !std::path::Path::new(project).is_dir()
+    {
+        return super::run::neutral_api::run_action(state, project, action, caller);
     }
     // Workflow publications and native policy belong to the selected checkout,
     // not the shared Progress journal owner inferred from workspace inventory.
@@ -75,6 +108,49 @@ pub(crate) fn neutral_action(
         ));
     }
     let project = project_path.to_string_lossy().into_owned();
+    match action {
+        NeutralAction::DeliveryLimit {
+            allow,
+            expected_revision,
+            verify_command,
+            target_branch,
+        } => {
+            if allow.is_some() && !matches!(&caller, Some(super::NativeCaller::Owner)) {
+                return Err(refusal::DELIVERY_LIMIT_OWNER.into());
+            }
+            return super::run::neutral_api::delivery_limit(
+                state,
+                &project,
+                allow,
+                expected_revision,
+                verify_command.as_deref(),
+                target_branch.as_deref(),
+            );
+        }
+        NeutralAction::DeliveryPublication {
+            publish,
+            review_binding,
+            review_revision,
+        } => {
+            return super::run::bot_permission::set(
+                state,
+                &project,
+                publish,
+                review_binding.as_deref(),
+                review_revision,
+                caller.as_ref(),
+            );
+        }
+        NeutralAction::StartDelivery {
+            ref target_branch, ..
+        } => {
+            if target_branch.is_some() && !matches!(&caller, Some(super::NativeCaller::Owner)) {
+                return Err(refusal::DELIVERY_LIMIT_OWNER.into());
+            }
+            return super::run::neutral_api::run_action(state, &project, action, caller);
+        }
+        _ => {}
+    }
     let store = WorkflowStore::open()?;
     if matches!(&action, NeutralAction::SaveTriggerBinding { draft, .. } if draft.standing_grant.is_some())
         && !matches!(&caller, Some(super::NativeCaller::Owner))
@@ -92,6 +168,17 @@ pub(crate) fn neutral_action(
             .any(|binding| binding.draft.id == *id && binding.draft.standing_grant.is_some())
     {
         return Err("enabling a standing grant requires authenticated Owner authority".into());
+    }
+
+    if matches!(
+        &action,
+        NeutralAction::StartFactory {
+            merge_grant: Some(_),
+            ..
+        }
+    ) && !matches!(&caller, Some(super::NativeCaller::Owner))
+    {
+        return Err("factory merge grants require authenticated Owner authority".into());
     }
 
     if matches!(&action, NeutralAction::CreateDraft { .. }) {
@@ -141,11 +228,11 @@ pub(crate) fn neutral_action(
         }
         NeutralAction::Start { .. }
         | NeutralAction::StartFactory { .. }
-        | NeutralAction::StartDelivery { .. }
         | NeutralAction::DeliveryRuns { .. }
         | NeutralAction::PrReviewTargets { .. }
         | NeutralAction::StartPrReview { .. }
         | NeutralAction::ListRuns { .. }
+        | NeutralAction::DismissEndedRun { .. }
         | NeutralAction::ReleaseWorkspace { .. }
         | NeutralAction::Inspect { .. }
         | NeutralAction::Events { .. }
@@ -159,6 +246,9 @@ pub(crate) fn neutral_action(
     }
     let host = state.workflow_runtime.neutral_catalog_host()?;
     let installed = host.catalog(&project)?;
+    if matches!(action, NeutralAction::Catalog {}) {
+        return catalog_reply(&store, &project, &installed, host.as_ref());
+    }
     let registry = host.registry();
     let catalog = store.build_project_catalog(&project, &installed, &registry)?;
     let handlers = registry.available_handlers();
@@ -179,7 +269,6 @@ pub(crate) fn neutral_action(
         | NeutralAction::ReplayTrigger { .. } => {
             triggers::action(state, &store, &project, action, &catalog, &handlers)
         }
-        NeutralAction::Catalog {} => catalog_reply(&store, &project, &catalog, host.as_ref()),
         NeutralAction::Author {
             base,
             edits,
@@ -197,9 +286,20 @@ pub(crate) fn neutral_action(
                 save_digest,
             },
         ),
-        NeutralAction::Validate { definition } => Ok(NeutralReply::Validation(
-            validation::validate(&definition, &catalog, &handlers),
-        )),
+        NeutralAction::Validate { definition } => {
+            for instance in &definition.instances {
+                if let Some(descriptor) = catalog.get(&instance.descriptor)
+                    && descriptor.target.is_some()
+                {
+                    store.check_reusable_operation(&project, descriptor, &catalog, &registry)?;
+                }
+            }
+            Ok(NeutralReply::Validation(validation::validate(
+                &definition,
+                &catalog,
+                &handlers,
+            )))
+        }
         NeutralAction::Preview {
             definition,
             inputs,

@@ -230,11 +230,16 @@ pub(crate) fn http_error_message(status: reqwest::StatusCode, body: &[u8]) -> St
 /// happen. A timeout (408) or a limit (429) is not one; nor is a 5xx, a lost
 /// reply or any other text, whose outcome stays unknown.
 pub(crate) fn is_definite_refusal(message: &str) -> bool {
-    message
-        .strip_prefix("GitHub API error (")
-        .and_then(|rest| rest.get(..3))
-        .and_then(|code| code.parse::<u16>().ok())
-        .is_some_and(|code| (400..500).contains(&code) && code != 408 && code != 429)
+    api_error_parts(message)
+        .is_some_and(|(code, _)| (400..500).contains(&code) && code != 408 && code != 429)
+}
+
+/// The status and the reason inside a message from `http_error_message`.
+fn api_error_parts(message: &str) -> Option<(u16, &str)> {
+    let (status, reason) = message
+        .strip_prefix("GitHub API error (")?
+        .split_once("): ")?;
+    Some((status.get(..3)?.parse().ok()?, reason))
 }
 
 /// Single-line, length-capped preview of a response body for error messages.
@@ -3068,7 +3073,29 @@ fn update_branch_failure_message(status: u16, raw: &str) -> String {
 /// Merge the base branch into a PR branch via the REST update-branch endpoint,
 /// pinned to `expected_head_sha` (the same operation as GraphQL
 /// `updatePullRequestBranch` with `expectedHeadOid`). GitHub answers 202: the
-/// merge commit lands asynchronously, so the caller re-polls.
+/// merge commit lands asynchronously, so the caller re-polls. A moved head is
+/// reported as `MERGE_HEAD_CHANGED`; other errors keep the shared API wording.
+pub(crate) async fn update_pr_branch_with(
+    api: &impl crate::github_pr_api::PrApi,
+    pr_number: u64,
+    expected_head_sha: &str,
+) -> Result<(), String> {
+    api.rest(
+        "PUT",
+        &format!("pulls/{pr_number}/update-branch"),
+        serde_json::json!({ "expected_head_sha": expected_head_sha }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| {
+        api_error_parts(&error)
+            .map(|(status, reason)| update_branch_failure_message(status, reason))
+            .filter(|message| message.starts_with(MERGE_HEAD_CHANGED))
+            .unwrap_or(error)
+    })
+}
+
+/// Update a PR branch for the repository at `repo_path`.
 pub(crate) async fn update_pr_branch_impl(
     repo_path: &str,
     pr_number: i64,
@@ -3078,37 +3105,19 @@ pub(crate) async fn update_pr_branch_impl(
     if expected_head_sha.trim().is_empty() {
         return Err("Cannot update the branch without the head commit the PR showed".to_string());
     }
-    let (account, token, owner, repo) = resolve_repo_for_rest(state, repo_path).await?;
-
-    let path = format!("/repos/{owner}/{repo}/pulls/{pr_number}/update-branch");
-    let url = crate::github_account::github_rest_url(&account.host, &path);
-    crate::github_debug::log_api("PUT", &url, "update_pr_branch_impl");
-    let body = serde_json::json!({ "expected_head_sha": expected_head_sha });
-
-    let response = send_rest_with_breaker(
+    let pr_number = u64::try_from(pr_number).map_err(|_| "Invalid pull request number")?;
+    let api = crate::github_pr_api::RepoApi::resolve(
         state,
-        &account,
+        repo_path,
         Origin::interactive("github.pr_update_branch"),
-        github_rest_request(
-            &state.http_client,
-            reqwest::Method::PUT,
-            &account.host,
-            &path,
-            &token,
-            GITHUB_JSON,
-        )
-        .json(&body),
     )
     .await?;
-
-    let status = response.status().as_u16();
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        let json: serde_json::Value = response.json().await.unwrap_or_default();
-        let msg = json["message"].as_str().unwrap_or("Unknown error");
-        Err(update_branch_failure_message(status, msg))
-    }
+    update_pr_branch_with(&api, pr_number, expected_head_sha)
+        .await
+        .map_err(|error| match api_error_parts(&error) {
+            Some((status, reason)) => update_branch_failure_message(status, reason),
+            None => error,
+        })
 }
 
 /// Update a PR branch (Tauri command).

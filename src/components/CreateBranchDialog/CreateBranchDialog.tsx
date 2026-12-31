@@ -14,6 +14,7 @@ export interface CreateBranchDialogProps {
 }
 
 export const CreateBranchDialog: Component<CreateBranchDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [name, setName] = createSignal("");
 	const [checkout, setCheckout] = createSignal(true);
 	const [error, setError] = createSignal<string | null>(null);
@@ -37,7 +38,7 @@ export const CreateBranchDialog: Component<CreateBranchDialogProps> = (props) =>
 
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to props.onClose AND stops it reaching the terminal underneath.
-		registerModal(props.onClose);
+		registerModal(props.onClose, () => modalRoot);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (e.key === "Enter" && !isCreating()) {
@@ -70,7 +71,7 @@ export const CreateBranchDialog: Component<CreateBranchDialogProps> = (props) =>
 	return (
 		<Show when={props.visible}>
 			<div class={d.overlay} onClick={props.onClose}>
-				<div class={d.popover} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={d.popover} onClick={(e) => e.stopPropagation()}>
 					<div class={d.header}>
 						<span class={d.headerIcon}>Y</span>
 						<h4>Create Branch</h4>

@@ -1,4 +1,5 @@
 //! Run-owned linked checkouts and stopped-worker integration. No cross-run scheduler.
+//! Story deliveries allocate and release through the same rows (`delivery_checkout`).
 use super::RunStore;
 use super::check::{clean_artifact, git_output};
 use super::native_host::NativeBinding;
@@ -13,6 +14,8 @@ use tuic_ipc::paths::CanonicalPath as _;
 
 pub(super) const WORKSPACE: &str = "native.worker.workspace";
 pub(super) const INTEGRATE: &str = "native.worker.integrate";
+const NO_RECEIPT: &str =
+    "allocation receipt unavailable; no checkout created again; inspect retained owner intent";
 
 pub(super) fn handles(handler: &str) -> bool {
     matches!(handler, WORKSPACE | INTEGRATE)
@@ -43,7 +46,7 @@ pub(super) struct Allocation {
     pub released: bool,
 }
 impl Allocation {
-    fn path(&self) -> Result<&Path, String> {
+    pub(super) fn path(&self) -> Result<&Path, String> {
         self.workspace["id"]
             .as_str()
             .map(Path::new)
@@ -104,13 +107,17 @@ fn uncertain(diagnostic: impl ToString) -> EffectObservation {
 fn sql<T>(result: rusqlite::Result<T>) -> Result<T, String> {
     result.map_err(|e| e.to_string())
 }
-enum Retained<T> {
+pub(super) enum Retained<T> {
     Absent,
     Pending,
     Complete(T),
 }
 
-fn allocation(store: &RunStore, run: &str, owner: &str) -> Result<Retained<Allocation>, String> {
+pub(super) fn allocation(
+    store: &RunStore,
+    run: &str,
+    owner: &str,
+) -> Result<Retained<Allocation>, String> {
     let raw = sql(store
         .connect()?
         .query_row(
@@ -184,9 +191,7 @@ pub(super) fn reconcile(
                 "ok",
                 serde_json::to_value(receipt).map_err(|e| e.to_string())?,
             ),
-            Retained::Absent | Retained::Pending => uncertain(
-                "allocation receipt unavailable; no checkout created again; inspect retained owner intent",
-            ),
+            Retained::Absent | Retained::Pending => uncertain(NO_RECEIPT),
         });
     }
     Ok(
@@ -203,6 +208,120 @@ pub(super) fn reconcile(
     )
 }
 
+/// Fan-out merges into the run checkout: an attached story branch, or a
+/// detached linked worktree prepared for the run. The repository's main
+/// checkout and every default branch stay refused.
+fn fanout_checkout(project: &Path) -> bool {
+    if super::native_git::story_branch(project) {
+        return true;
+    }
+    let dir = |flag| {
+        git_output(project, &["rev-parse", "--path-format=absolute", flag])
+            .ok()
+            .and_then(|raw| Path::new(&raw).canonicalize_verbatim().ok())
+    };
+    git_output(project, &["symbolic-ref", "--quiet", "HEAD"]).is_err()
+        && matches!(
+            (dir("--git-dir"), dir("--git-common-dir")),
+            (Some(git_dir), Some(common)) if git_dir != common
+        )
+}
+
+/// Create one run-owned checkout. The inner error means that the durable intent
+/// has no receipt: the allocation stays uncertain and is never repeated.
+pub(super) async fn allocate(
+    store: &RunStore,
+    state: &std::sync::Arc<crate::state::AppState>,
+    run: &str,
+    project: &Path,
+    owner: String,
+    branch: String,
+    base: String,
+) -> Result<Result<Allocation, String>, String> {
+    if !claim(store, run, &owner, &branch)? {
+        return Ok(match allocation(store, run, &owner)? {
+            Retained::Complete(receipt) => Ok(receipt),
+            Retained::Absent | Retained::Pending => Err(NO_RECEIPT.into()),
+        });
+    }
+    create(store, state, run, project, owner, branch, base).await
+}
+
+/// Save the intent before the allocator runs. A crash retains its owner/branch.
+/// False: this owner already has an entry.
+pub(super) fn claim(
+    store: &RunStore,
+    run: &str,
+    owner: &str,
+    branch: &str,
+) -> Result<bool, String> {
+    sql(store.connect()?.execute(
+        "INSERT OR IGNORE INTO native_worker_allocations(run,owner,branch) VALUES(?1,?2,?3)",
+        params![run, owner, branch],
+    ))
+    .map(|inserted| inserted != 0)
+}
+
+/// Drop a claim whose creation never started, so it left nothing to inspect.
+pub(super) fn withdraw(store: &RunStore, run: &str, owner: &str) -> Result<(), String> {
+    sql(store.connect()?.execute(
+        "DELETE FROM native_worker_allocations WHERE run=?1 AND owner=?2 AND receipt IS NULL",
+        params![run, owner],
+    ))
+    .map(|_| ())
+}
+
+/// Create the checkout of a claim that this caller just made.
+pub(super) async fn create(
+    store: &RunStore,
+    state: &std::sync::Arc<crate::state::AppState>,
+    run: &str,
+    project: &Path,
+    owner: String,
+    branch: String,
+    base: String,
+) -> Result<Result<Allocation, String>, String> {
+    let created = match workspace::create_worktree_shared(
+        state,
+        workspace::CreateWorktreeOptions {
+            base_repo: project.to_string_lossy().into_owned(),
+            branch_name: branch.clone(),
+            base_ref: Some(base.clone()),
+            creator_session: None,
+            spawn_session: false,
+            creator_peer: Some(format!("workflow:{run}:{owner}")),
+            create_branch: true,
+        },
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(error) => return Ok(Err(error.message)),
+    };
+    let path = match Path::new(&created.path).canonicalize_verbatim() {
+        Ok(path) => path,
+        Err(error) => {
+            return Ok(Err(format!(
+                "allocated checkout identity unavailable: {error}"
+            )));
+        }
+    };
+    let receipt = Allocation {
+        owner,
+        branch,
+        workspace_id: created.workspace_id,
+        workspace: json!({"reference":"workspace", "id":path}),
+        base,
+        released: false,
+    };
+    let encoded = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
+    sql(store.connect()?.execute(
+        "UPDATE native_worker_allocations SET receipt=?3 WHERE run=?1 AND owner=?2",
+        params![run, receipt.owner, encoded],
+    ))?;
+    Ok(Ok(receipt))
+}
+
 pub(super) async fn invoke(
     bound: &NativeBinding,
     effect: &NeutralEffect,
@@ -214,8 +333,10 @@ pub(super) async fn invoke(
         .current(Some(crate::agent_capabilities::Capability::Operator))?;
     let run = &effect.key.fence.run;
     let project = bound.context.workspace_path();
-    if !super::native_git::story_branch(project) {
-        return Err("fan-out requires an attached non-canonical story branch".into());
+    if !fanout_checkout(project) {
+        return Err(
+            "fan-out requires a non-canonical story branch or detached linked run checkout".into(),
+        );
     }
     if handler == WORKSPACE {
         let r: AllocationRequest = request(&effect.invocation.inputs)?;
@@ -237,56 +358,15 @@ pub(super) async fn invoke(
         }
         let base = clean_artifact(project)?.0;
         let branch = format!("feat/workflow-worker-{}", effect.key.digest);
-        // Intent commits before the allocator. A crash retains its owner/branch.
-        let inserted = sql(bound.store.connect()?.execute(
-            "INSERT OR IGNORE INTO native_worker_allocations(run,owner,branch) VALUES(?1,?2,?3)",
-            params![run, r.owner, branch],
-        ))?;
-        if inserted == 0 {
-            return reconcile(bound, effect);
-        }
-        let created = match workspace::create_worktree_shared(
-            &state,
-            workspace::CreateWorktreeOptions {
-                base_repo: project.to_string_lossy().into_owned(),
-                branch_name: branch.clone(),
-                base_ref: Some(base.clone()),
-                creator_session: None,
-                spawn_session: false,
-                creator_peer: Some(format!("workflow:{run}:{}", r.owner)),
-                create_branch: true,
+        return Ok(
+            match allocate(&bound.store, &state, run, project, r.owner, branch, base).await? {
+                Ok(receipt) => observation(
+                    "ok",
+                    serde_json::to_value(receipt).map_err(|e| e.to_string())?,
+                ),
+                Err(diagnostic) => uncertain(diagnostic),
             },
-        )
-        .await
-        {
-            Ok(created) => created,
-            Err(error) => return Ok(uncertain(error.message)),
-        };
-        let path = match Path::new(&created.path).canonicalize_verbatim() {
-            Ok(path) => path,
-            Err(error) => {
-                return Ok(uncertain(format!(
-                    "allocated checkout identity unavailable: {error}"
-                )));
-            }
-        };
-        let receipt = Allocation {
-            owner: r.owner,
-            branch,
-            workspace_id: created.workspace_id,
-            workspace: json!({"reference":"workspace", "id":path}),
-            base,
-            released: false,
-        };
-        let encoded = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
-        sql(bound.store.connect()?.execute(
-            "UPDATE native_worker_allocations SET receipt=?3 WHERE run=?1 AND owner=?2",
-            params![run, receipt.owner, encoded],
-        ))?;
-        return Ok(observation(
-            "ok",
-            serde_json::to_value(receipt).map_err(|e| e.to_string())?,
-        ));
+        );
     }
     let r: IntegrationRequest = request(&effect.invocation.inputs)?;
     let state = bound
@@ -453,80 +533,92 @@ pub(super) async fn release(
             dispositions.push(json!({"owner":item["owner"], "branch":item["branch"], "disposition":"retained", "diagnostic":"allocation interrupted; inspect registered branch"}));
             continue;
         };
-        let mut allocation: Allocation =
+        let allocation: Allocation =
             serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
         if allocation.released {
             dispositions.push(json!({"owner":allocation.owner,"disposition":"released"}));
             continue;
         }
-        let result = async {
-            for worker in run
-                .effects
-                .values()
-                .filter(|e| super::native_worker::owns(e) && e.dispatched)
-            {
-                let request = super::native_worker::Request::parse(&worker.invocation.inputs)?;
-                if request.workspace_id
-                    == allocation.workspace["id"]
-                        .as_str()
-                        .ok_or("worker path absent")?
-                {
-                    launch::stop_worker(state, &run.run.id, &worker.key.digest)
-                        .await?
-                        .ok_or("worker process-exit receipt absent")?;
-                }
-            }
-            let project = Path::new(&run.publication.project);
-            let tip = clean_artifact(allocation.path()?)?.0;
-            if git_output(allocation.path()?, &["symbolic-ref", "--short", "HEAD"])?
-                != allocation.branch
-            {
-                return Err("worker checkout branch changed".into());
-            }
-            let story_tip = git_output(project, &["rev-parse", "HEAD"])?;
-            git_output(project, &["merge-base", "--is-ancestor", &tip, &story_tip])?;
-            let state_for_remove = state.clone();
-            let project_for_remove = project.to_string_lossy().into_owned();
-            let id = allocation.workspace_id.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::worktree::remove_worktree_with_presence_confirmation(
-                    &state_for_remove,
-                    &project_for_remove,
-                    &id,
-                    false,
-                    None,
-                    false,
-                    false,
-                    None,
-                    false,
-                    true,
-                )
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            state.notify_worktree_removed(crate::state::WorktreeRemovedPayload {
-                repo_path: project.to_string_lossy().into_owned(),
-                workspace_id: allocation.workspace_id.clone(),
-                branch: allocation.branch.clone(),
-            });
-            allocation.released = true;
-            sql(store.connect()?.execute(
-                "UPDATE native_worker_allocations SET receipt=?3 WHERE run=?1 AND owner=?2",
-                params![
-                    run.run.id,
-                    allocation.owner,
-                    serde_json::to_string(&allocation).map_err(|e| e.to_string())?
-                ],
-            ))?;
-            Ok::<_, String>(())
-        }
-        .await;
+        let result = release_checkout(state, store, run, allocation.clone()).await;
         dispositions.push(match result {
             Ok(()) => json!({"owner":allocation.owner, "disposition":"released"}),
             Err(diagnostic) => json!({"owner":allocation.owner,"branch":allocation.branch,"workspace":allocation.workspace,"disposition":"retained","diagnostic":diagnostic}),
         });
     }
     Ok(json!(dispositions))
+}
+
+/// Remove one clean checkout without force and keep its branch.
+pub(super) async fn release_checkout(
+    state: &std::sync::Arc<crate::state::AppState>,
+    store: &RunStore,
+    run: &super::neutral_execution::NeutralExecution,
+    mut allocation: Allocation,
+) -> Result<(), String> {
+    let delivery = allocation.owner == super::delivery_checkout::OWNER;
+    if delivery {
+        super::delivery_checkout::scripts_stopped(store, run)?;
+    }
+    for worker in run
+        .effects
+        .values()
+        .filter(|e| super::native_worker::owns(e) && e.dispatched)
+    {
+        let request = super::native_worker::Request::parse(&worker.invocation.inputs)?;
+        if request.workspace_id
+            == allocation.workspace["id"]
+                .as_str()
+                .ok_or("worker path absent")?
+        {
+            launch::stop_worker(state, &run.run.id, &worker.key.digest)
+                .await?
+                .ok_or("worker process-exit receipt absent")?;
+        }
+    }
+    let project = Path::new(&run.publication.project);
+    let tip = clean_artifact(allocation.path()?)?.0;
+    if git_output(allocation.path()?, &["symbolic-ref", "--short", "HEAD"])? != allocation.branch {
+        return Err("worker checkout branch changed".into());
+    }
+    // A delivery branch is itself the result; a worker tip must be integrated.
+    if !delivery {
+        let story_tip = git_output(project, &["rev-parse", "HEAD"])?;
+        git_output(project, &["merge-base", "--is-ancestor", &tip, &story_tip])?;
+    }
+    let state_for_remove = state.clone();
+    let project_for_remove = project.to_string_lossy().into_owned();
+    let id = allocation.workspace_id.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::worktree::remove_worktree_with_presence_confirmation(
+            &state_for_remove,
+            &project_for_remove,
+            &id,
+            false,
+            None,
+            false,
+            false,
+            None,
+            false,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.notify_worktree_removed(crate::state::WorktreeRemovedPayload {
+        repo_path: project.to_string_lossy().into_owned(),
+        workspace_id: allocation.workspace_id.clone(),
+        branch: allocation.branch.clone(),
+    });
+    allocation.released = true;
+    sql(store.connect()?.execute(
+        "UPDATE native_worker_allocations SET receipt=?3 WHERE run=?1 AND owner=?2",
+        params![
+            run.run.id,
+            allocation.owner,
+            serde_json::to_string(&allocation).map_err(|e| e.to_string())?
+        ],
+    ))?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -138,6 +138,8 @@ pub(super) fn link_pending_children_to_parent(
 /// HTTP header the bridge asserts to declare its TUIC peer identity. A PTY
 /// agent inherits it from its tab; ACP-hosted ego receives a host-issued UUID.
 pub(super) const TUIC_SESSION_HEADER: &str = "x-tuic-session";
+/// Set by the bridge of a fork of a bot's conversation (`TUIC_BOT_FORK`).
+pub(super) const BOT_FORK_HEADER: &str = "x-tuic-bot-fork";
 /// Pid of the bridge or CLI process that sent the request, logged on initialize.
 pub(super) const CLIENT_PID_HEADER: &str = "x-tuic-client-pid";
 
@@ -215,6 +217,9 @@ fn bind_peer_identity_locked(
         reverse.push(mcp_sid.to_string());
     }
 }
+
+/// The display name of an ACP peer that did not choose one. `name_bot_peers` names a bot.
+const ACP_PEER_NAME: &str = "ego";
 
 /// Who holds an identity when another protocol session asks for it.
 enum PeerIdentityOwnership {
@@ -298,6 +303,7 @@ fn retire_stale_identity_sessions_locked(state: &AppState, tuic_session: &str, i
     }
     for sid in &stale {
         state.mcp.sessions.remove(sid);
+        state.mcp.bot_forks.remove(sid);
         state.mcp.to_session.remove(sid);
         state.session_maps.messaging_channels.remove(sid);
     }
@@ -398,6 +404,7 @@ pub(super) fn retire_repaired_phantom_identity(
             .remove(phantom)
             .into_iter()
             .flat_map(|(_, inbox)| inbox)
+            .filter(|message| !message.id.starts_with("tuic-workflow-"))
             .map(|message| {
                 let message_id = message.id.clone();
                 let timestamp = state.store_agent_inbox(repaired, message);
@@ -617,7 +624,7 @@ pub(super) fn apply_initialize_identity(
             state
                 .acp
                 .peer_root(tuic)
-                .map(|_| "ego".to_string())
+                .map(|_| ACP_PEER_NAME.to_string())
                 .or_else(|| {
                     state.live_pty_for_peer(tuic).and_then(|session_id| {
                         state
@@ -898,6 +905,11 @@ fn dispatch_waiter_handoff(state: &Arc<AppState>, recipient: &str, message_ids: 
     });
 }
 
+/// Announce the mail that a suspended agent could not be woken for, once it runs again.
+pub(crate) fn announce_unread_mail(state: &Arc<AppState>, recipient: &str) {
+    dispatch_waiter_handoff(state, recipient, &state.claim_unannounced_mail(recipient));
+}
+
 fn dispatch_waiter_handoff_blocking(state: &AppState, recipient: &str, message_ids: &[String]) {
     let wanted: std::collections::HashSet<&str> = message_ids.iter().map(String::as_str).collect();
     let messages: Vec<crate::state::AgentMessage> = state
@@ -922,11 +934,27 @@ fn dispatch_waiter_handoff_blocking(state: &AppState, recipient: &str, message_i
         {
             continue;
         }
-        // The payload stays in the inbox; the terminal only gets the pointer.
-        let outcome =
-            crate::pty::deliver_notice_to_managed_pty(state, recipient, crate::pty::PEER_MAIL_WAKE);
+        // The payload stays in the inbox; the terminal only gets the pointer. The PTY of a
+        // resumed or self-registered recipient has another id than the recipient.
+        let pty = state.live_pty_for_peer(recipient);
+        let outcome = crate::pty::deliver_notice_to_managed_pty(
+            state,
+            pty.as_deref().unwrap_or(recipient),
+            crate::pty::PEER_MAIL_WAKE,
+        );
         crate::pty::settle_terminal_delivery(state, recipient, &message.id, outcome);
     }
+}
+
+/// The agent whose inbox has this message now. An identity handoff moves mail to
+/// the new identity; its lock hides the moment when neither inbox has it.
+pub(crate) fn mail_holder(state: &AppState, id: &str) -> Option<String> {
+    let _bind_guard = PEER_IDENTITY_BIND_LOCK.lock();
+    state
+        .agent_inbox
+        .iter()
+        .find(|inbox| inbox.iter().any(|message| message.id == id))
+        .map(|inbox| inbox.key().clone())
 }
 
 const AGENT_WAIT_INLINE_LIMIT: usize = crate::state::AGENT_INBOX_CAPACITY;
@@ -938,6 +966,34 @@ fn bounded_agent_messages<'a>(
     let mut page: Vec<_> = messages.rev().take(limit).cloned().collect();
     page.reverse();
     page
+}
+
+/// Mail as its reader sees it. For a bot, `from_name` and `from_bot` come from the bot
+/// record of TUIC; the text and the registered name belong to the sender.
+pub(crate) fn mark_bot_senders(messages: &mut [serde_json::Value]) {
+    if messages.is_empty() {
+        return;
+    }
+    let bots = crate::bots::ActiveBots::read();
+    for message in messages {
+        let Some((name, kind)) = message["from_tuic_session"]
+            .as_str()
+            .and_then(|sender| bots.of(sender))
+        else {
+            continue;
+        };
+        message["from_name"] = serde_json::json!(name);
+        message["from_bot"] = serde_json::json!(kind);
+    }
+}
+
+fn mail_for_reader(messages: &[crate::state::AgentMessage]) -> Vec<serde_json::Value> {
+    let mut mail: Vec<_> = messages
+        .iter()
+        .map(|message| serde_json::json!(message))
+        .collect();
+    mark_bot_senders(&mut mail);
+    mail
 }
 
 /// Resolve the read position for a wait/inbox call.
@@ -988,7 +1044,7 @@ fn agent_wait_success_response(
         "met": true,
         "timed_out": false,
         "new_messages": finish.fresh_count,
-        "messages": messages,
+        "messages": mail_for_reader(&messages),
         "next_since": next_since,
     })
 }
@@ -1127,21 +1183,68 @@ fn managed_recipient_state(state: &AppState, tuic_session: &str) -> Option<serde
     Some(serde_json::Value::Object(summary))
 }
 
-/// Preserve a higher-priority delivery route; otherwise report the subscribed
-/// ACP inbox notification in the same way for urgent, orchestrator, and normal mail.
-fn apply_acp_inbox_receipt(response: &mut serde_json::Value, subscribed: bool) {
-    if !subscribed || response["delivery_path"] != "inbox_only" {
+/// What new mail does to a peer without a terminal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpMailRoute {
+    /// Its program subscribed to the inbox resource.
+    Resource,
+    /// TUIC starts a turn in its conversation, now or when the running turn ends.
+    Wake,
+    /// A bot without a running program: the start of the program looks for unread mail.
+    WakeAtStart,
+    /// Nothing, for example a paused bot.
+    None,
+}
+
+fn acp_mail_route(state: &AppState, bots: &crate::bots::ActiveBots, to: &str) -> AcpMailRoute {
+    if state.acp.has_acp_inbox_subscriber(to) {
+        return AcpMailRoute::Resource;
+    }
+    let bot = bots.get(to);
+    if let Some(bot) = bot {
+        let path = crate::db::path(crate::db::TUIC_DB);
+        match crate::bots::runtime::accepts_work_at(&path, bot) {
+            Ok(true) => {}
+            Ok(false) => return AcpMailRoute::None,
+            Err(error) => {
+                tracing::warn!(source = "bots", bot = %to, ?error, "Cannot read whether mail wakes the bot");
+                return AcpMailRoute::None;
+            }
+        }
+    }
+    if state.acp.wakes_for_mail(to) {
+        AcpMailRoute::Wake
+    } else if bot.is_some() {
+        AcpMailRoute::WakeAtStart
+    } else {
+        AcpMailRoute::None
+    }
+}
+
+/// Preserve a higher-priority delivery route; otherwise report what the mail does to an ACP
+/// peer in the same way for urgent, orchestrator, and normal mail.
+fn apply_acp_mail_receipt(response: &mut serde_json::Value, route: AcpMailRoute) {
+    if response["delivery_path"] != "inbox_only" {
         return;
     }
+    let delivery_path = match route {
+        AcpMailRoute::Resource => "acp_inbox_resource",
+        AcpMailRoute::Wake => "wake_notification_and_inbox",
+        AcpMailRoute::WakeAtStart => {
+            response["warning"] = serde_json::json!(
+                "This bot has no running program now. The message stays in its inbox and wakes the bot when its program starts. If you need an answer, do not block on it."
+            );
+            return;
+        }
+        AcpMailRoute::None => return,
+    };
     let object = response
         .as_object_mut()
         .expect("send response is an object");
     object.insert("delivered".to_owned(), serde_json::json!(true));
-    object.insert(
-        "delivery_path".to_owned(),
-        serde_json::json!("acp_inbox_resource"),
-    );
-    if object.contains_key("urgent_delivered") {
+    object.insert("delivery_path".to_owned(), serde_json::json!(delivery_path));
+    // A wake waits for the end of a running turn, so it is not an urgent delivery.
+    if route == AcpMailRoute::Resource && object.contains_key("urgent_delivered") {
         object.insert("urgent_delivered".to_owned(), serde_json::json!(true));
         object.remove("urgent_fallback_reason");
     }
@@ -1206,9 +1309,53 @@ fn resolve_orchestrator_recipient(
         .and_then(|sid| state.mcp.to_session.get(sid).map(|id| id.value().clone()))
         .filter(|id| state.peer_agents.contains_key(id))
         .ok_or_else(|| "Register before sending to orchestrator".to_string())?;
+    let recipient = coordinator_of(state, &caller)?;
+    address_bot(state, &recipient);
+    Ok(recipient)
+}
+
+/// A bot is a peer under the name that the user gave it, also after a rename. Its bridge
+/// knows neither this name nor its program.
+fn name_bot_peers(state: &AppState) -> crate::bots::ActiveBots {
+    let bots = crate::bots::ActiveBots::read();
+    for bot in bots.iter() {
+        if let Some(mut peer) = state.peer_agents.get_mut(&bot.id)
+            && peer.name != bot.definition.name
+        {
+            peer.name = bot.definition.name.clone();
+        }
+    }
+    bots
+}
+
+/// A bot has an address from its first connection on. Mail that arrives before that, for
+/// example while TUIC starts, needs the address already.
+fn address_bot(state: &AppState, id: &str) {
+    if state.peer_agents.contains_key(id) {
+        return;
+    }
+    let bots = crate::bots::ActiveBots::read();
+    let Some(bot) = bots.orchestrator().filter(|bot| bot.id == id) else {
+        return;
+    };
+    let _bind_guard = PEER_IDENTITY_BIND_LOCK.lock();
+    state
+        .peer_agents
+        .entry(id.to_string())
+        .or_insert_with(|| crate::state::PeerAgent {
+            tuic_session: id.to_string(),
+            mcp_session_id: String::new(),
+            name: bot.definition.name.clone(),
+            project: Some(bot.definition.working_folder.trim().to_string()),
+            registered_at: now_unix_ms(),
+        });
+}
+
+/// The coordinator of one agent: in its managed ancestry, else the one in its project.
+pub(crate) fn coordinator_of(state: &AppState, caller: &str) -> Result<String, String> {
     let mut ancestors = std::collections::BTreeSet::new();
     let mut visited = std::collections::HashSet::new();
-    let mut current = caller.clone();
+    let mut current = caller.to_string();
     while visited.insert(current.clone()) {
         let terminal = state.live_pty_for_peer(&current);
         let parent = state
@@ -1229,28 +1376,62 @@ fn resolve_orchestrator_recipient(
         }
         current = parent;
     }
+    let owning_project = |path: &str| {
+        let registered = crate::progress::project_for_path(state, path);
+        crate::progress::resolve_owning_project(Some(registered.as_deref().unwrap_or(path)))
+            .map(|owner| owner.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string())
+    };
     let candidates = if ancestors.is_empty() {
         let project = state
             .peer_agents
-            .get(&caller)
-            .and_then(|peer| peer.project.clone());
-        state
+            .get(caller)
+            .and_then(|peer| peer.project.clone())
+            .filter(|path| !path.is_empty())
+            .or_else(|| {
+                state.live_pty_for_peer(caller).and_then(|session_id| {
+                    state.session_maps.sessions.get(&session_id)
+                        .and_then(|session| session.lock().initial_cwd.clone())
+                })
+            })
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| "Cannot resolve sender project for orchestrator: no registered path or terminal directory".to_string())?;
+        let project = owning_project(&project);
+        let mut registered = state
             .peer_agents
             .iter()
             .filter(|peer| {
                 state.orchestrator_peers.contains(peer.key())
-                    && project
-                        .as_ref()
-                        .is_none_or(|path| peer.project.as_ref() == Some(path))
+                    && peer
+                        .project
+                        .as_deref()
+                        .is_some_and(|path| owning_project(path) == project)
             })
             .map(|peer| peer.key().clone())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<std::collections::BTreeSet<_>>();
+        // The Orchestrator bot is known from its record, so its mail needs no registration.
+        // It never takes the address from another coordinator of the project. Of the other
+        // projects it receives only the mail of the other bot. This is an address, not the
+        // role: `orchestrator_peers` also decides what a caller may do.
+        let bots = crate::bots::ActiveBots::read();
+        if let Some(bot) = bots.orchestrator() {
+            if bot.definition.triggers_paused || registered.len() > 1 {
+                registered.remove(&bot.id);
+            } else if registered.is_empty()
+                && caller != bot.id
+                && (bots.of(caller).is_some()
+                    || owning_project(bot.definition.working_folder.trim()) == project)
+            {
+                registered.insert(bot.id.clone());
+            }
+        }
+        registered
     } else {
         ancestors
     };
     let candidates: Vec<_> = candidates.into_iter().collect();
     match candidates.as_slice() {
-        [] => Err("No registered orchestrator for this caller; register the coordinator with orchestrator=true".into()),
+        [] => Err("No registered orchestrator for this caller's project; coordinators in other projects cannot receive this mail".into()),
         [recipient] => Ok(recipient.clone()),
         _ => Err(format!("Orchestrator address is ambiguous; use a peer UUID: {}", candidates.join(", "))),
     }
@@ -1355,6 +1536,34 @@ pub(crate) fn progress_reply_mail(
         return Err("Tool 'agent' is disabled by configuration".into());
     }
     let author = author.ok_or("progress reply author is unavailable")?;
+    if let Ok(bot) = crate::bots::get_at(&crate::db::path(crate::db::TUIC_DB), author) {
+        if bot.deleted_ms.is_some() {
+            return Err("The requesting bot was deleted".into());
+        }
+        let msg = crate::state::AgentMessage {
+            id: message_id.into(),
+            from_tuic_session: "user".into(),
+            from_name: "user".into(),
+            content: message.into(),
+            timestamp: crate::db::retention::now_ms() as u64,
+            report: None,
+            delivered_via_channel: false,
+        };
+        state
+            .mail_subscriptions
+            .try_append(&state.data_dir, author, &msg)?;
+        let _bind_guard = PEER_IDENTITY_BIND_LOCK.lock();
+        if !state.peer_agents.contains_key(author) {
+            if !state
+                .agent_inbox
+                .get(author)
+                .is_some_and(|mail| mail.iter().any(|saved| saved.id == message_id))
+            {
+                state.push_agent_inbox(author, msg);
+            }
+            return Ok(crate::progress::ProgressReplyDelivery::Queued);
+        }
+    }
     // A resumed author keeps its identity but can have a new terminal address.
     if pty.is_some_and(|pty| !state.session_maps.sessions.contains_key(pty))
         && state.live_pty_for_peer(author).is_none()
@@ -1510,16 +1719,20 @@ fn handle_typed_messaging_with_message_id(
                 .filter(|name| !name.is_empty())
                 .or_else(|| existing.as_ref().map(|(name, _)| name.clone()))
                 .unwrap_or_else(|| "agent".to_string());
-            let project = path.or_else(|| existing.and_then(|(_, project)| project));
-            let _coordination = state.bots.coordination.lock();
-            if orchestrator
-                && let Err(error) = crate::bots::coordination::registration_conflict(
-                    &tuic_session,
-                    project.as_deref(),
-                )
-            {
-                return serde_json::json!({"error":error,"code":"coordination_conflict"});
-            }
+            let project = path
+                .or_else(|| existing.and_then(|(_, project)| project))
+                .or_else(|| {
+                    state
+                        .live_pty_for_peer(&tuic_session)
+                        .and_then(|session_id| {
+                            state
+                                .session_maps
+                                .sessions
+                                .get(&session_id)
+                                .and_then(|session| session.lock().initial_cwd.clone())
+                        })
+                });
+            let _saved_coordinator_roles = state.bots.saved_coordinator_roles.lock();
             let now_ms = now_unix_ms();
 
             // Presence in mcp_sessions is not proof of liveness: protocol sessions
@@ -1596,6 +1809,20 @@ fn handle_typed_messaging_with_message_id(
                 // The role decides whether `workflow` and `automations` are listed.
                 let _ = state.mcp.tools_changed.send(());
             }
+            for identity in superseded
+                .iter()
+                .map(String::as_str)
+                .chain((orchestrator || was_orchestrator).then_some(tuic_session.as_str()))
+            {
+                if let Err(error) = crate::config::persist_saved_orchestrator(state, identity) {
+                    tracing::warn!(
+                        source = "agent_msg",
+                        tuic_session = %identity,
+                        %error,
+                        "Peer registered, but saved tab role could not be persisted"
+                    );
+                }
+            }
             let linked_children = link_pending_children_to_parent(state, &mcp_sid, &tuic_session);
             // Identity bindings are security-relevant; record them (no message content).
             tracing::info!(
@@ -1661,7 +1888,7 @@ fn handle_typed_messaging_with_message_id(
                     "spawn_isolated": "repo action=worktree_create path=<repo> branch=<name> spawn_session=true — worktree + PTY in one call.",
                     "monitor": "Use blocking waits instead of polling: agent action=wait (wakes on new mail; the cursor is kept server-side) or session action=wait session_id=<id> until=idle|exited. Task results arrive through agent send/inbox. Use session output only as an anomaly fallback when a child failed to send.",
                     "auto_state_change": "Spawned peers auto-post state only: {type:state_change, state:idle|completed|exited|awaiting_input, session_id, exit_code?, prompt?}. This is not task output. awaiting_input means the child hit an interactive prompt and is parked with nobody at its keyboard — it will NOT progress until you answer it with session action=input (the `prompt` field carries the question). Every child must report its result or blocker with agent action=send; use session output only when a child anomalously failed to send.",
-                    "send": "agent action=send to=<orchestrator | peer tuic_session | its registered name | its PTY id | that terminal's alias, e.g. tu-1> message=<text, max 64KB> [urgency=normal|urgent|interrupt]. Normal is the default and keeps peer payloads in the inbox. urgency=urgent (interrupt is an alias) forces the shared steer flow: send Esc to a safe working Claude Code or ego, waits up to 5 seconds for confirmed idle, then submits the full message as one new input (including for an orchestrator). An already idle recipient needs no Esc. A dialog/approval or draft blocks both Esc and payload. Codex mail stays inbox-only unless an active reader takes it; it never wakes or steers the PTY. Unsupported agents, no PTY and idle timeout stay inbox-only; no busy Enter or ordinary queue fallback. The result adds interrupt_delivered and interrupt_fallback_reason; delivery_path=interrupt_payload_and_inbox means the full input was written, not that the model acted. Interrupted tools can leave partial work; child processes may continue. An active waiter owns delivery and needs no interrupt. A peer explicitly registered with orchestrator=true keeps payloads out of its active turn and composer; managed idle/completed lifecycle, or a confirmed-ready empty composer held working only by background work, may submit one coalesced, payload-free wake instructing `agent action=inbox`. Busy, questioning, partially typed, external without a subscribed ACP inbox, or unknown state stays inbox-only. An active agent wait owns delivery and suppresses that wake. Check `delivered` and `delivery_path` (the only route field); a message reaching the inbox is not delivery.",
+                    "send": "agent action=send to=<orchestrator | peer tuic_session | its registered name | its PTY id | that terminal's alias, e.g. tu-1> message=<text, max 64KB> [urgency=normal|urgent|interrupt]. Normal is the default and keeps peer payloads in the inbox. urgency=urgent (interrupt is an alias) forces the shared steer flow: a safe working ego with negotiated Kitty disambiguation receives the full message and Ctrl+Enter, without Esc. Claude Code and nonnegotiating ego use Esc, wait up to 5 seconds for confirmed idle, then submit the full message (including for an orchestrator). An already idle recipient needs no Esc. A dialog/approval or draft blocks both Esc and payload. Codex mail stays inbox-only unless an active reader takes it; it never wakes or steers the PTY. Unsupported agents, no PTY and idle timeout stay inbox-only; no busy Enter or ordinary queue fallback. The result adds interrupt_delivered and interrupt_fallback_reason; delivery_path=interrupt_payload_and_inbox means the full input was written, not that the model acted. Interrupted tools can leave partial work; child processes may continue. An active waiter owns delivery and needs no interrupt. A peer explicitly registered with orchestrator=true keeps payloads out of its active turn and composer; managed idle/completed lifecycle, or a confirmed-ready empty composer held working only by background work, may submit one coalesced, payload-free wake instructing `agent action=inbox`. Busy, questioning, partially typed, external without a subscribed ACP inbox, or unknown state stays inbox-only. An active agent wait owns delivery and suppresses that wake. Check `delivered` and `delivery_path` (the only route field); a message reaching the inbox is not delivery.",
                     "list_peers": "agent action=list_peers path=<optional filter> — see who else is connected.",
                     "conflict_control": "Use send/inbox to serialize shared-file edits: child sends 'claim <path>', orchestrator replies 'ack'/'deny'; child sends 'release <path>' on commit. Orchestrator is the arbiter — children never ack each other directly.",
                     "script_callback": "Write a script that ends with `tuic notify <your tuic_session> -` (text on stdin; exit 0 only when delivered), hand it to the user to run, and its result reaches you as mail; an idle agent is woken. Example: #!/bin/sh; make check > /tmp/check.log 2>&1; code=$?; { echo \"make check exit $code\"; tail -20 /tmp/check.log; } | tuic notify <your tuic_session> -",
@@ -1694,6 +1921,7 @@ fn handle_typed_messaging_with_message_id(
         AgentAction::ListPeers {
             to, path, compact, ..
         } => {
+            let bots = name_bot_peers(state);
             let recipient = match to.as_deref() {
                 Some(reference) => match state.resolve_peer_ref_checked(reference) {
                     Ok(Some(id)) => Some(id),
@@ -1703,6 +1931,7 @@ fn handle_typed_messaging_with_message_id(
                 None => None,
             };
             let project_filter = path.as_deref();
+            let bots_path = crate::db::path(crate::db::TUIC_DB);
             // The caller's own row carries is_caller=true, as in session list:
             // matching tuic_session against $TUIC_SESSION by hand let an agent
             // read its own row as a peer.
@@ -1768,7 +1997,7 @@ fn handle_typed_messaging_with_message_id(
                         "path",
                         p.project.clone().map(serde_json::Value::String),
                     );
-                    if compact == Some(true) {
+                    let mut row = if compact == Some(true) {
                         peer["state"] = snapshot
                             .as_ref()
                             .and_then(|s| s.agent_state.as_ref().or(s.shell_state.as_ref()))
@@ -1781,7 +2010,16 @@ fn handle_typed_messaging_with_message_id(
                         super::response_pages::compact(&peer)
                     } else {
                         peer
+                    };
+                    if let Some(bot) = bots.get(&p.tuic_session) {
+                        match crate::bots::runtime::program_at(&bots_path, bot) {
+                            Ok(program) => row["agent_type"] = serde_json::json!(program),
+                            Err(error) => {
+                                tracing::warn!(source = "bots", bot = %bot.id, ?error, "Cannot read the program of a bot");
+                            }
+                        }
                     }
+                    row
                 })
                 .collect();
             serde_json::json!({"peers": peers})
@@ -1818,6 +2056,7 @@ fn handle_typed_messaging_with_message_id(
                     return serde_json::json!({"error": "urgency must be 'normal', 'urgent' or 'interrupt'"});
                 }
             };
+            let bots = name_bot_peers(state);
             // Resolve sender via O(1) mcp_to_session reverse map (RUST-3/PERF-2).
             let sender = match system_sender
                 .map(|sender| (sender.to_string(), sender.to_string()))
@@ -1902,6 +2141,13 @@ fn handle_typed_messaging_with_message_id(
             if keep_open.is_some() && !state.session_maps.session_parent.contains_key(to) {
                 return serde_json::json!({"error": "keep_open applies only to managed child sessions"});
             }
+            if let Err(error) = crate::bots::handoff_attempts::observe_question_at(
+                &crate::db::path(crate::db::TUIC_DB),
+                to,
+                &msg,
+            ) {
+                tracing::error!(source = "bots", recipient = %to, message_id = %msg.id, %error, "Cannot retain hand question; delivering mail");
+            }
             let msg_id = msg.id.clone();
 
             // Buffer first, then assign exactly one wake-up owner. Assignment preserves
@@ -1936,11 +2182,7 @@ fn handle_typed_messaging_with_message_id(
                 }
             };
             if let Some(enabled) = keep_open {
-                if enabled {
-                    state.keep_open_sessions.insert(to.to_string());
-                } else {
-                    state.keep_open_sessions.remove(to);
-                }
+                state.set_keep_open(to, enabled);
             }
             // DEFERRED (2026-09-23) — a recipient with no terminal (an external
             // MCP client) has no Progress Flow column, so its mail is not
@@ -1966,7 +2208,14 @@ fn handle_typed_messaging_with_message_id(
             } else {
                 match crate::session_wake::retained(to) {
                     Ok(Some(_)) => match crate::session_wake::ensure_live(state, to) {
-                        Ok(live) => Some(live),
+                        Ok(live) => {
+                            if state.is_parent_of(&sender_tuic, to)
+                                && !crate::pty::is_codex_session(state, &live)
+                            {
+                                state.open_child_obligation(to, &msg_id);
+                            }
+                            Some(live)
+                        }
                         Err(error) => {
                             return serde_json::json!({"message_id": msg_id, "delivered": false, "delivery_path": "inbox_only", "resume_error": error});
                         }
@@ -1978,7 +2227,21 @@ fn handle_typed_messaging_with_message_id(
                 }
             };
             let managed_recipient = live_pty.is_some();
-            let acp_inbox_subscriber = !managed_recipient && state.acp.has_acp_inbox_subscriber(to);
+            let codex_pty = live_pty
+                .as_deref()
+                .filter(|pty| crate::pty::is_codex_session(state, pty));
+            // Only a waiter tells a Codex child about its mail, so the child owes a
+            // report for the mail from the moment a waiter owns it.
+            let open_waited_codex_mail = || {
+                if codex_pty.is_some() && state.is_parent_of(&sender_tuic, to) {
+                    state.open_child_obligation(to, &msg_id);
+                }
+            };
+            let acp_route = if managed_recipient {
+                AcpMailRoute::None
+            } else {
+                acp_mail_route(state, &bots, to)
+            };
             if urgent {
                 use crate::state::AgentDeliveryAssignment;
                 // Urgent is a force request, not an inbox pointer queued behind
@@ -1993,6 +2256,7 @@ fn handle_typed_messaging_with_message_id(
                     managed_recipient || acp_interrupt,
                 ) == AgentDeliveryAssignment::Waiter
                 {
+                    open_waited_codex_mail();
                     serde_json::json!({
                         "message_id": msg_id, "delivered": true,
                         "delivery_path": "waiter_and_inbox", "urgent_delivered": true,
@@ -2034,7 +2298,13 @@ fn handle_typed_messaging_with_message_id(
                         }
                     }
                 };
-                apply_acp_inbox_receipt(&mut response, acp_inbox_subscriber);
+                if response["delivered"] == false
+                    && let Some(pty) = codex_pty
+                {
+                    response["warning"] =
+                        serde_json::json!(crate::pty::agent_mail_wake_detail(state, pty));
+                }
+                apply_acp_mail_receipt(&mut response, acp_route);
                 insert_optional_value(
                     response
                         .as_object_mut()
@@ -2055,7 +2325,10 @@ fn handle_typed_messaging_with_message_id(
                 use crate::state::OrchestratorDeliveryAssignment;
 
                 let (delivered, delivery_path) = match assignment {
-                    OrchestratorDeliveryAssignment::Waiter => (true, "waiter_and_inbox"),
+                    OrchestratorDeliveryAssignment::Waiter => {
+                        open_waited_codex_mail();
+                        (true, "waiter_and_inbox")
+                    }
                     OrchestratorDeliveryAssignment::WakeSubmitted => {
                         (true, "wake_notification_and_inbox")
                     }
@@ -2092,7 +2365,7 @@ fn handle_typed_messaging_with_message_id(
                         }),
                     );
                 }
-                apply_acp_inbox_receipt(&mut response, acp_inbox_subscriber);
+                apply_acp_mail_receipt(&mut response, acp_route);
                 tracing::info!(
                     source = "agent_msg",
                     event = "send",
@@ -2183,6 +2456,9 @@ fn handle_typed_messaging_with_message_id(
                 delivery_assignment,
                 crate::state::AgentDeliveryAssignment::Waiter
             );
+            if waiter_owned {
+                open_waited_codex_mail();
+            }
             let terminal_owned = matches!(
                 delivery_assignment,
                 crate::state::AgentDeliveryAssignment::Terminal
@@ -2315,7 +2591,7 @@ fn handle_typed_messaging_with_message_id(
                     .as_deref()
                     .and_then(|pty_session| managed_recipient_state(state, pty_session)),
             );
-            apply_acp_inbox_receipt(&mut response, acp_inbox_subscriber);
+            apply_acp_mail_receipt(&mut response, acp_route);
             // Forensic trail omits the mail body, which may contain sensitive data.
             tracing::info!(
                 source = "agent_msg",
@@ -2395,7 +2671,7 @@ fn capture_inbox_reply(
         "Peer inbox read"
     );
     let mut resp = serde_json::json!({
-        "messages": messages,
+        "messages": mail_for_reader(&messages),
         "count": messages.len(),
         "next_since": next_since,
         "has_more": has_more,

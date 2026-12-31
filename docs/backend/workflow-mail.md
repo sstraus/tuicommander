@@ -32,10 +32,14 @@ The internal `accept_and_wake_workflow_event` adapter signals durable
 subscription waits only after fresh acceptance. It may also submit one
 payload-free pointer to the exact registered identity's ready managed PTY.
 The pointer names `agent action=inbox subscription_id=workflow` (subscribe
-first if needed); bare legacy inbox reads do not see these notices. Other
-existing actionable subscriptions on that exact identity can read the same
-journal row independently. No live inbox copy is made, so identity repair
-cannot carry the workflow mail to a replacement. An ordinary managed agent
+first if needed). For a recipient without a live PTY, acceptance also inserts
+that same message with the same ID into the transient inbox, without appending
+a second journal row. Normal inbox reads, active waits, and ACP inbox resources
+therefore see the same copy. Identity repair drops workflow transient copies;
+it never hands them to the replacement. Ordinary mail still moves as before.
+The durable row and receipt stay pinned to the exact initiating session.
+Existing actionable subscriptions on that exact identity can read the journal
+row independently. An ordinary managed agent
 with a verified live session binding can subscribe with `filter=workflow` and
 read, acknowledge, or remove that reader by ID. Only journal rows written by
 the workflow mail adapter for runs initiated by that exact session match. An
@@ -56,6 +60,22 @@ after a crash between durable acceptance and the wake.
 The dispatcher settles an intent after acceptance (including a duplicate),
 suppression of a stale question, or a non-retryable receipt conflict. Settlement
 is bookkeeping, not an inbox acknowledgment. If a crash delays settlement,
-replay uses the retained event key and the mail receipt prevents a second wake.
-A peer that is busy, unavailable, or not ready at acceptance gets durable inbox
-mail only; it is not woken later by retrying the same acceptance.
+replay uses the retained event key and the mail receipt prevents a second direct
+PTY submission. The replay restores a missing transient copy only while the row is
+after the saved read position. A managed PTY that is busy, unavailable, or not ready at
+acceptance gets durable mail only; retrying the same acceptance does not wake
+it later. ACP recipients use the transient copy and watcher described below.
+
+At ACP watcher startup, only `kind=workflow` rows after the recipient's saved
+position in `workflow_reads` are restored, skipping IDs already in the transient
+inbox. The position is a separate table row, not a column of `mail_heads`, so
+older builds can keep their positional mail-head inserts. With no saved
+position, recovery starts at the present journal end: upgrading does not
+replay historical mail. Fresh acceptance initializes that position before
+append, so a new completion accepted before startup is not skipped. Snapshot
+reads, complete byte pages, active waits, and matching named-reader ACKs advance
+the position by the workflow IDs they observe. An unrelated filtered ACK does
+not consume a workflow message. Waking does not advance this position; an
+accepted wake with unread mail may repeat after restart. Within a connection,
+the existing inbox wake debounce suppresses repeats and retries refused busy
+wakes after turn settlement. No hidden reader or second cursor is used.

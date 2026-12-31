@@ -11,6 +11,7 @@ export const ERROR_CODES = [
 	"invalid", // code
 	"forbidden", // code
 	"caller_unbound", // code
+	"delivery_verification_required", // code
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];

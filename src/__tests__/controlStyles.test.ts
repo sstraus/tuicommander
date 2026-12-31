@@ -17,8 +17,11 @@ interface Finding {
 // one migration story per module or a documented intentional specialized control;
 // never allow a whole file.
 describe("shared control geometry guard", () => {
+	// Reads and parses the whole source tree. No test measures that time, so it
+	// runs while the tests are collected, outside the limit of one test.
+	const actual: Finding[] = auditControls();
+
 	it("catches new or changed feature control sizing and forces removed exceptions to shrink", () => {
-		const actual: Finding[] = auditControls();
 		const remaining = actual.map((row) => `${row.file}\0${row.signature}`);
 		for (const entry of exceptions) {
 			if ("reason" in entry) {

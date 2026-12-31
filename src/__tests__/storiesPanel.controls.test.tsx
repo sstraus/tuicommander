@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { emitTo } from "@tauri-apps/api/event";
 import { afterEach, expect, it, vi } from "vitest";
+import { StoryMetadata } from "../components/StoriesDialog/StoryMetadata";
+import { invoke } from "../invoke";
 import { storiesPanelAdapter } from "../panelAdapters/stories";
 import { storiesUi } from "../stores/storiesUi";
 
@@ -67,4 +69,43 @@ it("catches losing filters and Kanban when crossing the detached WebView paramet
 	expect(storiesUi.view()).toBe("list");
 	storiesPanelAdapter.handleAction!("controls", { visibility: "done", storyType: "native", view: "grid" });
 	expect(storiesUi.controls()).toEqual(returned);
+});
+
+const metadataStory = {
+	id: "worker-story",
+	revision: 1,
+	title: "Live worker story",
+	priority: 3,
+	origin: { type: "native" as const },
+	criteria: [],
+	fileScope: [],
+	dependencies: [],
+	claimSession: null,
+};
+
+it("catches live workers being hidden as Unclaimed when a story has no manual claim", async () => {
+	vi.mocked(invoke).mockResolvedValueOnce({ type: "transitions", value: [] });
+	const ui = render(() => (
+		<StoryMetadata
+			project="/selected-project"
+			story={{
+				...metadataStory,
+				workers: [
+					{ tuicSession: "worker-one", name: "Builder" },
+					{ tuicSession: "worker-two", name: "Reviewer" },
+				],
+			}}
+		/>
+	));
+	await ui.findByText("No transitions recorded.");
+	const claim = ui.getByText("Claiming session").nextElementSibling;
+	expect(claim?.textContent).toBe("Builder, Reviewer");
+});
+
+it("catches a story without a claim or workers losing the Unclaimed label", async () => {
+	vi.mocked(invoke).mockResolvedValueOnce({ type: "transitions", value: [] });
+	const ui = render(() => <StoryMetadata project="/selected-project" story={{ ...metadataStory, workers: [] }} />);
+	await ui.findByText("No transitions recorded.");
+	const claim = ui.getByText("Claiming session").nextElementSibling;
+	expect(claim?.textContent).toBe("Unclaimed");
 });

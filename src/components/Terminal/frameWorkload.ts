@@ -88,8 +88,20 @@ export class FrameWorkloadRecorder {
 			return;
 		}
 		this.evict(at, bytes);
-		// Decoder rows are immutable. A map snapshot retains cells without copying/encoding them.
-		this.events.push({ kind: "paint", at, session, bytes, rows: new Map(rows), state });
+		// Frozen recordings can outlive every live reader, including this event queue.
+		// This opt-in recorder therefore owns independent cells, not decoder storage.
+		const snapshot = new Map<number, DecodedRow>();
+		for (const [index, row] of rows) {
+			snapshot.set(index, {
+				...row,
+				codepoints: row.codepoints.slice(),
+				fg: row.fg.slice(),
+				bg: row.bg.slice(),
+				attrs: row.attrs.slice(),
+				cellExtras: row.cellExtras ? new Map(row.cellExtras) : undefined,
+			});
+		}
+		this.events.push({ kind: "paint", at, session, bytes, rows: snapshot, state });
 		this.bytes += bytes;
 	}
 	visibility(session: string, hidden: boolean, at: number) {

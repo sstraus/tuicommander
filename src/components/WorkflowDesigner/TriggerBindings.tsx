@@ -1,5 +1,6 @@
 import { createSignal, createUniqueId, For, Show } from "solid-js";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { Input } from "../ui/Input";
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
@@ -143,8 +144,7 @@ export function TriggerBindings(props: { project: string; publications: NeutralP
 								}
 							/>
 						</label>
-						<details>
-							<summary>Filters and run limits</summary>
+						<Disclosure summary="Filters and run limits">
 							<p>JSON fields: filters, ignored_actors, limits. Validated by the backend on preview and save.</p>
 							<Textarea
 								aria-label="Trigger options JSON"
@@ -184,7 +184,7 @@ export function TriggerBindings(props: { project: string; publications: NeutralP
 							<Show when={optionsError()}>
 								<p role="alert">{optionsError()}</p>
 							</Show>
-						</details>
+						</Disclosure>
 					</div>
 					<div class={s.fields}>
 						<Show when={state.publication()} fallback={<p>Select a published workflow to map its typed inputs.</p>}>

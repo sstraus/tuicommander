@@ -70,6 +70,60 @@ or reversed dates stay in the side list. Shell mounting is a separate integratio
 
 `MobileViewBanner` offers browser clients a link to `/mobile`. On tablets it remains visible, even if previously dismissed on a phone, so users who chose desktop in mobile Settings can return. Switching clears the device-local desktop preference; native Tauri never renders the banner.
 
+## Shared compose control
+
+Browser hosts import `ComposeControl`, `ComposeInformation`, `PromptContent` and their types
+from `shared/portableComposer.ts`. Pass a stable `ComposerHost` with translations, the draft
+factory, image URL/presentation services, image upload hooks, dictation UI/lifecycle, focus
+and diagnostic services, and repository colours. Delivery and attachment picking still use
+`ComposePort`; the portable entry does not import the native adapter or Tauri at runtime.
+`shared/ComposeControl.tsx`, `ComposeInformation.tsx` and `PromptContent.tsx` wire the existing
+TUICommander services through `nativeComposerHost`, without adding DOM nodes or changing CSS.
+
+
+`shared/ComposeControl.tsx` renders the message editor of every chat (Compose, AI Chat, bots and
+the phone terminal) and its actions.
+`shared/composeControlLogic.ts` owns keyboard handling, submit deduplication, success-only
+cleanup, draft parking and swapping, command selection and queue operations. A
+`ComposePort` supplies delivery and optional queue, attachment, session and panel
+capabilities. Chat hosts do not render another text area or implement send keys.
+The phone always shows a round icon-only send button to the right of the bordered field;
+`sendLabel` is its accessible name. The microphone is inside the field. Both stay at the
+bottom when the field grows. On desktop Send is a square icon. `litWhenEmpty` keeps the button
+of an empty terminal command bar at full colour.
+
+On the phone, the row has only the menu, the field and Send. While a turn runs, the menu
+button has a dot and stays enabled, Stop is the first menu entry, and Steer is in the same
+menu. The list of queued messages is above the row while a message waits. The open menu keeps its
+rows and their order until it closes. An action that becomes unavailable is disabled;
+new actions appear at the next opening. Choice-question visibility is separate from
+the active prompt, so closing its answer sheet does not turn it into a free-text question.
+
+On desktop the control selects one of three layouts from the port and the `layout` prop:
+
+- `port.panel` (Compose): the field uses the full width. One action bar below it has the
+  shortcut hints at the left, and Pin, Queue, Attach images, Send and Close as icons at the
+  right. A container query hides the hints at 640px and below. Park has no button here; use
+  Cmd/Ctrl+S.
+- `port.repository` (AI Chat): a card. The repository line with the pin and Park is above the
+  field, Attach and Send are beside the field, and the context, model and mode are below it.
+- `layout="row"` (bots): the field line of the card, with Park, Steer, Stop and Send as icons.
+  The queue list is above it and the queue count is below it.
+
+`shared/ComposeInformation.tsx` renders destination metadata. The AI Chat card renders its
+`repository` and `meta` parts separately. Phone AI Chat supplies the full content through the
+shared composer menu's information slot. Hosts without information leave the menu slot empty.
+
+Compose and AI Chat supply PTY and ACP adapters. Unsupported operations are absent, not
+disabled guesses.
+
+A comment, a review, a reply or an answer is not a chat. These boxes use a plain `Textarea` (the
+review summary uses an `Input`) and a `Button` with the name of the action, without Park, icons
+or a line about keys. Use `remainingDraft` (`src/utils/remainingDraft.ts`) when the field stays
+editable during the delivery, so that text added in that time is not lost. See the
+[prompt input inventory](prompt-input-keyboard-inventory.md) for target capabilities
+and the boundary between immediate messages and document/configuration editing.
+
 ## Component Tree
 
 ```
@@ -137,7 +191,6 @@ App.tsx (central orchestrator)
 ├── PromptOverlay/            # Agent prompt interception
 ├── PromptDrawer/             # Prompt library management
 ├── CommandPalette/           # Cmd+P / browser-toolbar palette with transport-safe actions
-├── ActivityDashboard/        # Compact inline or detached terminal activity list
 ├── BranchSwitcher/           # Quick branch switcher (held-key overlay)
 ├── BranchPopover/            # Branch selection popover
 ├── TipOfTheDay/              # Startup tip notification
@@ -222,7 +275,7 @@ transcript projection settles unfinished calls when their turn ends, so a
 missing final tool update cannot leave an old dot animating.
 AI Chat context-overflow recovery reuses the manual compact action, opens the continuation and resubmits the original prompt once. Progress uses existing informational notices; publication, load and repeated-overflow failures remain visible.
 
-The agent badge opens a read-only quota overview. The overview uses the shared registry and marks the active account without filtering out inactive accounts. Each row names the agent that holds the credential ("via ego", "via Claude Code"), because one provider can appear under several agents. Each window is one line: label, bar, percent left and time until reset (the absolute reset time is in the tooltip). A window whose reset time has passed shows "—" and a hatched bar instead of the old percentage. `providerQuotaStore.overview()` sorts the rows: the account in use first, then by tightest window (lowest percent left, then soonest reset), then accounts without data, which render as one status line each. Stale accounts show a `Stale · <age>` badge; the last check time is in the tooltip.
+The agent badge opens a read-only quota overview. The overview uses the shared registry and marks the active account without filtering out inactive accounts. Each row names the agent that holds the credential ("via ego", "via Claude Code"), because one provider can appear under several agents. Each window is one line: label, bar, percent left and time until reset (the absolute reset time is in the tooltip). `QuotaWindowRow` renders the same track on desktop and in the phone session menu. `quotaWindowPace` in `providerQuota.ts` supplies the pace color, ideal remaining tick and exhaustion forecast, with percent-left fallback during the first 10% or without usable window timing. A window whose reset time has passed shows "—" and a hatched bar instead of the old percentage. `providerQuotaStore.overview()` sorts the rows: the account in use first, then by tightest window (lowest percent left, then soonest reset), then accounts without data, which render as one status line each. Stale accounts show a `Stale · <age>` badge; the last check time is in the tooltip.
 
 The status-bar AI Chat toggle uses the shared `CountBadge` to show pending ACP
 questions while the panel is hidden.
@@ -236,6 +289,28 @@ prompts, and can remove any queued ID. The list follows ACP snapshots and
 events, so another window or a phone sees the same order and cancellations.
 
 ## Mobile Screens (`src/mobile/`)
+
+`MobileApp` installs one document-level touch recovery rule for its controls and
+portal dialogs. A single short contact must start and end on the same connected,
+enabled control, without scrolling, selection, cancellation or a prevented event.
+If no click arrives within 250 ms, the rule calls the control's existing `click()`
+handler. A new trusted press first settles a previous released eligible contact
+through that same path, rather than discarding it; there is no pending-contact queue.
+Native iOS recordings place 500 delivered clicks within 0–181 ms of release.
+The rule correlates a late native click by pointer ID, including iOS clicks that
+report pointer type `mouse`, and stops it before it reaches an action twice.
+Recovered IDs do not expire on a timer. The set holds at most 64 outstanding IDs;
+when full, recovery stops until a native acknowledgement or ID reuse frees space.
+Normal native activation is not disabled. A new native pointerdown starts a new
+gesture if its ID is reused. Keyboard and assistive detail-zero clicks are not
+suppressed. Inputs, selects, text fields, editable regions, links, labels and form
+submission/reset controls keep their native defaults. The rule does not synthesize
+trusted input or replace picker handlers. Contacts of 450 ms or longer are not
+recovered, so the existing 500 ms Send long press keeps its Queue behavior.
+Controls marked `data-mobile-native-click` are not recovered. The terminal keybar's
+Yes/No answers use this marker because their backend reads the current question,
+not an identity bound at press time. If Safari drops a Yes/No tap, it must be repeated;
+recovery must not give an old answer to a replacement question.
 
 `useSessionChatView` offers the existing header CLI / Chat switch for Claude, Grok, Codex and ego through the same supported-adapter predicate as desktop. `chat_view_snapshot` owns transcript binding; a refusal returns to CLI with its reason. The shared transcript does not replace the mounted terminal, composer, keyboard bar or native question controls.
 
@@ -263,9 +338,9 @@ the mobile view does not reconstruct the picker from transcript text.
 
 Terminal ego selectors open the existing `ChoicePromptOverlay` when a new native question arrives or a waiting session is opened. The header question action can close and reopen it; equivalent polling snapshots and highlight changes preserve a manual close. Full titles and option labels, including descriptions, wrap within its scrollable overlay. A `selection_required` composer refusal reopens the current question without sending the refused draft. Free-text cards still open explicitly; the terminal keeps its full height. The composer uses the backend navigation selection mode and its existing in-flight guard to submit only once.
 
-The session composer has a 44 px paperclip in its existing row. It uploads a
+The session composer keeps one idle editor-and-actions row. Its actions menu uploads a
 selected file and stages `@path` without Enter; the upload chip floats above
-the row. Mobile AI Chat uses the shared composer to stage images as ACP image
+the row. Desktop shows the send-key hint; phone composers keep it out of the terminal area. Mobile AI Chat uses the shared composer to stage images as ACP image
 blocks and other files as ACP resource links with a readable path in text.
 The mobile PWA opens on Sessions. Its bottom tabs are Sessions, Chat (only with ego configured),
 Files, Progress, and Activity; Settings opens from the app-bar overflow.
@@ -285,8 +360,12 @@ Waiting sessions sort above idle agents and shells without changing order within
 group. The new-session sheet chooses an agent and repository, then opens the new
 session after `spawn_agent` succeeds. The question counter opens the first waiting
 session from the AWAITING tile, without a duplicate app-bar count; each banner shows its session name and repository.
-Each session card uses separate buttons to open or kill the session. Both have
-accessible names, and the kill button has a 44 px hit area. The list reserves
+The repository name on a session card takes the repository or group color through
+`useRepoTextColor`, which applies the desktop rule (`utils/repoColorRule.ts`) to the saved
+documents and follows later changes. Each session card uses separate buttons to open or kill the session. Both have
+accessible names, and the kill button has a 44 px hit area. The list keys cards by session ID,
+not by the derived nesting row. State updates retain the same buttons during a press;
+order and nesting still follow the latest snapshot. The list reserves
 space below its last card so the floating new-session button cannot cover it.
 
 `SessionDetailScreen` uses one 56 px header row with the agent logo and state dot,
@@ -295,11 +374,17 @@ The name, tasks, and session-scoped Progress open temporary sheets over the
 terminal; Commands, Files, output search, Ideas, usage, copy ID, and terminate
 remain reachable in overflow. No fixed intent/task rows reduce terminal space.
 
-`MobileApp` measures `visualViewport.height` and `offsetTop` into the fixed shell's
-CSS variables. Resize, viewport scroll, `pageshow`, foreground `visibilitychange`
-and document `resume` share one animation-frame measurement. Lifecycle listeners
-are removed on unmount. This prevents stale geometry after a restore without a
-viewport event; it does not establish the cause of the reported iPhone grey screen.
+`MobileApp` calls `trackShellViewport()` (`src/mobile/shellViewport.ts`), the only owner
+of the fixed shell's position for every phone view. It writes `visualViewport.height` and
+`offsetTop` into the shell's CSS variables. When the keyboard opens, iOS first moves the
+whole page up to show the field. The shell keeps its full height until that move arrives,
+then the move is undone and the shell shrinks in the same step. A shell that shrinks before
+the move leaves the composer under the clock for as long as the page is busy. When iOS moves
+nothing, the shell shrinks after 300 ms. `html` and `body` have `touch-action: none`, so a
+finger on the header or composer cannot move the page while the keyboard is open.
+
+Resize, viewport scroll, window scroll, `pageshow`, foreground `visibilitychange` and
+document `resume` start the same measurement, and the listeners are removed on unmount.
 
 `MobileApp` keeps `SessionDetailScreen` mounted while its overflow opens the shared
 `FilesScreen` at the session's worktree or containing registered repository.
@@ -609,7 +694,7 @@ Status messages, agent badge, CWD display, ticker, and panel toggles.
 The remaining items form one right-aligned group. Free space is before this group, not between the cwd and an absorbed usage widget.
 
 4. **Agent badge** — unified agent + plugin usage display (see below); provider recovery replaces it while active
-5. **Ticker** — plugin messages in priority order, then creation order; side by side when they fit, with overflow rotating in the last slot. Absorbed usage is excluded before rotation.
+5. **Ticker** — plugin messages in priority order, then creation order; side by side when they fit, with overflow rotating in the last slot. In a slot that is too narrow only the message text is cut; the label, the count to answer and the cycle badge stay complete. Absorbed usage is excluded before rotation.
 6. **Offline machines** — disconnected machines with registered repositories
 7. **GitHub badges** — PR badge + CI badge with popover
 8. **Toggle buttons** — Notes (with badge count), File Browser, Markdown, Diff, Dictation mic
@@ -677,7 +762,13 @@ The dialog probes `story_capabilities` before loading. A missing capability rece
 
 ### ProgressDialog (`ProgressDialog/`)
 
+Progress replies load the shared editor only when expanded. The toast host stays lightweight on phone startup; the editor and its content-rendering dependencies remain on demand.
+
+Flow shows missing-binding warnings and read errors above the diagram. A failed refresh does not hide a diagram already loaded.
+
 Embedded mobile mode has a two-row project/Filters and List/Flow header, status-labelled cards and an entry detail action. Its default list excludes messages/delegations with backend `progressOnly`; desktop layout is unchanged.
+
+The host supplies live session facts for side-question availability. Desktop uses its terminal store; mobile passes its polled sessions through the `sessions` prop. `DiscussionAsk` applies one rule to both: closed sessions, unsupported agents and remote terminals each show their refusal reason.
 
 The whole Progress UI: one newest-first list for the active PTY by default,
 with a selector for other PTYs and the repository aggregate. It has a divider
@@ -789,24 +880,29 @@ immediately and discards replies from a previous selection.
 | Prompt Library | `Cmd+Shift+K` | `promptLibraryStore.toggleDrawer()` |
 | Task Queue | — | Local state in App.tsx |
 | Command Palette | `Cmd+P`; browser toolbar button | `commandPaletteStore.toggle()`; browser mode filters to explicitly supported web/HTTP actions |
-| Activity Dashboard | — | `activityDashboardStore.toggle()` |
+| Agents tab | `Cmd+Shift+A` | `openInboxTab("agents", true)` |
 | Project Progress | Command palette / bell | `progressStore.toggle()` |
 | Worktree Manager | `Cmd+Shift+W` | `worktreeManagerStore.toggle()` |
 
-Dashboard row navigation uses the shared `navigateToTerminal` path. It opens the
+Agents tab row navigation uses the shared `navigateToTerminal` path. It opens the
 manual Global Workspace for parked sessions before activating their content,
 leaves that workspace for a repository session that is not a member, and focuses
 its existing pane group when present. Undocked terminals use the full-page overlay
 without changing the split layout being left. Existing tab/session bindings are
-preserved. Notification and detached-dashboard navigation use the same path.
+preserved. Notification and detached-window navigation use the same path.
 
-Activity Dashboard uses a 500px inline overlay and the same compact row layout
-in its detached window. On startup and reopening, saved detached geometry cannot
-make the Activity window larger than its 550×650 default; smaller saved sizes
-remain in effect. `SubAgentIcon` supplies the shared 11px robot marker
-for both the dashboard and sidebar; only its tooltip/accessible name contains
+The Agents tab (`InboxPanel/AgentsTab.tsx`) and the sidebar section render the same `Sidebar/AgentRowView.tsx`. Both come from `Sidebar/agentsOverview.ts`: `buildAgentsOverview` for the sidebar blocks, `buildAgentsTree` for the tab. The `tree` property of the row adds the agent type, task, sub-tasks, last error and globe; the sidebar never sets it.
+`SubAgentIcon` supplies the shared 11px robot marker
+for sidebar rows; only its tooltip/accessible name contains
 the parent name. The session list supplies each parent's live `tuic_session`
 when its PTY ID differs from that identity.
+
+## Private vault window
+
+`VaultWindow` runs in the same isolated entry as `SecretForm` when the bootstrap form has
+`vault`. It loads no store or logger. Typed values are read once from uncontrolled inputs
+and cleared before the native call. `VaultTab` in Settings is read-only. `CommandRequest`
+renders the exact command with invisible characters spelled out.
 
 ## Private secret form
 
@@ -825,7 +921,7 @@ Pending agent commands in `Terminal` drain once when both the command and an idl
 
 Closed refusal turns show one plain-text card with the agent’s existing ACP refusal text. A refusal without text shows a generic refusal message.
 
-Browser HTML and Markdown previews load local images only from open repositories and their linked worktrees, through the authenticated repository image route. Images outside those roots show “Image unavailable: outside open repositories.” Desktop asset loading is unchanged.
+Browser and phone previews of explicitly opened HTML files load local images through the authenticated image route, including images outside open repositories. Markdown previews still load local images only from open repositories and their linked worktrees; images outside those roots show “Image unavailable: outside open repositories.” Relative CSS and nested local pages load on desktop only. In browser and phone HTML previews, relative iframes show an empty page; absolute HTTPS iframe URLs are unchanged.
 
 `StoriesDialog` run history embeds `RunIncidents`. It renders backend-owned cause and recovery suggestion text with run/attempt/story/session/task identities. It refreshes on run cursor changes and explicit operator refresh, ignores stale responses after selection changes, and discloses unavailable evidence. It does not execute recovery.
 
@@ -880,7 +976,7 @@ The Precheck section includes a default-off stdout context checkbox. It edits
 `precheck.inject_output` through the existing store and shared save API, without
 changing prompt text. Disabling and re-enabling the precheck resets the flag.
 
-The mobile session header uses a handset icon and Start/Stop voice call labels for the two-way voice control. The phone More menu uses the same Start/Stop voice call labels. The composer dictation button keeps its microphone icon.
+The mobile session header uses a handset icon and Start/Stop voice call labels for the two-way voice control. The phone More menu uses the same Start/Stop voice call labels. The composer dictation button keeps its microphone icon. `useMobileVoice().notice()` is the line above `TerminalKeybar`: the activation phrase to say, or, after `droppedTurns` moved, that the speech was heard and not sent.
 
 ### Mobile composer browser dictation
 
@@ -888,7 +984,7 @@ Restored dictated drafts stay in the composer without writing to the terminal on
 
 `CommandInput` mounts `useBrowserDictation`, a feature-detected browser interaction hook. Its mic is directly before Send in the existing row; interim hypotheses are replaced and final speech stays in the current draft without focus or automatic Enter. `SessionDetailScreen` excludes server hands-free while browser recognition is pending or active, and `useMobileVoice.recording` blocks browser starts during server arming/recording. Manual typing or keybar text insertion cancels recognition and preserves the edited draft. The mic stays claimed until the browser emits `end`, including after an error; queued results from that recording are ignored. Tap the mic to resume after `end`. Browser errors request cancellation through the same shutdown path as an edit or send. Browser failures are logged as well as toasted. The toast is the only failure surface; the composer has no retained failure label or failure colour. `MobileToastContainer` keeps a polite live region mounted before any toast appears, so failure text can be announced without moving focus from the composer. The hook also stops on send, session end, or unmount. No setting or backend route is added. Bounded lifecycle diagnostics use source `dictation`, level `debug`: start attempt, first result, first error with code, abort request, end and ownership release. Each record includes the captured session ID, a random take ID and a per-take sequence number, not transcript text. The sequence preserves event order even if uploads arrive out of order. Unbound AI Chat drafts use a null session ID. At most six records are emitted per take; they reach the owner through the existing log route.
 
-`IdeasOverlay` reuses the same hook and `MobileDictationButton`. `SessionDetailScreen` passes its existing voice-call and terminal-dictation recording signals to block the Ideas hook and disable its mic while either owns the microphone. It supplies an optional `getSelection` accessor, so each take captures its insertion range and replaces only that range as hypotheses change. Empty hypotheses preserve the original selection. Typing and explicit idea submission cancel recognition before changing the draft. Speech updates only the unsaved idea input, never the terminal or idea store. The hook keeps tail insertion for consumers that omit `getSelection`.
+`IdeasOverlay` reuses the same hook and `MobileDictationButton`. `SessionDetailScreen` passes its existing voice-call and terminal-dictation recording signals to block the Ideas hook and disable its mic while either owns the microphone. It supplies an optional `getSelection` accessor, so each take captures its insertion range and replaces only that range as hypotheses change. Empty hypotheses preserve the original selection. Typing and explicit idea submission cancel recognition before changing the draft. Speech updates only the unsaved idea input, never the terminal or idea store. The hook keeps tail insertion for consumers that omit `getSelection`. `CommandInput`, `CommandWidget`, `SuggestChips` and `IdeasOverlay` answer a waiting agent through `src/mobile/utils/submitAgentReply.ts`, which owns the refusal messages; an idea is marked as used only after it was sent.
 
 ## Tasks board
 
@@ -939,7 +1035,11 @@ GitHub Tasks boards (#1846-55d7): the optional provider `listBoards(signal)` por
 
 TasksDetail provides Follow task / Unfollow task in its toolbar. Settings → Notifications has a Tasks section with an independent default-off OS notice preference.
 
-`PanelOrchestrator` mounts `InboxPanel` when `AgentsSection` opens the Inbox. The panel and mobile `NeedsYou` retain the same `inboxStore`. It uses `waitingItemsStore` for requests, the progress journal for results and live agent and bot state for activity. The Inbox read state is separate from the Progress dialog divider.
+`PanelOrchestrator` mounts `InboxPanel` when `AgentsSection` opens the Inbox. The panel and mobile `NeedsYou` retain the same `inboxStore`. On the phone, `NeedsYouChip` sits in `TopBar` or `MobileBotHeader`, and `NeedsYou` shows the bottom sheet while `MobileApp` holds it open. It uses `waitingItemsStore` for requests, the progress journal for results and live agent and bot state for activity. The Inbox read state is separate from the Progress dialog divider.
+
+`src/panelAdapters/inbox.tsx` shows the same `InboxPanel` in its own window. That window has no tabs and no repository store, so `inboxStore.attachWindow` gives the store the Rust session list and the saved repositories instead. Read marks are shared through `localStorage` and its `storage` event. Opening an entry sends its id to the main window as the `open` panel action, and the main window runs the open action of its own entry with that id. Code that opens the panel goes through `openInboxTab(tab)` in `src/stores/inboxTab.ts`, which focuses the detached window when there is one and asks it for the tab.
+
+For the Agents tab, the detached window builds the tree from the same Rust sessions (`agentsSection.attachWindow`, `src/panelAdapters/inboxAgents.ts`). `mainWindowFacts` is the panel snapshot: selected session, Global Workspace members, unread and delivered sessions, repository colours. Without it the tree still shows, without those marks. The actions `open-session`, `promote`, `open-bot`, `open-runs` and `tab` run in the main window.
 
 `PanelOrchestrator` wraps the inline File Browser and Git views in `RetainedPanel`. To opt in another panel, pass its effective `visible` flag to both the wrapper and the child, plus `retain` while eviction would lose unfinished work. The wrapper cancels pending eviction on reopen or disposal and never mounts a panel before first use. Keep small restorable values in the parent, outside the retained subtree, and scope repository state by filesystem root. Keep DOM, live requests, listings and caches inside the child. Detached window owners do not use the retention wrapper. File Browser restores the viewport by row identity and offset after expanded listings settle, even when a quick reopen reuses the mounted instance.
 
@@ -968,7 +1068,7 @@ retain the existing TextCorrector workflow; export does not change settings.
 
 Progress toast repository navigation uses `navigateToTerminal` for both a live origin and a surviving destination-workspace tab. With no destination tab, it clears terminal activation and the previous pane layout. Chat and Compose stay owned by their terminal; no second navigation listener retargets them.
 
-Desktop `TerminalChatView` renders active native questions from the existing session lifecycle store below the shared transcript. `ChoicePromptOverlay` has an embedded layout; desktop and mobile share `sendNativeChoice` for agent-specific PTY keys. Compose drafts and ACP interaction state are not involved.
+Desktop `TerminalChatView` renders active native questions from the existing session lifecycle store below the shared transcript. `ChoicePromptOverlay` has an embedded layout; desktop and mobile share `sendNativeChoice` for agent-specific PTY keys. `createDialogGuard` binds a press on the sheet or on Enter of the phone key bar, and the text in `CommandInput`, to the dialog that the person saw when they began. A dialog that opened, or got its command, less than 250 ms before was not seen yet. Text or a press for another dialog is refused; check marks do not count as a change (#3895-84f0). Compose drafts and ACP interaction state are not involved.
 
 Mobile offers the **Chat** tab only when the host has a configured ego executable, using the same availability predicate as desktop. Host settings changes update the tab without reloading. Removing ego configuration returns an open Chat view to **Sessions**; unavailable saved Chat links also stay on **Sessions**.
 
@@ -993,8 +1093,10 @@ FileBrowserPanel and TreeNode render the backend link target and target kind wit
 `SessionUsageBlock` is mounted inside the session overflow. It loads
 `get_session_usage` on mount/session change, invalidates pending responses on
 cleanup, and renders backend-owned token/cost lines without usage computation.
-Quota fields use `sessionUsageFormatting`, also used by desktop Claude/Codex cards.
-The shared presenter owns provider/plan/window words and client-local short times.
+The plan heading uses `sessionUsageFormatting`. Quota windows use the same
+`QuotaWindowRow` and `quotaWindowPace` as the desktop overview: remaining percent,
+pace color, ideal-pace tick and forecast tooltip. A local clock updates window
+progress while the overflow is open without requesting new provider data.
 The block shows model metadata only when available and keeps explicit loading,
 unavailable and stale presentation. The overflow height is bounded by its session
 pane rather than the viewport, and its sections do not flex-shrink.
@@ -1096,11 +1198,11 @@ The Stories dialog run history expands **Inspect delivery and cost** on demand. 
 
 ### Waiting items and AgentHealthView
 
-`waitingItemsStore` (`src/stores/waitingItems.ts`) holds the Rust `boss_attention` projection while a holder retains it. It refreshes on attention, workflow, repository-set and remote-connection events, repository revisions and browser SSE resync. Session events refresh it only while a health view (`retain({ health: true })`) is open. Invalidations are debounced by 250 ms and serialized, so an overtaken response cannot restore a resolved item. Each reply is reconciled with `reconcileById` (`src/utils/reconcileById.ts`): unchanged rows keep their objects, and an unchanged reply keeps the previous snapshot, so no row is rebuilt. A failed read clears the cached snapshot.
+`waitingItemsStore` (`src/stores/waitingItems.ts`) holds the Rust `boss_attention` projection while a holder retains it. It refreshes on attention, workflow, repository-set and remote-connection events, repository revisions and browser SSE resync. Session events refresh it only while a health view (`retain({ health: true })`) is open. Invalidations are debounced by 250 ms and serialized, so an overtaken response cannot restore a resolved item. Each reply is reconciled with `reconcileById` (`src/utils/reconcileById.ts`): unchanged rows keep their objects, and an unchanged reply keeps the previous snapshot, so no row is rebuilt. A failed read clears the cached snapshot. When a listed question is absent from a complete reply, the store removes its cards with `toastsStore.removeGroup(questionNoticeGroup(id))`; an unreadable source keeps them.
 
 - `useWaitingItems` (App) syncs the projection into the activity bell section `waiting`: one entry per item id, never re-added while present (dismissed included), removed when the item leaves a complete snapshot. A snapshot with warnings only adds. It starts after `activityStore.whenHydrated()`, so persisted dismissals stay.
-- `WaitingOnYou` (Plans and Stories) lists the current project's items. A selection calls the dialog's reveal: select the story, or open Run history on the item's run. A bell click on a workflow question opens the run in the Workflows space (`workflowsUi.reveal`); a manual check opens its planning item. A report item opens its typed report path instead: the inline dialog closes and opens the file; a detached dialog sends `open-report` to the main window, which focuses and opens it. Bell entries use `storiesUi.reveal`, consumed by the dialog through `storiesUi.takeTarget`; a report entry opens the report file.
-- `AgentHealthView` (Activity Dashboard, including detached windows) renders health entries only: Failed, Stalled, Input stalled and Blocked. A missing live stage alone is not a health warning, even for a managed agent. Detached navigation is routed back to the main window.
+- `WaitingOnYou` (Plans and Stories) lists the current project's items. A selection calls the dialog's reveal: select the story, or open Run history on the item's run. A click on a workflow question in the sidebar, the Inbox or the phone list reopens the pending approval dialog; on desktop, a run without a pending approval opens in the Workflows space (`workflowsUi.openRun`), as does **Open run** in the dialog. A manual check opens its planning item. The row and Activity item use `workflowApprovals.open`, which resolves a run or exact approval id and clears that approval's toast before selecting it. A report item opens its typed report path instead: the inline dialog closes and opens the file; a detached dialog sends `open-report` to the main window, which focuses and opens it. Bell entries use `storiesUi.reveal`, consumed by the dialog through `storiesUi.takeTarget`; a report entry opens the report file.
+- `AgentsTab` shows a line with **Refresh health** only after a failed health read. The state itself is on each row.
 
 The bounded correction-region section renders the backend-generated criteria, selected activity, correction limit and full input/output/control/loop/subflow contract. It opens the exact selected child publication read only and validates before adopting the generated definition. Retained inspection displays consumed corrections from the durable correction loop iteration, excluding the initial attempt; there is no independent UI budget counter.
 
@@ -1119,3 +1221,22 @@ and unselected task items through the conversation's existing suggestion/send
 callback, then locks that reply. Desktop and mobile both use `Transcript` and
 the same callback; there is no new IPC or HTTP endpoint. Read-only transcripts
 keep these checkboxes disabled.
+
+## Hidden view retention
+
+Clean Markdown tabs and the inline Notes panel reuse `RetainedPanel`: a view stays warm for
+one minute after hiding, then unmounts. Markdown tabs defer revision reads while hidden and
+restore their scroll position on reopening. An open live editor, unfinished inline comments,
+unsent review changes, Notes composer text, edits and pending images retain their view.
+Usage dashboards and Command Overview pause refresh timers while hidden and refresh on return.
+Terminal canvases start at 1×1 until their first visible layout.
+
+Markdown tabs retain an unloaded view's saved scroll target while images and diagrams size. A content resize observer retries until the target is reachable; wheel, touch, scroll keys or scrollbar movement cancel restoration. Pending clamped restores do not replace the saved target. Observation ends on completion, user input, hiding or unmount.
+
+PR status inventory updates prune grace markers for absent PRs. Expired markers remain for
+PRs still listed, so expiry does not restart. The PR tab evicts reconstructible read/visit
+metadata with its stale cached review session and removes empty composer drafts. Non-empty
+composer drafts survive eviction; review sessions with draft comments or mutations in flight
+are not evicted.
+The composer's "Sending…" state and send error are kept per PR like the draft, so another
+PR shown in the same panel never displays them.

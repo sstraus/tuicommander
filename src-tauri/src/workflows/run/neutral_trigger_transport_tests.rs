@@ -11,7 +11,7 @@ async fn neutral_transport_trigger_mapping_and_overlap_revisions_share_the_autho
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonical_path()
+        .canonicalize_verbatim()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -147,7 +147,7 @@ async fn enabling_a_github_binding_subscribes_its_repository_for_intake_at_once(
         let (project, source, definition) = source();
         let path = project
             .path()
-            .canonical_path()
+            .canonicalize_verbatim()
             .unwrap()
             .to_string_lossy()
             .into_owned();
@@ -245,7 +245,7 @@ async fn a_binding_on_an_unregistered_repository_does_not_block_intake_for_the_o
     let (project, source, definition) = source();
     let path = project
         .path()
-        .canonical_path()
+        .canonicalize_verbatim()
         .unwrap()
         .to_string_lossy()
         .into_owned();

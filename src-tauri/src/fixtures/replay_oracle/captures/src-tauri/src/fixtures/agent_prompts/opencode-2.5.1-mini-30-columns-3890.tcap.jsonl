@@ -1,0 +1,6 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/opencode-2.5.1-mini-30-columns-3890.tcap","agent":"opencode","geometry":[24,30]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":31,"event":{"type":"shell-state","state":"busy","agent_type":"opencode"}}
+{"record":31,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":93,"event":{"type":"intent","text":"Writing","_turn_epoch":0}}
+{"ring_len":13610}

@@ -1823,14 +1823,18 @@ fn cleanup_needs_lifecycle_confirmation(
 
 /// An agent peer that created a worktree through MCP owns it until it exits: its
 /// processes can run there from any cwd, so only the creator removes it while alive.
+/// Two file reads and a map lookup; the archive clock asks this before any git command.
+pub(crate) fn live_creator_refusal(state: &AppState, checkout: &Path) -> Option<String> {
+    let creator = tuic_git::worktree::worktree_creator_session(checkout)?;
+    state.live_pty_for_peer(&creator)?;
+    Some(format!(
+        "Automatic cleanup waits for creator session {creator} to exit"
+    ))
+}
+
 fn guard_live_creator(state: &AppState, repo: &Path, workspace_id: &str) -> Result<(), String> {
     let workspace = resolve_workspace(repo, workspace_id)?;
-    match tuic_git::worktree::worktree_creator_session(Path::new(&workspace.path)) {
-        Some(creator) if state.live_pty_for_peer(&creator).is_some() => Err(format!(
-            "Automatic cleanup waits for creator session {creator} to exit"
-        )),
-        _ => Ok(()),
-    }
+    live_creator_refusal(state, Path::new(&workspace.path)).map_or(Ok(()), Err)
 }
 
 /// Archive the checkout and drop its branch (recovery ref kept). Only the

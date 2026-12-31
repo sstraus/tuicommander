@@ -16,14 +16,6 @@
     ]
   },
   {
-    "file": "src/components/AIChatPanel/AIChatPanel.module.css",
-    "reason": "Shared Textarea retains the tested panel-relative 40% resize cap and one-line reset instead of the generic three-row minimum.",
-    "rules": [
-      "[[],\".textarea[data-control-layout=\\\"composer-editor\\\"]\",[\"min-height: var(--control-height, 36px)\"]]",
-      "[[\"@media (max-width: 600px)\"],\".textarea[data-control-layout=\\\"composer-editor\\\"]\",[\"min-height: max(44px, var(--control-height, 36px))\"]]"
-    ]
-  },
-  {
     "file": "src/components/ProgressDialog/ProgressFlow.module.css",
     "rules": [
       "[[],\".label\",[\"padding: 0 6px\",\"border: 0\"]]",
@@ -37,14 +29,6 @@
     "rules": [
       "[[],\".phaseSelector select\",[\"border-color: var(--phase-tone, var(--border))\"]]",
       "[[],\".phaseSelector[data-status=\\\"wont_fix\\\"] select\",[\"border-style: dashed\"]]"
-    ]
-  },
-  {
-    "file": "src/mobile/components/CommandInput.module.css",
-    "reason": "Native embedded composer layout (data-control-layout=composer), not a standalone form field; preserves content sizing and draft selection.",
-    "rules": [
-      "[[],\".input\",[\"min-height: 36px\",\"max-height: 112.5px\",\"padding: 7.5px 2px 7.5px 4px\",\"border: none\"]]",
-      "[[],\".input:focus\",[\"border-color: var(--accent)\"]]"
     ]
   },
   {

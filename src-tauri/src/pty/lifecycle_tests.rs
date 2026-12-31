@@ -3763,6 +3763,7 @@ async fn desktop_raw_input_wakes_parked_shell_after_agent_exit() {
         fixture.state.clone(),
         "standby-job".into(),
         vec!["printf 'DESKTOP_INPUT_EXECUTED\\n'\n".into()],
+        None,
     )
     .await
     .unwrap();
@@ -4082,6 +4083,7 @@ fn exit_and_reap_leave_no_entry_in_any_session_map() {
         terminal_replies,
         input_buffers,
         input_transactions,
+        composer_revisions,
         // Held only by a live `SteerReservation`, which removes it on drop.
         steering_sessions: _,
         last_prompts,
@@ -4127,6 +4129,7 @@ fn exit_and_reap_leave_no_entry_in_any_session_map() {
         crate::input_line_buffer::InputLineBuffer::new().into(),
     );
     input_transactions.insert(key(), Default::default());
+    composer_revisions.insert(key(), (1, true));
     last_prompts.insert(key(), "prompt".into());
     pty_descriptions.insert(key(), "task".into());
     silence_states.insert(key(), Arc::new(SilenceState::new().into()));
@@ -4166,6 +4169,7 @@ fn exit_and_reap_leave_no_entry_in_any_session_map() {
         ("terminal_replies", terminal_replies.contains_key(sid)),
         ("input_buffers", input_buffers.contains_key(sid)),
         ("input_transactions", input_transactions.contains_key(sid)),
+        ("composer_revisions", composer_revisions.contains_key(sid)),
         ("last_prompts", last_prompts.contains_key(sid)),
         ("pty_descriptions", pty_descriptions.contains_key(sid)),
         ("silence_states", silence_states.contains_key(sid)),

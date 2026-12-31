@@ -45,6 +45,7 @@ async function browserMode(
 		armFails?: boolean;
 		disarmFails?: boolean;
 		config?: unknown;
+		configFailure?: { status: number; body: string };
 		handsFree?: (owner: string) => unknown[];
 	} = {},
 ) {
@@ -60,6 +61,9 @@ async function browserMode(
 			path,
 			body: init?.body ? JSON.parse(String(init.body)) : undefined,
 		});
+		if (path === "/dictation/config" && options.configFailure) {
+			return new Response(options.configFailure.body, { status: options.configFailure.status });
+		}
 		if (path.endsWith("/hands-free/arm") && options.armFails) {
 			return new Response("the terminal is gone", { status: 400 });
 		}
@@ -99,6 +103,7 @@ async function browserMode(
 		owner: module.browserAudioOwner,
 		fetched: (path: string) => calls.find((call) => call.path === path)?.body,
 		requested: (path: string) => calls.some((call) => call.path === path),
+		configRequests: () => calls.filter((call) => call.path === "/dictation/config").map((call) => call.path),
 		// Vitest numbers every mock call on one global counter, so these are
 		// comparable across the two mocks.
 		armCallOrder: () =>
@@ -235,18 +240,74 @@ describe("dictationStore", () => {
 		});
 	});
 
-	it("does not retry or log a missing dictation command", async () => {
-		mockInvoke.mockRejectedValue("Command get_dictation_config not found");
-		const { appLogger } = await import("../../stores/appLogger");
-		const error = vi.spyOn(appLogger, "error");
-		await store.refreshConfig();
-		await store.refreshConfig();
-		const stop = store.startRemoteSync();
-		await Promise.resolve();
-		stop();
-		expect(mockInvoke).toHaveBeenCalledTimes(1);
-		expect(error).not.toHaveBeenCalled();
-		error.mockRestore();
+	// Catches: an absent HTTP voice route keeps retrying, or a genuine server failure disables voice.
+	it("settles optional dictation initialization equally for missing IPC and HTTP support", async () => {
+		const results: {
+			name: string;
+			unavailable: boolean;
+			hotkey: string;
+			requests: string[] | null;
+			errors: string[];
+		}[] = [];
+		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			await testInScopeAsync(async () => {
+				for (const name of ["missing IPC", "missing HTTP", "valid config", "server failure"] as const) {
+					const browser =
+						name === "missing IPC"
+							? null
+							: await browserMode({
+									config: { enabled: true, hotkey: "F6", language: "en", model: "small", device: null },
+									configFailure:
+										name === "missing HTTP"
+											? { status: 404, body: '{"error":"no such endpoint: /dictation/config"}' }
+											: name === "server failure"
+												? { status: 500, body: '{"error":"config read failed"}' }
+												: undefined,
+								});
+					try {
+						if (!browser) mockInvoke.mockRejectedValue("Command get_dictation_config not found");
+						const current = browser?.store ?? store;
+						const { appLogger } = await import("../../stores/appLogger");
+						await current.refreshConfig();
+						await current.refreshConfig();
+						results.push({
+							name,
+							unavailable: current.state.unavailable,
+							hotkey: current.state.hotkey,
+							requests: browser?.configRequests() ?? null,
+							errors: appLogger
+								.getEntries()
+								.filter((entry) => entry.source === "dictation")
+								.map((entry) => entry.message),
+						});
+					} finally {
+						browser?.restore();
+					}
+				}
+			});
+			expect(results).toEqual([
+				{ name: "missing IPC", unavailable: true, hotkey: "F5", requests: null, errors: [] },
+				{ name: "missing HTTP", unavailable: true, hotkey: "F5", requests: ["/dictation/config"], errors: [] },
+				{
+					name: "valid config",
+					unavailable: false,
+					hotkey: "F6",
+					requests: ["/dictation/config", "/dictation/config"],
+					errors: [],
+				},
+				{
+					name: "server failure",
+					unavailable: false,
+					hotkey: "F5",
+					requests: ["/dictation/config", "/dictation/config"],
+					// The logger coalesces consecutive identical errors; both HTTP reads still fail.
+					errors: ["Failed to get dictation config"],
+				},
+			]);
+		} finally {
+			consoleError.mockRestore();
+		}
 	});
 
 	describe("refreshConfig()", () => {

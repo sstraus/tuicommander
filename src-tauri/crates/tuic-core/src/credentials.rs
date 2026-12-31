@@ -136,7 +136,12 @@ pub enum Credential<'a> {
     /// Relay pairing bundle (relay bearer and end-to-end secret), keyed by the
     /// desktop connection UUID, or by a fixed id on the daemon (story 2085-721d).
     RelayPairing(&'a str),
+    /// A key the person saved for agents to use by name: one JSON document with
+    /// its value or reference, owned by `secrets::vault`.
+    VaultKey(&'a str),
 }
+
+const VAULT_KEY_PREFIX: &str = "vault/";
 
 impl Credential<'_> {
     fn vault_key(&self) -> String {
@@ -155,6 +160,7 @@ impl Credential<'_> {
                 format!("remote/connection/{id}/pairing-token")
             }
             Self::RelayPairing(id) => format!("remote/relay-pairing/{id}"),
+            Self::VaultKey(name) => format!("{VAULT_KEY_PREFIX}{name}"),
         }
     }
 
@@ -172,7 +178,8 @@ impl Credential<'_> {
             | Self::CircleCiToken
             | Self::RemoteConnection(_)
             | Self::RemotePairingToken(_)
-            | Self::RelayPairing(_) => None,
+            | Self::RelayPairing(_)
+            | Self::VaultKey(_) => None,
         }
     }
 }
@@ -370,7 +377,23 @@ pub fn get_fresh(cred: Credential<'_>) -> Result<Option<String>, String> {
     if FILE_VAULT.get().is_some() {
         return get(cred);
     }
+    Ok(fresh_vault()?.remove(&cred.vault_key()))
+}
 
+/// Every saved key by name, read from the store itself: a key that another
+/// process deleted must not survive in this process's cache, and an unreadable store is an error, never an empty list.
+pub fn vault_keys() -> Result<HashMap<String, String>, String> {
+    let vault = match FILE_VAULT.get() {
+        Some(vault) => vault.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        None => fresh_vault()?,
+    };
+    Ok(vault
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.strip_prefix(VAULT_KEY_PREFIX)?.to_owned(), value)))
+        .collect())
+}
+
+fn fresh_vault() -> Result<Vault, String> {
     #[cfg(all(debug_assertions, not(test)))]
     dev_store::init();
 
@@ -379,11 +402,9 @@ pub fn get_fresh(cred: Credential<'_>) -> Result<Option<String>, String> {
 
     let instance = crate::app_instance::current_app_instance();
     let Some(json) = read_keyring_entry(instance.vault_service(), instance.vault_user())? else {
-        return Ok(None);
+        return Ok(Vault::new());
     };
-    let vault: Vault =
-        serde_json::from_str(&json).map_err(|e| format!("Vault JSON corrupt ({e})"))?;
-    Ok(vault.get(&cred.vault_key()).cloned())
+    serde_json::from_str(&json).map_err(|e| format!("Vault JSON corrupt ({e})"))
 }
 
 /// The blob a one-key change must start from: the keyring entry as it is now, so a
@@ -455,51 +476,39 @@ pub fn probe_named_vault_read() -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Debug file-backed keyring (avoids OS keychain prompts during development)
+// Encrypted development file store (no OS keychain prompts)
 // ---------------------------------------------------------------------------
+
+#[cfg(any(debug_assertions, test))]
+mod dev_file;
 
 #[cfg(all(debug_assertions, not(test)))]
 mod dev_store {
+    use super::{Vault, dev_file};
     use keyring::{
         Error,
         credential::{
             CredentialApi, CredentialBuilder, CredentialBuilderApi, CredentialPersistence,
         },
     };
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::{Mutex, Once, OnceLock};
+    use std::sync::{Once, OnceLock};
 
-    type Store = Mutex<HashMap<String, String>>;
-
-    fn file_path() -> PathBuf {
-        let home = dirs::home_dir().expect("Cannot determine home directory");
-        let instance = crate::app_instance::current_app_instance();
-        let mut dir = home.join(".tuicommander-dev");
-        if let Some(id) = instance.named_id() {
-            dir = dir.join("instances").join(id);
-        }
-        std::fs::create_dir_all(&dir).ok();
-        dir.join("credentials.json")
-    }
-
-    fn store() -> &'static Store {
-        static STORE: OnceLock<Store> = OnceLock::new();
-        STORE.get_or_init(|| {
-            let map = std::fs::read_to_string(file_path())
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            Mutex::new(map)
-        })
-    }
-
-    fn sync(guard: &HashMap<String, String>) {
-        if let Ok(json) = serde_json::to_string_pretty(guard)
-            && let Err(e) = std::fs::write(file_path(), json)
-        {
-            tracing::warn!(error = %e, "dev_store: failed to persist credentials to disk");
-        }
+    fn access<T>(
+        action: impl FnOnce(&mut Vault) -> Result<(T, bool), String>,
+    ) -> keyring::Result<T> {
+        static MACHINE: OnceLock<Result<String, String>> = OnceLock::new();
+        let result = (|| {
+            let machine = MACHINE
+                .get_or_init(dev_file::machine_id)
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let home = dirs::home_dir()
+                .ok_or("Cannot determine home directory for development credentials")?;
+            let instance = crate::app_instance::current_app_instance();
+            let path = dev_file::file_path(&home, instance.named_id());
+            dev_file::access(&path, machine, action)
+        })();
+        result.map_err(|message| Error::PlatformFailure(Box::new(std::io::Error::other(message))))
     }
 
     #[derive(Debug)]
@@ -509,10 +518,10 @@ mod dev_store {
 
     impl CredentialApi for FileCredential {
         fn set_password(&self, password: &str) -> keyring::Result<()> {
-            let mut guard = store().lock().unwrap();
-            guard.insert(self.key.clone(), password.to_string());
-            sync(&guard);
-            Ok(())
+            access(|store| {
+                store.insert(self.key.clone(), password.to_string());
+                Ok(((), true))
+            })
         }
         fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
             let s = std::str::from_utf8(secret)
@@ -520,21 +529,18 @@ mod dev_store {
             self.set_password(s)
         }
         fn get_password(&self) -> keyring::Result<String> {
-            store()
-                .lock()
-                .unwrap()
-                .get(&self.key)
-                .cloned()
-                .ok_or(Error::NoEntry)
+            access(|store| Ok((store.get(&self.key).cloned(), false)))?.ok_or(Error::NoEntry)
         }
         fn get_secret(&self) -> keyring::Result<Vec<u8>> {
             self.get_password().map(|s| s.into_bytes())
         }
         fn delete_credential(&self) -> keyring::Result<()> {
-            let mut guard = store().lock().unwrap();
-            guard.remove(&self.key).ok_or(Error::NoEntry)?;
-            sync(&guard);
-            Ok(())
+            access(|store| {
+                let removed = store.remove(&self.key).is_some();
+                Ok((removed, removed))
+            })?
+            .then_some(())
+            .ok_or(Error::NoEntry)
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self
@@ -568,8 +574,7 @@ mod dev_store {
         ONCE.call_once(|| {
             tracing::info!(
                 source = "credentials",
-                path = %file_path().display(),
-                "Debug build: using file-backed credential store"
+                "Debug build: using encrypted machine-bound credential store"
             );
             let builder: Box<CredentialBuilder> = Box::new(FileBuilder);
             keyring::set_default_credential_builder(builder);

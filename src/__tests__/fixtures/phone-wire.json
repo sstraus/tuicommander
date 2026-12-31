@@ -1,0 +1,302 @@
+{
+  "version": {
+    "version": "sample-build",
+    "git_hash": "sample-build",
+    "phone": {
+      "api": 1,
+      "min_app_api": 1,
+      "capabilities": []
+    }
+  },
+  "sessions": [
+    {
+      "session_id": "phone-sample",
+      "stage": null,
+      "stalled": false,
+      "child_pid": 4242,
+      "cwd": null,
+      "worktree_path": null,
+      "worktree_branch": null,
+      "display_name_is_custom": false,
+      "display_name_from_spawn": false,
+      "is_remote": false,
+      "state": {
+        "background_wake_origin": "sample-origin",
+        "awaiting_input": false,
+        "rate_limited": false,
+        "agent_state": "starting",
+        "activity": "busy",
+        "last_activity_ms": 1800000000000,
+        "agent_type": "claude"
+      }
+    }
+  ],
+  "log_window": {
+    "lines": [
+      {
+        "spans": [
+          {
+            "text": "second",
+            "fg": {
+              "idx": 1
+            },
+            "bold": true
+          }
+        ],
+        "cols": 40,
+        "wrapped": false
+      }
+    ],
+    "total_lines": 2,
+    "offset": 1,
+    "screen": [
+      {
+        "spans": [
+          {
+            "text": "third"
+          }
+        ],
+        "cols": 40,
+        "wrapped": false
+      },
+      {
+        "spans": [
+          {
+            "text": "fourth",
+            "fg": {
+              "rgb": [
+                1,
+                2,
+                3
+              ]
+            }
+          }
+        ],
+        "cols": 40,
+        "wrapped": false
+      },
+      {
+        "spans": [
+          {
+            "text": "fifth"
+          }
+        ],
+        "cols": 40,
+        "wrapped": false
+      }
+    ]
+  },
+  "log_stream": [
+    {
+      "request": "/sessions/phone-sample/stream?format=log&offset=2",
+      "frames": [
+        {
+          "type": "state",
+          "state": {
+            "background_wake_origin": "sample-origin",
+            "awaiting_input": false,
+            "rate_limited": false,
+            "agent_state": "starting",
+            "activity": "busy",
+            "last_activity_ms": 1800000000000,
+            "agent_type": "claude"
+          }
+        },
+        {
+          "type": "log",
+          "offset": 2,
+          "total_lines": 2,
+          "screen": [
+            {
+              "spans": [
+                {
+                  "text": "third"
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            },
+            {
+              "spans": [
+                {
+                  "text": "fourth",
+                  "fg": {
+                    "rgb": [
+                      1,
+                      2,
+                      3
+                    ]
+                  }
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            },
+            {
+              "spans": [
+                {
+                  "text": "fifth"
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            }
+          ]
+        },
+        {
+          "type": "log",
+          "offset": 2,
+          "total_lines": 3,
+          "lines": [
+            {
+              "spans": [
+                {
+                  "text": "third"
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            }
+          ],
+          "screen": [
+            {
+              "spans": [
+                {
+                  "text": "fourth",
+                  "fg": {
+                    "rgb": [
+                      1,
+                      2,
+                      3
+                    ]
+                  }
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            },
+            {
+              "spans": [
+                {
+                  "text": "fifth"
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            },
+            {
+              "spans": [
+                {
+                  "text": "sixth"
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "request": "/sessions/phone-sample/stream?format=log&offset=3",
+      "frames": [
+        {
+          "type": "log",
+          "offset": 3,
+          "total_lines": 5,
+          "lines": [
+            {
+              "spans": [
+                {
+                  "text": "fourth",
+                  "fg": {
+                    "rgb": [
+                      1,
+                      2,
+                      3
+                    ]
+                  }
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            },
+            {
+              "spans": [
+                {
+                  "text": "fifth"
+                }
+              ],
+              "cols": 40,
+              "wrapped": false
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "event": "session-created",
+      "data": {
+        "session_id": "phone-sample",
+        "tuic_session": "identity-1",
+        "cwd": "/work/project",
+        "agent_type": "claude",
+        "display_name": "Project",
+        "parent_session": null
+      }
+    },
+    {
+      "event": "session-state-changed",
+      "data": {
+        "session_id": "phone-sample",
+        "state": {
+          "background_wake_origin": "sample-origin",
+          "awaiting_input": true,
+          "question_text": "Do you want to proceed?",
+          "question_confident": true,
+          "rate_limited": false,
+          "activity": "unknown",
+          "last_activity_ms": 1800000000000,
+          "agent_type": "claude",
+          "agent_intent": "Updating the parser",
+          "choice_prompt": {
+            "dialog_id": "dialog-1",
+            "title": "Do you want to proceed?",
+            "command": "make check",
+            "options": [
+              {
+                "key": "1",
+                "label": "Yes",
+                "highlighted": true,
+                "destructive": false
+              },
+              {
+                "key": "2",
+                "label": "No",
+                "highlighted": false,
+                "destructive": true
+              }
+            ],
+            "dismiss_key": "\u001b"
+          }
+        }
+      }
+    },
+    {
+      "event": "chat-view-changed",
+      "data": {
+        "session_id": "phone-sample",
+        "seq": 7
+      }
+    },
+    {
+      "event": "session-closed",
+      "data": {
+        "session_id": "phone-sample",
+        "reason": "closed"
+      }
+    }
+  ]
+}

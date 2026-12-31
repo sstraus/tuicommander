@@ -1,16 +1,13 @@
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { Button } from "../../components/ui";
-import { appLogger } from "../../stores/appLogger";
-import { toastsStore } from "../../stores/toasts";
-import { rpc } from "../../transport";
-import { sendCommand } from "../../utils/sendCommand";
-import { retryWrite } from "../utils/retryWrite";
+import { sendSessionText } from "../utils/submitAgentReply";
 import styles from "./QuickActions.module.css";
 
 interface SuggestChipsProps {
 	sessionId: string;
 	items: string[];
 	agentType?: string | null;
+	awaitingInput?: boolean;
 }
 
 /** Strip leading "N) " or "N. " numbering from suggest items. */
@@ -27,22 +24,15 @@ export function SuggestChips(props: SuggestChipsProps) {
 		// The shared submitted-line lifecycle clears backend suggestions on Enter;
 		// keep an unchanged poll from restoring them while that submission is pending.
 		setPicked(true);
-		const sessionId = props.sessionId;
-		const agentType = props.agentType;
-		try {
-			await sendCommand(
-				(data) => retryWrite(() => rpc("write_pty", { sessionId, data })),
-				text,
-				agentType,
-				undefined,
-				true,
-				sessionId,
-			);
-		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err);
-			appLogger.warn("network", `Failed to send suggest action: ${msg}`);
-			toastsStore.add("Send failed", `Could not send command: ${msg}`, "error", true);
-		}
+		const list = listKey();
+		const sent = await sendSessionText({
+			sessionId: props.sessionId,
+			text,
+			agentType: props.agentType,
+			awaitingInput: () => props.awaitingInput,
+		});
+		// Offer the same list again when nothing was sent.
+		if (!sent && listKey() === list) setPicked(false);
 	};
 
 	return (

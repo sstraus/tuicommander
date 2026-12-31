@@ -56,8 +56,10 @@ export interface CanvasScrollController {
 	 * whole life.
 	 */
 	cacheRows: (rows: Iterable<{ abs: number; row: DecodedRow }>) => void;
+	/** Refresh mutable live rows without discarding history or ending the marker era. */
+	beginGesture: (rows: Iterable<{ abs: number; row: DecodedRow }>, liveFromAbs: number, screenRows: number) => void;
 	isCacheGenerationCurrent: (generation: number) => boolean;
-	/** Counts `commitLiveRows` calls; a fetch compares it to the value it started with. */
+	/** Counts live-band invalidations; a fetch compares it to the value it started with. */
 	readonly liveEpoch: number;
 	/**
 	 * Rows `[fromAbs, toAbs)` were live screen rows and are history now, their
@@ -143,6 +145,19 @@ export function createCanvasScrollController(): CanvasScrollController {
 		}
 	}
 
+	function invalidateRows(fromAbs: number, toAbs: number) {
+		if (toAbs <= fromAbs) return;
+		liveEpoch++;
+		for (let abs = fromAbs; abs < toAbs; abs++) rowCache.delete(abs);
+		for (
+			let chunk = Math.floor(fromAbs / ROW_CACHE_CHUNK);
+			chunk <= Math.floor((toAbs - 1) / ROW_CACHE_CHUNK);
+			chunk++
+		) {
+			if (!fetchingChunks.has(chunk)) requestedChunks.delete(chunk);
+		}
+	}
+
 	return {
 		rowCache,
 		requestedChunks,
@@ -194,17 +209,10 @@ export function createCanvasScrollController(): CanvasScrollController {
 		get liveEpoch() {
 			return liveEpoch;
 		},
-		commitLiveRows(fromAbs, toAbs) {
-			if (toAbs <= fromAbs) return;
-			liveEpoch++;
-			for (let abs = fromAbs; abs < toAbs; abs++) rowCache.delete(abs);
-			for (
-				let chunk = Math.floor(fromAbs / ROW_CACHE_CHUNK);
-				chunk <= Math.floor((toAbs - 1) / ROW_CACHE_CHUNK);
-				chunk++
-			) {
-				if (!fetchingChunks.has(chunk)) requestedChunks.delete(chunk);
-			}
+		commitLiveRows: invalidateRows,
+		beginGesture(rows, liveFromAbs, screenRows) {
+			invalidateRows(liveFromAbs, liveFromAbs + screenRows);
+			cacheRows(rows);
 		},
 		beginChunkFetch(chunk) {
 			fetchingChunks.set(chunk, (fetchingChunks.get(chunk) ?? 0) + 1);

@@ -14,6 +14,24 @@ def ready() -> list[Step]:
 
 
 @recipe(
+    "command-until-eof",
+    "The agent runs a command in a process group of its own and stops it when the client closes stdin.",
+)
+def command_until_eof() -> list[Step]:
+    r = Recording("initialize")
+    return [*r.init(), {"step": "start_command"}, *eof(), {"step": "stop_command"}]
+
+
+@recipe(
+    "command-left-running",
+    "The agent runs a command in a process group of its own and exits without stopping it when the client closes stdin.",
+)
+def command_left_running() -> list[Step]:
+    r = Recording("initialize")
+    return [*r.init(), {"step": "start_command"}, *eof()]
+
+
+@recipe(
     "no-extra-roots",
     "The recorded initialize answer without capabilities.session.additionalDirectories: extra roots never reach the agent.",
 )

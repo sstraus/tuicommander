@@ -12,7 +12,16 @@ Agent spawn and workflow start accept `work_item: {source, id}` (`story`, `plan`
 `issue`, `pr`, `request`) and an optional `engagement_note` of at most 4,000
 Unicode characters. The worker reads the current source; the launch brief carries
 only the reference, contract version and separately marked note, not a copied task.
-A note requires a reference. Free-text launches remain supported.
+A note requires a reference. For a direct user task, use `agent action=spawn prompt="<task>"`
+and omit `work_item`; bot-launched children still receive Worker standing directives.
+A `request` reference must identify an existing TUIC request (`R-<number>`);
+a missing or malformed request is refused before launch.
+The crew and attention show a worker's launch reference before its first report.
+Progress keeps that reference unless it names another item. A non-progress
+report ends it. Story reads, lists and plan/project views also list live workers
+that reference the story, without changing its manual claim or status. If a worker
+stops without a report, its parent receives the work-item reference in the exit
+notice. This session-stage information is not retained across app restarts.
 
 Workers send one terminal report to the reserved `parent` address using the return
 call supplied in their child launch instructions; peer discovery is unnecessary.
@@ -193,6 +202,23 @@ See the [HTTP API reference](../api/http-api.md#inbound-agent-webhook) for the f
    ```
    agent action=register tuic_session="$TUIC_SESSION" name="worker-1" path="/path/to/repo"
    ```
+   If `path` is omitted, registration preserves the existing peer path. If no path is stored,
+   it uses the bound live terminal's launch directory. An explicit `path` takes precedence. This lets a
+   coordinator registered with `orchestrator=true` and no `path` appear in same-path peer
+   discovery and receive `to="orchestrator"` mail from unrelated same-path sessions.
+   External peers without a bound terminal must provide `path` to set their project scope.
+   A send to `orchestrator` first checks managed ancestry. For project lookup, it uses
+   the sender's registered path or, if absent, its bound terminal launch directory.
+   Linked worktrees and subdirectories resolve to their owning project; changing
+   the terminal's current directory does not change this fallback. Without
+   either, the send is refused with a reason; it never searches every project.
+   A declared coordinator role is saved with its terminal tab and restored after a
+   restart, with the same peer identity and project. The agent need not call
+   `register` again. Saved managed children also keep their parent link, including
+   when the child and coordinator work in different projects. Closing the saved tab
+   removes the durable role. Closing a suspended tab also
+   removes its mailbox when it has no live terminal. Plain shell tabs that are not
+   reopened restore no role. External peers without a saved tab must register again after a restart.
 
 2. **Discover peers** — Find other agents connected to TUICommander:
    ```
@@ -385,9 +411,10 @@ One backend table selects the first matching fact:
 | 2 | Current report waits on Boss, or a native question is active | `waiting_on_boss` |
 | 3 | Current report is ready or waits on review | `waiting_on_review` |
 | 4 | Current report is blocked/failed/dropped or waits on a dependency | `blocked` |
-| 5 | Commands are queued | `queued` |
-| 6 | Agent is idle/completed without background work | `idle` |
-| 7 | Agent is working or owns background work | `working` |
+| 5 | Provider recovery is active | `recovering` |
+| 6 | Commands are queued | `queued` |
+| 7 | Agent is idle/completed without background work | `idle` |
+| 8 | Agent is working or owns background work | `working` |
 | otherwise | Lifecycle is unknown | `null` |
 
 `progress` never selects a stage by itself: native facts select working/idle or
@@ -432,8 +459,8 @@ activity clears the stall at once.
 
 Only a managed PTY (one with a parent) also gets recovery: one
 `state_change` parent mail with `state: "stalled"`, `recovery: "nudged_worker"`
-and `stop`, the command that stops the worker. The worker gets one nudge in its
-inbox and terminal that asks for a progress, BLOCKED or RESULT report. Recovery
+and `stop`, the command that stops the worker. The worker gets one nudge typed
+into its terminal that asks for a progress, BLOCKED or RESULT report. Recovery
 never stops the PTY: silence is not proof of a hang, so the stop is the parent's
 decision.
 
@@ -441,8 +468,9 @@ Activity before the threshold starts a new silence window. Declared waits for
 Boss, review or a dependency do not count as silence; neither does a BLOCKED
 mail to the parent (until the parent answers). Running background work does not
 exempt a worker, since the command can hang; the notice carries `background_work: true`.
-A worker whose latest mail to its parent starts with `RESULT` gets no nudge; its
-parent notice says `recovery: "parent_decides"`. `keep_open` does not exempt
+A worker whose latest mail to its parent starts with `RESULT` gets no nudge, and
+neither does a Codex worker, because TUIC does not type notices into a Codex
+composer; the parent notice then says `recovery: "parent_decides"`. `keep_open` does not exempt
 a worker from stall recovery. An unknown or unbound peer is never a target.
 The five-second maintenance sweep evaluates silence; sleep and daemon restarts
 do not count toward the window. Exited workers and current terminal reports
@@ -455,27 +483,48 @@ managed PTYs; an ACP conversation without a PTY has no silence alarm here.
 ### Child reports at a silent stop
 
 Each parent mail or terminal submission to a managed child opens one report
-obligation (the spawn task opens the first). Any mail from the child to its
+obligation (the spawn task opens the first). Mail that a Codex child was not told
+about is the exception: see [Mail delivery](#mail-delivery-to-an-idle-child). Any mail from the child to its
 parent closes it, except a typed `progress` report: the text is not parsed, so
 `REPORT …` or `DECISION NEEDED …` counts as much as `RESULT` or `BLOCKED`. When the child stops while the obligation is open, TUIC closes it and
 sends the parent one mail with `type: "child_report"` and subscription kind
-`report`. The same sweep handles Claude, Codex, ego and every other agent:
+`report`. The same sweep handles Claude, Codex, ego and every other agent.
+
+Raw lifecycle edges stay in the inbox. The stop/question report owns the parent
+notice for a dialog, provider recovery or a refused turn with an open obligation.
+A refusal after a report, or with an unknown obligation, types its raw error
+notice instead. At exit, an owed `dead` report owns the notice and sends the
+parent to its inbox; otherwise `exited` owns it. An idle close types `closed`
+only, not its following `exited` edge. The `exited` edge carries `reported: true`
+when the child closed its task with RESULT mail, and `dead_report: true` when the
+`dead` report was sent. Parent wake summaries use the same selection.
+
+Each child has one task status: `open`, `reported`, `settled` or `blocked`. This
+status, the opening task and its one recovery step survive suspend and restart.
+A parent answer opens a new task. Non-progress child mail settles it, but only
+plain RESULT-prefixed mail sets `reported` and suppresses a later stall nudge.
+Other closures set `settled`; BLOCKED holds the task until the parent answers.
 
 | `state` | Stop | Delay |
 |---|---|---|
 | `ended_without_result` | agent idle or completed, no background work, no queued input, no live `tuic bg` runner and no background command under the agent (one started in the agent's first minute is not seen) | 15 s without input |
+| `not_started` | the agent is idle, but TUIC could not confirm that its last typed input (for example the initial prompt) started a turn, and nothing has shown a turn since; no reprompt, and the obligation stays open for a child that starts later | 30 s without input |
 | `error` | the agent refused its turn (`agent_state: "error"`); `detail.reason` | 15 s |
-| `blocked_dialog` | a question or dialog owns the composer; `detail.on` is its text | 5 s without input |
+| `blocked_dialog` | a question or dialog owns the composer; sent as `type: "child_question"` (same `report` kind), which leaves the obligation open; `detail.on` is its text | 5 s without input |
 | `dead` | the agent exited by itself; `detail.exit_code` | at exit |
 
 The mail also carries `obligation` (the opening message or submission id, or
-`spawn`), `obligation_open`, `last_text` (the screen above the input box, at
+`spawn`), `last_text` (the screen above the input box, at
 most 2 KB) and `resume` (`agent`, the discovered `id` when known, and
 `tuic_session`). A consecutive turn, a background wake or a queued input inside
 the delay sends nothing. An idle ego child that still owns background work
 starts the idle report delay only after that work settles. An exit that TUIC
 caused (kill, close, idle close,
 suspend) sends no report. Subscribe with `filter=report` to read only these.
+A child whose caller has no TUIC session (its spawn returned "Child has no parent")
+owes no report: it gets no reprompt or stall nudge until that caller registers.
+A stall found before that is still mailed, with `recovery: "parent_decides"`, and
+the caller receives it when it registers.
 The report shares the maintenance sweep with the stall alarm, so
 `TUIC_AGENT_STALL_MINUTES=0` does not disable it.
 
@@ -484,9 +533,16 @@ obligation. At the first `ended_without_result` stop it reprompts the child to
 continue or to send its report. At the first `error` stop it waits 60 s, then
 types one `continue` into the refused turn when the composer is idle and empty.
 The parent gets a `child_report` notice of the step with `recovery: "reprompt"`
-or `"retry"`, and the obligation stays open. A second stop for the same
+or `"retry"`, and the obligation stays open. The `"retry"` notice stays in the
+parent's inbox and is not typed into its terminal, so a refused turn types one line.
+The parent gets no `"reprompt"` notice when the last report of the child is
+`waiting`: the mail that the child read can be an acknowledgement, and the child
+usually explains itself after the reprompt. It does get the notice when the
+reprompt cannot be typed at once, for example because the composer holds a draft. A second stop for the same
 obligation sends the report with `recovery: "exhausted"` and takes no further
-step. A report without a step carries `recovery: "none"`. A new parent task
+step. A report without a step carries `recovery: "none"`. A Codex child gets no
+reprompt, so its first `ended_without_result` stop sends that report at once; the
+`error` retry still applies to it. A new parent task
 opens a new obligation with its own step.
 
 ### Mail delivery to an idle child
@@ -503,6 +559,18 @@ The mail stays in the child's inbox. The failure closes the report obligation
 that mail opened, so no `child_report` and no recovery step follow for it. A child that was busy
 when the mail arrived is not checked.
 
+TUIC types no mail wake into a Codex child, also when the mail resumes a suspended
+one. If the child has no active `wait`, the send result has `delivered: false`
+and a `warning` that the child was not told about the mail. The warning reports
+non-delivery; it does not make the child read the mail, also if TUIC resumed the
+child for it. That mail opens no report obligation: a task that the child still
+owed stays owed, a BLOCKED hold stays, and a finished child sends no
+`ended_without_result` for the mail. To make the child act, use
+`session action=submit` with input that tells it to read `agent action=inbox`;
+the submit opens the report obligation. Mail that an active `wait` takes opens it
+at that delivery. A Codex child that reads undelivered mail by itself owes no
+report for it.
+
 ## Waiting on you
 
 The sidebar **Agents** section lists, under **Needs you**, native stories waiting for manual checks and unanswered workflow questions of every project. Select an entry to open its story, or the Run history of the question's run, where you answer it. Answered, superseded and cancelled workflow questions disappear through the workflow engine's inbox projection.
@@ -511,4 +579,4 @@ Use **Needs you** for live waiting items, including agents waiting for input. Th
 
 ## Agent health
 
-Activity Dashboard shows reported failures, blocked agents, undelivered input and the owning host's explicit stalled flag. The view does not run its own silence timer. Missing live stage data is shown as unknown. The compact alert strip expands for health details; blocked health states also appear on terminal rows. Refresh health retries a failed read. Connected remote sessions supply their host-owned stages.
+The **Agents** tab of the right panel shows blocked and stalled agents on their rows, with the last error. The view does not run its own silence timer. **Refresh health** appears after a failed read and tries again. Connected remote sessions supply their host-owned stages.

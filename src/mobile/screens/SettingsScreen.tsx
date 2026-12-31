@@ -3,10 +3,12 @@ import { Button, Select, Switch } from "../../components/ui";
 import { t } from "../../i18n";
 import { appLogger } from "../../stores/appLogger";
 import { transcriptPreferences } from "../../stores/transcriptPreferences";
+import { readHostVersion } from "../../transport";
 import { KEEP_AWAKE_KEY } from "../../utils/screenWakeLock";
 import { setDesktopUI } from "../../utils/tabletRouting";
 import { MAX_MOBILE_FONT_SIZE, MIN_MOBILE_FONT_SIZE, mobileFontSizes } from "../mobileFontSize";
 import { loadMobileTheme, mobileTheme, setMobileTheme } from "../mobileTheme";
+import { restorePushSubscription } from "../pushSubscription";
 import { useKeyboardCorrection } from "../useKeyboardCorrection";
 import { useMobileVoice } from "../useMobileVoice";
 import styles from "./SettingsScreen.module.css";
@@ -59,13 +61,8 @@ export function SettingsScreen(props: SettingsScreenProps) {
 				setThemeError("Could not load theme preference");
 			})
 			.finally(() => setThemeReady(true));
-		void fetch("/api/version")
-			.then(async (response) => {
-				if (response.ok) {
-					const data = (await response.json()) as { version?: string };
-					setServerVersion(data.version ?? null);
-				}
-			})
+		void readHostVersion()
+			.then(({ version }) => setServerVersion(version ?? null))
 			.catch((error: unknown) => appLogger.warn("network", "Could not load server version", error));
 	});
 
@@ -92,9 +89,10 @@ export function SettingsScreen(props: SettingsScreenProps) {
 		try {
 			const reg = await navigator.serviceWorker.ready;
 			const sub = await reg.pushManager.getSubscription();
-			if (sub) return "subscribed";
+			if (sub && (await restorePushSubscription())) return "subscribed";
 		} catch (e) {
-			appLogger.warn("push", "Failed to read push subscription state", e);
+			appLogger.warn("push", "Failed to confirm phone subscription", e);
+			setPushError(e instanceof Error ? e.message : String(e));
 		}
 		return "default";
 	}
@@ -109,18 +107,18 @@ export function SettingsScreen(props: SettingsScreenProps) {
 				const reg = await navigator.serviceWorker.ready;
 				const sub = await reg.pushManager.getSubscription();
 				if (sub) {
+					if (!(await sub.unsubscribe())) throw new Error("Browser push unsubscribe failed");
 					const resp = await fetch("/api/push/subscribe", {
 						method: "DELETE",
 						headers: { "Content-Type": "application/json" },
 						body: JSON.stringify({ endpoint: sub.endpoint }),
 					});
 					if (!resp.ok) throw new Error(`Server unsubscribe failed: ${resp.status}`);
-					await sub.unsubscribe();
 				}
 				setPushState("default");
 			} catch (e) {
 				appLogger.error("push", "Unsubscribe failed", e);
-				setPushState(await detectPushState());
+				setPushError(String(e));
 			} finally {
 				setPushLoading(false);
 			}

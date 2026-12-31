@@ -21,7 +21,6 @@ it.each([false, true])("setting enabled=%s does not overwrite newer fields saved
 	const adapter: AutomationAdapter = {
 		targets: async () => [{ key: "agent", label: "Agent", target: { type: "agent" }, repository: null }],
 		templates: async () => [],
-		activityAlerts: async () => [],
 		profiles: async () => [],
 		template: async () => {
 			throw new Error("Unexpected template request");

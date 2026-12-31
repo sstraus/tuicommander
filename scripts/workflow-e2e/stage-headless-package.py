@@ -11,7 +11,7 @@ import shutil
 
 RESOURCE_PATH = Path("resources/workflow-scripts/plan-delivery")
 SOURCES = Path(__file__).resolve().parents[2] / "src-tauri" / RESOURCE_PATH
-STEPS = ("implement.py", "verify.py", "review.py", "deliver.py")
+STEPS = ("implement.py", "verify.py", "review.py", "deliver.py", "merge.py")
 
 
 def stage(daemon, bridge, destination):

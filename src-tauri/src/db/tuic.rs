@@ -74,5 +74,13 @@ pub(crate) const TUIC_SCHEMA: Schema = Schema {
             "CREATE INDEX bot_requests_hand_path ON bot_requests(json_extract(source_json,'$.handPath'),id DESC)",
         ],
         &["ALTER TABLE bot_runtime ADD COLUMN launch_stale INTEGER NOT NULL DEFAULT 0"],
+        &[crate::secrets::vault_uses::SCHEMA],
+        &[
+            "ALTER TABLE bot_questions ADD COLUMN options TEXT NOT NULL DEFAULT '[]'",
+            crate::telegram::questions::SCHEMA,
+        ],
+        &["ALTER TABLE bot_questions ADD COLUMN delivery TEXT"],
+        &[crate::telegram::kept::SCHEMA],
+        &[crate::bots::KEEP_LAST_FOLDER],
     ],
 };

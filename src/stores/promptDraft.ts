@@ -1,6 +1,7 @@
 import { createSignal } from "solid-js";
 import maxImageBytes from "../shared/acp-image-limit.json";
 import type { AcpContentBlock } from "../types/acp";
+import { remainingDraft } from "../utils/remainingDraft";
 import { ACTIVE_STORE, openPromptDraftDatabase, PARKED_STORE } from "./promptDraftDatabase";
 
 export const MAX_PASTED_IMAGE_BYTES = maxImageBytes;
@@ -72,6 +73,7 @@ export function createPromptDraft() {
 	const parkedDrafts = new Map<string, DraftContent>();
 	const pastedText = new Map<string, string>();
 	let activeSession = "";
+	let activated = false;
 	let revision = 0;
 	let pendingBytes = 0;
 	let pasteNumber = 0;
@@ -79,6 +81,7 @@ export function createPromptDraft() {
 	let activeSave: Promise<void> | undefined;
 
 	function persistParked(session: string, draft: DraftContent | null): void {
+		if (!activated) return;
 		void openPromptDraftDatabase().then((db) => {
 			if (!db) {
 				if (draft) setStorageError(true);
@@ -156,6 +159,7 @@ export function createPromptDraft() {
 	}
 
 	function scheduleActivePersist(): void {
+		if (!activated) return;
 		clearTimeout(activePersistTimer);
 		activePersistTimer = setTimeout(flushActive, ACTIVE_PERSIST_DELAY_MS);
 		pendingSaves.add(flushActive);
@@ -214,6 +218,7 @@ export function createPromptDraft() {
 		parked,
 		storageError,
 		activate(session: string): void {
+			activated = true;
 			if (session === activeSession) {
 				if (!session && !parked()) hydrateParked(session, revision);
 				if (!session && !text() && !images().length && !files().length) hydrateActive(session, revision);
@@ -277,6 +282,48 @@ export function createPromptDraft() {
 			setStorageError(false);
 			parkedDrafts.delete(activeSession);
 			persistParked(activeSession, null);
+		},
+
+		/** Async delivery and queue withdrawal retain the session that owned their text. */
+		captureTarget() {
+			const session = activeSession;
+			const owns = this.captureOwnership();
+			const active = () => activeSession === session || (!session && owns(activeSession));
+			const read = (): DraftContent =>
+				active()
+					? { text: text(), images: images(), files: files() }
+					: (drafts.get(session) ?? { text: "", images: [], files: [] });
+			const write = (content: DraftContent) => {
+				if (active()) {
+					setText(content.text);
+					setImages(content.images);
+					setFiles(content.files);
+				} else {
+					drafts.set(session, content);
+					if (activated) void writeActive(session, content);
+				}
+			};
+			return {
+				text: () => read().text,
+				set: (value: string) => write({ ...read(), text: value }),
+				complete: (submitted: string, sentImages: StagedImage[], sentFiles: StagedFile[]) => {
+					const current = read();
+					let next = {
+						text: remainingDraft(current.text, submitted),
+						images: current.images.filter((image) => !sentImages.includes(image)),
+						files: current.files.filter((file) => !sentFiles.includes(file)),
+					};
+					const saved = active() ? parked() : parkedDrafts.get(session);
+					if (!next.text && !next.images.length && !next.files.length && saved) {
+						next = saved;
+						if (active()) setParked(null);
+						parkedDrafts.delete(active() ? activeSession : session);
+						persistParked(active() ? activeSession : session, null);
+					}
+					write(next);
+					return next.text;
+				},
+			};
 		},
 
 		/** Keep async startup bound to its draft, allowing the first session handoff. */
@@ -359,6 +406,7 @@ export function createPromptDraft() {
 			pastedText.clear();
 			pasteNumber = 0;
 			activeSession = "";
+			activated = false;
 			revision += 1;
 			clearTimeout(activePersistTimer);
 			activePersistTimer = undefined;

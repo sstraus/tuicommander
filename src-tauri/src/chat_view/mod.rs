@@ -297,9 +297,8 @@ fn not_bound(why: &str) -> String {
     format!("not_bound: {why}")
 }
 
-/// Resolve the transcript the same way Progress Flow does for Claude; Grok is
-/// bound by its own registry. Not bound for a shell tab, another agent, or an
-/// agent without a published session.
+/// Resolve only the exact transcript owned by this terminal. Discovery candidates
+/// are not ownership; an unsupported agent or missing binding is unavailable.
 fn bound_transcript(state: &AppState, session_id: &str) -> Result<Bound, String> {
     let agent_type = state
         .session_maps
@@ -335,10 +334,12 @@ fn bound_transcript(state: &AppState, session_id: &str) -> Result<Bound, String>
         let path = grok_transcript(state, session_id)
             .ok_or_else(|| not_bound("no Grok session is registered for this terminal"))?;
         (Agent::Grok, path)
+    } else if agent_type.as_deref() == Some("claude") {
+        let (agent, _, path) = questions::exact_source(state, session_id)
+            .ok_or_else(|| not_bound("no exact transcript binding for this terminal"))?;
+        (agent, path)
     } else {
-        let source = crate::subagent_map::transcript_source(state, session_id)
-            .ok_or_else(|| not_bound("no Claude agent is bound to this terminal"))?;
-        (Agent::Claude, source.parent_transcript)
+        return Err(not_bound("no supported agent is bound to this terminal"));
     };
     if !path.is_file() {
         return Err(not_bound("the agent has not written a transcript yet"));

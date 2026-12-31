@@ -1,0 +1,39 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/codex-0.180.0-question-50-columns-3893.tcap","agent":"codex","geometry":[40,50]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":13,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":13,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":139,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":216,"event":{"type":"status-line","task_name":"Working","full_line":"• Working (4s • esc to interrupt) · Running hooks","time_info":"4s","token_info":null,"_turn_epoch":0}}
+{"record":264,"event":{"type":"user-input","content":"","line":18,"_turn_epoch":0}}
+{"record":602,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":607,"event":{"type":"intent","text":"Asking","_turn_epoch":0}}
+{"record":617,"event":{"type":"intent","text":"Asking for the table size choice","title":"Table size","_turn_epoch":0}}
+{"record":930,"event":{"type":"question","prompt_text":"| Ask Table Size | kids","confident":true,"_turn_epoch":0}}
+{"record":930,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"| Ask Table Size | kids","confident":true,"last_question":"| Ask Table Size | kids","choice_sig":null,"fullscreen":false}}
+{"record":931,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":931,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":937,"event":{"type":"choice-prompt","title":"Which size do you want for the new table in the dining room?","options":[{"key":"1","label":"Small","highlighted":true,"destructive":false,"hint":"Choose a compact table."},{"key":"2","label":"Large","highlighted":false,"destructive":false,"hint":"Choose a larger table."},{"key":"3","label":"None of the above","highlighted":false,"destructive":false,"hint":"Optionally, add details in notes (tab)"}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":937,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which size do you want for the new table in the dining room?","confident":true,"last_question":"","choice_sig":"Which size do you want for the new table in the dining room?|1,2,3","fullscreen":false}}
+{"record":1150,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":1150,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":1593,"event":{"type":"status-line","task_name":"Dec","full_line":"• Dec                                    (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1595,"event":{"type":"status-line","task_name":"Decid","full_line":"• Decid                                  (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1598,"event":{"type":"status-line","task_name":"Decidin","full_line":"• Decidin                                (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1600,"event":{"type":"status-line","task_name":"Deciding","full_line":"• Deciding                               (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1602,"event":{"type":"status-line","task_name":"Deciding on","full_line":"• Deciding on                            (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1605,"event":{"type":"status-line","task_name":"Deciding on s","full_line":"• Deciding on s                          (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1607,"event":{"type":"status-line","task_name":"Deciding on sil","full_line":"• Deciding on sil                        (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1609,"event":{"type":"status-line","task_name":"Deciding on silen","full_line":"• Deciding on silen                      (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1612,"event":{"type":"status-line","task_name":"Deciding on silent","full_line":"• Deciding on silent                     (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1614,"event":{"type":"status-line","task_name":"Deciding on silent co","full_line":"• Deciding on silent co                  (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1616,"event":{"type":"status-line","task_name":"Deciding on silent comp","full_line":"• Deciding on silent comp                (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1619,"event":{"type":"status-line","task_name":"Deciding on silent completi","full_line":"• Deciding on silent completi            (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1622,"event":{"type":"status-line","task_name":"Deciding on silent completion","full_line":"• Deciding on silent completion          (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1623,"event":{"type":"status-line","task_name":"Deciding on silent completion app","full_line":"• Deciding on silent completion app      (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1625,"event":{"type":"status-line","task_name":"Deciding on silent completion appro","full_line":"• Deciding on silent completion appro    (23s • e…","time_info":"23s","token_info":null,"_turn_epoch":0}}
+{"record":1628,"event":{"type":"status-line","task_name":"Deciding on silent completion approac","full_line":"• Deciding on silent completion approac  (24s • e…","time_info":"24s","token_info":null,"_turn_epoch":0}}
+{"record":1630,"event":{"type":"status-line","task_name":"Deciding on silent completion approach","full_line":"• Deciding on silent completion approach (24s • e…","time_info":"24s","token_info":null,"_turn_epoch":0}}
+{"record":1720,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":1811,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":1813,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"ring_len":92477}

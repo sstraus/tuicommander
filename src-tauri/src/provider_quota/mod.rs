@@ -25,8 +25,10 @@
 //!
 //! Plan: `plans/provider-quota-registry.md` (steps 1-10).
 
+mod accounts;
 pub(crate) mod adapters;
 mod binding;
+pub(crate) use accounts::QuotaAccount;
 mod ego;
 mod grok;
 pub(crate) use ego::observe_usage_report as observe_ego_usage_report;
@@ -55,7 +57,9 @@ pub(crate) type Fingerprint = String;
 
 /// One subscription: who holds the credential, for which provider, where.
 /// Two sessions on the same credential share one key and one read.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub(crate) struct SubscriptionKey {
     /// Credential owner: `claude-code`, `codex-cli`, `grok-cli`, `ego`, `pi`.
     pub owner: String,
@@ -246,6 +250,13 @@ pub(crate) enum QuotaState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct QuotaView {
     pub key: SubscriptionKey,
+    pub used_this_launch: bool,
+    pub account_number: Option<u64>,
+    pub last_attempt_ms: Option<u64>,
+    pub retry_at_ms: Option<u64>,
+    pub fresh_until_ms: Option<u64>,
+    pub reason_code: Option<String>,
+    pub message: Option<String>,
     /// Presentation warning after three consecutive transient reads; never changes retry policy.
     #[serde(default)]
     pub retry_warning: bool,
@@ -271,6 +282,11 @@ pub(crate) enum QuotaError {
     Contract(String),
     /// The configured source cannot be read without changing identity.
     Unavailable(String),
+    /// A structured owner diagnostic, not inferred from error prose.
+    SourceUnavailable {
+        reason: String,
+        message: String,
+    },
 }
 
 /// Port implemented once per credential owner.
@@ -299,6 +315,12 @@ pub(crate) trait QuotaOwner: Send + Sync {
     /// Changes when the credential changes; ends an auth block. Must be cheap.
     fn credential_fingerprint(&self, _key: &SubscriptionKey) -> Option<Fingerprint> {
         None
+    }
+
+    /// Changes only when the signed-in account changes; a token refresh keeps it.
+    /// Scopes a proven account identity. Defaults to the credential fingerprint.
+    fn identity_fingerprint(&self, key: &SubscriptionKey) -> Option<Fingerprint> {
+        self.credential_fingerprint(key)
     }
 }
 
@@ -355,6 +377,8 @@ pub(crate) struct QuotaRegistry {
     owners: parking_lot::RwLock<HashMap<&'static str, Arc<dyn QuotaOwner>>>,
     entries: parking_lot::Mutex<HashMap<SubscriptionKey, Entry>>,
     flights: parking_lot::Mutex<HashMap<SubscriptionKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// Active background workers and whether another observation arrived.
+    background_pending: parking_lot::Mutex<HashMap<SubscriptionKey, bool>>,
     bindings: parking_lot::Mutex<HashMap<String, SubscriptionKey>>,
     changes: broadcast::Sender<QuotaView>,
     binding_changes: broadcast::Sender<BindingChange>,
@@ -368,6 +392,7 @@ impl QuotaRegistry {
             owners: Default::default(),
             entries: Default::default(),
             flights: Default::default(),
+            background_pending: Default::default(),
             bindings: Default::default(),
             changes: broadcast::channel(64).0,
             binding_changes: broadcast::channel(64).0,
@@ -409,7 +434,11 @@ impl QuotaRegistry {
             });
         }
         drop(bindings);
-        self.entries.lock().entry(key).or_default();
+        self.mutate(&key, |entry| {
+            let changed = !entry.used_this_launch;
+            entry.used_this_launch = true;
+            changed
+        });
         newly_bound
     }
 
@@ -485,6 +514,8 @@ impl QuotaRegistry {
         self.mutate(key, |entry| {
             if entry.backoff_until_ms.is_none() && until_ms > self.clock.now_ms() {
                 entry.backoff_until_ms = Some(until_ms);
+                entry.reason_code = Some("restored_backoff".into());
+                entry.message = Some("Saved provider cooldown; waiting for retry time".into());
                 true
             } else {
                 false
@@ -496,6 +527,32 @@ impl QuotaRegistry {
     /// only if the policy allows. Single-flight per key.
     pub(crate) async fn ensure(&self, key: &SubscriptionKey) -> QuotaView {
         self.ensure_inner(key, false, false).await
+    }
+
+    /// Keep a transport reply independent of quota I/O. One worker per key
+    /// drains updates received during a read; idle keys retain no queue state.
+    pub(crate) fn ensure_in_background(self: &Arc<Self>, key: SubscriptionKey) {
+        {
+            let mut pending = self.background_pending.lock();
+            if let Some(dirty) = pending.get_mut(&key) {
+                *dirty = true;
+                return;
+            }
+            pending.insert(key.clone(), false);
+        }
+        let registry = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                registry.ensure(&key).await;
+                let mut pending = registry.background_pending.lock();
+                if pending.get(&key) == Some(&true) {
+                    pending.insert(key.clone(), false);
+                } else {
+                    pending.remove(&key);
+                    break;
+                }
+            }
+        });
     }
 
     /// Ensure provider-specific active detail exists and is fresh. Passive
@@ -534,13 +591,75 @@ impl QuotaRegistry {
         Ok(self.ensure_inner(key, true, false).await)
     }
 
-    /// One scheduler pass over bound and explicitly discovered account keys.
+    /// Discover configured accounts without reading their quota.
+    pub(crate) fn discover(&self, keys: &[SubscriptionKey]) {
+        for key in keys {
+            self.mutate(key, |_| false);
+        }
+    }
+
+    pub(crate) fn account_metadata(
+        &self,
+        key: &SubscriptionKey,
+        number: Option<u64>,
+        reason: Option<&str>,
+        present: bool,
+    ) {
+        let reason = reason.or((!present).then_some("credential_missing"));
+        let message = match reason {
+            Some("api_key") => {
+                Some("This account uses an API key; subscription quota is not available")
+            }
+            Some("no_quota_source") => Some("This account has no supported quota source"),
+            Some("credential_expired") => {
+                Some("Saved access has expired; waiting for the owning agent to renew it")
+            }
+            Some("credential_missing") => {
+                Some("No saved credential is present for this configured account")
+            }
+            _ => None,
+        };
+        self.mutate(key, |entry| {
+            entry.account_number = number;
+            if entry.reason_code == entry.inventory_reason {
+                let in_backoff = entry
+                    .backoff_until_ms
+                    .is_some_and(|until| until > self.clock.now_ms());
+                entry.reason_code = in_backoff.then(|| "provider_cooldown".into());
+                entry.message =
+                    in_backoff.then(|| "Provider cooldown; waiting for retry time".into());
+                entry.unavailable = None;
+            }
+            entry.inventory_reason = message.and(reason).map(str::to_owned);
+            if let Some(message) = message {
+                entry.reason_code = entry.inventory_reason.clone();
+                entry.message = Some(message.into());
+                entry.unavailable = Some(message.into());
+                if reason != Some("credential_expired") {
+                    entry.snapshot = None;
+                    entry.identity = None;
+                }
+            }
+            true
+        });
+    }
+
+    /// Publish age transitions even for retained, no-longer-bound accounts.
+    pub(crate) fn publish_time_changes(&self) {
+        let keys: Vec<_> = self.entries.lock().keys().cloned().collect();
+        for key in keys {
+            self.mutate(&key, |_| false);
+        }
+    }
+
+    /// One scheduler pass over bound keys; additional keys are inventory only.
     pub(crate) async fn tick(&self, additional: &[SubscriptionKey]) {
         let mut keys = self.bound_keys();
-        keys.extend_from_slice(additional);
+        self.discover(additional);
         keys.sort();
         keys.dedup();
         futures_util::future::join_all(keys.iter().map(|key| self.ensure(key))).await;
+        self.publish_time_changes();
     }
 
     async fn ensure_inner(&self, key: &SubscriptionKey, force: bool, detail: bool) -> QuotaView {
@@ -549,11 +668,21 @@ impl QuotaRegistry {
             let reason = Some(format!("no quota owner `{}`", key.owner));
             self.mutate(key, |entry| {
                 let changed = entry.unavailable != reason;
+                entry.message = reason.clone();
+                entry.reason_code = Some("no_quota_source".into());
                 entry.unavailable = reason;
                 changed
             });
             return self.get(key);
         };
+        if self.entries.lock().get(key).is_some_and(|entry| {
+            entry
+                .inventory_reason
+                .as_deref()
+                .is_some_and(|reason| !force || reason != "credential_expired")
+        }) {
+            return self.get(key);
+        }
         if let Some(reason) = owner.unavailable_reason(key) {
             self.mutate(key, |entry| {
                 policy::apply(
@@ -571,13 +700,17 @@ impl QuotaRegistry {
         // off the async worker.
         let observer = Arc::clone(&owner);
         let observed_key = key.clone();
-        let observed = tokio::task::spawn_blocking(move || observer.observed(&observed_key))
-            .await
-            .ok()
-            .flatten();
-        if let Some(snapshot) = observed {
-            self.observe(key, snapshot);
-        }
+        let (observed, fingerprint) = tokio::task::spawn_blocking(move || {
+            (
+                observer.observed(&observed_key),
+                observer.identity_fingerprint(&observed_key),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        self.mutate(key, |entry| {
+            policy::observe_owner(entry, observed, fingerprint)
+        });
         if detail && !self.detail_is_stale(key) {
             return self.get(key);
         }
@@ -603,13 +736,21 @@ impl QuotaRegistry {
         ) {
             return self.get(key);
         }
+        let before_read = owner.identity_fingerprint(key);
         let result = owner.read(key).await;
-        let fingerprint = matches!(result, Err(QuotaError::Auth(_)))
-            .then(|| owner.credential_fingerprint(key))
-            .flatten();
+        let identity = owner.identity_fingerprint(key);
+        let fingerprint = owner.credential_fingerprint(key);
         let now = self.clock.now_ms();
         let cadence = self.cadence_ms();
         self.mutate(key, |entry| {
+            // An account switch during the read keeps the reading but proves no identity.
+            if before_read == identity
+                && let (Ok(snapshot), Some(identity)) = (&result, &identity)
+                && let Some(account) = &snapshot.account
+            {
+                entry.identity = Some((account.clone(), identity.clone(), snapshot.observed_at_ms));
+            }
+            entry.inventory_reason = None;
             policy::apply(entry, result, now, cadence, fingerprint);
             true
         });
@@ -666,11 +807,12 @@ impl QuotaRegistry {
         let now = self.clock.now_ms();
         let mut entries = self.entries.lock();
         let entry = entries.entry(key.clone()).or_default();
-        let before = self.view_of(key, entry, now);
+        let before = entry.published.clone();
         let changed = change(entry);
         let after = self.view_of(key, entry, now);
+        entry.published = Some(after.clone());
         drop(entries);
-        if after != before {
+        if before.as_ref() != Some(&after) {
             let _ = self.changes.send(after);
         }
         changed
@@ -680,6 +822,23 @@ impl QuotaRegistry {
         let state = policy::state(entry, now_ms, self.cadence_ms());
         QuotaView {
             key: key.clone(),
+            used_this_launch: entry.used_this_launch,
+            account_number: entry.account_number,
+            last_attempt_ms: entry.last_attempt_ms,
+            retry_at_ms: entry.backoff_until_ms.filter(|until| *until > now_ms),
+            fresh_until_ms: entry
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.observed_at_ms.saturating_add(self.cadence_ms())),
+            reason_code: entry.reason_code.clone().or_else(|| {
+                (entry.snapshot.is_none() && entry.last_attempt_ms.is_none())
+                    .then(|| "not_read".into())
+            }),
+            message: entry.message.clone().or_else(|| {
+                (entry.snapshot.is_none() && entry.last_attempt_ms.is_none()).then(|| {
+                    "No quota reading yet. Unused accounts are not automatically refreshed.".into()
+                })
+            }),
             retry_warning: entry.transient_failures >= 3,
             session_ids: {
                 let mut ids: Vec<_> = self
@@ -705,16 +864,22 @@ impl Default for QuotaRegistry {
 
 /// Run the scheduler for the app's registry: one pass per `tick`.
 pub(crate) fn spawn_scheduler(state: Arc<crate::AppState>) {
+    // Registered before the defaults, so the default detection-only ego owner stays out.
+    let ego_inventory = Arc::new(ego::Ego::for_app(&state));
+    state
+        .provider_quota
+        .register_default_owner(ego_inventory.clone());
     adapters::register(&state.provider_quota);
     let tick = state.provider_quota.config().tick;
-    let ego_inventory = ego::Ego::default();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let ((), ego_keys) =
-                tokio::join!(binding::reconcile(state.clone()), ego_inventory.host_keys());
+            let ((), ego_keys) = tokio::join!(
+                binding::reconcile(state.clone()),
+                ego_inventory.host_keys(&state.provider_quota)
+            );
             let mut keys = binding::host_keys();
             keys.extend(ego_keys);
             state.provider_quota.tick(&keys).await;

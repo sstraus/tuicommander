@@ -1,6 +1,8 @@
 import { createResource, createSignal, For, Show } from "solid-js";
 import { qrCodeDataUrl } from "../../utils/qrCode";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
+import { type CommandAnswer, CommandRequest } from "./CommandRequest";
 import "./SecretForm.css";
 
 export interface SecretField {
@@ -17,6 +19,9 @@ export interface PrivateForm {
 	mobile_url?: string | null;
 	mobile_unavailable?: string | null;
 	cwd?: string | null;
+	expires_in_s?: number;
+	/** Set when the window manages saved keys. */
+	vault?: "list" | "add";
 }
 export interface SecretSubmission {
 	nonce: string;
@@ -82,8 +87,7 @@ export function SecretForm(props: {
 	const [message, setMessage] = createSignal("");
 	const [qr] = createResource(() => !closed() && props.form.mobile_url, qrCodeDataUrl);
 	const inputs = new Map<string, HTMLInputElement>();
-	let remember: HTMLInputElement | undefined;
-	const finish = async (declined: boolean) => {
+	const finish = async (declined: boolean, always = false) => {
 		const values: Record<string, string> = {};
 		let template: string[] | null = null;
 		if (!declined && !props.form.argv) {
@@ -95,7 +99,7 @@ export function SecretForm(props: {
 				values[name] = input.value;
 			}
 		}
-		if (!declined && props.form.argv && remember?.checked) template = props.form.argv;
+		if (!declined && props.form.argv && always) template = props.form.argv;
 		// Clear native/browser input properties and unmount BEFORE the IPC/fetch.
 		// No reactive store, localStorage, log, event or terminal receives a value.
 		for (const input of inputs.values()) input.value = "";
@@ -117,22 +121,52 @@ export function SecretForm(props: {
 			submission.nonce = "";
 		}
 	};
+	const answer = (value: CommandAnswer) => void finish(value === "declined", value === "always");
+	const phoneEntry = () => (
+		<Show when={props.form.mobile_url || props.form.mobile_unavailable}>
+			<Disclosure summary="Open on a trusted browser or phone">
+				<Show when={props.form.mobile_url} fallback={<p>{props.form.mobile_unavailable}</p>}>
+					<div class="secret-phone-content">
+						<div class="secret-phone-link">
+							<p>Scan or open this one-time link on a trusted device. Use HTTPS to protect entry in transit.</p>
+							<SecretUrl
+								url={props.form.mobile_url!}
+								copyLabel="Copy form URL"
+								copyUrl={props.copyUrl}
+								openUrl={props.openUrl}
+							/>
+						</div>
+						<Show
+							when={!qr.error && qr()}
+							fallback={<p>{qr.error ? "QR unavailable. Open or copy the URL instead." : "Generating QR…"}</p>}
+						>
+							<img
+								class="secret-phone-qr"
+								src={qr()!}
+								alt="QR code for private secret entry"
+								width={160}
+								height={160}
+							/>
+						</Show>
+					</div>
+				</Show>
+			</Disclosure>
+		</Show>
+	);
 	return (
 		<section class="private-secret-form">
-			<h1>{props.form.argv ? "Approve secret command" : "Private secret entry"}</h1>
-			<p>{props.form.reason}</p>
-			<p class="secret-limit">the agent cannot read this value, but a command you approve can send it anywhere</p>
+			<h1>{props.form.argv ? "New command request" : "Private secret entry"}</h1>
+			<Show when={!props.form.argv}>
+				<p>{props.form.reason}</p>
+				<p class="secret-limit">the agent cannot read this value, but a command you approve can send it anywhere</p>
+			</Show>
 			<Show when={!closed()} fallback={<p role="status">{message() || "Submitting…"}</p>}>
 				<Show when={props.form.argv}>
-					<p>Exact argv:</p>
-					<pre>{JSON.stringify(props.form.argv, null, 2)}</pre>
-					<p>
-						Working directory: <code>{props.form.cwd}</code>
-					</p>
-					<p>Secret names: {props.form.fields.map((field) => field.name).join(", ")}</p>
-					<label class="secret-remember">
-						<input type="checkbox" ref={remember} /> Allow this exact argv for these names and directory until exit
-					</label>
+					{(argv) => (
+						<CommandRequest form={props.form} argv={argv()} onAnswer={answer}>
+							{phoneEntry()}
+						</CommandRequest>
+					)}
 				</Show>
 				<Show when={!props.form.argv}>
 					<For each={props.form.fields}>
@@ -167,57 +201,15 @@ export function SecretForm(props: {
 							</Show>
 						)}
 					</For>
+					{phoneEntry()}
+					<p role="alert">{message()}</p>
+					<div class="secret-actions">
+						<Button onClick={() => void finish(true)}>Decline</Button>
+						<Button variant="primary" onClick={() => void finish(false)}>
+							Store
+						</Button>
+					</div>
 				</Show>
-				<Show when={props.form.mobile_url || props.form.mobile_unavailable}>
-					<details class="secret-phone">
-						<summary>Open on a trusted browser or phone</summary>
-						<Show when={props.form.mobile_url} fallback={<p>{props.form.mobile_unavailable}</p>}>
-							<div class="secret-phone-content">
-								<div class="secret-phone-link">
-									<p>Scan or open this one-time link on a trusted device. Use HTTPS to protect entry in transit.</p>
-									<SecretUrl
-										url={props.form.mobile_url!}
-										copyLabel="Copy form URL"
-										copyUrl={props.copyUrl}
-										openUrl={props.openUrl}
-									/>
-								</div>
-								<Show
-									when={!qr.error && qr()}
-									fallback={<p>{qr.error ? "QR unavailable. Open or copy the URL instead." : "Generating QR…"}</p>}
-								>
-									<img
-										class="secret-phone-qr"
-										src={qr()!}
-										alt="QR code for private secret entry"
-										width={160}
-										height={160}
-									/>
-								</Show>
-							</div>
-						</Show>
-					</details>
-				</Show>
-				<p role="alert">{message()}</p>
-				<div class="secret-actions">
-					<button
-						type="button"
-						onClick={() => {
-							void finish(true);
-						}}
-					>
-						Decline
-					</button>
-					<button
-						type="button"
-						class="secret-primary"
-						onClick={() => {
-							void finish(false);
-						}}
-					>
-						{props.form.argv ? "Approve" : "Store"}
-					</button>
-				</div>
 			</Show>
 		</section>
 	);

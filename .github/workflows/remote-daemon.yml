@@ -205,7 +205,7 @@ jobs:
           ./target/${{ matrix.target }}/release/tuic-remote &
           PID=$!
           for i in $(seq 1 15); do
-            if curl -sf http://127.0.0.1:9877/health | grep -q '"ok":true'; then
+            if body=$(curl -sf http://127.0.0.1:9877/health) && grep -q '"ok":true' <<< "$body"; then
               echo "Health check passed after ${i}s"
               kill $PID
               exit 0
@@ -223,7 +223,7 @@ jobs:
           ./target/${{ matrix.target }}/release/tuic-remote &
           PID=$!
           for i in $(seq 1 15); do
-            if curl -sf http://127.0.0.1:9877/health | grep -q '"ok":true'; then
+            if body=$(curl -sf http://127.0.0.1:9877/health) && grep -q '"ok":true' <<< "$body"; then
               echo "Health check passed after ${i}s"
               kill $PID
               exit 0

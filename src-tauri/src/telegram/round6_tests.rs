@@ -63,8 +63,5 @@ async fn observed_agent_type_change_does_not_transfer_registration() {
     assert_eq!(inbox["count"], 0);
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(
-        requests[1].1["text"],
-        "No agent is listening. Ask an agent in TUICommander to register for Telegram."
-    );
+    assert_eq!(requests[1].1["text"], NO_AGENT_NOTICE);
 }

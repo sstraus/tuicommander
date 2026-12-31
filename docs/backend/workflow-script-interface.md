@@ -160,11 +160,8 @@ Designer visual proof for a custom script is inherited by story 014-5d73, which
 owns neutral catalog rendering. This adapter does not add a per-script form or a
 kernel node kind.
 
-Renderer handoff: the [captured custom descriptor](../../src-tauri/src/workflows/fixtures/custom_script_descriptor.json)
-comes from the published backend serializer. The targeted Rust test
-`published_custom_script_descriptor_matches_shared_renderer_fixture` checks
-that its complete wire value still matches. Capture provenance accompanies the
-fixture. Story 014 owns its rendering and visual verification.
+Published script descriptors use the same `ActivityDescriptor` wire format as
+installed activities. The former renderer capture has no remaining consumer.
 
 For an interactive agent, use the native [visible worker activity](workflows.md#visible-worker-activity)
 instead of spawning an agent from a script. Its managed launch and typed report

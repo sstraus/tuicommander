@@ -174,7 +174,7 @@ fn resolve_claude(
     session_id: &str,
 ) -> Result<(Box<dyn Adapter>, ForkTarget), String> {
     let source = crate::subagent_map::transcript_source(state, session_id)
-        .ok_or("no Claude session is bound to this terminal")?;
+        .ok_or("no exact Claude transcript binding for this terminal")?;
     let transcript = source.parent_transcript;
     let main_session_id = transcript
         .file_stem()

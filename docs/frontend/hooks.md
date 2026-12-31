@@ -292,6 +292,9 @@ Confirmation and info dialogs using Tauri dialog plugin.
 
 Push-to-talk dictation integration. The destination and selection are captured before any asynchronous work. Explicit editors take priority; transcript or BODY focus in terminal Chat targets that terminal's Compose editor. CodeMirror receives a transaction, preserving the surrounding draft. Terminal Chat Compose also honors auto-send through its editor-owned submit callback, sharing normal Send deduplication and successful-draft cleanup; ordinary editors remain review-only. CLI uses the captured PTY session and its existing auto-send semantics, even if the active tab changes.
 
+While a modal holds the focus and no text field has it, a new recording is refused
+(`isDictationBehindModal`), because the target would be the terminal behind the dialog.
+
 Detached AI Chat mounts the same hook and hotkey lifecycle in its own WebView,
 hydrates the shared dictation configuration, and supplies its composer as the
 fallback when its transcript has focus. Main-window callers supply no fallback,

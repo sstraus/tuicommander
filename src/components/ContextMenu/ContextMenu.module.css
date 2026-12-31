@@ -84,6 +84,11 @@
   z-index: 1001;
 }
 
+/* A scrolling box would cut the bubble with the reason of a disabled item. */
+.submenu:has(> .itemWrap[data-tooltip]) {
+  overflow: visible;
+}
+
 .submenu .item {
   white-space: nowrap;
 }
@@ -122,7 +127,7 @@
   border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
   color: var(--fg-muted);
-  font-size: 9px;
+  font-size: var(--font-2xs);
   font-weight: 600;
   line-height: 14px;
   text-transform: uppercase;

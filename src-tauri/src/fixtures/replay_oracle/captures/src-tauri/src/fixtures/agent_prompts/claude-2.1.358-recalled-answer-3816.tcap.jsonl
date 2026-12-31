@@ -1,0 +1,11 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-2.1.358-recalled-answer-3816.tcap","agent":"claude","geometry":[40,120]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":4,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":6,"event":{"type":"status-line","task_name":"Kneading","full_line":"· Kneading…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":6,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":6,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":15,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":36,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":43,"event":{"type":"status-line","task_name":"Spelunking","full_line":"✢ Spelunking… (running UserPromptSubmit hook · 0s)","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":45,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"ring_len":8102}
