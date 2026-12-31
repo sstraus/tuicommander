@@ -33,9 +33,31 @@ pub(crate) struct Form {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mobile_unavailable: Option<String>,
     pub cwd: Option<String>,
+    pub expires_in_s: u64,
+    /// Set when the window manages the vault instead of asking one question.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultStart>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VaultStart {
+    List,
+    Add,
 }
 
 impl Form {
+    pub(super) fn vault(add: bool) -> Self {
+        Self {
+            vault: Some(if add {
+                VaultStart::Add
+            } else {
+                VaultStart::List
+            }),
+            ..Self::new(Vec::new(), String::new())
+        }
+    }
+
     pub(crate) fn request(fields: Vec<Field>, reason: String) -> Result<Self, String> {
         if fields.is_empty() || fields.len() > 16 || reason.len() > 4096 {
             return Err("Invalid secret field schema".into());
@@ -55,7 +77,11 @@ impl Form {
                 return Err("Only SSO fields accept display content".into());
             }
         }
-        Ok(Self {
+        Ok(Self::new(fields, reason))
+    }
+
+    fn new(fields: Vec<Field>, reason: String) -> Self {
+        Self {
             id: uuid::Uuid::new_v4().to_string(),
             nonce: format!(
                 "{}{}",
@@ -68,7 +94,9 @@ impl Form {
             mobile_url: None,
             mobile_unavailable: None,
             cwd: None,
-        })
+            expires_in_s: tuic_ipc::SECRET_FORM_TIMEOUT.as_secs(),
+            vault: None,
+        }
     }
 }
 

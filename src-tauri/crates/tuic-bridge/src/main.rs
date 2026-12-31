@@ -31,6 +31,8 @@ const LEGACY_PROTOCOL_VERSION: &str = "2025-11-25";
 const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 const MCP_WAIT_DEFAULT_MS: u64 = 60_000;
 const MCP_WAIT_MAX_MS: u64 = 300_000;
+/// The server bounds `session action=input` with `wait_ms` at 30 s.
+const MCP_INPUT_READ_MAX_MS: u64 = 30_000;
 /// Bounded transport overhead beyond the server-side wait. This covers HTTP
 /// framing and scheduler latency without turning unrelated calls into long
 /// hangs; the requested wait itself remains authoritative.
@@ -55,135 +57,93 @@ fn connect_wait(method: &str) -> std::time::Duration {
     }
 }
 
-fn wait_timeout_ms(request: &Value) -> Option<u64> {
+/// The native tool a `tools/call` request reaches and the arguments it gives
+/// that tool: a direct call, a `call_tool` call, or a `call_tool` call by an
+/// action's discovery name (`agent_wait` is `agent` with `action=wait`). Every
+/// transport deadline reads the request through this one resolver.
+fn called_tool(request: &Value) -> Option<(String, Value)> {
     let name = request.pointer("/params/name").and_then(Value::as_str)?;
-    let outer_arguments = request.pointer("/params/arguments")?;
-    let arguments = if name == "call_tool" {
-        let tool = outer_arguments.get("tool_name").and_then(Value::as_str)?;
-        if !matches!(tool, "agent" | "session") {
-            return None;
-        }
-        outer_arguments.get("arguments")?
-    } else {
-        if !matches!(name, "agent" | "session") {
-            return None;
-        }
-        outer_arguments
-    };
-    if arguments.get("action").and_then(Value::as_str) != Some("wait") {
-        return None;
+    let arguments = request
+        .pointer("/params/arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if name != "call_tool" {
+        return Some((name.to_owned(), arguments));
     }
-    Some(
-        arguments
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .filter(|timeout| *timeout > 0)
-            .unwrap_or(MCP_WAIT_DEFAULT_MS)
-            .min(MCP_WAIT_MAX_MS),
-    )
+    let tool = arguments.get("tool_name").and_then(Value::as_str)?;
+    let mut inner = arguments
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let Some((native, action)) = tuic_ipc::split_action_tool_name(tool) else {
+        return Some((tool.to_owned(), inner));
+    };
+    // The server replaces a non-object with `{}` before it adds the action.
+    if !inner.is_object() {
+        inner = serde_json::json!({});
+    }
+    if let Some(fields) = inner.as_object_mut() {
+        fields
+            .entry("action")
+            .or_insert_with(|| Value::from(action));
+    }
+    Some((native.to_owned(), inner))
 }
 
-fn is_long_workspace_operation(request: &Value) -> bool {
-    let name = request.pointer("/params/name").and_then(Value::as_str);
-    let outer = request.pointer("/params/arguments");
-    let arguments = match (name, outer) {
-        (Some("repo"), Some(arguments)) => arguments,
-        (Some("call_tool"), Some(arguments))
-            if arguments.get("tool_name").and_then(Value::as_str) == Some("repo") =>
-        {
-            match arguments.get("arguments") {
-                Some(arguments) => arguments,
-                None => return false,
-            }
-        }
-        _ => return false,
-    };
-    matches!(
-        arguments.get("action").and_then(Value::as_str),
-        Some("worktree_create" | "worktree_remove")
-    )
-}
-
-fn is_ui_confirmation(request: &Value) -> bool {
-    let name = request.pointer("/params/name").and_then(Value::as_str);
-    let outer = request.pointer("/params/arguments");
-    let arguments = match (name, outer) {
-        (Some("ui"), Some(arguments)) => arguments,
-        (Some("call_tool"), Some(arguments))
-            if arguments.get("tool_name").and_then(Value::as_str) == Some("ui") =>
-        {
-            match arguments.get("arguments") {
-                Some(arguments) => arguments,
-                None => return false,
-            }
-        }
-        _ => return false,
-    };
-    arguments.get("action").and_then(Value::as_str) == Some("confirm")
+fn wait_timeout_ms(arguments: &Value) -> u64 {
+    arguments
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .filter(|timeout| *timeout > 0)
+        .unwrap_or(MCP_WAIT_DEFAULT_MS)
+        .min(MCP_WAIT_MAX_MS)
 }
 
 fn response_timeout(body: &str) -> std::time::Duration {
-    let Ok(request) = serde_json::from_str::<Value>(body) else {
+    let Some((tool, arguments)) = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|request| called_tool(&request))
+    else {
         return MCP_RESPONSE_TIMEOUT;
     };
-    let name = request.pointer("/params/name").and_then(Value::as_str);
-    let arguments = request.pointer("/params/arguments");
-    let secret_arguments = match (name, arguments) {
-        (Some("secret"), arguments) => arguments,
-        (Some("call_tool"), Some(arguments))
-            if arguments.get("tool_name").and_then(Value::as_str) == Some("secret") =>
-        {
-            arguments.get("arguments")
+    let timeout = match (
+        tool.as_str(),
+        arguments.get("action").and_then(Value::as_str),
+    ) {
+        ("secret", Some(action)) => tuic_ipc::secret_response_timeout(action),
+        // MacControl bounds a do batch at 20 s; allow the upstream proxy's 30 s
+        // deadline plus transport overhead so its result or timeout reaches the caller.
+        ("maccontrol__do", _) => Some(std::time::Duration::from_secs(35)),
+        ("repo", Some("worktree_create" | "worktree_remove")) => {
+            Some(WORKSPACE_OPERATION_RESPONSE_TIMEOUT)
         }
+        ("ui", Some("confirm")) => Some(CONFIRM_RESPONSE_TIMEOUT),
+        ("ui", Some("design_start")) => Some(std::time::Duration::from_secs(30)),
+        // Browser commands own a 10 s deadline; the transport must preserve its diagnostic reply.
+        (
+            "ui",
+            Some(
+                "design_screenshot" | "design_errors" | "design_eval" | "design_reload"
+                | "design_navigate",
+            ),
+        ) => Some(std::time::Duration::from_secs(15)),
+        // The server waits for the requested time; its result or timeout must reach the caller.
+        ("agent" | "session", Some("wait")) => Some(std::time::Duration::from_millis(
+            wait_timeout_ms(&arguments).saturating_add(MCP_WAIT_RESPONSE_MARGIN_MS),
+        )),
+        ("session", Some("input")) => arguments
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .filter(|wait| *wait > 0)
+            .map(|wait| {
+                std::time::Duration::from_millis(
+                    wait.min(MCP_INPUT_READ_MAX_MS)
+                        .saturating_add(MCP_WAIT_RESPONSE_MARGIN_MS),
+                )
+            }),
         _ => None,
     };
-    if let Some(timeout) = secret_arguments
-        .and_then(|arguments| arguments.get("action"))
-        .and_then(Value::as_str)
-        .and_then(tuic_ipc::secret_response_timeout)
-    {
-        return timeout;
-    }
-    // MacControl bounds a do batch at 20 s; allow the upstream proxy's 30 s
-    // deadline plus transport overhead so its result or timeout reaches the caller.
-    if name == Some("maccontrol__do")
-        || (name == Some("call_tool")
-            && arguments
-                .and_then(|args| args.get("tool_name"))
-                .and_then(Value::as_str)
-                == Some("maccontrol__do"))
-    {
-        return std::time::Duration::from_secs(35);
-    }
-    if is_long_workspace_operation(&request) {
-        return WORKSPACE_OPERATION_RESPONSE_TIMEOUT;
-    }
-    if is_ui_confirmation(&request) {
-        return CONFIRM_RESPONSE_TIMEOUT;
-    }
-    let design_arguments = match (name, arguments) {
-        (Some("ui"), arguments) => arguments,
-        (Some("call_tool"), Some(arguments)) if arguments["tool_name"] == "ui" => {
-            arguments.get("arguments")
-        }
-        _ => None,
-    };
-    match design_arguments.and_then(|args| args["action"].as_str()) {
-        Some("design_start") => return std::time::Duration::from_secs(30),
-        Some(
-            "design_screenshot" | "design_errors" | "design_eval" | "design_reload"
-            | "design_navigate",
-        ) => {
-            // Browser commands own a 10 s deadline; the transport must preserve its diagnostic reply.
-            return std::time::Duration::from_secs(15);
-        }
-        _ => {}
-    }
-    wait_timeout_ms(&request)
-        .map(|timeout| {
-            std::time::Duration::from_millis(timeout.saturating_add(MCP_WAIT_RESPONSE_MARGIN_MS))
-        })
-        .unwrap_or(MCP_RESPONSE_TIMEOUT)
+    timeout.unwrap_or(MCP_RESPONSE_TIMEOUT)
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +322,16 @@ async fn connect_ipc() -> Result<IpcStream, String> {
 // Identity header
 // ---------------------------------------------------------------------------
 
+/// Header lines that name the caller: its peer, and whether it is a fork of a bot's
+/// conversation, which gets no mail.
+fn caller_header_lines() -> String {
+    let mut lines = tuic_session_header_line(TUIC_SESSION_ENV.as_deref());
+    if std::env::var("TUIC_BOT_FORK").is_ok_and(|value| value == "1") {
+        lines.push_str("x-tuic-bot-fork: 1\r\n");
+    }
+    lines
+}
+
 /// HTTP header the bridge asserts so the server can auto-bind this connection to
 /// the agent's TUIC peer. The value is `$TUIC_SESSION`, inherited from a PTY
 /// or supplied by the ACP host — the bridge never invents it. Absent env → no header,
@@ -448,13 +418,13 @@ async fn post_mcp(
     let mut stream = connect_ipc().await?;
 
     let protocol_version = request_protocol_version(body);
-    let session_header = tuic_session_header_line(TUIC_SESSION_ENV.as_deref());
+    let caller_headers = caller_header_lines();
     let client_header = client_pid_header_line(std::process::id());
     let mut headers = vec![("MCP-Protocol-Version", protocol_version.as_str())];
     if let Some(sid) = session_id {
         headers.push(("mcp-session-id", sid));
     }
-    for line in [session_header.trim(), client_header.trim()] {
+    for line in caller_headers.lines().chain(client_header.lines()) {
         if let Some((key, value)) = line.split_once(':') {
             headers.push((key, value.trim()));
         }
@@ -920,23 +890,23 @@ async fn dispatch_loop(
         };
 
         let method = request["method"].as_str().unwrap_or("").to_string();
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
-
+        if request.get("id").is_none() {
+            // Forward notifications only on an existing connection, and discard
+            // even an erroneous response from an older server.
+            if request["jsonrpc"] == "2.0"
+                && method != "notifications/initialized"
+                && state.connected.load(Ordering::Acquire)
+            {
+                let sid = state.session_id.lock().unwrap().clone();
+                inflight.spawn(async move {
+                    let _ = post_mcp(&line, sid.as_deref()).await;
+                });
+            }
+            continue;
+        }
+        let id = request["id"].clone();
         match method.as_str() {
             "initialize" => handle_initialize(&state, line, id).await,
-            "notifications/initialized" => {} // Acknowledgment, no response
-            "notifications/cancelled"
-                if request["jsonrpc"] == "2.0" && request.get("id").is_none() =>
-            {
-                // A notification neither starts a connection nor writes to stdout,
-                // even if an older server returns a JSON-RPC error for it.
-                if state.connected.load(Ordering::Acquire) {
-                    let sid = state.session_id.lock().unwrap().clone();
-                    inflight.spawn(async move {
-                        let _ = post_mcp(&line, sid.as_deref()).await;
-                    });
-                }
-            }
             _ => {
                 inflight.spawn(proxy_request(Arc::clone(&state), line, method, id));
             }
@@ -1653,7 +1623,7 @@ mod tests {
     #[test]
     fn secret_calls_do_not_expire_before_form_and_child_deadlines() {
         // Catches direct and collapsed secret calls using the ordinary 10 s deadline.
-        for (action, seconds) in [("request", 305), ("run", 425), ("remove", 10)] {
+        for (action, seconds) in [("request", 305), ("run", 455), ("remove", 10)] {
             let direct = serde_json::json!({"method": "tools/call", "params": {
                 "name": "secret", "arguments": {"action": action}}});
             let collapsed = serde_json::json!({"method": "tools/call", "params": {
@@ -1745,6 +1715,50 @@ mod tests {
         assert_eq!(response_timeout(collapsed_workspace_remove).as_secs(), 305);
         assert_eq!(response_timeout(ui_confirm).as_secs(), 305);
         assert_eq!(response_timeout(collapsed_ui_confirm).as_secs(), 305);
+        // Discovery serves `agent`, `session`, `repo` and `ui` per action, and
+        // `call_tool` dispatches `<tool>_<action>` (story 3608). An ego child's
+        // `agent_wait` failed at the 10 s default while the server still waited.
+        let sliced = |tool: &str, arguments: &str| {
+            response_timeout(&format!(
+                r#"{{"method":"tools/call","params":{{"name":"call_tool","arguments":{{"tool_name":"{tool}","arguments":{arguments}}}}}}}"#
+            ))
+        };
+        assert_eq!(
+            sliced("agent_wait", r#"{"timeout_ms":15000}"#).as_secs(),
+            20
+        );
+        assert_eq!(
+            sliced("agent_wait", r#"{"timeout_ms":300000}"#).as_secs(),
+            305
+        );
+        assert_eq!(sliced("session_wait", "{}").as_secs(), 65);
+        assert_eq!(sliced("repo_worktree_create", "{}").as_secs(), 305);
+        assert_eq!(
+            sliced("ui_confirm", r#"{"title":"Confirm"}"#).as_secs(),
+            305
+        );
+        assert_eq!(sliced("agent_send", r#"{"to":"parent"}"#).as_secs(), 10);
+        assert_eq!(sliced("repo__wait", r#"{"action":"wait"}"#).as_secs(), 10);
+        // The server turns non-object arguments into `{"action":"wait"}`.
+        assert_eq!(sliced("agent_wait", "null").as_secs(), 65);
+        assert_eq!(sliced("agent_wait", r#""x""#).as_secs(), 65);
+        // `input` with `wait_ms` reads the shell for up to 30 s.
+        assert_eq!(
+            sliced("session_input", r#"{"wait_ms":20000}"#).as_secs(),
+            25
+        );
+        assert_eq!(
+            sliced("session_input", r#"{"wait_ms":90000}"#).as_secs(),
+            35
+        );
+        assert_eq!(sliced("session_input", r#"{"input":"ls"}"#).as_secs(), 10);
+        assert_eq!(
+            response_timeout(
+                r#"{"method":"tools/call","params":{"name":"session","arguments":{"action":"input","wait_ms":30000}}}"#
+            )
+            .as_secs(),
+            35
+        );
     }
 
     #[tokio::test]

@@ -75,6 +75,13 @@ An invalid imported target remains visible as Missing destination for repair.
 Changing destinations preserves sibling routes, instance configuration, typed
 bindings, scopes and editor labels.
 
+The catalog keeps readable subflows when another publication cannot be read. The Subflows
+list shows each unreadable workflow name and full error reason without an Add button.
+The publication ID and revision are in the tooltip. Saved subflow and child-dispatch
+operations targeting unreadable publications are not offered as nodes.
+The catalog reply carries these rows in `unreadable_metanodes`; `metanodes` contains only
+readable publications. A failure to list publication references still fails the catalog call.
+
 Fit graph scales the graph to the canvas width, between 60% and 100%; a long
 graph keeps its size and scrolls vertically. Zoom controls float over the canvas.
 A node shows its label, or its activity or control name, numbered only when
@@ -96,6 +103,68 @@ revision fencing. Unsaved drafts cannot be replaced by another selected draft,
 blank draft or template. Publication still saves no pending edits: it requires a
 saved draft and backend validation before publishing. Catalog refresh updates
 metadata without replacing unsaved authoring state.
+
+A model activity with an empty or mismatched `request.profile` cannot publish.
+The existing editor error names its graph activity (or instance index for a scope
+body), identifies `request.profile` and the configured runtime profile, and says
+to set profile, model and effort in that activity's request. Configuring the
+runtime in Settings alone does not fill these request fields. The same strict
+runtime checks still apply; publication does not choose a fallback profile or model.
+
+Publishing the same saved draft returns its existing revision only when its
+resolved descriptor pins are unchanged. After the ego executable or profile
+changes, old model/role publications stay refused. The error names Settings >
+General > ego and a changed activity contract as possible causes: restore the
+original settings or publish the draft again. A new publication uses the current
+settings and must still satisfy the activity configuration. Publishing does not
+move existing trigger or permission bindings to the new revision; update those
+bindings separately.
+
+### Runtime pin recovery: recorded scope
+
+An executable or profile change refuses a publication only when its retained
+descriptor digest no longer matches the current catalog. This is not a blanket
+refusal of every workflow after every update. `model:request@1` and
+`agent:role@1`/`@2` include the runtime configuration in their contract.
+`run/neutral_republish_tests.rs` covers executable changes, restoration of the
+original executable, profile changes and a changed activity contract. These are
+source/test contracts; the recorded cycle 25 run exercised an executable change,
+not every profile or update combination.
+
+A recorded executable change refused a review publication whose model descriptor
+changed, while a delivery publication with unchanged delivery descriptors remained
+readable. The old review revision returned HTTP 409, code `conflict`, with this
+message (publication reference omitted):
+
+```text
+descriptor content mismatch for model:request@1; the ego executable or profile in Settings > General > ego, or this activity's contract changed. Restore the original settings or publish it again. Publishing leaves existing trigger and permission bindings on their old revision; update those bindings separately.
+```
+
+Publishing the unchanged draft, then explicitly updating its review trigger and
+permission bindings, restored preflight in that recording. The definition and
+grant values stayed unchanged; the trigger stayed disabled. An unchanged grant
+value is not a grant to every future revision: the rebind was an explicit action,
+not an automatic consequence of publication.
+
+On screen, the Designer has a normal **Publish** action and an error surface for
+a refused operation. Its Subflows list retains an unreadable publication's reason
+without an **Add** action. The recorded run does not establish that a screen
+showed a combined republish-and-rebind recovery action; no such action is claimed
+here. The HTTP receipt above is the observed error, not proof of an exact rendered
+screen. Keep that distinction when diagnosing a user report.
+
+To repeat the recorded recovery with Owner approval: retain the original
+publication and refusal, publish the unchanged saved draft under the current
+configuration, compare its definition and pins, identify every binding still on
+the old revision, then explicitly update only the approved bindings. Preserve
+trigger enablement, filters, limits and grant values. Read the new publication and
+repeat preflight. Publishing alone leaves old bindings on the refused revision.
+Restoring the original runtime configuration is an alternative; it does not
+republish or rebind anything. Do not retry by weakening pin checks.
+
+These observations do not prove which other publications need recovery; inspect
+their actual pins and response before calling them affected. Recorded identifiers
+and local evidence belong to the recovery decision record, not this guide.
 
 Desktop IPC, HTTP and MCP retain the existing shared neutral action service.
 This presentation change introduces no new endpoints or client-side scheduler.
@@ -148,7 +217,14 @@ refreshes the list and selected inspection; reconnect refreshes both.
 An unanswered workflow approval opens a dialog even with the Designer closed.
 The dialog is up to 640 px wide and keeps margins on narrow screens. Its question
 and Markdown evidence accompany **Approve** and **Decline**.
-**Later** leaves it in the attention inbox and the pending approval count.
+**Later** leaves it in **Needs you** and the Inbox; a click on its row opens the
+dialog again. While the sidebar is hidden, the status bar shows how many items wait
+for an answer. On the phone, the session menu has **Workflow approvals** with its count.
+On desktop, **Open run** opens the run in the Workflows space.
+When it opens by itself, the dialog takes the keyboard focus on itself, not on a
+button or the clarification field: keys typed at that moment reach neither the
+terminal nor an answer. When the user opens it, the clarification field takes the
+focus. Escape means **Later**. See [Dialog focus](STYLE_GUIDE.md#focus).
 An attention toast opens the same dialog; sound follows notification settings.
 Desktop and mobile shells share this host. A closed mobile client receives the
 existing mobile push notification and restores pending approvals when opened.

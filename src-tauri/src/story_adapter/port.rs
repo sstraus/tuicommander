@@ -11,10 +11,10 @@
 
 use super::{AdapterError, ApplyOp, ExternalBackend, ExternalStory, NewExternalStory};
 use crate::stories::{
-    ArchiveEvent, NewPlan, NewStory, Plan, PlanPatch, PlanState, PlanView, ProjectStoryView, Story,
-    StoryBackend, StoryCapabilities, StoryCommand, StoryFilter, StoryListFilter, StoryListPage,
-    StoryNote, StoryOperations, StoryOrigin, StoryPatch, StoryReceiptReference, StoryStatus,
-    StoryTransitionActor,
+    ArchiveEvent, AvailableTransitions, NewPlan, NewStory, Plan, PlanPatch, PlanState, PlanView,
+    ProjectStoryView, Story, StoryBackend, StoryCapabilities, StoryCommand, StoryFilter,
+    StoryListFilter, StoryListPage, StoryNote, StoryOperations, StoryOrigin, StoryPatch,
+    StoryReceiptReference, StoryStatus, StoryTransition, StoryTransitionActor,
 };
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -113,13 +113,13 @@ pub(crate) fn external_capabilities(info: &super::AdapterInfo) -> StoryCapabilit
             create_story: info.supports("create_story"),
             update_story: info.supports("apply") && info.supports("set_fields"),
             story_edits: crate::stories::backend::StoryEdits {
-                title: info.supports("apply")
-                    && (info.supports("set_fields") || info.supports("set_title")),
-                priority: info.supports("apply")
-                    && (info.supports("set_fields") || info.supports("set_priority")),
-                problem: info.supports("apply") && info.supports("set_fields"),
+                title: info.supports("apply") && info.supports("set_fields"),
+                priority: info.supports("apply") && info.supports("set_fields"),
+                problem: info.supports("apply")
+                    && info.supports("set_fields")
+                    && info.supports("set_fields_problem"),
                 criteria_add: info.supports("apply") && info.supports("add_criterion"),
-                single_change: !info.supports("set_fields"),
+                single_change: !info.supports("set_fields_multiple"),
             },
             archive_story: false,
             dependencies: info.supports("apply")
@@ -226,6 +226,7 @@ impl StoryBackend for ExternalStories {
         crate::stories::filters::validate(filter)?;
         if archived_plans {
             return Ok(ProjectStoryView {
+                open_questions: None,
                 stories: Vec::new(),
                 visible_story_ids: Vec::new(),
                 columns: crate::stories::filters::project(&[], filter).1,
@@ -237,6 +238,7 @@ impl StoryBackend for ExternalStories {
         }
         let (visible_story_ids, columns) = crate::stories::filters::project(&stories, filter);
         Ok(ProjectStoryView {
+            open_questions: None,
             stories,
             visible_story_ids,
             columns,
@@ -478,6 +480,38 @@ impl StoryBackend for ExternalStories {
     fn archive_history(&self, _id: &str) -> Result<Vec<ArchiveEvent>, String> {
         Ok(Vec::new())
     }
+    fn claim(
+        &self,
+        story_id: &str,
+        session: &str,
+        expected_revision: i64,
+    ) -> Result<Story, String> {
+        ExternalStories::claim(self, story_id, session, expected_revision)
+    }
+    fn available_transitions(
+        &self,
+        story_id: &str,
+        expected_revision: i64,
+        actor: StoryTransitionActor,
+    ) -> Result<AvailableTransitions, String> {
+        ExternalStories::available_transitions(self, story_id, expected_revision, actor)
+    }
+    fn transition_history(&self, story_id: &str) -> Result<Vec<StoryTransition>, String> {
+        ExternalStories::transition_history(self, story_id)
+    }
+    fn transition_from_local_api(
+        &self,
+        story_id: &str,
+        expected_revision: i64,
+        command: StoryCommand,
+    ) -> Result<Story, String> {
+        self.transition(
+            story_id,
+            expected_revision,
+            command,
+            StoryTransitionActor::LocalApi,
+        )
+    }
     fn transition_for_actor(
         &self,
         story_id: &str,
@@ -503,55 +537,21 @@ impl StoryBackend for ExternalStories {
         };
         self.transition(story_id, revision, StoryCommand::Reopen, actor)
     }
-    /// The adapter creates the story, then the ledger row records the proposal and
-    /// the origin and file scope the protocol cannot hold. A failure between the two
-    /// leaves one unreferenced adapter story and is reported; the run marks the
-    /// effect failed and the key is not retried.
     fn create_story_once(
         &self,
-        run_id: &str,
-        proposal_key: &str,
-        input: NewStory,
+        _run_id: &str,
+        _proposal_key: &str,
+        _input: NewStory,
     ) -> Result<Story, String> {
-        crate::stories::validate_workflow_proposal(&input)?;
-        if input.story_type.is_some() {
-            return Err(unsupported("story_type"));
-        }
-        if let Some(existing) = self.existing_story_for_proposal(run_id, proposal_key, &input)? {
-            return Ok(existing);
-        }
-        let ledger = self.ledger()?;
-        let raw = self
-            .backend
-            .create_story(&NewExternalStory {
-                plan_id: Some(input.plan_id.clone()),
-                title: input.title.clone(),
-                problem: String::new(),
-                priority: Some(input.priority),
-                criteria: input.criteria.clone(),
-            })
-            .map_err(text)?;
-        ledger.store().record_external_proposal(
-            ledger.adapter_id(),
-            run_id,
-            proposal_key,
-            &raw.id,
-            &input,
-        )?;
-        self.get_story(&raw.id)
+        Err(unsupported("story proposals"))
     }
     fn existing_story_for_proposal(
         &self,
-        run_id: &str,
-        proposal_key: &str,
-        input: &NewStory,
+        _run_id: &str,
+        _proposal_key: &str,
+        _input: &NewStory,
     ) -> Result<Option<Story>, String> {
-        let ledger = self.ledger()?;
-        ledger
-            .store()
-            .external_proposal(ledger.adapter_id(), run_id, proposal_key, input)?
-            .map(|id| self.get_story(&id))
-            .transpose()
+        Err(unsupported("story proposals"))
     }
 }
 

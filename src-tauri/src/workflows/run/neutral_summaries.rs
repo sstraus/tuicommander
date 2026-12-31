@@ -111,6 +111,27 @@ pub(super) fn record(
         "steps_total":steps_total,"steps_done":steps_done}),
     )
 }
+/// A stored summary names the run by its publication id; people know the name of the workflow.
+fn use_draft_name(
+    workflows: &rusqlite::Connection,
+    project: &str,
+    value: &mut Value,
+) -> Result<(), String> {
+    use rusqlite::OptionalExtension;
+    let id = value["publication"]["id"].as_str().unwrap_or_default();
+    if let Some(name) = workflows
+        .query_row(
+            "SELECT name FROM neutral_workflow_drafts WHERE project=?1 AND id=?2",
+            params![project, id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    {
+        value["name"] = json!(name);
+    }
+    Ok(())
+}
 impl RunStore {
     /// The newest run summaries of every project (or one), newest first: what
     /// the bell timeline shows. Reads the cache only; never replays a run.
@@ -131,8 +152,16 @@ impl RunStore {
         let rows = query
             .query_map(params![project, limit as i64], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
+        let workflows = crate::workflows::WorkflowStore::open()?.connect()?;
         rows.map(|row| {
-            serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+            let mut value: Value = serde_json::from_str(&row.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let project = value["publication"]["project"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            use_draft_name(&workflows, &project, &mut value)?;
+            Ok(value)
         })
         .collect()
     }
@@ -187,19 +216,7 @@ impl RunStore {
                     .as_array()
                     .is_some_and(|ds| ds.iter().any(|d| d.as_i64().is_some_and(|d| d > now)))
             );
-            let id = value["publication"]["id"].as_str().unwrap_or_default();
-            use rusqlite::OptionalExtension;
-            if let Some(name) = workflows
-                .query_row(
-                    "SELECT name FROM neutral_workflow_drafts WHERE project=?1 AND id=?2",
-                    params![project, id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-            {
-                value["name"] = json!(name);
-            }
+            use_draft_name(&workflows, project, &mut value)?;
             Ok(value)
         })
         .collect()

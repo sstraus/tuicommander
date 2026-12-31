@@ -53,6 +53,7 @@ interface GeneratorResult {
 }
 
 export const GeneratorsModal: Component<{ onClose: () => void }> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [active, setActive] = createSignal<GeneratorId>("password");
 	// SECURITY: generated values live only in these signals — cleared on unmount
 	const [value, setValue] = createSignal("");
@@ -128,7 +129,7 @@ export const GeneratorsModal: Component<{ onClose: () => void }> = (props) => {
 
 	// Escape-to-close is handled centrally (stores/modalStack): registering routes
 	// Escape to props.onClose AND stops it reaching the terminal underneath.
-	registerModal(props.onClose);
+	registerModal(props.onClose, () => modalRoot);
 
 	// Auto-generate when active generator changes (or options change for password)
 	createEffect(() => {
@@ -141,7 +142,7 @@ export const GeneratorsModal: Component<{ onClose: () => void }> = (props) => {
 
 	return (
 		<div class={d.overlay} onClick={props.onClose}>
-			<div class={`${d.popover} ${s.wide}`} onClick={(e) => e.stopPropagation()}>
+			<div ref={modalRoot} class={`${d.popover} ${s.wide}`} onClick={(e) => e.stopPropagation()}>
 				<div class={d.header}>
 					<span class={d.headerIcon}>⚙</span>
 					<h4>Generators</h4>

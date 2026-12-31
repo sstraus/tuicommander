@@ -1,4 +1,5 @@
 import { createEffect, onCleanup } from "solid-js";
+import { anyModalOpen } from "../stores/modalStack";
 import { terminalsStore } from "../stores/terminals";
 
 /** Keys that should NOT be redirected */
@@ -72,6 +73,9 @@ function shouldRedirect(e: KeyboardEvent): boolean {
 export function useKeyboardRedirect(autoFocus: boolean = true) {
 	createEffect(() => {
 		const handleKeydown = (e: KeyboardEvent) => {
+			// An open modal owns typing, also on its buttons and text.
+			if (anyModalOpen()) return;
+
 			// Get active element
 			const activeElement = document.activeElement;
 
@@ -79,8 +83,8 @@ export function useKeyboardRedirect(autoFocus: boolean = true) {
 			// Redirecting there can turn a chat draft into terminal commands.
 			if (e.defaultPrevented || activeElement?.closest('[data-focus-target="ai-chat"]')) return;
 
-			// Don't redirect if focus is in an input element
-			if (activeElement && INPUT_ELEMENTS.has(activeElement.tagName)) {
+			// Don't redirect if focus is in an input element or a compose editor
+			if (activeElement && (INPUT_ELEMENTS.has(activeElement.tagName) || activeElement.closest(".cm-editor"))) {
 				return;
 			}
 

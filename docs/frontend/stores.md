@@ -488,15 +488,23 @@ adds a user message on `promptSent`, when the host has sent it to ego, and a
 failed entry on `promptRefused` when ego did not insert a prompt that joined a
 running turn (the turn goes on). `replayTruncated`, like a connection that ends
 during a replay, marks the session's history as incomplete.
+`turnResumeFailed` reports a resume that the backend kept for the pause boundary
+and that then failed; `acpStore.onResumeFailed` gives it to AI Chat, which shows
+the error of the open conversation.
 `turnFailed` carries an ACP error diagnostic into the transcript and restores
 the attachment state. A completed turn with no agent message receives an
-explicit no-reply entry.
+explicit no-reply entry, except a `/compact` turn whose compaction completed: its card is the answer.
 
 ### dictationStore (`dictation.ts`)
 Whisper dictation config, model management, recording state — plus the speech
 assets, the hands-free conversation and the spoken-reply status the Dictation
 settings panel renders.
 The backend crate split leaves its IPC and HTTP response shapes unchanged.
+`refreshConfig()` marks dictation unavailable when this build has no voice support:
+a missing IPC command and an HTTP 404 for `get_dictation_config` have the same
+result. Initialization still settles, later config refreshes do not retry the
+absent feature, and remote voice settings sync stays off. Other failures remain
+diagnostic; they do not mark dictation unavailable or replace the stored config.
 `startRecording(source)` sends the same origin over IPC or HTTP. A native Fn
 release stops capture before the frontend's `stopRecording()` awaits the final
 transcription. DOM hotkeys release on blur if key-up was lost. Native macOS Fn
@@ -601,8 +609,8 @@ Rebindable keyboard shortcuts (persisted, auto-populated from action registry).
 ### commandPaletteStore (`commandPalette.ts`)
 Command palette visibility and search state.
 
-### activityDashboardStore (`activityDashboard.ts`)
-Activity center (bell dropdown) visibility.
+### inboxTab (`inboxTab.ts`)
+Tab of the right panel, **Inbox** or **Agents**. `openInboxTab(tab, toggle?)` opens the docked panel or focuses the detached window.
 
 ### prNotificationsStore (`prNotifications.ts`)
 PR state transition notifications (merged, closed, blocked, CI failed, etc.).
@@ -680,6 +688,8 @@ the exact failure the paragraph above describes.
 Dynamic context menu action registration.
 
 ### progressStore (`progress.ts`)
+
+Flow retains loaded data after a failed dialog read. A failed sidebar read keeps the last worker lanes and shows the reason in a toast.
 
 `progressOnly` is an optional list scope used by embedded mobile Progress. Changing it clears list entries/cursor, invalidates older requests and refetches; Flow requests do not inherit this filter.
 
@@ -878,3 +888,15 @@ Parsed PTY input/error events do not override the snapshot activity. The write-o
 `TerminalData.activity` flag is removed; `unseen` remains the local read receipt.
 Desktop and mobile share `BUSY_HOLD_MS` for plain shells only. Mobile status labels
 come from `SESSION_STATUS_LABELS`, whose keys match the states `deriveStatus` emits.
+
+### Provider quota inventory
+
+`providerQuotaStore` consumes the Rust registry's canonical account inventory from
+`get_provider_quotas` and full-replacement `provider-quota-changed` events. Source aliases
+remain independent for session tickers, bindings and explicit refresh. Account grouping
+belongs to Rust, not to the frontend. `overview()` orders rows for the popover: the
+in-use account first, then accounts with quota by their tightest window, then status-only
+accounts in canonical order. `used_this_launch` is retained in the registry's
+memory after unbind; it is not a persisted history or an authentication claim. Inventory
+reads and opening the popover do not request quota. `fresh_until_ms`, observation time,
+last attempt, retry time and access diagnostics are distinct fields.

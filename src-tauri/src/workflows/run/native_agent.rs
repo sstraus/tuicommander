@@ -13,6 +13,7 @@ pub(super) fn descriptor(runtime: &EgoAcpConfig) -> Result<ActivityDescriptor, S
     descriptor.inputs.fields.remove("text");
     descriptor.id.namespace = "agent".into();
     descriptor.id.name = "role".into();
+    descriptor.id.version = 2;
     descriptor.handler.name = HANDLER.into();
     descriptor.outcomes.insert("exhausted".into());
     descriptor.purpose =

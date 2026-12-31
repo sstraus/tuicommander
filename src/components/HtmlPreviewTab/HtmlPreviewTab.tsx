@@ -3,7 +3,6 @@ import { type Component, createEffect, createSignal, Match, onCleanup, Show, Swi
 import { useRepository } from "../../hooks/useRepository";
 import { t } from "../../i18n";
 import { invoke } from "../../invoke";
-import { shortenHomePath } from "../../platform";
 import { appLogger } from "../../stores/appLogger";
 import { editorTabsStore } from "../../stores/editorTabs";
 import { type HtmlPreviewTab as HtmlPreviewTabData, mdTabsStore } from "../../stores/mdTabs";
@@ -16,9 +15,10 @@ import { attachIframeKeyForwarder } from "../../utils/iframeKeyForwarder";
 import { IFRAME_SCROLLBAR_STYLE, IFRAME_SEARCH_BRIDGE_SCRIPT } from "../../utils/iframeSearch";
 import { handleOpenUrl, openLocalPath } from "../../utils/openUrl";
 import { isAbsolutePath, joinPath, pathDirname, pathStripPrefix } from "../../utils/pathUtils";
-import { browserLocalImageUrl, rewriteLocalImages } from "../../utils/repoImageUrl";
+import { browserLocalImageUrl, localHtmlBaseUrl, rewriteLocalHtmlAssets } from "../../utils/repoImageUrl";
 import { buildSearchPattern, type SearchOptions } from "../shared/DomSearchEngine";
 import e from "../shared/editor-header.module.css";
+import { FilePathLabel } from "../shared/FilePathLabel";
 import { createSearchVisibility, SearchBar } from "../shared/SearchBar";
 import { Button } from "../ui/Button";
 import s from "./HtmlPreviewTab.module.css";
@@ -245,9 +245,9 @@ export const HtmlPreviewTab: Component<HtmlPreviewTabProps> = (props) => {
 				let fileContent = await readFileContent(fsRoot || repoPath, filePath);
 				if (k === "html") {
 					const absPath = absolutePath(props.tab);
-					const dirPath = absPath.substring(0, absPath.lastIndexOf("/") + 1);
-					const baseTag = isTauri() ? `<base href="${convertFileSrc(dirPath)}">` : "";
-					if (!isTauri()) fileContent = rewriteLocalImages(fileContent, dirPath);
+					const dirPath = `${pathDirname(absPath)}/`;
+					const baseTag = isTauri() ? `<base href="${localHtmlBaseUrl(dirPath)}">` : "";
+					if (!isTauri()) fileContent = rewriteLocalHtmlAssets(fileContent, dirPath);
 					fileContent = fileContent.includes("<head")
 						? fileContent.replace(/<head([^>]*)>/i, `<head$1>${baseTag}`)
 						: `${baseTag}${fileContent}`;
@@ -283,18 +283,16 @@ export const HtmlPreviewTab: Component<HtmlPreviewTabProps> = (props) => {
 		editorTabsStore.add(fsRoot || repoPath, filePath);
 	};
 
-	const displayPath = () => {
+	const fullPath = () => {
 		const { fsRoot, repoPath, filePath } = props.tab;
 		const root = fsRoot || repoPath;
-		return isAbsolutePath(filePath) ? shortenHomePath(filePath) : joinPath(shortenHomePath(root), filePath);
+		return isAbsolutePath(filePath) ? filePath : joinPath(root, filePath);
 	};
 
 	return (
 		<div class={s.wrapper} ref={wrapperRef} tabIndex={-1}>
 			<div class={e.header}>
-				<span class={e.filename} title={displayPath()}>
-					{props.tab.fileName}
-				</span>
+				<FilePathLabel path={fullPath()} />
 				<Button class={e.btn} onClick={handleEdit} title="Edit source">
 					<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
 						<path d="M11.13 1.47a1.5 1.5 0 0 1 2.12 0l1.28 1.28a1.5 1.5 0 0 1 0 2.12L5.9 13.5a1 1 0 0 1-.5.27l-3.5.87a.5.5 0 0 1-.6-.6l.87-3.5a1 1 0 0 1 .27-.5L11.13 1.47ZM12.2 2.53l-8.46 8.47-.58 2.34 2.34-.58 8.47-8.46-1.77-1.77Z" />

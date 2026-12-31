@@ -101,7 +101,7 @@ Right-click a branch → **Rebase Current onto This** to rebase the current bran
 
 ## Push
 
-Right-click a branch → **Push**. If no upstream is set, TUICommander automatically configures the tracking relationship (`--set-upstream origin <branch>`).
+Right-click a branch → **Push** to push the selected local branch to its configured push remote, or to `origin` if none is configured. A local remote (`.`) stays local. Git resolves the destination from its configuration and the selected source ref. If no upstream ref is configured, TUICommander adds `--set-upstream`. A successful push shows a **Pushed** message.
 
 ## Pull
 
@@ -109,7 +109,7 @@ Right-click a branch → **Pull** to pull the current branch from its upstream.
 
 ## Fetch
 
-Right-click a branch → **Fetch** to fetch all remotes (`git fetch --all`).
+Right-click a local branch → **Fetch** to fetch its configured upstream ref and remote. A remote-only branch row fetches its remote without selecting a server ref, because custom fetch mappings need not preserve branch names. With no configured remote, Fetch uses `origin`.
 
 ## Context Menu
 
@@ -125,7 +125,7 @@ Right-click any branch for the full context menu:
 | Rebase Current onto This | Rebase current branch onto this one |
 | Push | Push this branch |
 | Pull | Pull this branch |
-| Fetch | Fetch all remotes |
+| Fetch | Fetch the selected branch's upstream or remote |
 | Compare | Show `git diff --name-status` between this branch and current |
 
 ## Stale and Merged Indicators

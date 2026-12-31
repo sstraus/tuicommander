@@ -1,21 +1,9 @@
 import { onCleanup } from "solid-js";
+import type { ComposeSendTraceEvent as TraceEvent } from "../../components/shared/composerHost";
 import { appLogger } from "../../stores/appLogger";
 import { isPerfDebug } from "../../utils/perfDebug";
 
 type PressState = { held: boolean; pressTimer: boolean };
-type TraceEvent =
-	| "pointerdown"
-	| "pointermove"
-	| "pointerup"
-	| "pointerleave"
-	| "pointercancel"
-	| "touchstart"
-	| "touchmove"
-	| "touchend"
-	| "touchcancel"
-	| "click"
-	| "queue-open"
-	| "send";
 
 let nextPress = 0;
 const finite = (value: number | undefined) => (value !== undefined && Number.isFinite(value) ? value : null);

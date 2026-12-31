@@ -1,4 +1,5 @@
 use super::super::neutral_effects::{EffectObservation, EffectOutcome};
+use super::super::neutral_model_adapter::ModelRun;
 use super::*;
 
 impl NativeHost {
@@ -16,10 +17,21 @@ impl NativeHost {
             {
                 return Err("model cancellation differs from its original bound effect".into());
             }
-            let session = original
-                .model_session
-                .as_ref()
-                .ok_or("model cancellation has no bound transport stop evidence")?;
+            let Some(session) = original.model_session.as_ref() else {
+                let owner = state.workflow_runtime.neutral_owner()?;
+                if !owner.withdraw_model_launch(&effect.key) {
+                    return Err("model cancellation has no bound transport stop evidence".into());
+                }
+                return Ok(EffectObservation {
+                    outcome: EffectOutcome::Completed {
+                        result: super::super::neutral_execution::NeutralResult::Failed {
+                            diagnostic: "model activity cancelled before its transport launched"
+                                .into(),
+                        },
+                    },
+                    stopped: true,
+                });
+            };
             super::super::neutral_model_adapter::stop_model_transport(&state.acp, session).await?;
             Ok(EffectObservation {
                 outcome: EffectOutcome::Completed {
@@ -81,6 +93,13 @@ impl NativeHost {
         effect: NeutralEffect,
         prepared: Result<(NativeBinding, Arc<AppState>), String>,
     ) -> ObservationFuture {
+        // Registered at dispatch, before the task runs: a cancel that aborts the
+        // task before its launch gate can then prove that nothing launched.
+        if let Ok((_, state)) = &prepared
+            && let Ok(owner) = state.workflow_runtime.neutral_owner()
+        {
+            owner.model_launch_pending(&effect.key);
+        }
         Box::pin(async move {
             let (bound, state) = prepared?;
             bound
@@ -97,7 +116,7 @@ impl NativeHost {
                     .context
                     .require_artifact(&source.commit, &source.tree)?;
             }
-            let output = owner
+            let run = owner
                 .run_model_activity(
                     &state.acp,
                     &effect,
@@ -105,8 +124,22 @@ impl NativeHost {
                     bound.context.workspace_path().into(),
                     &state.workflow_runtime.factory_credentials,
                 )
-                .await?;
-            Self::model_observation(&bound, &effect, output)
+                .await;
+            // An error keeps the stage for the cancel that settles the run.
+            if run.is_ok() {
+                owner.finish_model_launch(&effect.key);
+            }
+            match run? {
+                ModelRun::Output(output) => Self::model_observation(&bound, &effect, output),
+                ModelRun::NotLaunched { diagnostic } => Ok(EffectObservation {
+                    outcome: EffectOutcome::Completed {
+                        result: super::super::neutral_execution::NeutralResult::Failed {
+                            diagnostic: format!("model not launched: {diagnostic}"),
+                        },
+                    },
+                    stopped: true,
+                }),
+            }
         })
     }
 }

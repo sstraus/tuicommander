@@ -1,0 +1,11 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/opencode-2.5.1-mini-permission-reject-step-3897.tcap","agent":"opencode","geometry":[24,80]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":59,"event":{"type":"shell-state","state":"busy","agent_type":"opencode"}}
+{"record":59,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":66,"event":{"type":"question","prompt_text":"Permission required\n# Shell command\n$ echo done > out.txt","confident":true,"_turn_epoch":0}}
+{"record":66,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Permission required\n# Shell command\n$ echo done > out.txt","confident":true,"last_question":"Permission required\n# Shell command\n$ echo done > out.txt","choice_sig":null,"fullscreen":false}}
+{"record":73,"event":{"type":"question","prompt_text":"Reject permission\nTell OpenCode what to do differently","confident":true,"_turn_epoch":0}}
+{"record":73,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Reject permission\nTell OpenCode what to do differently","confident":true,"last_question":"Reject permission\nTell OpenCode what to do differently","choice_sig":null,"fullscreen":false}}
+{"record":75,"event":{"type":"protocol-question-cleared","expected_question_text":"Reject permission\nTell OpenCode what to do differently","_turn_epoch":0}}
+{"record":75,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"ring_len":17897}

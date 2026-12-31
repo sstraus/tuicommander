@@ -4,6 +4,7 @@ import { invoke } from "../../invoke";
 import { repositoriesStore } from "../../stores/repositories";
 import { cx } from "../../utils";
 import { formatRelativeTime } from "../../utils/time";
+import { FilePathLabel } from "../shared/FilePathLabel";
 import s from "./BlameTab.module.css";
 
 /** Mirrors the Rust BlameLine struct from git.rs */
@@ -122,9 +123,7 @@ export const BlameTab: Component<BlameTabProps> = (props) => {
 			<Show when={props.filePath}>
 				<div class={s.fileHeader}>
 					<span class={s.fileLabel}>File:</span>
-					<span class={s.filePath} title={props.filePath!}>
-						{props.filePath}
-					</span>
+					<FilePathLabel class={s.filePath} path={props.filePath!} />
 				</div>
 			</Show>
 

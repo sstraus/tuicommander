@@ -10,7 +10,7 @@ pub(super) fn chunks(text: &str) -> Result<Vec<&str>, Error> {
     chunks_with_budget(text, 4096)
 }
 
-fn chunks_with_budget(text: &str, budget: usize) -> Result<Vec<&str>, Error> {
+pub(super) fn chunks_with_budget(text: &str, budget: usize) -> Result<Vec<&str>, Error> {
     if text.is_empty() || budget < 2 {
         return Err(Error::Config);
     }

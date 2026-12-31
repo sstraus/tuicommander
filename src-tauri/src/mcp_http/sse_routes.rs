@@ -11,6 +11,10 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::state::AppEvent;
 
+/// How often a page hears that its stream is alive. The page opens the stream
+/// again after three missed heartbeats (`SILENCE_MS` in `src/transport/sse.ts`).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
 struct SseClientGuard(Arc<AppState>);
 
 impl SseClientGuard {
@@ -199,6 +203,10 @@ fn sse_events_with_serializer(
     let mut rx = state.event_bus.subscribe_shared();
     let client_guard = SseClientGuard::new(state.clone());
     let watch = crate::background_mode::hidden::RemoteWatch::new(state.clone(), None);
+    // Page code cannot see the keep-alive comment, so a page gets a named event.
+    // Only a page sends a stream id; a hub that mirrors this stream does not, and
+    // it would publish the heartbeat as an event of its own.
+    let sends_heartbeat = query.stream_id.is_some();
     let initial_types: Option<Vec<String>> = query.types.map(|t| {
         t.split(',')
             .map(|s| s.trim().to_string())
@@ -222,11 +230,28 @@ fn sse_events_with_serializer(
         let _watch = watch;
         // Moved in so it lives exactly as long as the stream does.
         let _filter_guard = filter_guard;
-        // Send retry directive as first event
-        yield Ok(Event::default().retry(Duration::from_secs(5)));
+        // Send retry directive as first event. It is also the first heartbeat: a
+        // connection that dies in its first seconds must be found too.
+        let first = Event::default().retry(Duration::from_secs(5));
+        yield Ok(if sends_heartbeat { as_heartbeat(first) } else { first });
+
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            HEARTBEAT_INTERVAL,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            match rx.recv().await {
+            // `yield` does not work inside `select!`, so the tick leaves it as `None`.
+            let received = tokio::select! {
+                received = rx.recv() => Some(received),
+                _ = heartbeat.tick(), if sends_heartbeat => None,
+            };
+            let Some(received) = received else {
+                yield Ok(as_heartbeat(Event::default()));
+                continue;
+            };
+            match received {
                 Ok(shared) => {
                     let event = &shared.event;
                     if matches!(event, AppEvent::GitHubIntakeIssuesUpdate { .. }) {
@@ -271,6 +296,11 @@ fn sse_events_with_serializer(
             .interval(Duration::from_secs(15))
             .text("ping"),
     )
+}
+
+/// A browser drops an event without data, so the heartbeat carries an empty object.
+fn as_heartbeat(event: Event) -> Event {
+    event.event("heartbeat").data("{}")
 }
 
 /// `None` is "every type"; a list is an allowlist, so an empty one passes
@@ -342,6 +372,7 @@ fn event_type_name(event: &AppEvent) -> &str {
         AppEvent::PeerRegistered { .. } => "peer-registered",
         AppEvent::PeerUnregistered { .. } => "peer-unregistered",
         AppEvent::UiTab { .. } => "ui-tab",
+        AppEvent::OpenMarkdownTabCloseRequested(_) => "open-markdown-tab-close-requested",
         AppEvent::GitHubPrUpdate { .. } => "github-pr-update",
         AppEvent::GitHubTransition { .. } => "github-transition",
         AppEvent::GitHubIntakeIssuesUpdate { .. } => "internal-github-intake-issues-update",
@@ -384,6 +415,9 @@ fn event_payload(event: &AppEvent) -> serde_json::Value {
     match event {
         AppEvent::AiChatSelectionChanged | AppEvent::BossAttentionChanged => serde_json::json!({}),
         AppEvent::OpenMarkdownTabsChanged => serde_json::json!({}),
+        AppEvent::OpenMarkdownTabCloseRequested(request) => {
+            serde_json::to_value(request).unwrap_or_default()
+        }
         AppEvent::BrowserTab { tab_id, event } => {
             serde_json::json!({ "tabId": tab_id.to_string(), "event": event })
         }
@@ -410,17 +444,17 @@ fn event_payload(event: &AppEvent) -> serde_json::Value {
             display_name,
             parent_session,
         } => {
-            serde_json::json!({
-                "session_id": session_id,
-                "tuic_session": tuic_session,
-                "cwd": cwd,
-                "agent_type": agent_type,
-                "display_name": display_name,
-                "parent_session": parent_session,
+            serde_json::json!(crate::phone_wire::SessionCreatedEvent {
+                session_id,
+                tuic_session: tuic_session.as_deref(),
+                cwd: cwd.as_deref(),
+                agent_type: agent_type.as_deref(),
+                display_name: display_name.as_deref(),
+                parent_session: parent_session.as_deref(),
             })
         }
         AppEvent::SessionClosed { session_id, reason } => {
-            serde_json::json!({ "session_id": session_id, "reason": reason })
+            serde_json::json!(crate::phone_wire::SessionClosedEvent { session_id, reason })
         }
         AppEvent::DesignModeChanged {
             repo_path,
@@ -468,7 +502,10 @@ fn event_payload(event: &AppEvent) -> serde_json::Value {
             serde_json::json!({ "session_id": session_id, "lines": lines })
         }
         AppEvent::ChatViewChanged { session_id, seq } => {
-            serde_json::json!({ "session_id": session_id, "seq": seq })
+            serde_json::json!(crate::phone_wire::ChatViewChangedEvent {
+                session_id,
+                seq: *seq
+            })
         }
         AppEvent::PtyDescriptionChanged {
             session_id,
@@ -591,11 +628,11 @@ fn event_payload(event: &AppEvent) -> serde_json::Value {
         AppEvent::ConflictAssistStatus { repo_path, payload }
         | AppEvent::ProgressRecorded { repo_path, payload }
         | AppEvent::WorkflowRunChanged { repo_path, payload }
-        | AppEvent::StoriesChanged { repo_path, payload }
         | AppEvent::ReviewProgress { repo_path, payload }
         | AppEvent::ProposalsReady { repo_path, payload } => {
             serde_json::json!({ "repo_path": repo_path, "payload": payload })
         }
+        AppEvent::StoriesChanged { repo_path } => serde_json::json!({ "repo_path": repo_path }),
         AppEvent::SessionStateChanged { session_id, state } => {
             // Built by the same function the desktop window emit uses, so the
             // two transports cannot drift into two shapes for one thing.
@@ -922,6 +959,43 @@ mod tests {
                 .is_some_and(|c| c.contains("dir-changed")),
             "the widened type arrives on the same connection"
         );
+    }
+
+    // Catches: a page that cannot tell a dead connection from a quiet one, and a hub
+    // that republishes the heartbeat of another daemon as an event of its own (#3887-7929).
+    #[tokio::test(start_paused = true)]
+    async fn only_a_stream_with_an_id_gets_a_heartbeat_and_its_filter_does_not_stop_it() {
+        let state = crate::mcp_http::tests::test_state();
+        for (types, stream_id, expected) in [
+            (Some("repo-changed"), Some("page"), 4),
+            (Some(""), Some("page-without-types"), 4),
+            (Some("repo-changed"), None, 0),
+            (None, None, 0),
+        ] {
+            let mut body = sse_events(
+                State(state.clone()),
+                Query(SseQuery {
+                    types: types.map(Into::into),
+                    stream_id: stream_id.map(Into::into),
+                }),
+            )
+            .await
+            .into_response()
+            .into_body()
+            .into_data_stream();
+            let mut received = String::new();
+            let _ = tokio::time::timeout(Duration::from_secs(50), async {
+                while let Some(Ok(bytes)) = body.next().await {
+                    received.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            })
+            .await;
+            assert_eq!(
+                received.matches("event: heartbeat\ndata: {}\n\n").count(),
+                expected,
+                "types {types:?}, id {stream_id:?}: {received}"
+            );
+        }
     }
 
     #[tokio::test]

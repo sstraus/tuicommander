@@ -77,7 +77,9 @@ async fn background_work_cleared_by_process_snapshot_pushes_idle_state() {
     })
     .await;
     assert_eq!(
-        pushed.as_ref().and_then(|snapshot| snapshot.agent_state.as_deref()),
+        pushed
+            .as_ref()
+            .and_then(|snapshot| snapshot.agent_state.as_deref()),
         Some("idle"),
         "clients must receive the idle snapshot the server now reports"
     );
@@ -263,4 +265,50 @@ async fn every_session_input_setter_publishes_its_snapshot_change() {
             after.stalled,
         );
     }
+}
+
+/// Catches: the second call of the same tool takes the command away from the open approval
+/// without an event, so a desktop view keeps a dialog identity that the host refuses
+/// (#3895-84f0).
+#[tokio::test]
+async fn a_changed_approval_command_pushes_the_new_dialog_identity() {
+    let sid = "approval-identity-push";
+    let (state, mut processor) = claude_permission_state(sid);
+    let events = recorded_claude_permissions("accept");
+    let mut bus = state.event_bus.subscribe();
+    for event in &events[1..4] {
+        feed_claude_permission(&state, &mut processor, sid, event);
+    }
+    state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+        session_id: sid.into(),
+        parsed: serde_json::json!({
+            "type": "choice-prompt", "title": "Do you want to proceed?",
+            "command": "touch permission-proof.txt",
+            "options": [
+                {"key": "1", "label": "Yes", "highlighted": true, "destructive": false},
+                {"key": "2", "label": "No", "highlighted": false, "destructive": true},
+            ],
+        })
+        .into(),
+    });
+    let id = |snapshot: &crate::state::SessionState| {
+        snapshot
+            .choice_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.dialog_id.clone())
+    };
+    next_published_state(&mut bus, sid, |snapshot| {
+        id(snapshot).is_some_and(|id| id.starts_with("1-"))
+    })
+    .await
+    .expect("the approval is published with its command");
+
+    let mut parallel = events[2].clone();
+    parallel["tool_use_id"] = "parallel-call".into();
+    feed_claude_permission(&state, &mut processor, sid, &parallel);
+    next_published_state(&mut bus, sid, |snapshot| {
+        id(snapshot).as_deref() == Some("1")
+    })
+    .await
+    .expect("clients must receive the identity that the host compares");
 }

@@ -73,6 +73,8 @@ fn agent_catalogue_follows_the_caller_role() {
         agent_actions(&agent_definition(&state, ROLE_CHILD_MCP)),
         [
             "spawn",
+            "quotas",
+            "quota_refresh",
             "list_run_configs",
             "register",
             "list_peers",

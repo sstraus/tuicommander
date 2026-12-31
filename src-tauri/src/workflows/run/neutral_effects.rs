@@ -97,6 +97,8 @@ pub(crate) struct NeutralEffect {
     pub answer: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_receipt: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_authority: Option<crate::bots::authority::AutomaticAuthority>,
     pub dispatched: bool,
     pub cancel_started: bool,
     pub handle: Option<String>,
@@ -156,6 +158,7 @@ impl NeutralEffect {
             preparation,
             answer: None,
             answer_receipt: None,
+            automatic_authority: None,
             dispatched: false,
             cancel_started: false,
             handle: None,
@@ -231,6 +234,10 @@ impl NeutralEffect {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum EffectCommand {
+    RecordAuthority {
+        key: EffectKey,
+        authority: crate::bots::authority::AutomaticAuthority,
+    },
     ResourceWait {
         key: EffectKey,
         wait: ResourceWait,
@@ -287,6 +294,10 @@ pub(crate) enum EffectCommand {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum EffectDecision {
+    RecordAuthority {
+        key: EffectKey,
+        authority: crate::bots::authority::AutomaticAuthority,
+    },
     ResourceWait {
         key: EffectKey,
         wait: ResourceWait,
@@ -437,6 +448,34 @@ impl NeutralExecution {
         at_ms: i64,
     ) -> Result<Option<EffectDecision>, String> {
         match command {
+            EffectCommand::RecordAuthority { key, authority } => {
+                let effect = self.effect(key)?;
+                if !effect.dispatched
+                    || effect.observation.is_some()
+                    || effect.cancel_started
+                    || self.status != NeutralStatus::Running
+                    || at_ms >= self.deadline_ms
+                    || authority.run.as_deref() != Some(self.run.id.as_str())
+                    || authority.effect.as_deref() != Some(key.digest.as_str())
+                    || authority.tool != effect.invocation.descriptor.handler.name
+                    || authority.rule.is_empty()
+                {
+                    return Err("automatic authority has no current exact effect".into());
+                }
+                if let Some(recorded) = &effect.automatic_authority {
+                    let mut same = authority.clone();
+                    same.at_ms = recorded.at_ms;
+                    if same == *recorded {
+                        return Ok(None);
+                    }
+                }
+                let mut authority = authority.clone();
+                authority.at_ms = at_ms;
+                Ok(Some(EffectDecision::RecordAuthority {
+                    key: key.clone(),
+                    authority,
+                }))
+            }
             EffectCommand::ResourceWait { key, wait } => {
                 let effect = self.effect(key)?;
                 if !effect.preparation.mutation
@@ -878,9 +917,13 @@ impl NeutralExecution {
                 let result = if *approved {
                     None
                 } else if !effect.dispatched
+                    && effect.invocation.descriptor.outcomes.contains("declined")
                     && matches!(
                         effect.invocation.descriptor.handler.name.as_str(),
-                        "host.approval" | "installed.github.pull_request.review"
+                        "host.approval"
+                            | "installed.github.pull_request.review"
+                            | "installed.github.pull_request.rerun_failed"
+                            | "installed.github.pull_request.update_branch"
                     )
                 {
                     self.callback_decision(
@@ -932,6 +975,12 @@ impl NeutralExecution {
 
     pub(super) fn apply_effect(&mut self, decision: &EffectDecision) -> Result<(), String> {
         match decision {
+            EffectDecision::RecordAuthority { key, authority } => {
+                self.effects
+                    .get_mut(&key.digest)
+                    .ok_or("neutral effect unavailable")?
+                    .automatic_authority = Some(authority.clone());
+            }
             EffectDecision::ResourceWait { key, wait } => {
                 self.effects
                     .get_mut(&key.digest)

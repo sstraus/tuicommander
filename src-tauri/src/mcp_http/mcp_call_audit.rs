@@ -97,13 +97,18 @@ fn read_only(name: &str, action: &str) -> bool {
         ("session", "list" | "output" | "status" | "wait" | "help")
             | (
                 "agent",
-                "list_peers" | "list_run_configs" | "task_get" | "help"
+                "list_peers" | "list_run_configs" | "quotas" | "task_get" | "help"
             )
             | (
                 "repo",
                 "list"
                     | "active"
                     | "status"
+                    | "github_issues"
+                    | "pull_requests"
+                    | "pull_request"
+                    | "pull_request_reviews"
+                    | "commit"
                     | "branch_integrations"
                     | "branch_integration"
                     | "worktree_list"
@@ -359,7 +364,7 @@ impl Drop for Call<'_> {
 mod tests {
     use super::*;
 
-    // Catches: runtime audit retention or its public projection grows without bound.
+    // Catches: unbounded audit retention/projection, or fact reads mislabeled as writes.
     #[test]
     fn mcp_outcome_record_projection_evicts_without_retaining_arbitrary_metadata() {
         let state = super::super::tests::test_state();
@@ -378,5 +383,23 @@ mod tests {
             PROJECTION_LIMIT
         );
         assert!(!projection.to_string().contains("SECRET"));
+
+        for (action, expected) in [
+            ("github_issues", "read_only"),
+            ("pull_requests", "read_only"),
+            ("pull_request", "read_only"),
+            ("pull_request_reviews", "read_only"),
+            ("commit", "read_only"),
+            ("worktree_create", "completed"),
+        ] {
+            Call::start(
+                &state,
+                &json!({"name":"repo", "arguments":{"action":action}}),
+                true,
+            )
+            .finish(None, &json!({"isError":false, "content":[]}));
+            let projection = state.mcp.call_audit.lock().projection();
+            assert_eq!(projection["records"][0]["effect"], expected, "{action}");
+        }
     }
 }

@@ -33,6 +33,9 @@ impl CompletionEffects for Effects {
             task_unknown_exit: o.task_unknown_exit,
             live: o.live,
             awaiting: o.awaiting,
+            turn_ended: o.turn_ended,
+            login_unavailable: o.login_unavailable,
+            turn_failure: o.turn_failure.clone(),
             exit: o.exit,
             progress: o.progress,
             output: o.output.clone(),
@@ -278,7 +281,7 @@ fn native_recovers_durable_progress_and_snapshots_without_receiving_its_event() 
     ));
     let project = dir
         .path()
-        .canonical_path()
+        .canonicalize_verbatim()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -717,6 +720,25 @@ fn deferred_close_waits_for_idle_agent_and_read_peer_mail() {
         run.run_tab_closed(),
         "an unread lifecycle notice kept the run tab open"
     );
+}
+
+// Catches: closing the run tab under a draft that the user started after the end.
+#[cfg(unix)]
+#[test]
+fn deferred_close_waits_for_the_draft_of_the_user() {
+    let mut run = DeferredClose::completed_with_live_child();
+    let mut draft = crate::input_line_buffer::InputLineBuffer::new();
+    draft.feed("one more thing");
+    run.state
+        .session_maps
+        .input_buffers
+        .insert("run-tab".into(), parking_lot::Mutex::new(draft));
+    run.exit_child();
+    run.reconcile();
+    assert!(!run.run_tab_closed(), "closed with a draft in the composer");
+    run.state.session_maps.input_buffers.remove("run-tab");
+    run.reconcile();
+    assert!(run.run_tab_closed(), "stayed open after the draft was gone");
 }
 
 // Catches: closing failed/unknown/needs-you runs, closing sibling tabs, or changing the default.

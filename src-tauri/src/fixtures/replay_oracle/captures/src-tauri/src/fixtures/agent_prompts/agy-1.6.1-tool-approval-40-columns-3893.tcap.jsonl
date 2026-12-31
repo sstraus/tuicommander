@@ -1,0 +1,25 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/agy-1.6.1-tool-approval-40-columns-3893.tcap","agent":"agy","geometry":[40,40]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":2,"event":{"type":"progress","state":4,"value":100,"_turn_epoch":0}}
+{"record":4,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":4,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":9,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":9,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":14,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":15,"event":{"type":"protocol-question-cleared"}}
+{"record":15,"event":{"type":"shell-state","state":"idle","agent_type":"agy"}}
+{"record":15,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":15,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":25,"event":{"type":"shell-state","state":"busy","agent_type":"agy"}}
+{"record":25,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":25,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":45,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":145,"event":{"type":"progress","state":4,"value":100,"_turn_epoch":0}}
+{"record":146,"event":{"type":"choice-prompt","title":"Grant requested permission? tool:ask_question","options":[{"key":"1","label":"Yes, grant permission","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and always grant permission for 'tool:ask_question' in this conversation","highlighted":false,"destructive":false},{"key":"3","label":"Yes, and always grant permission for 'tool:ask_question' (Persist to settings.json)","highlighted":false,"destructive":false},{"key":"4","label":"No, deny permission","highlighted":false,"destructive":true},{"key":"5","label":"No, and always deny permission for 'tool:ask_question' in this conversation","highlighted":false,"destructive":true},{"key":"6","label":"No, and always deny permission for 'tool:ask_question' (Persist to settings.json)","highlighted":false,"destructive":true}],"selection_mode":"navigate-enter","dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":146,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Grant requested permission? tool:ask_question","confident":true,"last_question":"","choice_sig":"Grant requested permission? tool:ask_question|1,2,3,4,5,6","fullscreen":false}}
+{"record":151,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":153,"event":{"type":"protocol-question-cleared"}}
+{"record":153,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":153,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":153,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"ring_len":15783}

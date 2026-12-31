@@ -1,6 +1,7 @@
 import { createSignal, type JSX, Show } from "solid-js";
 import { t } from "../../i18n";
 import { invoke } from "../../invoke";
+import { remainingDraft } from "../../utils/remainingDraft";
 import { Button } from "../ui/Button";
 import { Textarea } from "../ui/Textarea";
 import type { WorkItemPreview } from "./WorkItemPreview";
@@ -20,13 +21,13 @@ export function ReplyBox(props: {
 	const [busy, setBusy] = createSignal(false);
 	const [error, setError] = createSignal("");
 	const send = async () => {
-		if (!body().trim() || busy()) return;
+		const sent = body();
+		if (!sent.trim() || busy()) return;
 		setBusy(true);
 		setError("");
 		try {
-			await props.onSend(body());
-			setBody("");
-			setOpen(false);
+			await props.onSend(sent);
+			if (!setBody((current) => remainingDraft(current, sent))) setOpen(false);
 		} catch (cause) {
 			setError(message(cause));
 		} finally {
@@ -47,11 +48,14 @@ export function ReplyBox(props: {
 				<Textarea
 					value={body()}
 					rows={3}
+					aria-label={t("preview.replyPlaceholder", "Write a reply")}
 					placeholder={t("preview.replyPlaceholder", "Write a reply")}
 					onInput={(event) => setBody(event.currentTarget.value)}
 				/>
 				<Show when={error()}>
-					<span class={s.error}>{error()}</span>
+					<span class={s.error} role="alert">
+						{error()}
+					</span>
 				</Show>
 				<div class={s.replyActions}>
 					<Button size="compact" variant="primary" disabled={busy() || !body().trim()} onClick={() => void send()}>

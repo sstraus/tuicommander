@@ -233,6 +233,39 @@ fn is_task_list_row(text: &str) -> bool {
     false
 }
 
+/// Returns true if a `⎿` row is the result of a tool or a command, not a task list,
+/// its count header, or a tip under the spinner.
+fn is_tool_result_row(text: &str) -> bool {
+    let Some(result) = text.trim().strip_prefix('\u{23BF}').map(str::trim_start) else {
+        return false;
+    };
+    let after_count = result.trim_start_matches(|c: char| c.is_ascii_digit());
+    let is_task_count = after_count.len() < result.len()
+        && (after_count.starts_with(" tasks (") || after_count.starts_with(" task ("));
+    !is_task_count
+        && !result.starts_with("Tip: ")
+        && !result.contains(['\u{25FB}', '\u{25FC}', '\u{2714}'])
+}
+
+/// Move `cutoff` of [`find_chrome_cutoff`] below the tool results that it cut together
+/// with the task list, for a screen shown to a reader: a declined command must not look
+/// like one that ran. Parsers keep the cutoff as it is.
+pub fn keep_tool_results(rows: &[impl AsRef<str>], cutoff: usize) -> usize {
+    let mut kept = cutoff;
+    for (index, row) in rows.iter().enumerate().skip(cutoff) {
+        let row = row.as_ref().trim();
+        if is_separator_line(row) || is_prompt_line(row) {
+            break;
+        }
+        if is_tool_result_row(row) {
+            kept = index + 1;
+        } else if !row.is_empty() && !is_task_list_row(row) {
+            break;
+        }
+    }
+    kept
+}
+
 /// Locate ego's native composer, never a historical submitted `> prompt`.
 /// During output insertion the old composer can be overwritten before its next
 /// repaint. In that gap there is no chrome anchor, rather than an earlier one.
@@ -273,10 +306,98 @@ pub fn find_agent_chrome_cutoff(
     rows: &[impl AsRef<str>],
     agent_type: Option<&str>,
 ) -> Option<usize> {
-    if agent_type == Some("ego") {
-        return find_ego_composer(rows).map(|(prompt, _)| prompt - 1);
+    match agent_type {
+        Some("ego") => find_ego_composer(rows).map(|(prompt, _)| prompt - 1),
+        // Both repeat a submitted prompt with the glyph of a composer and write the answer
+        // below it, so the shared grammar would cut the answer away (#3890-a070).
+        Some("opencode") => find_opencode_composer(rows).or_else(|| {
+            // OpenCode erases its composer, writes the new rows and draws it again, and a
+            // read can end in between. The submitted prompt is then the only prompt row.
+            let echo_only = rows.iter().any(|row| row.as_ref().starts_with("› "))
+                && !crate::opencode_dialog::opencode_dialog_owns_keys(rows);
+            if echo_only {
+                // A composer whose status row is missing or broken still keeps its frame.
+                let frame = rows.iter().rposition(|row| row.as_ref().starts_with('┃'))?;
+                let below = rows[frame + 1..].iter();
+                (below.filter(|row| !row.as_ref().trim().is_empty()).count() <= 2).then(|| {
+                    rows[..frame]
+                        .iter()
+                        .rposition(|row| !row.as_ref().starts_with('┃'))
+                        .map_or(0, |above| above + 1)
+                })
+            } else {
+                find_chrome_cutoff(rows)
+            }
+        }),
+        Some("goose") => find_goose_composer(rows),
+        _ => find_chrome_cutoff(rows),
     }
-    find_chrome_cutoff(rows)
+}
+
+/// The first row of the composer of the OpenCode mini interface. It stands above the
+/// status row, with one blank row between them:
+///
+/// ```text
+/// › submitted prompt
+///
+/// the answer
+///
+/// ┃ draft
+///
+/// Build · m1 · Fake · ctrl+p menu
+/// ```
+///
+/// 1.18.30 draws the composer without `┃`, and its status row starts with ` BUILD`.
+pub(crate) fn find_opencode_composer(rows: &[impl AsRef<str>]) -> Option<usize> {
+    let row = |index: usize| rows[index].as_ref();
+    let status = (0..rows.len()).rfind(|&index| !row(index).trim().is_empty())?;
+    if status < 2 || !row(status - 1).trim().is_empty() {
+        return None;
+    }
+    let mut composer = status - 2;
+    let framed = row(composer).starts_with('┃');
+    if !framed && !is_opencode_status_row(row(status)) {
+        return None;
+    }
+    while composer > 0
+        && if framed {
+            row(composer - 1).starts_with('┃')
+        } else {
+            !row(composer).trim().is_empty() && !row(composer - 1).trim().is_empty()
+        }
+    {
+        composer -= 1;
+    }
+    Some(composer)
+}
+
+/// The status row of 1.18.30. A narrow terminal shows only the label, and one read can
+/// end inside the row. `EXIT` replaces the label after the first Ctrl+C.
+fn is_opencode_status_row(row: &str) -> bool {
+    let Some(row) = row.trim_end().strip_prefix(' ') else {
+        return false;
+    };
+    let (label, rest) = row.split_once(' ').unwrap_or((row, ""));
+    match label {
+        "BUILD" | "PLAN" | "EXIT" => rest.is_empty() || rest.starts_with(' '),
+        _ => {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || "-_".contains(c))
+                && (rest.ends_with("ctrl+p cmd") || rest.contains("esc interrupt"))
+        }
+    }
+}
+
+/// The composer of goose with the rule above it. It is the last row of the screen; a
+/// submitted `> prompt` has the spinner or the answer below it.
+fn find_goose_composer(rows: &[impl AsRef<str>]) -> Option<usize> {
+    let last = rows
+        .iter()
+        .rposition(|row| !row.as_ref().trim().is_empty())?;
+    let row = rows[last].as_ref();
+    (row.starts_with("> ") || row.trim_end() == ">").then(|| extend_cutoff_upward(rows, last))
 }
 
 /// Find the row index where agent chrome starts (from the bottom).
@@ -295,10 +416,7 @@ pub fn find_chrome_cutoff(rows: &[impl AsRef<str>]) -> Option<usize> {
     // An open Claude Ink dialog owns the bottom of the screen. Its highlighted
     // option begins with the same ❯ glyph as the composer, and its rule looks
     // like a composer separator. Keep the whole dialog for mobile clients.
-    if rows
-        .iter()
-        .any(|row| row.as_ref().starts_with("Enter to select"))
-    {
+    if crate::native_dialog::read_native_dialog(rows).is_some() {
         return None;
     }
 
@@ -396,6 +514,9 @@ fn lowest_structured_input_box(
 /// It is safe for readiness classifiers that must not treat historical input as
 /// the current composer.
 pub fn find_input_box_prompt_row(rows: &[impl AsRef<str>]) -> Option<usize> {
+    if crate::native_dialog::read_native_dialog(rows).is_some() {
+        return None;
+    }
     let content_end = rows
         .iter()
         .rposition(|row| !row.as_ref().trim().is_empty())

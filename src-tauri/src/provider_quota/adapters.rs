@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 /// Built-in owners; an owner registered earlier under the same name stays.
 pub(crate) fn register(registry: &QuotaRegistry) {
-    registry.register_default_owner(Arc::new(ClaudeCode));
+    registry.register_default_owner(Arc::new(ClaudeCode {
+        read_credentials: claude_credentials,
+    }));
     registry.register_default_owner(Arc::new(CodexCli));
     registry.register_default_owner(Arc::new(super::grok::GrokCli::default()));
     registry.register_default_owner(Arc::new(super::ego::Ego::default()));
@@ -140,10 +142,21 @@ pub(super) fn record_claude_status_line(key: &SubscriptionKey, snapshot: QuotaSn
 
 #[cfg(test)]
 pub(crate) fn claude_code() -> Arc<dyn QuotaOwner> {
-    Arc::new(ClaudeCode)
+    Arc::new(ClaudeCode {
+        read_credentials: claude_credentials,
+    })
 }
 
-struct ClaudeCode;
+#[cfg(all(test, unix))]
+pub(crate) fn claude_code_with_credentials(
+    read_credentials: fn(&SubscriptionKey) -> Result<String, QuotaError>,
+) -> Arc<dyn QuotaOwner> {
+    Arc::new(ClaudeCode { read_credentials })
+}
+
+struct ClaudeCode {
+    read_credentials: fn(&SubscriptionKey) -> Result<String, QuotaError>,
+}
 impl QuotaOwner for ClaudeCode {
     fn owner(&self) -> &'static str {
         "claude-code"
@@ -155,7 +168,7 @@ impl QuotaOwner for ClaudeCode {
         CLAUDE_STATUS_LINE.lock().get(key).cloned()
     }
     fn credential_fingerprint(&self, key: &SubscriptionKey) -> Option<Fingerprint> {
-        claude_credentials(key)
+        (self.read_credentials)(key)
             .ok()
             .map(|s| hex::encode(Sha256::digest(s.as_bytes())))
     }
@@ -167,7 +180,7 @@ impl QuotaOwner for ClaudeCode {
             if key.profile.is_some() {
                 return Err(QuotaError::Unavailable("profile not supported".into()));
             }
-            let credentials = claude_credentials(key)?;
+            let credentials = (self.read_credentials)(key)?;
             claude_with_credentials(&credentials, |token| async move {
                 let body = get_json(
                     "https://api.anthropic.com/api/oauth/usage",
@@ -288,6 +301,12 @@ impl QuotaOwner for CodexCli {
     }
     fn credential_fingerprint(&self, key: &SubscriptionKey) -> Option<Fingerprint> {
         fingerprint(&credential_file(key, "auth.json"))
+    }
+    fn identity_fingerprint(&self, key: &SubscriptionKey) -> Option<Fingerprint> {
+        let auth = read_json(&credential_file(key, "auth.json")).ok()?;
+        string(&auth["tokens"], "account_id")
+            .filter(|account| !account.is_empty())
+            .map(|account| codex_account_fingerprint(&account))
     }
     fn observed(&self, key: &SubscriptionKey) -> Option<QuotaSnapshot> {
         if key.profile.is_some() || !credential_file(key, "auth.json").is_file() {
@@ -471,6 +490,41 @@ mod tests {
         assert_eq!(
             codex_account_fingerprint("fixture-account"),
             "sha256:57042bf671688b138f98d18a130e1509c9b1f004912e6857102f131ec2ee4982"
+        );
+    }
+
+    // Catches F2: a Codex token refresh rewrote auth.json and wiped the proven
+    // account identity and its reading; only an account switch may change it.
+    #[test]
+    fn codex_identity_fingerprint_follows_account_not_token() {
+        let home = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
+        let key = SubscriptionKey::new("codex-cli", "openai-codex", home.path().to_string_lossy());
+        let identity = |account: &str, token: &str| {
+            std::fs::write(
+                home.path().join("auth.json"),
+                serde_json::json!({"tokens": {"account_id": account, "access_token": token}})
+                    .to_string(),
+            )
+            .unwrap();
+            CodexCli.identity_fingerprint(&key)
+        };
+        assert_eq!(
+            [
+                identity("fixture-account", "token-1"),
+                identity("fixture-account", "token-2"),
+                identity("other-account", "token-2"),
+            ],
+            [
+                Some(
+                    "sha256:57042bf671688b138f98d18a130e1509c9b1f004912e6857102f131ec2ee4982"
+                        .into()
+                ),
+                Some(
+                    "sha256:57042bf671688b138f98d18a130e1509c9b1f004912e6857102f131ec2ee4982"
+                        .into()
+                ),
+                Some(codex_account_fingerprint("other-account")),
+            ]
         );
     }
 

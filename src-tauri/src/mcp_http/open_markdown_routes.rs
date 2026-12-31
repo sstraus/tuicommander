@@ -38,7 +38,7 @@ pub(super) async fn get_tabs(
     }
 }
 
-/// Publication is a local desktop operation; remote clients can only read the scoped list.
+/// Publication is a local desktop operation; remote clients read the scoped list and request desktop-decided closes.
 pub(super) async fn put_tabs(
     State(state): State<Arc<AppState>>,
     caller: CallerAuthority,
@@ -48,6 +48,43 @@ pub(super) async fn put_tabs(
         return error.into_response();
     }
     super::json_result(open_markdown_tabs::publish(&state, body.tabs))
+}
+
+#[derive(Deserialize)]
+pub(super) struct CloseBody {
+    cwd: String,
+    id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ResolveBody {
+    request_id: String,
+    reason: Option<String>,
+}
+
+pub(super) async fn close_tab(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CloseBody>,
+) -> Response {
+    if let Err(error) = super::validate_repo_path(&body.cwd) {
+        return error.into_response();
+    }
+    super::json_result(open_markdown_tabs::close::request(state, body.cwd, body.id).await)
+}
+
+pub(super) async fn resolve_close(
+    State(state): State<Arc<AppState>>,
+    caller: CallerAuthority,
+    Json(body): Json<ResolveBody>,
+) -> Response {
+    if let Err(error) = caller.require_loopback() {
+        return error.into_response();
+    }
+    super::json_result(open_markdown_tabs::close::resolve(
+        &state,
+        body.request_id,
+        body.reason,
+    ))
 }
 
 #[cfg(test)]
@@ -137,7 +174,7 @@ mod tests {
                 let tabs: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(
                     tabs,
-                    serde_json::json!([{"id":"visible","title":"guide.md","relative_path":"docs/guide.md","absolute_path":"/repo/docs/guide.md","fs_root":"/repo"}])
+                    serde_json::json!([{"id":"visible","title":"guide.md","relative_path":"docs/guide.md","folder":"docs","absolute_path":"/repo/docs/guide.md","fs_root":"/repo"}])
                 );
             }
         }

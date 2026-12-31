@@ -9,11 +9,13 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(super) static HANDLE: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
 pub(super) enum Command {
+    Questions {
+        notices: Vec<(crate::boss_attention::AttentionItem, String)>,
+    },
     WorkflowNotice {
         store: crate::workflows::RunStore,
         run: String,
         sequence: i64,
-        reason: String,
     },
     Workflow {
         bot: String,
@@ -62,6 +64,7 @@ pub(super) struct Runtime {
     pub(super) sender_limits: std::collections::HashMap<String, tokio::time::Instant>,
     pub adapter_sid: String,
     pub(super) registration: Option<super::registration::Registration>,
+    pub(super) kept: super::kept::Kept,
     /// Quiet period after a draft-refresh alert; a failing refresh retries every tick.
     refresh_alert_until: Option<tokio::time::Instant>,
 }
@@ -75,6 +78,7 @@ impl Runtime {
         let config_watch = super::config::WatchedConfig::new(paths.clone())?;
         let mut outbound = Outbound::new(paths.clone(), BotApi::new(paths)?);
         outbound.recent = state.telegram_recent.clone();
+        let kept = super::kept::Kept::load(&state);
         Ok(Self {
             state,
             config,
@@ -86,6 +90,7 @@ impl Runtime {
             sender_limits: Default::default(),
             adapter_sid,
             registration: None,
+            kept,
             refresh_alert_until: None,
         })
     }
@@ -214,8 +219,8 @@ impl Runtime {
             }
             Input::Send { text, buttons } => {
                 let chat = self.destination()?;
-                if self.recipient_peer().as_deref() == Some(caller) {
-                    self.send_buttons(chat, &text, buttons).await
+                let sent = if self.recipient_peer().as_deref() == Some(caller) {
+                    self.send_buttons(chat, &text, buttons).await?
                 } else {
                     if !buttons.is_empty() {
                         return Err(Error::NonOwnerButtons);
@@ -228,8 +233,10 @@ impl Runtime {
                         .outbound
                         .send_tagged(chat, &text, None, &prefix)
                         .await?;
-                    Ok(json!({"message_ids":ids}))
-                }
+                    json!({"message_ids":ids})
+                };
+                self.remember_sender(caller);
+                Ok(sent)
             }
         }
     }
@@ -249,27 +256,27 @@ impl Runtime {
                 self.pending.pop_front();
             }
             self.pending.push_back((mail.id.clone(), chat));
-            if self.requests.len() >= crate::state::AGENT_INBOX_CAPACITY {
-                self.requests.pop_front();
+            if self.requests.len() >= crate::state::AGENT_INBOX_CAPACITY
+                && let Some(oldest) = self.requests.pop_front()
+                && oldest.read.is_none()
+                && oldest.completed.is_none()
+            {
+                // Its inbox entry is evicted too; an untracked row would never go.
+                self.forget_kept(&oldest.id);
             }
-            let cursor = self
-                .state
-                .agent_inbox
-                .get(&mail.recipient)
-                .and_then(|inbox| {
-                    inbox
-                        .iter()
-                        .find(|entry| entry.id == mail.id)
-                        .map(|entry| entry.timestamp)
-                })
-                .unwrap_or(u64::MAX);
+            let peer = &mail.recipient;
+            let name = self.state.peer_agents.get(peer).map(|p| p.name.clone());
+            // Resolved now: the links of an agent go when it ends.
+            let coordinator =
+                crate::mcp_http::mcp_transport_peer::coordinator_of(&self.state, peer).ok();
             self.requests.push_back(super::streaming::Request {
                 id: mail.id,
                 chat,
                 message: envelope["message_id"].as_i64(),
                 peer: mail.recipient.clone(),
+                name: name.unwrap_or_else(|| mail.recipient.clone()),
+                coordinator,
                 recipient,
-                cursor,
                 turn: None,
                 final_error: None,
                 final_epoch: None,
@@ -293,8 +300,7 @@ impl Runtime {
         if !self.enabled() {
             return Err(Error::Config);
         }
-        let mut envelope: Value =
-            serde_json::from_str(&mail.content).map_err(|_| Error::Protocol)?;
+        let envelope: Value = serde_json::from_str(&mail.content).map_err(|_| Error::Protocol)?;
         let chat = envelope["chat_id"]
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
@@ -308,8 +314,14 @@ impl Runtime {
             );
             return Ok(json!({"accepted":false}));
         }
+        if let Some(accepted) = self.question_reply(chat, &envelope).await {
+            return Ok(json!({"accepted":accepted}));
+        }
         if self.requests.iter().any(|request| request.id == mail.id) {
             return Ok(json!({"accepted":true}));
+        }
+        if self.kept.mail.iter().any(|kept| kept.id == mail.id) {
+            return Ok(json!({"accepted":false}));
         }
         let message = envelope["message_id"].as_i64().ok_or(Error::Protocol)?;
         let received = self
@@ -318,62 +330,29 @@ impl Runtime {
             .await
             .is_ok_and(|result| result == Value::Bool(true));
         self.stage("received");
-        let direct = self.reply_recipient(&envelope);
-        let fallback_target = direct
-            .is_none()
-            .then(|| self.reply_target(&envelope))
-            .flatten();
-        if let Some(target) = &fallback_target {
-            envelope["reply_to_agent"] =
-                serde_json::to_value(target).map_err(|_| Error::Protocol)?;
-            mail.content = serde_json::to_string(&envelope).map_err(|_| Error::Protocol)?;
-        }
-        let text = envelope["text"].as_str();
-        let Some(peer) = direct.or_else(|| self.recipient_peer()) else {
-            self.state
-                .telegram_recent
-                .lock()
-                .record("in", "message", "dropped: no agent", text);
-            let notice = fallback_target.as_ref().map_or_else(
-                || "No agent is listening. Ask an agent in TUICommander to register for Telegram.".to_owned(),
-                |target| format!("Agent {} is not available. No agent is listening. Ask an agent in TUICommander to register for Telegram.", target.label()),
-            );
-            self.outbound.send(chat, &notice, None).await?;
+        // Older messages first, when their agent returned since the last tick.
+        self.deliver_kept().await;
+        let quoted = match self.reply_recipient(&envelope) {
+            Some(_) => None,
+            None => self.reply_target(&envelope),
+        };
+        let last = self.kept.last_sender.as_ref();
+        let last = last.map(|last| last.peer.clone()).unwrap_or_default();
+        let Some(peer) = self.route(&envelope, &last) else {
+            let text = envelope["text"].as_str();
+            self.keep(mail, chat, quoted, text).await?;
             return Ok(json!({"accepted":false}));
         };
-        let fallback_notice = fallback_target.as_ref().map(|target| {
-            let name = self
-                .state
-                .peer_agents
-                .get(&peer)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| peer.clone());
-            format!(
-                "Agent {} is not available. Reply delivered to \"{name}\" ({}).",
+        mail.recipient = peer.clone();
+        let delivery = self.hand_over(mail, envelope, received).await?;
+        // Two live agents can share the quoted name; the quoted address tells them apart.
+        let address = self.sender_address(&peer);
+        if let Some(target) = quoted.filter(|target| target.alias.as_ref() != Some(&address)) {
+            let notice = format!(
+                "Agent {} is not available. Reply delivered to {}.",
                 target.label(),
-                self.sender_address(&peer)
-            )
-        });
-        mail.recipient = peer;
-        // Subscribe before delivery: ACP may wake as soon as the mail is stored.
-        let recipient = super::streaming::Recipient::capture(&self.state, &mail.recipient);
-        let result = super::native::offer(&self.state, &self.adapter_sid, &mail).await;
-        self.state.telegram_recent.lock().record(
-            "in",
-            "message",
-            result
-                .as_ref()
-                .map(|_| "delivered".into())
-                .unwrap_or_else(|error| format!("failed: {error}")),
-            text,
-        );
-        let delivery = result?;
-        let id = mail.id.clone();
-        let accepted = self.track(mail, recipient)?;
-        if let Some(request) = self.requests.iter_mut().find(|r| r.id == id) {
-            request.reaction_sent = received.then_some(0);
-        }
-        if let Some(notice) = fallback_notice {
+                self.receiver(&peer)
+            );
             // Mail is already accepted. A failed acknowledgement must not reoffer it.
             if let Err(error) = self.outbound.send(chat, &notice, None).await {
                 alert(&self.state, error);
@@ -383,7 +362,7 @@ impl Runtime {
         if delivery["delivery_path"] == "inbox_only" {
             self.stage("queued");
         }
-        Ok(accepted)
+        Ok(json!({"accepted":true}))
     }
     pub async fn update(&mut self, value: Value) -> Result<Value, Error> {
         self.retire_registration();
@@ -481,8 +460,12 @@ impl Runtime {
             match self.destination() {
                 Ok(chat) => {
                     self.callbacks.clear();
-                    if let Err(error) = self.outbound.send(chat, &text, None).await {
-                        alert(&self.state, error);
+                    match self.outbound.send(chat, &text, None).await {
+                        Ok(_) => {
+                            let peer = self.recipient_peer().unwrap_or_default();
+                            self.remember_sender(&peer);
+                        }
+                        Err(error) => alert(&self.state, error),
                     }
                 }
                 Err(error) => alert(&self.state, error),
@@ -507,6 +490,7 @@ impl Runtime {
             self.outbound.active = None;
             return;
         }
+        self.deliver_kept().await;
         self.stream_tick().await;
         match self.outbound.refresh().await {
             Ok(()) => self.refresh_alert_until = None,
@@ -538,8 +522,12 @@ impl Runtime {
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { break; };
-                    if let Command::WorkflowNotice { store, run, sequence, reason } = command {
-                        self.workflow_notice(&store, &run, sequence, &reason).await;
+                    if let Command::WorkflowNotice { store, run, sequence } = command {
+                        self.workflow_notice(&store, &run, sequence).await;
+                        continue;
+                    }
+                    if let Command::Questions { notices } = command {
+                        if let Err(error) = self.question_notices(notices).await { tracing::warn!(source="telegram", %error, "Question notice pending"); }
                         continue;
                     }
                     if let Command::Automation { store, run, text } = command {
@@ -547,7 +535,7 @@ impl Runtime {
                         continue;
                     }
                     let (reply,result) = match command {
-                        Command::Automation { .. } | Command::WorkflowNotice { .. } => unreachable!(),
+                        Command::Automation { .. } | Command::WorkflowNotice { .. } | Command::Questions { .. } => unreachable!(),
                         Command::Workflow { bot, operation, request, notification_run, reply } => (reply, self.workflow(&bot, operation, request, &notification_run).await),
                         Command::Tool { caller,sid,input,reply } => (reply,self.tool(&caller,&sid,input).await),
                         Command::Deliver { mail,reply } => (reply,self.deliver(mail).await),
@@ -595,6 +583,7 @@ pub(super) fn alert(state: &AppState, error: Error) {
         urgency: "normal".into(),
         origin_repo_path: None,
         origin_session_id: None,
+        question_id: None,
     });
     tracing::error!(source="telegram",error=%error,"Telegram adapter unavailable; inspect daemon logs");
 }

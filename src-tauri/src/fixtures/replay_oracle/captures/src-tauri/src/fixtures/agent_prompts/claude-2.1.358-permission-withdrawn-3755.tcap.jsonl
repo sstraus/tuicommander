@@ -1,0 +1,16 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-2.1.358-permission-withdrawn-3755.tcap","agent":"claude","geometry":[40,120]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":3,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":6,"event":{"type":"status-line","task_name":"Warping","full_line":"· Warping…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":6,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":6,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":12,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":27,"event":{"type":"agent-block","action":"start","line":12,"_turn_epoch":0}}
+{"record":29,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":29,"event":{"type":"choice-prompt","title":"Do you want to proceed?","options":[{"key":"1","label":"Yes","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and switch to auto mode · auto mode handles these prompts for you","highlighted":false,"destructive":false},{"key":"3","label":"No","highlighted":false,"destructive":true}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":29,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you want to proceed?","confident":true,"last_question":null,"choice_sig":"Do you want to proceed?|1,2,3","fullscreen":false}}
+{"record":31,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":32,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":32,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":74,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"ring_len":14398}

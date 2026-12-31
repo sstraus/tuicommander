@@ -177,6 +177,7 @@ export const PrActionButtons: Component<PrActionButtonsProps> = (props) => {
 							aria-label={t("prDetail.requestChangesBody", "Review summary")}
 							placeholder={t("prDetail.requestChangesBody", "Review summary")}
 							value={body()}
+							readOnly={busy()}
 							onInput={(event) => setBody(event.currentTarget.value)}
 						/>
 						<Button size="compact" type="submit" disabled={busy() || !body().trim()}>

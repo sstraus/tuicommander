@@ -1,0 +1,109 @@
+[
+  {
+    "toolCall": {
+      "toolCallId": "01a2c67f-c7ba-74a6-a464-f077d2d3c02e",
+      "name": "call_tool",
+      "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:c8a8581d910061e1ef3daa399000719b1d312866fb849e355b4e1354deccf24c) on its own\n- invoke tuicommander/call_tool (sha256:c8a8581d910061e1ef3daa399000719b1d312866fb849e355b4e1354deccf24c) over acp:tuicommander\n- invoke tuicommander/get_tool_schema (sha256:a2e2306f4d6283083557d091ba052f054a4b7c970cf5e3bedd863c51c7862605) over acp:tuicommander\n- invoke tuicommander/repo (sha256:584e7600815c4c752e42f8f3c00aa4bf1597f13bb08ed5de443b33097e1a1751) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/get_tool_schema)\nRemembered rule: tool(tuicommander/repo)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+      "rawInput": {
+        "tool_name": "repo",
+        "arguments": {
+          "action": "list"
+        }
+      },
+      "_meta": {
+        "it.straus.ego/mcpTool": {
+          "server": "tuicommander",
+          "tool": "call_tool"
+        }
+      }
+    },
+    "expected": "repo.list"
+  },
+  {
+    "toolCall": {
+      "toolCallId": "01a2c67f-d160-70e0-9c5c-c14d16a0a93c",
+      "name": "call_tool",
+      "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:0a8fdfb516d211fc3bfd42e2eeda60030831f9a5f00b17e55b9a99fe9690c850) on its own\n- invoke tuicommander/call_tool (sha256:0a8fdfb516d211fc3bfd42e2eeda60030831f9a5f00b17e55b9a99fe9690c850) over acp:tuicommander\n- invoke tuicommander/get_tool_schema (sha256:319df5273b4bfd172b1af9a29fc48578eea8960a428b47c6813f615c6f5d848b) over acp:tuicommander\n- invoke tuicommander/repo_work_item (sha256:9f1a0a8e76392866a554e7585e9c38219f27148a0f90a0d23ac5ceb224541149) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/get_tool_schema)\nRemembered rule: tool(tuicommander/repo_work_item)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+      "rawInput": {
+        "tool_name": "repo_work_item",
+        "arguments": {
+          "url": "https://github.com/sstraus/tuicommander-e2e-test/issues/93"
+        }
+      },
+      "_meta": {
+        "it.straus.ego/mcpTool": {
+          "server": "tuicommander",
+          "tool": "call_tool"
+        }
+      }
+    },
+    "expected": "repo.work_item"
+  },
+  {
+    "toolCall": {
+      "toolCallId": "01a2c67f-e726-77c3-9df9-bf82f3320d67",
+      "name": "call_tool",
+      "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:d071dc2d1d286d43b037cae079c43510b1a3f9b05b44614101bbc47f361f7774) on its own\n- invoke tuicommander/call_tool (sha256:d071dc2d1d286d43b037cae079c43510b1a3f9b05b44614101bbc47f361f7774) over acp:tuicommander\n- invoke tuicommander/get_tool_schema (sha256:6c60e6bb77630557d0607c2adb41b049f7b9b88fefd093a0561b494d72660b4a) over acp:tuicommander\n- invoke tuicommander/story (sha256:a9c16d9fde03dea2c88b59f0bd5fe081b74d940485e9ea8a96be0d93d6fbf9d4) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/get_tool_schema)\nRemembered rule: tool(tuicommander/story)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+      "rawInput": {
+        "tool_name": "story",
+        "arguments": {
+          "action": "project_story_view",
+          "path": "/Users/stefano.straus/Gits/.tmp/github-e2e-c23-1230/plan/tally",
+          "filter": {
+            "visibility": "all"
+          }
+        }
+      },
+      "_meta": {
+        "it.straus.ego/mcpTool": {
+          "server": "tuicommander",
+          "tool": "call_tool"
+        }
+      }
+    },
+    "expected": "story.project_story_view"
+  },
+  {
+    "toolCall": {
+      "toolCallId": "01a2c680-23bd-7301-95b1-8b6bd336e5fe",
+      "name": "call_tool",
+      "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:ecb3fa5811c947565c4361e87a15f04b042c36f491bff763d18f0347ee2b4bfa) on its own\n- invoke tuicommander/call_tool (sha256:ecb3fa5811c947565c4361e87a15f04b042c36f491bff763d18f0347ee2b4bfa) over acp:tuicommander\n- invoke tuicommander/story (sha256:58e9bf9825ea9c599af96e5063932bcdcdab8fa0fbf15fb2e545d0b7634364d8) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/story)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+      "rawInput": {
+        "tool_name": "story",
+        "arguments": {
+          "action": "list_plans",
+          "path": "/Users/stefano.straus/Gits/.tmp/github-e2e-c23-1230/plan/tally"
+        }
+      },
+      "_meta": {
+        "it.straus.ego/mcpTool": {
+          "server": "tuicommander",
+          "tool": "call_tool"
+        }
+      }
+    },
+    "expected": "story.list_plans"
+  },
+  {
+    "toolCall": {
+      "toolCallId": "01a2c680-3b1e-740d-938b-a5440a2555b7",
+      "name": "call_tool",
+      "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:b4a90f9fe6634c7de41948b16fbcbd9bb79b9f2ad7d8bae039dc4cab65a72c50) on its own\n- invoke tuicommander/call_tool (sha256:b4a90f9fe6634c7de41948b16fbcbd9bb79b9f2ad7d8bae039dc4cab65a72c50) over acp:tuicommander\n- invoke tuicommander/story (sha256:59dea866e5e6511f0bfaab1d0532eee57a53a508930c0189359feaead71efc6f) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/story)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+      "rawInput": {
+        "tool_name": "story",
+        "arguments": {
+          "action": "create_plan",
+          "path": "/Users/stefano.straus/Gits/.tmp/github-e2e-c23-1230/plan/tally",
+          "title": "Issue #93: Add sum for space-separated numbers"
+        }
+      },
+      "_meta": {
+        "it.straus.ego/mcpTool": {
+          "server": "tuicommander",
+          "tool": "call_tool"
+        }
+      }
+    },
+    "expected": "story.create_plan"
+  }
+]

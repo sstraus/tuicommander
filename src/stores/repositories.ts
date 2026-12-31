@@ -9,6 +9,7 @@ import { setRepoConnectionLookup } from "../transportRuntime";
 import type { SavedTerminal } from "../types";
 import { pathBasename, pathStartsWith, pathStripPrefix } from "../utils/pathUtils";
 import { markPerf } from "../utils/perfTrace";
+import { findRepoGroup } from "../utils/repoColorRule";
 import { type RepoOwner, resolveRepoOwnerIn, sameDir } from "../utils/repoOwnership";
 import { appLogger } from "./appLogger";
 import { makeBranchKey } from "./tabManager";
@@ -1304,24 +1305,17 @@ function createRepositoriesStore() {
 			}
 		},
 
-		/** Remove terminal from branch */
+		/** Remove terminal from branch. Used by a move as well as a close, so the saved
+		 *  record stays: `utils/savedTabs.ts` decides when it leaves. */
 		removeTerminalFromWorkspace(repoPath: string, workspaceId: string, terminalId: string): void {
 			const branch = state.repositories[repoPath]?.workspaces[workspaceId];
 			appLogger.info("terminal", `removeTerminalFromWorkspace ${workspaceId} -= ${terminalId}`, {
 				before: branch?.terminals ? [...branch.terminals] : [],
 			});
 			terminalToRepo.delete(terminalId);
-			batch(() => {
-				setState("repositories", repoPath, "workspaces", workspaceId, "terminals", (t) =>
-					t.filter((id) => id !== terminalId),
-				);
-				// When last terminal is removed, clear stale savedTerminals so the periodic
-				// snapshot doesn't resurrect closed tabs on next branch click.
-				const updated = state.repositories[repoPath]?.workspaces[workspaceId];
-				if (updated && updated.terminals.length === 0 && updated.savedTerminals && updated.savedTerminals.length > 0) {
-					setState("repositories", repoPath, "workspaces", workspaceId, "savedTerminals", []);
-				}
-			});
+			setState("repositories", repoPath, "workspaces", workspaceId, "terminals", (t) =>
+				t.filter((id) => id !== terminalId),
+			);
 			save();
 			syncHotRepos(state.repositories);
 		},
@@ -1461,13 +1455,9 @@ function createRepositoriesStore() {
 					}
 					src.terminals = [];
 
-					// Transfer savedTerminals (only if target has none)
-					if (
-						src.savedTerminals &&
-						src.savedTerminals.length > 0 &&
-						(!tgt.savedTerminals || tgt.savedTerminals.length === 0)
-					) {
-						tgt.savedTerminals = src.savedTerminals;
+					// Transfer savedTerminals after the target's own
+					if (src.savedTerminals?.length) {
+						tgt.savedTerminals = [...(tgt.savedTerminals ?? []), ...src.savedTerminals];
 						src.savedTerminals = [];
 					}
 
@@ -1689,20 +1679,6 @@ function createRepositoriesStore() {
 			if (saveError !== undefined) throw saveError;
 		},
 
-		/** Clear savedTerminals from all workspaces (consume-once after restore) */
-		clearSavedTerminals(): void {
-			setState(
-				produce((s) => {
-					for (const repo of Object.values(s.repositories)) {
-						for (const branch of Object.values(repo.workspaces)) {
-							branch.savedTerminals = [];
-						}
-					}
-				}),
-			);
-			save();
-		},
-
 		/** Bump the revision counter for a repo (signals panels to re-fetch) */
 		bumpRevision(repoPath: string): void {
 			setState("revisions", repoPath, (n) => (n ?? 0) + 1);
@@ -1831,12 +1807,7 @@ function createRepositoriesStore() {
 
 		/** Find which group a repo belongs to (or undefined if ungrouped) */
 		getGroupForRepo(repoPath: string): RepoGroup | undefined {
-			// Direct lookup via group iteration with early return — O(groups) worst case
-			// instead of O(groups * repos_per_group) with Array.includes
-			for (const group of Object.values(state.groups)) {
-				if (group.repoOrder.indexOf(repoPath) !== -1) return group;
-			}
-			return undefined;
+			return findRepoGroup(repoPath, state.groups);
 		},
 
 		// ── Group reordering ──

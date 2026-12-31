@@ -1,0 +1,8 @@
+/* A native button starts without the frame, font and text size of the browser.
+ * One rule for desktop and phone; element specificity, so every class wins.
+ * `line-height` stays out: the phone body sets 22px and would make rows taller. */
+button {
+  border: 0;
+  font-family: inherit;
+  font-size: inherit;
+}

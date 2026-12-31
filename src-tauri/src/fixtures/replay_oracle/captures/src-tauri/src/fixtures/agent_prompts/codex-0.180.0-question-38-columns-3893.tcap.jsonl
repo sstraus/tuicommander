@@ -1,0 +1,32 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/codex-0.180.0-question-38-columns-3893.tcap","agent":"codex","geometry":[40,38]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":12,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":12,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":174,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":254,"event":{"type":"status-line","task_name":"Working","full_line":"• Working (4s • esc to interrupt)","time_info":"4s","token_info":null,"_turn_epoch":0}}
+{"record":344,"event":{"type":"user-input","content":"","line":21,"_turn_epoch":0}}
+{"record":686,"event":{"type":"intent","text":"Asking","_turn_epoch":0}}
+{"record":696,"event":{"type":"intent","text":"Asking for the table size","title":"Table size","_turn_epoch":0}}
+{"record":827,"event":{"type":"status-line","task_name":"Filt","full_line":"• Filt                           (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":829,"event":{"type":"status-line","task_name":"Filte","full_line":"• Filte                          (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":831,"event":{"type":"status-line","task_name":"Filteri","full_line":"• Filteri                        (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":834,"event":{"type":"status-line","task_name":"Filtering","full_line":"• Filtering                      (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":838,"event":{"type":"status-line","task_name":"Filtering to","full_line":"• Filtering to                   (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":840,"event":{"type":"status-line","task_name":"Filtering too","full_line":"• Filtering too                  (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":842,"event":{"type":"status-line","task_name":"Filtering tools","full_line":"• Filtering tools                (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":844,"event":{"type":"status-line","task_name":"Filtering tools w","full_line":"• Filtering tools w              (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":847,"event":{"type":"status-line","task_name":"Filtering tools wi","full_line":"• Filtering tools wi             (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":849,"event":{"type":"status-line","task_name":"Filtering tools with","full_line":"• Filtering tools with           (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":851,"event":{"type":"status-line","task_name":"Filtering tools with A","full_line":"• Filtering tools with A         (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":853,"event":{"type":"status-line","task_name":"Filtering tools with AL","full_line":"• Filtering tools with AL        (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":854,"event":{"type":"status-line","task_name":"Filtering tools with ALL_","full_line":"• Filtering tools with ALL_      (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":856,"event":{"type":"status-line","task_name":"Filtering tools with ALL_T","full_line":"• Filtering tools with ALL_T     (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":858,"event":{"type":"status-line","task_name":"Filtering tools with ALL_TOO","full_line":"• Filtering tools with ALL_TOO   (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":860,"event":{"type":"status-line","task_name":"Filtering tools with ALL_TOOLS","full_line":"• Filtering tools with ALL_TOOLS (14s…","time_info":"14s","token_info":null,"_turn_epoch":0}}
+{"record":1062,"event":{"type":"question","prompt_text":"| Ask me one question with your native question... | kids","confident":true,"_turn_epoch":0}}
+{"record":1062,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"| Ask me one question with your native question... | kids","confident":true,"last_question":"| Ask me one question with your native question... | kids","choice_sig":null,"fullscreen":false}}
+{"record":1063,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":1063,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":1067,"event":{"type":"choice-prompt","title":"Which size do you want for the new table in the dining room?","options":[{"key":"1","label":"Small","highlighted":true,"destructive":false,"hint":"Choose a compact table."},{"key":"2","label":"Large","highlighted":false,"destructive":false,"hint":"Choose a larger table."},{"key":"3","label":"None of the above","highlighted":false,"destructive":false,"hint":"Optionally, add details in notes (tab)"}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":1067,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which size do you want for the new table in the dining room?","confident":true,"last_question":"","choice_sig":"Which size do you want for the new table in the dining room?|1,2,3","fullscreen":false}}
+{"ring_len":68444}

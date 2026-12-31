@@ -108,16 +108,16 @@ test:
 # Agent desktop checks never use make dev/test or the daily executable.
 # Dedicated variables ignore inherited TUIC_* values; defaults cannot leak to dev.
 AGENT_TEST_INSTANCE?=agent-test
-AGENT_TEST_PORT?=19876
+AGENT_TEST_PORT?=
 AGENT_TEST_DRY_RUN?=0
 AGENT_TEST_SPEECH_OUTPUT?=0
 AGENT_TEST_REUSE_BUILD_SHA256?=
 agent-test: export AGENT_TEST_EGO_EXECUTABLE := $(value AGENT_TEST_EGO_EXECUTABLE)
 agent-test:
-	@python3 -B scripts/agent-test.py start --instance "$(AGENT_TEST_INSTANCE)" --port "$(AGENT_TEST_PORT)" $(if $(filter 1,$(AGENT_TEST_DRY_RUN)),--dry-run,) $(if $(filter 1,$(AGENT_TEST_SPEECH_OUTPUT)),--speech-output,) $(if $(AGENT_TEST_REUSE_BUILD_SHA256),--reuse-build-sha256 "$(AGENT_TEST_REUSE_BUILD_SHA256)",) $${AGENT_TEST_EGO_EXECUTABLE:+--ego-executable "$$AGENT_TEST_EGO_EXECUTABLE"}
+	@python3 -B scripts/agent-test.py start --instance "$(AGENT_TEST_INSTANCE)" $(if $(AGENT_TEST_PORT),--port "$(AGENT_TEST_PORT)",) $(if $(filter 1,$(AGENT_TEST_DRY_RUN)),--dry-run,) $(if $(filter 1,$(AGENT_TEST_SPEECH_OUTPUT)),--speech-output,) $(if $(AGENT_TEST_REUSE_BUILD_SHA256),--reuse-build-sha256 "$(AGENT_TEST_REUSE_BUILD_SHA256)",) $${AGENT_TEST_EGO_EXECUTABLE:+--ego-executable "$$AGENT_TEST_EGO_EXECUTABLE"}
 
 agent-test-stop:
-	@python3 -B scripts/agent-test.py stop --instance "$(AGENT_TEST_INSTANCE)" --port "$(AGENT_TEST_PORT)"
+	@python3 -B scripts/agent-test.py stop --instance "$(AGENT_TEST_INSTANCE)" $(if $(AGENT_TEST_PORT),--port "$(AGENT_TEST_PORT)",)
 
 # Black-box workflow E2E against a RUNNING `make agent-test` instance (never :9876/:14319).
 workflow-e2e:
@@ -263,6 +263,13 @@ bump:
 release-notes:
 	@if [ -z "$(V)" ]; then echo "ERROR: specify version with V=x.y.z" && exit 1; fi; \
 	./scripts/generate-release-notes.sh $(V)
+
+# Cheap release regressions, not another full master validation.
+# frontend: bundle budgets + source policy; native: plugin path fixtures + EOF.
+RELEASE_FAST_PHASE ?= all
+.PHONY: release-fast
+release-fast:
+	@bash scripts/release-fast.sh "$(RELEASE_FAST_PHASE)"
 
 # Prepare, check, publish, or tag an exact public snapshot.
 github-release:

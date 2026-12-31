@@ -112,8 +112,8 @@ export async function verifyAndBuildResumeCommand(
 }
 
 /** The resume command plus whether the agent's own storage confirmed the session id.
- *  `verified` is false for the static fallback (`--continue`), which resumes whatever
- *  the agent considers latest and so must not be typed without the user's click. */
+ *  `verified` is false without a confirmed id. The command then opens the agent's list,
+ *  its latest conversation or no conversation, so it must not be typed without the user's click. */
 export async function resolveAgentResume(
 	agentType: AgentType,
 	cwd: string | null,

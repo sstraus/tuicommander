@@ -2,12 +2,14 @@ import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { listen } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ActivityDashboard } from "../components/ActivityDashboard/ActivityDashboard";
+import { AgentsTab } from "../components/InboxPanel/AgentsTab";
 import { AgentsSection } from "../components/Sidebar/AgentsSection";
-import { activityDashboardStore } from "../stores/activityDashboard";
 import { activityStore } from "../stores/activityStore";
 import { agentsSection } from "../stores/agentsSection";
+import { aiChatRequestNavigation } from "../stores/aiChatRequestNavigation";
 import { appLogger } from "../stores/appLogger";
+import { inboxStore } from "../stores/inbox";
+import { mdTabsStore } from "../stores/mdTabs";
 import { storiesUi } from "../stores/storiesUi";
 import { toastsStore } from "../stores/toasts";
 import { uiStore } from "../stores/ui";
@@ -40,7 +42,6 @@ afterEach(() => {
 	cleanup();
 	agentsSection._testStopTracking();
 	uiStore._testCancelPendingSave();
-	activityDashboardStore.close();
 	storiesUi.close();
 	activityStore.clearAll();
 	waitingItemsStore._resetForTest();
@@ -87,19 +88,6 @@ it("aligns the Inbox entry with the Agents header and indents the waiting rows",
 	}
 });
 
-// Catches: the section is still mounted in the dashboard.
-it("attention_section_absent_from_activity_dashboard", async () => {
-	snapshot.health = [
-		{ sessionId: "w", connectionId: null, name: "worker", kind: "Failed", reason: "The agent reported a failure." },
-	];
-	render(() => <ActivityDashboard embedded terminals={() => []} />);
-	await fireEvent.click(await screen.findByRole("button", { name: "1 agent blocked" }));
-	expect(screen.getByText(/worker · Failed/)).toBeInTheDocument();
-	expect(screen.queryByText("Review the layout")).not.toBeInTheDocument();
-	expect(screen.queryByRole("region", { name: /needs|waiting/i })).not.toBeInTheDocument();
-	expect(screen.queryByRole("button", { name: "Open Plans and Stories" })).not.toBeInTheDocument();
-});
-
 // Catches: the section row does not lead to the item's story in Plans and Stories.
 it("section_row_reveals_the_story", async () => {
 	render(() => <AgentsSection onShowPrDetail={() => {}} />);
@@ -107,6 +95,69 @@ it("section_row_reveals_the_story", async () => {
 	expect(storiesUi.visible()).toBe(true);
 	expect(storiesUi.project()).toBe("/reviewed-project");
 	expect(storiesUi.takeTarget("/reviewed-project")).toMatchObject({ planId: "p1", storyId: "s1" });
+});
+
+const bot = { id: "bot-1", name: "Archie" };
+const botRow = { ...manualCheck, project: "", planId: null, story: null, title: "Archie › Needs you", bot };
+const ticket = {
+	id: "q1",
+	botId: bot.id,
+	sessionId: "s",
+	question: "Which separator?",
+	answer: null,
+	delivered: false,
+	createdMs: 1,
+	answeredMs: null,
+};
+const acpTarget = { type: "acp", connectionId: "c", sessionId: "s", requestId: "r" };
+
+// Catches: a click on a request of a bot opens nothing, or a click on another row opens a bot.
+it.each([
+	["a bot request", { ...botRow, id: "bot:1", kind: "bot" }, true],
+	[
+		"a bot question",
+		{ ...botRow, id: "bot-question:1", kind: "question_ticket", target: { type: "question", ticket } },
+		true,
+	],
+	[
+		"a delivery permission",
+		{
+			...botRow,
+			id: "bot-question:2",
+			project: "/p",
+			kind: "question_ticket",
+			target: { type: "question", ticket: { ...ticket, delivery: { project: "/p", revision: 1 } } },
+		},
+		false,
+	],
+	[
+		"a permission of AI Chat",
+		{ ...botRow, id: "acp:1", kind: "acp_permission", bot: undefined, target: acpTarget },
+		false,
+	],
+	["a permission of a bot program", { ...botRow, id: "acp:3", kind: "acp_permission", target: acpTarget }, true],
+	["a question of a bot program", { ...botRow, id: "acp:2", kind: "acp_question", target: acpTarget }, false],
+])("a click on %s opens the right source in the sidebar and the Inbox", async (_name, item, opensBot) => {
+	snapshot.items = [item];
+	const openBot = vi.spyOn(mdTabsStore, "addBot").mockReturnValue("tab");
+	const openChat = vi.spyOn(aiChatRequestNavigation, "open").mockImplementation(() => {});
+	try {
+		render(() => <AgentsSection onShowPrDetail={() => {}} />);
+		const row = await screen.findByTestId("agents-waiting-row");
+		const inbox = () => inboxStore.entries().find((entry) => entry.waiting?.id === item.id);
+		for (const click of [() => fireEvent.click(row), () => inbox()?.open?.()]) {
+			openBot.mockClear();
+			openChat.mockClear();
+			storiesUi.close();
+			await click();
+			expect(openBot.mock.calls).toEqual(opensBot ? [["bot-1", "Archie"]] : []);
+			expect(openChat).toHaveBeenCalledTimes(!opensBot && item.kind.startsWith("acp") ? 1 : 0);
+			expect(storiesUi.visible()).toBe(!opensBot && item.kind === "question_ticket");
+		}
+	} finally {
+		openBot.mockRestore();
+		openChat.mockRestore();
+	}
 });
 
 // Catches: Accept and Decline sending conflicting answers while the first RPC is pending.
@@ -168,36 +219,13 @@ it("refresh_failure_replaces_cached_health_with_an_explicit_error", async () => 
 			warnings: [],
 		};
 	});
-	render(() => <ActivityDashboard embedded terminals={() => []} />);
-	await fireEvent.click(await screen.findByRole("button", { name: "1 agent blocked" }));
-	expect(screen.getByText(/worker · Failed/)).toBeInTheDocument();
-	expect(screen.getByText("Session unavailable")).toBeInTheDocument();
-	expect(screen.queryByRole("button", { name: "Continue here" })).not.toBeInTheDocument();
+	render(() => <AgentsTab />);
+	expect(await screen.findByText("No active terminals")).toBeInTheDocument();
+	expect(screen.queryByText("Agent health is unavailable")).not.toBeInTheDocument();
 	failed = true;
 	await emitChanged();
 	expect(await screen.findByRole("status")).toHaveTextContent("Agent health is unavailable");
-	expect(screen.queryByText(/worker · Failed/)).not.toBeInTheDocument();
 	failed = false;
 	await fireEvent.click(screen.getByRole("button", { name: "Refresh health" }));
-	expect(await screen.findByText(/worker · Failed/)).toBeInTheDocument();
-	expect(screen.queryByText("Agent health is unavailable")).not.toBeInTheDocument();
-});
-
-// The Agents fold hides the rows, but the count and Inbox toggle remain available.
-it("keeps the Needs you count and Inbox toggle when Agents is folded", async () => {
-	render(() => <AgentsSection onShowPrDetail={() => {}} />);
-	await screen.findByRole("button", { name: /Review the layout/ });
-	const section = screen.getByTestId("agents-section-toggle");
-	const label = screen.getByTestId("agents-inbox-entry");
-	await fireEvent.click(section);
-	expect(screen.queryByRole("button", { name: /Review the layout/ })).toBeNull();
-	expect(label).toHaveTextContent(/^Needs you\s*1$/);
-	expect(label).toHaveAttribute("aria-expanded", "false");
-	await fireEvent.click(label);
-	expect(label).toHaveAttribute("aria-expanded", "true");
-	expect(section).toHaveAttribute("aria-expanded", "false");
-	await fireEvent.click(label);
-	expect(label).toHaveAttribute("aria-expanded", "false");
-	await fireEvent.click(section);
-	expect(await screen.findByRole("button", { name: /Review the layout/ })).toBeInTheDocument();
+	await waitFor(() => expect(screen.queryByText("Agent health is unavailable")).not.toBeInTheDocument());
 });

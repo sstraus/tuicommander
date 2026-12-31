@@ -14,7 +14,11 @@ use axum::{
 use serde_json::{Value, json};
 
 use super::guards::CallerAuthority;
-use crate::{AppState, mail_subscriptions};
+use crate::{
+    AppState,
+    bots::runtime::{BotRuntime, detached},
+    mail_subscriptions,
+};
 
 fn peer(
     state: &AppState,
@@ -78,7 +82,9 @@ pub(super) async fn webhook(
         return reply.into_response();
     }
     let reply = if let Some(id) = to.strip_prefix("bot:") {
-        match crate::bots::runtime::BotRuntime::submit(&state, id.into(), body).await {
+        let bot = id.to_owned();
+        let submit = async move { BotRuntime::submit(&state, bot, body).await };
+        match detached(submit).await {
             Ok(turn) => serde_json::json!({"bot_id": id, "turn_id": turn}),
             Err(error) => serde_json::json!({"error": error}),
         }

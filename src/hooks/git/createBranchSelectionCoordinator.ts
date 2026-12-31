@@ -13,6 +13,7 @@ import { resolveAgentResume, verifyAndBuildResumeCommand } from "../../utils/age
 import { assignTabToActiveGroup } from "../../utils/paneTabAssign";
 import { markPerf } from "../../utils/perfTrace";
 import { randomUuid } from "../../utils/randomId";
+import { collectTerminalSnapshots, unrestoredTabs } from "../../utils/savedTabs";
 import { filterValidTerminals } from "../../utils/terminalFilter";
 import { disarmEagerResume, isEagerResumeArmed } from "../../utils/updateRestart";
 
@@ -111,12 +112,14 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 	/** Create terminals (no PTY yet) for the saved tabs of one workspace.
 	 *  `autoResume` is the post-update restart: resume commands are resolved BEFORE the
 	 *  terminals exist, so a tab whose session the agent confirmed gets its command as
-	 *  `pendingInitCommand` before its PTY is created and types it at first idle. */
+	 *  `pendingInitCommand` before its PTY is created and types it at first idle.
+	 *  `keepIds` gives each tab its saved id, so a pane that names it shows it. */
 	const restoreSavedTabs = async (
 		repoPath: string,
 		workspaceId: string,
 		tabs: SavedTerminal[],
 		autoResume: boolean,
+		keepIds = false,
 	): Promise<RestoredTab[]> => {
 		const resolutions = autoResume
 			? await Promise.all(
@@ -133,27 +136,41 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 					),
 				)
 			: null;
+		// The records stay saved until a live tab replaces them: a quit at any point of
+		// the restore must find them. Giving each one its identity first is what lets
+		// the open tab stand for it, so nothing is restored twice.
+		const identified = tabs.map((tab) => ({ ...tab, tuicSession: tab.tuicSession ?? randomUuid() }));
+		const saved = repositoriesStore.getWorkspace(repoPath, workspaceId)?.savedTerminals ?? [];
+		repositoriesStore.setWorkspace(repoPath, workspaceId, {
+			savedTerminals: [...saved.filter((record) => !tabs.includes(record)), ...identified],
+		});
 		// First pass: create all terminals synchronously (instant UI)
 		const restoredIds: RestoredTab[] = [];
-		for (const [index, terminal] of tabs.entries()) {
-			const id = terminalsStore.add({
-				sessionId: null,
-				fontSize: terminal.fontSize,
-				name: terminal.name,
-				cwd: terminal.cwd,
-				awaitingInput: null,
-				tuicSession: terminal.tuicSession ?? randomUuid(),
-				restoredIdentity: Boolean(terminal.tuicSession),
-				agentType: terminal.agentType ?? null,
-				agentSessionId: terminal.agentSessionId ?? null,
-				agentLaunchCommand: terminal.agentLaunchCommand ?? null,
-				// The address other agents already hold. Rust reserves it on
-				// PTY create and moves the repo counter past it, so the next
-				// fresh tab cannot be handed the same name.
-				alias: terminal.alias ?? null,
-			});
+		for (const [index, terminal] of identified.entries()) {
+			const id = terminalsStore.add(
+				{
+					sessionId: null,
+					fontSize: terminal.fontSize,
+					name: terminal.name,
+					nameIsCustom: terminal.nameIsCustom ?? false,
+					nameFromSpawn: terminal.nameFromSpawn ?? false,
+					cwd: terminal.cwd,
+					awaitingInput: null,
+					tuicSession: terminal.tuicSession,
+					parentSession: terminal.parentTuicSession ?? null,
+					restoredIdentity: Boolean(tabs[index].tuicSession),
+					agentType: terminal.agentType ?? null,
+					agentSessionId: terminal.agentSessionId ?? null,
+					agentLaunchCommand: terminal.agentLaunchCommand ?? null,
+					// The address other agents already hold. Rust reserves it on
+					// PTY create and moves the repo counter past it, so the next
+					// fresh tab cannot be handed the same name.
+					alias: terminal.alias ?? null,
+				},
+				keepIds ? terminal.frontendId : undefined,
+			);
 			// Restored without a PTY; the user resumes it.
-			if (terminal.suspended) terminalsStore.update(id, { suspended: true });
+			terminalsStore.update(id, terminal.suspended ? { suspended: true } : { resumePending: true });
 			// What the tab was doing before the restart. Carried purely so the
 			// resume banner and the Context bar can say it — the next `intent:`
 			// or user prompt overwrites both.
@@ -171,6 +188,8 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 			reconcileTerminalOwnership(id);
 			restoredIds.push({ id, terminal, resolution });
 		}
+		// Reconciliation may have moved a tab: save each under the workspace it is in now.
+		repositoriesStore.snapshotTerminals(collectTerminalSnapshots());
 		return restoredIds;
 	};
 
@@ -192,29 +211,43 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 								terminal.agentSessionId,
 								terminal.agentLaunchCommand,
 							);
-					if (resumeCmd) {
-						terminalsStore.update(id, {
-							pendingResumeCommand: resumeCmd,
-							agentSessionId: terminal.agentSessionId ?? null,
-						});
-					}
+					// A check that fails leaves the mark: it did not say that the agent is gone.
+					terminalsStore.update(
+						id,
+						resumeCmd
+							? { pendingResumeCommand: resumeCmd, agentSessionId: terminal.agentSessionId ?? null }
+							: { resumePending: false },
+					);
 				}),
 		)
 			.then(() => {})
 			.catch((e) => appLogger.warn("terminal", "Resume command verification failed", { error: String(e) }));
 
-	const handleBranchSelect = (repoPath: string, workspaceId: string): Promise<void> => {
-		// Append to the FIFO queue: this select runs only after every previously
-		// queued select has settled. Each caller awaits the returned promise and sees
-		// its own result/rejection; the queue tail swallows rejections so one failed
-		// select doesn't break serialization for the calls behind it.
-		const run = branchSelectQueue.then(() => handleBranchSelectInner(repoPath, workspaceId));
+	/** Append to the FIFO queue: a task runs only after every previously queued one has
+	 *  settled. Each caller awaits the returned promise and sees its own result/rejection;
+	 *  the queue tail swallows rejections so one failure doesn't break serialization for
+	 *  the calls behind it. */
+	const enqueue = (task: () => Promise<void>): Promise<void> => {
+		const run = branchSelectQueue.then(task);
 		branchSelectQueue = run.then(
 			() => {},
 			() => {},
 		);
 		return run;
 	};
+
+	const handleBranchSelect = (repoPath: string, workspaceId: string): Promise<void> =>
+		enqueue(() => handleBranchSelectInner(repoPath, workspaceId));
+
+	/** Page start with a live tab, or the open of one agent: bring back the other saved
+	 *  tabs of the workspace. It is not a select: the active tab stays, and so does the pane layout, which every open
+	 *  client of the instance shares. */
+	const restoreTabsBesideLive = (repoPath: string, workspaceId: string): Promise<void> =>
+		enqueue(async () => {
+			const pending = unrestoredTabs(repoPath, workspaceId);
+			if (pending.length === 0) return;
+			void applyResumeBanners(await restoreSavedTabs(repoPath, workspaceId, pending, isEagerResumeArmed(), true));
+		});
 
 	const handleBranchSelectInner = async (repoPath: string, workspaceId: string) => {
 		// Freeze-investigation: repo/branch switch is the reported foreground-freeze
@@ -361,6 +394,16 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 						terminalsStore.setActive(validTerminals[0]);
 					}
 				}
+				// A session spawned here before the first visit does not stand for the saved tabs.
+				const pending = unrestoredTabs(repoPath, workspaceId);
+				if (pending.length > 0) {
+					const restored = await restoreSavedTabs(repoPath, workspaceId, pending, isEagerResumeArmed());
+					for (const { id } of restored) {
+						if (repositoriesStore.getWorkspace(repoPath, workspaceId)?.terminals.includes(id))
+							assignTabToActiveGroup(id, "terminal", false);
+					}
+					void applyResumeBanners(restored);
+				}
 			} else if (branch?.savedTerminals?.length && getRepoConnection(repoPath)) {
 				// A remote repo's tabs come back from its live sessions when the
 				// connection is up (useAppInit adopts them). Recreating one here is
@@ -376,9 +419,7 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 				// Only restore agent tabs with resumable sessions — plain shell tabs
 				// have nothing meaningful to resume and would just be empty shells.
 				// A suspended tab is the exception: the user kept it on purpose.
-				const restorableTerminals = branch.savedTerminals.filter((t) => t.agentType != null || t.suspended);
-				// Clear savedTerminals (consume-once) regardless of filter result
-				repositoriesStore.setWorkspace(repoPath, workspaceId, { savedTerminals: [] });
+				const restorableTerminals = unrestoredTabs(repoPath, workspaceId);
 
 				if (restorableTerminals.length > 0) {
 					// Capture old terminal IDs from the pane layout (branch.terminals is cleared on hydration)
@@ -414,7 +455,8 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 					// A suspended tab stays suspended; resuming it builds the command then.
 					void applyResumeBanners(restoredIds);
 				} else {
-					// All saved tabs were plain shells — spawn a fresh terminal
+					// Only plain shells, or tabs already open elsewhere — spawn a fresh terminal.
+					// The next snapshot drops those records.
 					paneLayoutStore.reset();
 					await handleAddTerminalToWorkspace(repoPath, workspaceId);
 				}
@@ -453,8 +495,8 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 	/** After an update restart, bring back every branch's agent tabs that have a session
 	 *  the agent confirmed — not only the branch the user selects. A branch with no such
 	 *  tab keeps its saved tabs for the lazy path. Runs behind pending selects. */
-	const resumeAgentTabsAfterUpdate = (): Promise<void> => {
-		const run = branchSelectQueue.then(async () => {
+	const resumeAgentTabsAfterUpdate = (): Promise<void> =>
+		enqueue(async () => {
 			try {
 				if (!isEagerResumeArmed()) return;
 				for (const repoPath of repositoriesStore.getPaths()) {
@@ -464,14 +506,7 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 						const saved = workspace.savedTerminals ?? [];
 						if (workspace.terminals.length > 0) continue;
 						if (!saved.some((tab) => tab.agentType != null && !tab.suspended && tab.agentSessionId)) continue;
-						// Consume-once, as in a branch select.
-						repositoriesStore.setWorkspace(repoPath, workspaceId, { savedTerminals: [] });
-						const restored = await restoreSavedTabs(
-							repoPath,
-							workspaceId,
-							saved.filter((tab) => tab.agentType != null || tab.suspended),
-							true,
-						);
+						const restored = await restoreSavedTabs(repoPath, workspaceId, unrestoredTabs(repoPath, workspaceId), true);
 						await applyResumeBanners(restored);
 					}
 				}
@@ -479,12 +514,12 @@ export function createBranchSelectionCoordinator(deps: BranchSelectionCoordinato
 				disarmEagerResume();
 			}
 		});
-		branchSelectQueue = run.then(
-			() => {},
-			() => {},
-		);
-		return run;
-	};
 
-	return { handleAddTerminalToWorkspace, handleBranchSelect, handleBranchSelectInner, resumeAgentTabsAfterUpdate };
+	return {
+		handleAddTerminalToWorkspace,
+		handleBranchSelect,
+		handleBranchSelectInner,
+		restoreTabsBesideLive,
+		resumeAgentTabsAfterUpdate,
+	};
 }

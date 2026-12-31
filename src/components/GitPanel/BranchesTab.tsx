@@ -2,6 +2,7 @@ import { type Component, createEffect, createMemo, createSignal, For, on, onClea
 import type { BaseRefOption } from "../../hooks/useRepository";
 import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
+import { registerModal } from "../../stores/modalStack";
 import { repoSettingsStore } from "../../stores/repoSettings";
 import { repositoriesStore } from "../../stores/repositories";
 import { toastsStore } from "../../stores/toasts";
@@ -675,13 +676,13 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 	}
 
 	async function doPush(branch: BranchDetail) {
-		// A bare `git push` pushes the checked-out branch, whichever row was
-		// clicked. Naming the full local ref with no destination lets git apply
-		// `push.default` and push refspecs, so a branch that tracks `origin/main`
-		// under the default "simple" mode is not pushed into main.
+		// Name the clicked local ref and preserve its configured remote, including
+		// ".". Git resolves the destination; an explicit source ref is not
+		// equivalent to a bare push for every push.default configuration.
+		// A missing resolved tracking ref does not mean no upstream is configured.
 		const args = [
 			"push",
-			...(branch.upstream ? [] : ["-u"]),
+			...(branch.fetch_ref ? [] : ["-u"]),
 			branch.push_remote ?? "origin",
 			`refs/heads/${branch.name}`,
 		];
@@ -1105,6 +1106,23 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 		);
 	}
 
+	let checkoutRoot: HTMLDivElement | undefined;
+	let deleteRoot: HTMLDivElement | undefined;
+	createEffect(() => {
+		if (dirtyCheckout())
+			registerModal(
+				() => setDirtyCheckout(null),
+				() => checkoutRoot,
+			);
+	});
+	createEffect(() => {
+		if (dialog()?.type === "delete")
+			registerModal(
+				() => setDialog(null),
+				() => deleteRoot,
+			);
+	});
+
 	// Cleanup on unmount
 	onCleanup(() => {
 		setDialog(null);
@@ -1292,7 +1310,7 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 			{/* Dirty checkout dialog */}
 			<Show when={dirtyCheckout() !== null}>
 				<div class={s.overlay}>
-					<div class={s.popover}>
+					<div ref={checkoutRoot} class={s.popover}>
 						<div class={s.popoverHeader}>
 							<h4>Uncommitted changes</h4>
 						</div>
@@ -1320,7 +1338,7 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 			{/* Delete confirm dialog */}
 			<Show when={dialog()?.type === "delete"}>
 				<div class={s.overlay}>
-					<div class={s.popover}>
+					<div ref={deleteRoot} class={s.popover}>
 						<div class={s.popoverHeader}>
 							<h4>{dialogData()?.title}</h4>
 						</div>

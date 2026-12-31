@@ -2,7 +2,7 @@
 use super::native_config::FamilyBinding;
 use super::native_operations::NativeContext;
 use super::neutral_effects::EffectQuestion;
-use super::neutral_github_review::GitHubHost;
+use super::neutral_github_review::{GitHubAuthority, GitHubHost};
 use super::neutral_gitlab::{GitLabContext, GitLabHost};
 use super::neutral_http::{HttpConnector, HttpContext, HttpHost};
 use super::neutral_jira::JiraHost;
@@ -45,14 +45,19 @@ impl ConnectorAdapter {
 
     /// None is reserved for bounded authoring checks and pure preparation.
     /// Runtime dispatch always supplies its backend-captured caller context.
+    /// `standing` reads again the permission that replaced the question.
     pub fn new(
         state: Arc<AppState>,
         descriptor: &ActivityDescriptor,
         binding: Option<FamilyBinding>,
         caller: Option<NativeContext>,
         approval: Option<EffectQuestion>,
+        standing: Option<Arc<GitHubAuthority>>,
     ) -> Result<Self, String> {
         let grant = move || {
+            if let Some(standing) = &standing {
+                standing()?;
+            }
             if let Some(caller) = &caller {
                 caller.current(Some(Capability::Operator))?;
             }

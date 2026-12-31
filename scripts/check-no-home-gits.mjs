@@ -9,7 +9,8 @@
 //
 // Scope: code and tooling only — scripts/, tools/, src-tauri/ (Rust, its
 // scripts and nextest config), e2e/, .github/, Makefile, vitest.config.ts,
-// package.json. Docs are not scanned. Literal fixture strings such as a
+// package.json. Shipped engagement contracts also reject private owner policy.
+// Other docs are not scanned. Literal fixture strings such as a
 // recorded `~/Gits/personal/...` status line in a Rust test are not
 // filesystem access, so in Rust only HOME-derived spellings are flagged.
 import { spawnSync } from "node:child_process";
@@ -30,6 +31,8 @@ const SKIP = [
 	// Recorded fixture data (captured terminal bytes, evidence provenance): a
 	// prompt or a recording path is data the test replays, not filesystem access.
 	/(^|\/)fixtures\/[^/]+\.json$/,
+	// Replay traces preserve parsed terminal text, including paths in prompts.
+	/^src-tauri\/src\/fixtures\/replay_oracle\/captures\/.*\.tcap\.jsonl$/,
 ];
 
 // Product/runtime references that deliberately keep `~/Gits` (assessment
@@ -61,6 +64,17 @@ const HOME_PATTERNS = [
 // sources, where `~/Gits/...` is display text or test data.
 const TILDE_PATTERN = ["~/Gits path", /(?<![\w/])~\/Gits\b/];
 
+// Prevent the private worker-policy leak from returning in the next public release.
+// This existing source check also runs in the exact-export release preflight.
+const CONTRACT_PATTERNS = [
+	["private home path in shipped contract", /~[/\\]|\$\{?HOME\}?[/\\]|%USERPROFILE%[/\\]/i],
+	["private owner name in shipped contract", /\b(?:Boss|Stefano|Straus)\b/i],
+];
+
+function isShippedContract(relPath) {
+	return relPath.startsWith("src-tauri/engagement-contracts/") && relPath.endsWith(".md");
+}
+
 function listTrackedFiles(roots, cwd) {
 	const result = spawnSync("git", ["ls-files", "-z", "--", ...roots], { cwd, encoding: "utf8" });
 	if (result.status !== 0) throw new Error(`git ls-files failed: ${result.stderr}`);
@@ -71,8 +85,18 @@ function lineOf(text, index) {
 	return text.slice(0, index).split("\n").length;
 }
 
-/** @returns {{file: string, line: number, rule: string}[]} */
+/** @returns {{file: string, line: number, rule: string, content?: string}[]} */
 function scanFile(relPath, text) {
+	if (isShippedContract(relPath)) {
+		return text.split("\n").flatMap((content, index) =>
+			CONTRACT_PATTERNS.filter(([, pattern]) => pattern.test(content)).map(([rule]) => ({
+				file: relPath,
+				line: index + 1,
+				rule,
+				content,
+			})),
+		);
+	}
 	const data = relPath.endsWith(".rs") || relPath.startsWith("src/");
 	const patterns = data ? HOME_PATTERNS : [...HOME_PATTERNS, TILDE_PATTERN];
 	const hits = [];
@@ -86,7 +110,7 @@ function scanFile(relPath, text) {
 function findOffenders(roots, cwd, allowed = ALLOWED) {
 	const offenders = [];
 	for (const relPath of listTrackedFiles(roots, cwd)) {
-		if (SKIP.some((re) => re.test(relPath)) || allowed.has(relPath)) continue;
+		if ((!isShippedContract(relPath) && SKIP.some((re) => re.test(relPath))) || allowed.has(relPath)) continue;
 		const absPath = path.join(cwd, relPath);
 		if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) continue;
 		const buf = fs.readFileSync(absPath);
@@ -164,11 +188,9 @@ if (selfTest) {
 
 const offenders = findOffenders(REAL_ROOTS, process.cwd());
 if (offenders.length > 0) {
-	process.stderr.write("Test infrastructure or tooling derives a path from $HOME/Gits:\n");
-	for (const { file, line, rule } of offenders) process.stderr.write(`  ${file}:${line}  (${rule})\n`);
-	process.stderr.write(
-		"Use the caller's temp dir instead (TUIC_TEST_TMP_ROOT / TUIC_TEST_TMP_BASE / $TMPDIR, see scripts/with-test-tmp.sh).\n",
-	);
+	process.stderr.write("Private home paths in tooling or private owner policy in shipped contracts:\n");
+	for (const { file, line, rule, content } of offenders) process.stderr.write(`  ${file}:${line}  (${rule})${content === undefined ? "" : `\n    ${content}`}\n`);
+	process.stderr.write("Keep shipped contracts generic. For test scratch use TUIC_TEST_TMP_ROOT / TUIC_TEST_TMP_BASE / $TMPDIR (scripts/with-test-tmp.sh).\n");
 	process.exit(1);
 }
-process.stdout.write("home-Gits checker: no $HOME/Gits paths in tracked code and tooling\n");
+process.stdout.write("home-Gits checker: no private owner policy in shipped contracts or $HOME/Gits paths in tracked code and tooling\n");

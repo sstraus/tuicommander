@@ -1,5 +1,6 @@
 import { type Component, createEffect, createSignal, type JSX, lazy, onCleanup, Show } from "solid-js";
 import { registerModal } from "../../stores/modalStack";
+import { cx } from "../../utils/cx";
 import { isOnActivatableControl } from "../../utils/enterKey";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
@@ -15,6 +16,8 @@ export interface ConfirmDialogProps {
 	confirmLabel?: string;
 	confirmDisabled?: boolean;
 	children?: JSX.Element;
+	/** Adds to the dialog box, for a dialog whose content needs the list width. */
+	class?: string;
 	cancelLabel?: string;
 	/** Optional middle button (e.g. "Don't Save"). Rendered only when set. */
 	discardLabel?: string;
@@ -23,8 +26,8 @@ export interface ConfirmDialogProps {
 	archiveChecklist?: import("../../stores/workspaceIdentity").ArchiveChecklist;
 	workspaceName?: string;
 	kind?: "warning" | "info" | "error";
-	/** Which button Enter activates. Defaults to "confirm". */
-	defaultButton?: "confirm" | "cancel";
+	/** Which button Enter activates. Defaults to "confirm"; "none" for a dialog that opens by itself. */
+	defaultButton?: "confirm" | "cancel" | "none";
 	/** When set, auto-clicks the cancel button after this many ms, showing a countdown on its label. */
 	autoCancelMs?: number;
 	/** When set, confirms after this many ms, showing a countdown on the confirm label. */
@@ -41,6 +44,7 @@ export interface ConfirmDialogProps {
  * Uses shared dialog CSS module for consistent dark-theme styling.
  */
 export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	// Countdown until the configured automatic action.
 	const [remaining, setRemaining] = createSignal<number | null>(null);
 	let countdownTimer: ReturnType<typeof setInterval> | undefined;
@@ -83,7 +87,9 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to props.onClose AND stops it reaching the terminal underneath.
-		registerModal(close);
+		const ignoreEnter = props.defaultButton === "none";
+		registerModal(close, () => modalRoot, { ignoreEnter });
+		if (ignoreEnter) return;
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (e.key === "Enter" && !isOnActivatableControl(e)) {
@@ -106,7 +112,8 @@ export const ConfirmDialog: Component<ConfirmDialogProps> = (props) => {
 		<Show when={props.visible}>
 			<div class={d.overlay} onClick={close}>
 				<div
-					class={d.popover}
+					ref={modalRoot}
+					class={cx(d.popover, props.class)}
 					classList={{ [d.checklistPopover]: !!props.archiveChecklist }}
 					role="dialog"
 					aria-label={props.title}

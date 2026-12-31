@@ -339,7 +339,14 @@ async fn review_publication_lost_reply_is_never_written_again() {
         ));
         let effect = uncertain.effect(&key).unwrap().clone();
         let reconciled = f.host.reconcile(effect).await.unwrap_err();
-        assert!(reconciled.contains("no operation repeated"), "{reconciled}");
+        // Recovery looks for the ready pull request on GitHub, which this project does
+        // not have. It has no such search for a review.
+        let expected = if review {
+            "no operation repeated"
+        } else {
+            "No GitHub remote URL found"
+        };
+        assert!(reconciled.contains(expected), "{reconciled}");
     }
 }
 

@@ -147,7 +147,7 @@ never all expert: in basic mode it would show an empty page.
 | **Wait for agents before restarting** | After an update installs, restart only when no session is busy or awaiting input. The APP UPDATE notification shows the busy count and offers Restart now. Default on |
 | **Resume all agents after an update** | After the app restarts for an update, resume every agent tab with a confirmed session on every branch. Default on |
 | **TUIC CLI** | Install or uninstall the `tuic` command-line tool, with its status. Desktop app only. See [CLI](cli.md). |
-| **Code Intelligence** | Install and manage MDKB, which gives the editor go-to-definition, find references, and symbol outline, and serves as a memory manager for AI agents. Desktop app only. |
+| **Code Intelligence** | Install and manage MDKB, which gives the editor go-to-definition, find references, and symbol outline, and serves as a memory manager for AI agents. The editor features work only in projects with an mdkb store: run `mdkb init` in the project once. Desktop app only. |
 | **ego executable** | Path to the ego binary the **AI Chat** panel talks to over ACP (**ego** section, directly after Code Intelligence). Always shown, also while Experimental Features is off. On the desktop it is laid out like the TUIC CLI section: a status line ("Configured at …") with **Install latest**, **Select…** (native file picker) and **Clear**. **Install latest** downloads the bare binary for this platform (`ego-<os>-<arch>`, for example `ego-macos-arm64`) from the latest `sstraus/ego` GitHub release, installs it like MDKB (`/usr/local/bin/ego`; Windows: `%LOCALAPPDATA%\Microsoft\WindowsApps\ego.exe`, with an elevation prompt when the folder is not writable) and saves that path as the ego executable. A browser client, which has no native picker, gets a text field. While it is empty, ACP is not configured: every connect is refused in Rust and the panel says so rather than launching nothing. Read at each connect, so a correction takes effect without a restart. |
 | **ego profile** | Optional name of a profile in ego's user configuration for the AI Chat panel. Leave empty to use ego's normal profile selection. Names with whitespace or a leading dash are rejected. TUICommander passes the name to `ego acp`; the profile's rules remain in ego's configuration. |
 | **Default IDE** | IDE for "Open in..." actions (**IDE** section). Only installed apps are offered, grouped by category: Code Editors (VS Code, Cursor, Zed, Windsurf, Neovim, Xcode, `$EDITOR`), JetBrains (IntelliJ IDEA, PyCharm, WebStorm, GoLand, CLion, PhpStorm, RubyMine, Rider, DataGrip, RustRover, Android Studio, Fleet), Terminals (Ghostty, WezTerm, Alacritty, Kitty, Warp, iTerm2), Git Tools (Sourcetree, GitHub Desktop, Fork, GitKraken, Sublime Merge, Tower), System (Terminal, Finder) |
@@ -276,8 +276,8 @@ Token priority: `GH_TOKEN` env → `GITHUB_TOKEN` env → gh CLI login (**Use gh
 
 **Close idle managed child after** sets the time a finished orchestrator-spawned
 agent stays open for follow-up. The default is 15 minutes; 0 disables automatic
-closure. User-created sessions are unaffected. Unread mail and background work
-keep a managed child open, and its parent receives an idle-timeout notice before
+closure. User-created sessions are unaffected. Unread mail, background work
+and an unsent draft keep a managed child open, and its parent receives an idle-timeout notice before
 closure. A child can also be marked keep-open at spawn or through the agent or
 session tool.
 
@@ -378,6 +378,12 @@ starts from. Everything here is ego's, read and written by running ego:
 - **Credential state** — read from `ego doctor`. *stored*, *expired* (ego renews
   it on its next run; you do not log in again), *no credential*, or *ego could
   not read its credential store* — the last is not the same as an empty store.
+- **Accounts** — read from `ego auth status --json`. Each numbered account of a
+  provider has its own row: *signed in*, *access expired* (ego refreshes it on its
+  next run; use Renew only if that fails) or *no credential*.
+  **Renew** runs `ego auth login <provider> --account N --renew`; **Login** on an
+  account without a credential runs `ego auth login <provider> --account N`.
+  The list is read again when the command exits.
 
 **No API key ever enters TUICommander.** None is stored, none reaches the OS
 keyring, and no provider HTTP call is made from this process. **Login** next
@@ -525,9 +531,9 @@ Settings navigation, or from the sidebar `⋯` → "Repo Settings".
 - **Setup Script** — Runs once after worktree creation (e.g., `npm install`)
 - **Run Script** — On-demand script launchable from toolbar with `Cmd+Shift+R`
 - **Archive Script** — Runs before a worktree is archived or deleted; non-zero exit blocks the operation
-
-The Setup Script and Archive Script have a 15-minute timeout, which stops the script and the processes it started. On macOS and Linux that means its process group: a process that moved to its own group or session (for example with `setsid`) keeps running. A script that finishes while a background job still holds its output returns after a couple of seconds and leaves that job running.
 - **Dev Server URL** — Optional address of this repository's development server. Design Mode opens it in a dedicated Chrome window; with no URL, Chrome opens `about:blank` so you can navigate manually. See [Design Mode](design-mode.md).
+
+The Setup Script and Archive Script have a 15-minute timeout, which stops the script and the processes it started. On macOS and Linux that means its process group: a process that moved to its own group or session (for example with `setsid`) keeps running. On Windows, cleanup uses `taskkill /T` while the script shell is alive; descendants whose parent has already exited can survive. A script that finishes while a background job still holds its output returns after a couple of seconds and leaves that job running.
 
 ### Repo-Local Config (`.tuic.json`)
 
@@ -541,12 +547,16 @@ User-specific settings (`promptOnCreate`, `autoFetchIntervalMinutes`, and the De
 
 Repository-local config reads are independent. If a repository is unavailable, its last successful values stay in use while other repositories refresh. A successful read that finds no `.tuic.json` clears the cached local values. A later successful read adopts the recovered repository's current values.
 
+### Vault
+
+Settings → Vault lists the keys that agents use by name and the last use. **Manage vault** opens the private window for changes. A key that cannot be read is marked **Damaged**, and you can replace or delete it there. See [Vault](secrets.md#vault).
+
 ### Telegram
 
-Settings → Telegram configures the current machine. Bot setup, Chat access, Agent registration and Recent messages have separate cards. Authorized chats use named list rows with a Remove action, and Reload status refreshes the polling summary. Telegram setup is available only in desktop Settings, not in mobile Settings. Use it on the host running the desktop app or `tuic-remote`. Both share one polling owner on that machine.
+Settings → Telegram configures the current machine. Bot setup, Chat access, Agent registration and Recent messages have separate cards. Authorized chats use named list rows with a Remove action, and Reload status refreshes the polling summary. Telegram setup is available only in desktop Settings, not in mobile Settings. Use it on the host running the desktop app or `tuic-remote`. For the default instance, both share one setup and one polling owner on that machine. A named instance has its own Telegram Settings and polling owner.
 
 1. Paste the BotFather token into the password field and select **Save and check bot**. TUIC writes `bot.token` with owner-only permissions and checks `getMe`. Settings shows the bot username and whether a token is set; it never reads the token back.
-2. Enable Telegram. Ask an agent in the polling app to opt in with the Telegram MCP tool (`register`/`unregister`); Settings shows the registered agent read-only, or **No agent registered**. When the status is connected, select **Link chat**, then send the displayed six-character code to the bot within ten minutes. The code works once. Alternatively, type a positive private chat ID and select **Add chat ID**. Remove revokes authorization. The bot confirms a successful link with **Chat linked.**, and the consumed code hint disappears on the next Settings refresh. A bare `/start` explains how to get a code but does not authorize a chat. Wrong or expired six-character hexadecimal codes receive a safe retry instruction; other unauthorized text receives no reply. With no registered agent, an authorized message reaches the latest-connected live AI Chat agent (connection order, not tab selection). An explicit registration always takes priority. Connecting another AI Chat changes only future inbound delivery; existing requests keep their original reply peer. Request-specific reply tools require that peer’s MCP binding. Explicit registration takeover revokes pending requests. Only when neither exists does the bot send a short English registration instruction. An ordinary message after pairing in the same poll uses the new authorization; the pairing code never reaches the agent. Link confirmation is best-effort: if sending it fails, the chat stays linked and the consumed code is not replayed as agent mail. The failed reply appears in Recent messages.
+2. Enable Telegram. Ask an agent in the polling app to opt in with the Telegram MCP tool (`register`/`unregister`); Settings shows the registered agent read-only, or **No agent registered**. When the status is connected, select **Link chat**, then send the displayed six-character code to the bot within ten minutes. The code works once. Alternatively, type a positive private chat ID and select **Add chat ID**. Remove revokes authorization. The bot confirms a successful link with **Chat linked.**, and the consumed code hint disappears on the next Settings refresh. A bare `/start` explains how to get a code but does not authorize a chat. Wrong or expired six-character hexadecimal codes receive a safe retry instruction; other unauthorized text receives no reply. With no registered agent, an authorized message reaches the latest-connected live AI Chat agent (connection order, not tab selection). An explicit registration always takes priority. Connecting another AI Chat changes only future inbound delivery; existing requests keep their original reply peer. Request-specific reply tools require that peer’s MCP binding. Explicit registration takeover revokes pending requests. When neither exists, the message goes to the last agent that wrote to you, also after a restart. If that agent is closed, the bot tells you that the message is kept; it is delivered when that agent returns or another agent registers. At most 100 messages wait. An ordinary message after pairing in the same poll uses the new authorization; the pairing code never reaches the agent. Link confirmation is best-effort: if sending it fails, the chat stays linked and the consumed code is not replayed as agent mail. The failed reply appears in Recent messages.
 3. **Recent messages** shows the last 20 events in the process serving Settings, newest first: time, in/out direction, message/pairing/start/reply/button kind, outcome, and a preview of at most 60 characters. It refreshes while the page is open. Codes, tokens and unauthorized text are redacted before storage. This log stays in memory, clears when the app or daemon restarts, and is not shared between a polling owner and a standby process. Check connection status, safe error category and last accepted message time. Status identifies **this app**, **tuic-remote**, or another desktop owner. The desktop app starts the same adapter at boot; its process-held lock prevents a second local poller. A standby takes over when the owner exits. If no poller is connected, Settings explains the next action and disables **Link chat**. Config changes restart the owning adapter and retire its current transient draft state. Resolve any reported error, then disable and enable Telegram to retry a stopped adapter.
 
 #### Keep a coordinator as the Telegram owner

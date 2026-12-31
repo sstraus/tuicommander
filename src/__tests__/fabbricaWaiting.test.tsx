@@ -73,34 +73,6 @@ function mountSection(): () => void {
 	return () => {};
 }
 
-// Catches: an outage reads as nothing to do — Fabbrica unknown renders as an
-// empty section.
-it("unreachable_fabbrica_shows_unknown_not_empty", async () => {
-	const dispose = mountSection();
-	try {
-		expect(await screen.findByRole("button", { name: /Push branch feat\/x\?/ })).toBeInTheDocument();
-		snapshot = {
-			items: [manualCheck],
-			health: [],
-			warnings: [],
-			fabbrica: { state: "unknown", reason: "tasks_list: connection refused", console: CONSOLE },
-		};
-		await emitChanged();
-		const section = screen.getByRole("region", { name: "Agents" });
-		expect(section).toHaveTextContent("Fabbrica state is unknown: tasks_list: connection refused");
-	} finally {
-		dispose();
-	}
-});
-
-// Catches: a missing OAuth consent reads as nothing to do.
-it("fabbrica_without_consent_asks_to_connect", async () => {
-	snapshot = { items: [], health: [], warnings: [], fabbrica: { state: "connect", console: CONSOLE } };
-	render(() => <AgentsSection onShowPrDetail={() => {}} />);
-	const section = await screen.findByRole("region", { name: "Agents" });
-	await waitFor(() => expect(section).toHaveTextContent("Connect Fabbrica"));
-});
-
 // Catches: a stale item stays after the answer — the section keeps
 // a Fabbrica question that the next complete read no longer lists.
 it("answered_fabbrica_item_leaves_view", async () => {

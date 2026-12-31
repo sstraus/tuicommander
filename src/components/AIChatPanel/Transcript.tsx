@@ -5,6 +5,7 @@ import { PromptContent } from "../shared/PromptContent";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import { isNoModelConfigured } from "./chatError";
+import { EgoRenewOffer } from "./EgoRenewOffer";
 /**
  * The conversation, drawn from the projection `acpTranscript` builds.
  *
@@ -39,10 +40,11 @@ import { writeClipboard } from "../../utils/clipboard";
 import { handleOpenUrl } from "../../utils/openUrl";
 import { projectChatProtocolText, REPLY_BULLET_BEFORE_ANSWER_RE } from "../../utils/replyMarkers";
 import { hasChatAnswerMarker, stripChatAnswerMarkers } from "../../utils/stripAnswerMarkers";
-import { TerminalUserText, terminalAnswerRows, terminalToolTitle } from "../Terminal/chatPresentation";
+import { TerminalUserText, terminalAnswerRows, terminalToolTitle, toolCommand } from "../Terminal/chatPresentation";
 import { filePathRegex, matchWebUrls } from "../Terminal/linkProvider";
 import { answerBlockRanges, type ChatBlock } from "../Terminal/suggestOverlay";
 import { ContentRenderer } from "../ui/ContentRenderer";
+import { Disclosure } from "../ui/Disclosure";
 import s from "./AIChatPanel.module.css";
 import { feedbackMessage, MessageMenu, quoteMessage } from "./MessageMenu";
 import { ReplyChoices } from "./ReplyChoices";
@@ -222,6 +224,23 @@ const ToolActivity: Component<{
 									</Button>
 								</Show>
 							</summary>
+							<Show when={props.terminalAgent ? toolCommand(call) : undefined}>
+								{(command) => (
+									<>
+										<div class={cx(s.toolCallBody, s.toolCallCommand)}>{command().text}</div>
+										<Show when={command().cut}>
+											{(cut) => (
+												<div class={s.toolCallCut}>
+													{t("chatView.commandCut", "Cut: {shown} of {total} characters", {
+														shown: cut().shown.toLocaleString(),
+														total: cut().total.toLocaleString(),
+													})}
+												</div>
+											)}
+										</Show>
+									</>
+								)}
+							</Show>
 							<For each={call.content}>
 								{(content) => <ToolCallContent content={content} terminal={props.terminal} />}
 							</For>
@@ -247,7 +266,6 @@ function activityRows(
 	visible: AcpTranscriptEntry[];
 	calls: Map<string, AcpToolCall[]>;
 	refusals: Map<string, string>;
-	thoughts: Map<string, string>;
 	intermediate: Set<string>;
 	intents: Map<string, { title?: string | null; text: string }>;
 	mergedIntents: Set<string>;
@@ -257,7 +275,6 @@ function activityRows(
 	const visible: AcpTranscriptEntry[] = [];
 	const calls = new Map<string, AcpToolCall[]>();
 	const refusals = new Map<string, string>();
-	const thoughts = new Map<string, string>();
 	const intermediate = new Set<string>();
 	const intents = new Map<string, { title?: string | null; text: string }>();
 	const mergedIntents = new Set<string>();
@@ -272,15 +289,7 @@ function activityRows(
 			if (!projected.body.trim() && !projected.intent && !(showSuggestions && projected.suggestions.length)) continue;
 			if (!hasChatAnswerMarker(projected.body)) pendingText.push(entry.id);
 		}
-		if (entry.kind === "thought") {
-			if (!entry.text.trim()) continue;
-			const previous = visible.at(-1);
-			if (previous?.kind === "thought" && previous.inherited === entry.inherited) {
-				thoughts.set(previous.id, `${thoughts.get(previous.id)}\n\n${entry.text}`);
-				continue;
-			}
-			thoughts.set(entry.id, entry.text);
-		}
+		if (entry.kind === "thought") continue;
 		if (
 			entry.kind === "freshStart" ||
 			entry.kind === "user" ||
@@ -323,7 +332,7 @@ function activityRows(
 			visible.push(entry);
 		}
 	}
-	return { visible, calls, refusals, thoughts, intermediate, intents, mergedIntents, tail: new Set(pendingText) };
+	return { visible, calls, refusals, intermediate, intents, mergedIntents, tail: new Set(pendingText) };
 }
 
 export interface TranscriptSearchRef {
@@ -351,7 +360,9 @@ export interface TranscriptProps {
 	/** Constrain intrinsic content to the phone viewport. */
 	mobile?: boolean;
 	entries: () => AcpTranscriptEntry[];
-	/** ACP uses transient public thoughts; absent preserves the PTY history disclosure. */
+	/** Commands that the session announces: a user message that starts with one is no file path. */
+	commands?: () => readonly { name: string }[] | undefined;
+	/** Transient public reasoning keeps the live working indicator visible. */
 	reasoning?: () => string | null;
 	/** Shown while a turn is running and nothing has streamed back yet. */
 	busy: () => boolean;
@@ -369,6 +380,8 @@ export interface TranscriptProps {
 	onSetupProvider?: () => void;
 	/** ego's provider-retry line ("… retrying in 2s (attempt 2/6)"), shown instead of the pulse. */
 	retry?: () => string | null;
+	/** Provider of the session's ego model; a provider failure offers Renew only for its accounts. */
+	egoProvider?: () => string | undefined;
 	retryAction?: { run: () => Promise<void>; available: () => boolean; disabled: () => boolean };
 	emptyMessage: string;
 	setup?: JSX.Element;
@@ -476,10 +489,9 @@ const NoticeBody: Component<{ text: string }> = (props) => {
 	});
 	return (
 		<Show when={split().rest} fallback={<div class={s.noticeBody}>{split().head}</div>}>
-			<details class={s.noticeDetails}>
-				<summary class={s.noticeBody}>{split().head}</summary>
+			<Disclosure class={s.noticeDetails} summaryClass={s.noticeBody} summary={split().head}>
 				<div class={s.noticeBody}>{split().rest}</div>
-			</details>
+			</Disclosure>
 		</Show>
 	);
 };
@@ -493,10 +505,18 @@ function isHarnessNotice(text: string): boolean {
 	);
 }
 
-const UserText: Component<{ text: string; onOpenFile?: (href: string) => void }> = (props) => {
+const UserText: Component<{
+	text: string;
+	commands?: TranscriptProps["commands"];
+	onOpenFile?: (href: string) => void;
+}> = (props) => {
+	const command = createMemo(() => {
+		const typed = /^\s*\/(\S+)/.exec(props.text);
+		return typed && props.commands?.()?.some((offer) => offer.name === typed[1]) ? typed[0] : "";
+	});
 	const parts = createMemo(() => {
 		const parts: { text: string; image?: string }[] = [];
-		let end = 0;
+		let end = command().length;
 		for (const match of props.text.matchAll(/\[Image #(\d+)\](?:\s*\[image\])?|\[image\]/g)) {
 			parts.push({ text: props.text.slice(end, match.index) });
 			parts.push({
@@ -509,17 +529,20 @@ const UserText: Component<{ text: string; onOpenFile?: (href: string) => void }>
 		return parts;
 	});
 	return (
-		<For each={parts()}>
-			{(part) =>
-				part.image ? (
-					<span class={s.attachmentChip} role="img" aria-label={part.image}>
-						{part.text}
-					</span>
-				) : (
-					<LinkedPlainText text={part.text} onOpenFile={props.onOpenFile} />
-				)
-			}
-		</For>
+		<>
+			{command()}
+			<For each={parts()}>
+				{(part) =>
+					part.image ? (
+						<span class={s.attachmentChip} role="img" aria-label={part.image}>
+							{part.text}
+						</span>
+					) : (
+						<LinkedPlainText text={part.text} onOpenFile={props.onOpenFile} />
+					)
+				}
+			</For>
+		</>
 	);
 };
 
@@ -705,13 +728,6 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 			activity.mergedIntents.clear();
 		}
 		return activity;
-	});
-	// While the turn works, "Working…" already stands for the thought in
-	// progress; the trailing Thinking row joins the history once anything follows.
-	const workingThoughtId = createMemo(() => {
-		if (reasoning() === null && !(props.working ?? props.busy)()) return undefined;
-		const last = activity().visible.at(-1);
-		return last?.kind === "thought" ? last.id : undefined;
 	});
 	const [choosingSuggestion, setChoosingSuggestion] = createSignal<string>();
 	const latestAnswerId = createMemo(
@@ -951,7 +967,8 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 			return;
 		}
 		if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
-		if (event.target === searchInput) return;
+		if (event.target instanceof HTMLElement && event.target.closest("input, textarea, [contenteditable='true']"))
+			return;
 		const key = event.key.toLowerCase();
 		if (key === "a" && container) {
 			event.preventDefault();
@@ -1115,7 +1132,9 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 																	prose={(text) => (
 																		<Show
 																			when={props.terminalAgent}
-																			fallback={<UserText text={text} onOpenFile={props.onOpenFile} />}
+																			fallback={
+																				<UserText text={text} commands={props.commands} onOpenFile={props.onOpenFile} />
+																			}
 																		>
 																			<TerminalUserText
 																				text={text}
@@ -1250,7 +1269,7 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 																/>
 																<MessageMenu
 																	role="user"
-																	onCopy={() => copyMessage(user().text)}
+																	onCopy={() => copyMessage(user().originalText ?? user().text)}
 																	onReply={props.onQuote ? () => props.onQuote?.(quoteMessage(user().text)) : undefined}
 																/>
 															</Show>
@@ -1500,14 +1519,6 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 												</div>
 											)}
 										</Match>
-										<Match when={entry.kind === "thought" && entry.id !== workingThoughtId() && entry}>
-											{(thought) => (
-												<details class={s.reasoningDisclosure}>
-													<summary class={s.reasoningSummary}>Thinking</summary>
-													<div class={s.reasoningBody}>{activity().thoughts.get(thought().id)}</div>
-												</details>
-											)}
-										</Match>
 										<Match when={entry.kind === "tool" && entry}>
 											{(tool) => (
 												<ToolActivity
@@ -1561,6 +1572,16 @@ export const Transcript: Component<TranscriptProps> = (props) => {
 											{(failed) => (
 												<div class={s.settledNote}>
 													{failed().message}
+													{/* Only the latest entry asks ego: replayed history must not run ego once per old failure. */}
+													<Show
+														when={
+															failed().providerFailure &&
+															props.entries().at(-1)?.id === failed().id &&
+															props.egoProvider?.()
+														}
+													>
+														{(provider) => <EgoRenewOffer provider={provider()} />}
+													</Show>
 													<Show when={props.onSetupProvider && isNoModelConfigured(failed().message)}>
 														<div>
 															<Button type="button" variant="primary" onClick={() => props.onSetupProvider?.()}>

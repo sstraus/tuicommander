@@ -88,12 +88,12 @@ authors and communities behind each project.
 | schemars | 1.2.1 | MIT |
 | semver | 1.0.28 | MIT OR Apache-2.0 |
 | sentencepiece-model | 0.1.4 | BSD-2-Clause |
-| serde | 1.0.229 | MIT OR Apache-2.0 |
-| serde_json | 1.0.151 | MIT OR Apache-2.0 |
+| serde | 1.0.230 | MIT OR Apache-2.0 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_yaml | 0.9.34+deprecated | MIT OR Apache-2.0 |
 | sha2 | 0.11.0 | MIT OR Apache-2.0 |
 | similar | 2.7.0 | Apache-2.0 |
-| snow | 0.10.0 | Apache-2.0 OR MIT |
+| snow | 0.10.3 | Apache-2.0 OR MIT |
 | sourcemap | 9.3.2 | BSD-3-Clause |
 | ssh2-config | 0.8.2 | MIT |
 | stop-words | 0.9.0 | MIT OR Apache-2.0 |
@@ -111,7 +111,7 @@ authors and communities behind each project.
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | thiserror | 2.0.19 | MIT OR Apache-2.0 |
 | tokenizers | 0.22.2 | Apache-2.0 |
-| tokio | 1.53.1 | MIT |
+| tokio | 1.53.3 | MIT |
 | tokio-tungstenite | 0.29.0 | MIT |
 | toml | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_edit | 0.25.13+spec-1.1.0 | MIT OR Apache-2.0 |
@@ -146,7 +146,7 @@ authors and communities behind each project.
 | objc2-app-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT | macOS |
 | objc2-foundation | 0.3.2 | MIT | macOS |
 | piper | 0.2.5 | MIT OR Apache-2.0 | Windows |
-| rustix | 1.1.4 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Linux |
+| rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Linux |
 | rustix-openpty | 0.2.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Linux |
 | signal-hook | 0.4.4 | MIT OR Apache-2.0 | Linux |
 | tikv-jemalloc-ctl | 0.7.0 | MIT OR Apache-2.0 | macOS, Linux |
@@ -155,6 +155,7 @@ authors and communities behind each project.
 | windows-core | 0.62.2 | MIT OR Apache-2.0 | Windows |
 | windows-sys | 0.59.0 | MIT OR Apache-2.0 | Windows |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | Windows |
+| winreg | 0.56.0 | MIT | Windows |
 <!-- END GENERATED:rust-platform -->
 
 ### Rust Dev Dependencies
@@ -199,9 +200,9 @@ authors and communities behind each project.
 | @tauri-apps/plugin-process | 2.4.0 | MIT OR Apache-2.0 |
 | @tauri-apps/plugin-updater | 2.14.1 | MIT OR Apache-2.0 |
 | ansi-to-html | 0.7.2 | MIT |
-| dompurify | 3.4.17 | MPL-2.0 OR Apache-2.0 |
+| dompurify | 3.5.0 | MPL-2.0 OR Apache-2.0 |
 | marked | 18.0.12 | MIT |
-| mermaid | 12.1.0 | MIT |
+| mermaid | 12.4.1 | MIT |
 | qrcode | 1.5.4 | MIT |
 | solid-codemirror | 2.3.3 | MIT |
 | solid-js | 1.9.17 | MIT |
@@ -221,18 +222,18 @@ authors and communities behind each project.
 | @types/jsdom | 30.0.0 | MIT |
 | @types/qrcode | 1.5.6 | MIT |
 | @typescript/typescript6 | 6.0.2 | Apache-2.0 |
-| @vitest/coverage-v8 | 5.0.0 | MIT |
+| @vitest/coverage-v8 | 5.0.5 | MIT |
 | happy-dom | 21.0.4 | MIT |
 | jsdom | 30.0.1 | MIT |
 | lightningcss | 1.33.0 | MPL-2.0 |
 | rollup | 4.62.2 | MIT |
 | rollup-plugin-visualizer | 7.1.1 | MIT |
 | typescript | 7.0.2 | Apache-2.0 |
-| vite | 8.3.5 | MIT |
+| vite | 8.3.7 | MIT |
 | vite-plugin-checker | 0.14.5 | MIT |
 | vite-plugin-purgecss | 0.2.13 | MIT |
 | vite-plugin-solid | 2.11.14 | MIT |
-| vitest | 5.0.0 | MIT |
+| vitest | 5.0.5 | MIT |
 <!-- END GENERATED:js-dev -->
 
 ---
@@ -245,7 +246,7 @@ Counts below collapse equivalent SPDX expressions (`MIT OR Apache-2.0` ≡ `Apac
 | License | Count |
 |---------|-------|
 | MIT OR Apache-2.0 | 86 |
-| MIT | 71 |
+| MIT | 72 |
 | Apache-2.0 | 9 |
 | Unlicense OR MIT | 7 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 4 |

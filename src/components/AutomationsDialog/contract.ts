@@ -52,19 +52,39 @@ export type RunStatus =
 	| "skipped_missed"
 	| "skipped_filtered"
 	| "skipped_duplicate";
+export type AutomationHealth = "attention" | "overdue" | "healthy" | "paused";
+export type RepairTarget = "run_config" | "repository" | "duration" | "precheck" | "schedule" | "output" | "session";
+export interface RunPresentation {
+	cause: string;
+	fix: RepairTarget | null;
+	definition_available: boolean;
+}
 export interface AutomationListItem {
+	health?: AutomationHealth;
+	recent_statuses?: RunStatus[];
 	definition: AutomationDefinition;
 	next_run_ms: number | null;
 	last_status: RunStatus | null;
 	upcoming_run_ms?: number[];
-	last_run?: { id: string; status: RunStatus; at_ms: number; reason: string | null; channels: string[] } | null;
+	last_run?: {
+		id: string;
+		status: RunStatus;
+		at_ms: number;
+		reason: string | null;
+		channels: string[];
+		presentation?: RunPresentation;
+		cause_code?: RunCause | null;
+	} | null;
 	run_config_error?: string | null;
 }
 export interface SavedOutput {
 	text: string;
 	truncated: boolean;
 }
+export type RunCause = "run_config" | "repository" | "schedule" | "precheck" | "duration" | "execution";
 export interface AutomationRun {
+	cause_code?: RunCause | null;
+	presentation?: RunPresentation;
 	failure_count?: number;
 	id: string;
 	definition: AutomationDefinition;
@@ -86,12 +106,6 @@ export interface AutomationRun {
 	reason: string | null;
 	precheck_context?: { injected: boolean; bytes: number } | null;
 	precheck: { exit_code: number | null; timed_out: boolean; stdout: SavedOutput; stderr: SavedOutput } | null;
-}
-export interface AutomationActivityAlert {
-	id: string;
-	name: string;
-	status: "failed" | "timed_out";
-	at_ms: number;
 }
 export interface SchedulePreview {
 	cron: string;
@@ -122,7 +136,6 @@ export interface AutomationAdapter {
 	targets(): Promise<AutomationTargetChoice[]>;
 	templates(): Promise<AutomationTemplate[]>;
 	profiles(): Promise<string[]>;
-	activityAlerts(): Promise<AutomationActivityAlert[]>;
 	template(
 		template_id: string,
 		repository: string,
@@ -146,7 +159,7 @@ export interface AutomationAdapter {
 
 /** Request contract for automation_action; serde model payloads are unchanged. */
 export type AutomationAction =
-	| { action: "templates" | "profiles" | "activity_alerts" | "targets" }
+	| { action: "templates" | "profiles" | "targets" }
 	| { action: "list"; bot_id?: string }
 	| { action: "template"; template_id: string; repository: string; run_config: string; timezone: string | null }
 	| { action: "create" | "update"; definition: AutomationDefinition }

@@ -7,6 +7,7 @@ import {
 	appLogger,
 } from "../../stores/appLogger";
 import { errorLogStore } from "../../stores/errorLog";
+import { registerModal } from "../../stores/modalStack";
 import { writeClipboard } from "../../utils/clipboard";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
@@ -100,6 +101,7 @@ export const ErrorLogPanel: Component = () => {
 	const [searchText, setSearchText] = createSignal("");
 
 	let listRef: HTMLDivElement | undefined;
+	let modalRoot: HTMLDivElement | undefined;
 	let searchRef: HTMLInputElement | undefined;
 
 	const isOpen = () => errorLogStore.state.isOpen;
@@ -124,16 +126,10 @@ export const ErrorLogPanel: Component = () => {
 	createEffect(() => {
 		if (!isOpen()) return;
 
-		const handleKeydown = (e: KeyboardEvent) => {
-			if (e.key === "Escape") {
-				e.preventDefault();
-				e.stopPropagation();
-				errorLogStore.close();
-			}
-		};
-
-		document.addEventListener("keydown", handleKeydown, true);
-		onCleanup(() => document.removeEventListener("keydown", handleKeydown, true));
+		registerModal(
+			() => errorLogStore.close(),
+			() => modalRoot,
+		);
 	});
 
 	// Auto-scroll to bottom when new entries arrive
@@ -191,7 +187,7 @@ export const ErrorLogPanel: Component = () => {
 	return (
 		<Show when={isOpen()}>
 			<div class={s.overlay} onClick={() => errorLogStore.close()}>
-				<div class={s.panel} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={s.panel} onClick={(e) => e.stopPropagation()}>
 					{/* Header */}
 					<div class={s.header}>
 						<h3>Error Log</h3>

@@ -6,19 +6,23 @@ import { Input } from "../ui/Input";
 import { Select } from "../ui/Select";
 import { Textarea } from "../ui/Textarea";
 import s from "./AutomationsDialog.module.css";
-import type { AutomationTargetChoice } from "./contract";
+import type { AutomationTargetChoice, RepairTarget } from "./contract";
 import { ScheduleFields } from "./ScheduleFields";
 import { TemplatePicker } from "./TemplatePicker";
 
-export function DefinitionEditor(props: { store: AutomationsStore; focusProfile?: boolean }) {
+export function DefinitionEditor(props: { store: AutomationsStore; repairTarget?: RepairTarget }) {
 	const store = props.store;
 	const [targets, setTargets] = createSignal<AutomationTargetChoice[]>([]);
 	const [targetError, setTargetError] = createSignal("");
 	const [profiles, setProfiles] = createSignal<string[]>([]);
 	const [profileError, setProfileError] = createSignal("");
-	let picker: HTMLSelectElement | undefined;
+	let editor: HTMLDivElement | undefined;
 	onMount(() => {
-		if (props.focusProfile) picker?.focus();
+		if (props.repairTarget) {
+			const section = editor?.querySelector<HTMLElement>(`[data-automation-repair="${props.repairTarget}"]`);
+			section?.scrollIntoView?.({ block: "center" });
+			(section?.querySelector<HTMLElement>("input, select, textarea") ?? section)?.focus();
+		}
 		void store
 			.targets()
 			.then(setTargets)
@@ -32,7 +36,7 @@ export function DefinitionEditor(props: { store: AutomationsStore; focusProfile?
 	return (
 		<Show when={store.draft()}>
 			{(draft) => (
-				<div class={s.editor}>
+				<div class={s.editor} ref={editor}>
 					<fieldset class={s.group} disabled={store.busy()}>
 						<legend>{t("automations.definition", "Definition")}</legend>
 						<label>
@@ -95,12 +99,20 @@ export function DefinitionEditor(props: { store: AutomationsStore; focusProfile?
 							<label>
 								{t("automations.repository", "Repository")}
 								<Select
+									data-automation-repair="repository"
+									aria-invalid={props.repairTarget === "repository"}
 									value={draft().repository}
 									onChange={(event) => store.edit({ repository: event.currentTarget.value })}
 								>
 									<option value="">{t("automations.chooseRepository", "Choose a repository")}</option>
 									<Show when={draft().repository && !knownRepos().some((repo) => repo.path === draft().repository)}>
-										<option value={draft().repository}>{draft().repository}</option>
+										<option
+											data-automation-repair="repository"
+											aria-invalid={props.repairTarget === "repository"}
+											value={draft().repository}
+										>
+											{draft().repository}
+										</option>
 									</Show>
 									<For each={knownRepos()}>{(repo) => <option value={repo.path}>{repo.displayName}</option>}</For>
 								</Select>
@@ -109,7 +121,8 @@ export function DefinitionEditor(props: { store: AutomationsStore; focusProfile?
 								<label>
 									{t("automations.runConfig", "Run config")}
 									<Select
-										ref={picker}
+										data-automation-repair="run_config"
+										aria-invalid={props.repairTarget === "run_config"}
 										value={draft().run_config}
 										onChange={(event) => store.edit({ run_config: event.currentTarget.value })}
 									>
@@ -207,7 +220,9 @@ export function DefinitionEditor(props: { store: AutomationsStore; focusProfile?
 					<Show when={store.isNew() && (!draft().target || draft().target?.type === "agent")}>
 						<TemplatePicker store={store} />
 					</Show>
-					<ScheduleFields store={store} />
+					<div data-automation-repair="schedule" tabIndex={-1}>
+						<ScheduleFields store={store} />
+					</div>
 					<fieldset class={s.group} disabled={store.busy()}>
 						<legend>{t("automations.workspace", "Workspace and limits")}</legend>
 						<label>
@@ -250,6 +265,8 @@ export function DefinitionEditor(props: { store: AutomationsStore; focusProfile?
 								<Input
 									type="number"
 									min="1"
+									data-automation-repair="duration"
+									aria-invalid={props.repairTarget === "duration"}
 									value={draft().max_duration_secs}
 									onInput={(event) => store.edit({ max_duration_secs: event.currentTarget.valueAsNumber })}
 								/>
@@ -286,7 +303,7 @@ export function DefinitionEditor(props: { store: AutomationsStore; focusProfile?
 							)}
 						</p>
 					</fieldset>
-					<fieldset class={s.group} disabled={store.busy()}>
+					<fieldset class={s.group} disabled={store.busy()} data-automation-repair="precheck" tabIndex={-1}>
 						<legend>{t("automations.precheck", "Precheck")}</legend>
 						<label class={s.check}>
 							<input

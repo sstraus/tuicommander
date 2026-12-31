@@ -155,3 +155,30 @@
   gap: 4px;
   max-width: calc(100vw - 8px);
 }
+
+.view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Scoped to the document: application chrome and the source editor keep their theme. */
+.lightView {
+  color-scheme: light;
+  --bg-primary: #ffffff;
+  --bg-secondary: #f6f8fa;
+  --bg-tertiary: #eaeef2;
+  --bg-highlight: #dce5ef;
+  --fg-primary: #1f2328;
+  --fg-secondary: #59636e;
+  --fg-muted: #59636e;
+  --border: #d1d9e0;
+  --accent: #0969da;
+  --search-match: #fff1a8;
+  --search-match-active: #ffd166;
+  --search-match-border: #9a6700;
+  background: var(--bg-primary);
+  color: var(--fg-primary);
+}

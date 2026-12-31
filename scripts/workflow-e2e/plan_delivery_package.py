@@ -38,7 +38,8 @@ def exercise(socket, project, sources, staged_scripts=None):
     def delivery():
         # Installation happens before story lookup. The intentionally absent
         # story proves the install boundary without dispatching any script.
-        status, reply = invoke(socket, project, 'start_delivery', story='not-a-story', key='package')
+        status, reply = invoke(socket, project, 'start_delivery', story='not-a-story', key='package',
+                               verify_command=['git', 'diff', '--check', 'HEAD'])
         assert status >= 400 and 'error' in reply, (status, reply)
         return reply['error']
 

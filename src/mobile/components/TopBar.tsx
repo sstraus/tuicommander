@@ -1,10 +1,12 @@
-import { createSignal, Show } from "solid-js";
+import { createSignal, type JSX, Show } from "solid-js";
 import { Button } from "../../components/ui/Button";
 import styles from "./TopBar.module.css";
 
 interface TopBarProps {
 	isConnected?: boolean;
 	onOpenSettings?: () => void;
+	/** The Needs you chip, before the menu. */
+	children?: JSX.Element;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -25,6 +27,7 @@ export function TopBar(props: TopBarProps) {
 					<span class={styles.subtitle}>Reconnecting…</span>
 				</Show>
 			</div>
+			{props.children}
 			<Show when={props.onOpenSettings}>
 				<Button
 					shape="icon"

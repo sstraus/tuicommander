@@ -53,7 +53,7 @@ impl Runtime {
         let query = &value["callback_query"];
         let data = query["data"]
             .as_str()
-            .filter(|data| data.starts_with("w:"))?;
+            .filter(|data| data.starts_with("w:") || data.starts_with("q:"))?;
         if !self.enabled() {
             return Some(Ok(false));
         }
@@ -68,36 +68,49 @@ impl Runtime {
         // error here would prevent Inbound from saving its offset. The error is
         // returned as data so the caller records it as a failure (review #144).
         let mut failure = None;
-        let accepted = message["chat"]["type"] == "private"
+        let authorized = message["chat"]["type"] == "private"
             && message["date"].as_i64().is_some_and(|date| date > 0)
             && query["from"]["id"].as_i64() == Some(chat)
             && self
                 .outbound
                 .paths
                 .allowlist()
-                .is_ok_and(|ids| ids.contains(&chat))
-            && message["message_id"].as_i64().is_some_and(|message_id| {
-                match self.state.workflow_runtime.telegram_answer(
+                .is_ok_and(|ids| ids.contains(&chat));
+        let accepted = if authorized && let Some(message_id) = message["message_id"].as_i64() {
+            let answer = if data.starts_with("q:") {
+                self.question_callback(chat, message_id, data).await
+            } else {
+                self.state.workflow_runtime.telegram_answer(
                     &self.config.bot_alias,
                     chat,
                     message_id,
                     data,
-                ) {
-                    Ok(accepted) => accepted,
-                    Err(error) => {
-                        failure = Some(error);
-                        false
-                    }
+                )
+            };
+            match answer {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    failure = Some(error);
+                    false
                 }
-            });
+            }
+        } else {
+            false
+        };
         // The durable decision precedes ack. Ack failure must not replay consent.
+        let mut acknowledgement = serde_json::json!({"callback_query_id": id});
+        if data.starts_with("q:") {
+            acknowledgement["text"] = serde_json::json!(if accepted {
+                "Answer received."
+            } else if failure.is_some() {
+                "Could not deliver the answer. Please try again."
+            } else {
+                "This question is closed or has moved to a newer message."
+            });
+        }
         let _ = self
             .outbound
-            .call(
-                chat,
-                "answerCallbackQuery",
-                serde_json::json!({"callback_query_id": id}),
-            )
+            .call(chat, "answerCallbackQuery", acknowledgement)
             .await;
         Some(match failure {
             Some(error) => Err(error),

@@ -11,10 +11,11 @@ use uuid::Uuid;
 use crate::input_line_buffer::{InputAction, InputLineBuffer};
 use crate::output_parser::{OutputParser, ParsedEvent};
 use crate::state::{
-    AppState, ChangedRow, EscapeAwareBuffer, MAX_CONCURRENT_SESSIONS, OUTPUT_RING_BUFFER_CAPACITY,
-    OrchestratorStats, OutputRingBuffer, PendingReplies, PtyConfig, PtySession, Utf8ReadBuffer,
-    VT_LOG_BUFFER_CAPACITY,
+    AppState, ChangedRow, EscapeAwareBuffer, FirstRunAnswer, MAX_CONCURRENT_SESSIONS,
+    OrchestratorStats, PendingReplies, PtyConfig, PtySession, Utf8ReadBuffer,
 };
+#[cfg(test)]
+use crate::state::{OUTPUT_RING_BUFFER_CAPACITY, OutputRingBuffer};
 use crate::worktree::{
     WorktreeConfig, WorktreeResult, create_worktree_with_stale_recovery, remove_worktree_internal,
 };
@@ -24,12 +25,15 @@ mod background_completion_tests;
 mod bg_wake_diagnostics;
 mod claude_hooks;
 mod codex_tools;
+pub(crate) mod dialog_answer;
 mod ego_events;
+pub(crate) mod first_turn;
 pub(crate) mod frame_priority;
 mod grok_hooks;
 mod hook_inbox;
 mod injection;
 mod lifecycle;
+pub(crate) mod login_refusal;
 mod native_wait;
 #[cfg(test)]
 mod native_wait_tests;
@@ -37,6 +41,7 @@ mod native_wait_tests;
 mod ordering_seams;
 mod screen;
 pub(crate) mod startup_dialog;
+mod writer;
 
 pub(crate) use hook_inbox::{HookDelivery, HookInbox, HookStamp, deliver_hook_frames};
 pub(crate) use injection::*;
@@ -786,6 +791,9 @@ fn spawn_silence_timer(
             // Discovery must not depend on a frontend polling the desktop IPC.
             // Headless/manual launches need the same parser and mail eligibility.
             refresh_session_agent(&state, &session_id);
+            startup_dialog::advance_managed_answer(&state, &session_id);
+            first_turn::watch_startup_screen(&state, &session_id);
+            crate::session_wake::observe_resumed(&state, &session_id);
 
             // Reconcile high-confidence screen evidence before the silence
             // fallback. Working here means Codex's presence-based status line
@@ -1115,15 +1123,6 @@ fn clean_action_required_title(title: &str) -> String {
     }
 }
 
-/// ego still owns a subagent or background exec after its turn (#3064-3141).
-fn ego_owns_work(state: &AppState, session_id: &str) -> bool {
-    state
-        .session_maps
-        .silence_states
-        .get(session_id)
-        .is_some_and(|silence| silence.lock().native_owned_work)
-}
-
 /// Record what ego's coarse `state=` frame says about its owned work: busy
 /// holds it, idle and error settle it. The only writer of
 /// `native_owned_work`; a change pulses the publisher.
@@ -1143,6 +1142,26 @@ fn note_ego_owned_work(state: &AppState, session_id: &str, payload: &str) {
         });
     if changed {
         state.touch_session_inputs(session_id);
+    }
+}
+
+/// Keep the error text of a Program Status report (base64 `msg`) and whether the
+/// same input can succeed later. The report itself then marks the failed turn.
+fn note_program_error(state: &AppState, session_id: &str, encoded: &str) {
+    use base64::Engine;
+    let message = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|message| !message.is_empty())
+        .map(|message| message.replace(char::is_control, " "));
+    if let Some(mut session) = state.session_maps.session_states.get_mut(session_id) {
+        session.agent_error_transient = message
+            .as_deref()
+            .is_some_and(crate::output_parser::is_transient_api_error);
+        if message.is_some() {
+            session.last_error = message;
+        }
     }
 }
 
@@ -1390,20 +1409,21 @@ fn suppress_heuristic_question(hook_instrumented: bool, event: &ParsedEvent) -> 
 /// `⊠ … ✓ Submit` where the question should be. Not exotic, this is every
 /// non-hook `AskUserQuestion`'s opening frame.
 ///
-/// `first_run_dialog` is the text of a managed child's first-run dialog that
-/// TUIC does not answer (`managed_first_run_dialog`). It has no Ink footer and
-/// is reported the same way, with its text, so the parent sees the block.
+/// `open_dialog` is the text of a dialog without an Ink footer: a managed child's
+/// first-run dialog that TUIC does not answer (`managed_first_run_dialog`), or an
+/// OpenCode permission request. It is reported the same way, with its text, so
+/// the parent sees the block.
 fn rearm_awaiting_for_open_dialog(
     screen: &[String],
     awaiting_input: bool,
     has_choice_prompt: bool,
     question_this_tick: bool,
-    first_run_dialog: Option<&str>,
+    open_dialog: Option<&str>,
 ) -> Option<ParsedEvent> {
     if awaiting_input || has_choice_prompt || question_this_tick {
         return None;
     }
-    first_run_dialog
+    open_dialog
         .or_else(|| crate::output_parser::ink_dialog_footer(screen))
         .map(|prompt| ParsedEvent::Question {
             prompt_text: prompt.to_string(),
@@ -1419,25 +1439,20 @@ const FIRST_RUN_DIALOG_TEXT_MAX: usize = 2000;
 fn first_run_dialog_text(screen: &[String]) -> Option<startup_dialog::Readout> {
     let (footer, agent, managed_footer) = claude_hooks::confirmation_footer(screen)?;
     let top = if agent == "codex" {
-        screen[..footer]
-            .iter()
-            .rposition(|row| matches!(row.trim(), "Folder access" | "Hooks need review"))?
+        screen[..footer].iter().rposition(|row| {
+            let row = row.trim();
+            matches!(row, "Folder access" | "Hooks need review") || row.starts_with("Meet ")
+        })?
     } else {
         screen[..footer]
             .iter()
             .rposition(|row| row.trim_start().starts_with('─'))
             .map_or(0, |rule| rule + 1)
     };
-    let text = screen[top..footer]
-        .iter()
-        .map(|row| row.trim())
-        .filter(|row| !row.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = startup_dialog::joined_text(&screen[top..footer]);
     if text.is_empty() {
         return None;
     }
-    let text: String = text.chars().take(FIRST_RUN_DIALOG_TEXT_MAX).collect();
     let (kind, managed_answer) = startup_dialog::classify(&text);
     Some(startup_dialog::Readout {
         text,
@@ -1470,12 +1485,12 @@ fn managed_claude_imports_dialog(screen: &[String]) -> bool {
         })
 }
 
-/// Handle a first-run dialog of a managed child (agent spawn or workflow
-/// launch: both register in `managed_first_run`). Claude's workspace trust
-/// (unless opted out) and external imports (= No) are answered once, from
-/// their default selection. Returns the text of any other first-run dialog,
-/// which the caller reports as a wait; an answered dialog that is still on
-/// screen is neither answered again nor reported.
+/// The text of a managed child's first-run dialog (agent spawn or workflow
+/// launch: both register in `managed_first_run`) that the caller reports as a
+/// wait. `None` while TUIC answers it: Claude's workspace trust (unless opted
+/// out) and external imports (= No), from their default selection.
+/// `startup_dialog::advance_managed_answer` types the keys. A dialog that is
+/// open after TUIC is done with it is reported like any other.
 fn managed_first_run_dialog(
     state: &AppState,
     session_id: &str,
@@ -1485,38 +1500,67 @@ fn managed_first_run_dialog(
 ) -> Option<String> {
     let mut managed = state.managed_first_run.get_mut(session_id)?;
     let dialog = dialog.filter(|dialog| dialog.managed_footer)?;
-    let text = dialog.text.clone();
-    let policy = dialog.managed_policy(agent_type, managed.answer_trust);
-    let trust = policy == Some(startup_dialog::ManagedAnswer::Trust);
-    let imports = policy == Some(startup_dialog::ManagedAnswer::Imports);
-    let (answered, keys): (&mut bool, &[&[u8]]) = if trust {
-        (
-            &mut managed.trust_answered,
-            &[b"\x1b[B".as_slice(), b"\r".as_slice()],
-        )
-    } else if imports {
-        (&mut managed.imports_answered, &[b"\r".as_slice()])
-    } else {
-        return Some(text);
+    if let Some(kind) = dialog.managed_policy(agent_type, managed.answer_trust) {
+        let answer = kind.progress(&mut managed);
+        if *answer == FirstRunAnswer::Unseen {
+            *answer = if managed_default_selected(state, session_id, screen, dialog, kind) {
+                FirstRunAnswer::Painted
+            } else {
+                FirstRunAnswer::Done
+            };
+        }
+        // "Yes" can be gone again before the next timer tick.
+        if let FirstRunAnswer::Selecting { moved, .. } = answer {
+            *moved |= startup_dialog::trust_yes_selected(screen);
+        }
+        if *answer != FirstRunAnswer::Done {
+            return None;
+        }
+    }
+    Some(dialog.text.clone())
+}
+
+/// Whether the dialog still has the default selection that the policy starts
+/// from. A changed selection belongs to a person.
+fn managed_default_selected(
+    state: &AppState,
+    session_id: &str,
+    screen: &[String],
+    dialog: &startup_dialog::Readout,
+    kind: startup_dialog::ManagedAnswer,
+) -> bool {
+    match kind {
+        startup_dialog::ManagedAnswer::Trust => {
+            managed_claude_trust_dialog(screen)
+                && names_launch_folder(state, session_id, &dialog.text)
+        }
+        startup_dialog::ManagedAnswer::Imports => managed_claude_imports_dialog(screen),
+    }
+}
+
+/// The trust picker of Claude 2.1.358 names its folder: answer only for the
+/// folder that TUIC opened. The earlier picker is matched by its own question.
+fn names_launch_folder(state: &AppState, session_id: &str, dialog: &str) -> bool {
+    use tuic_ipc::paths::CanonicalPath as _;
+    if !dialog.contains("Trust this folder?") {
+        return true;
+    }
+    let Some(folder) = startup_dialog::trust_folder(dialog) else {
+        return false;
     };
-    if *answered {
-        return None;
-    }
-    // A changed selection is no longer the default this policy confirms.
-    let default_selected = if trust {
-        managed_claude_trust_dialog(screen)
-    } else {
-        managed_claude_imports_dialog(screen)
-    };
-    if !default_selected {
-        return Some(text);
-    }
-    *answered = true;
-    drop(managed);
-    if let Err(error) = answer_managed_first_run_dialog(state, session_id, keys) {
-        tracing::warn!(source = "terminal", session_id, %error, "Could not answer a managed first-run dialog");
-    }
-    None
+    let launch = state
+        .session_maps
+        .sessions
+        .get(session_id)
+        .and_then(|session| session.lock().initial_cwd.clone());
+    launch.is_some_and(|cwd| {
+        let real = std::path::Path::new(&cwd)
+            .canonical_path()
+            .map(|path| path.to_string_lossy().into_owned());
+        std::iter::once(cwd)
+            .chain(real.ok())
+            .any(|path| startup_dialog::without_whitespace(&path) == folder)
+    })
 }
 
 /// Only the first, default-No workspace trust picker of a managed Claude child.
@@ -1564,29 +1608,6 @@ mod managed_claude_trust_tests {
     }
 }
 
-/// Write a dialog answer, one key at a time with the Enter gap between keys.
-fn answer_managed_first_run_dialog(
-    state: &AppState,
-    session_id: &str,
-    keys: &[&[u8]],
-) -> Result<(), String> {
-    let writer = state
-        .pty_writer(session_id)
-        .ok_or_else(|| "Session not found".to_string())?;
-    let mut writer = writer.lock();
-    state.retire_turn_interrupt(session_id);
-    for (index, key) in keys.iter().enumerate() {
-        if index > 0 {
-            std::thread::sleep(injection_clear_gap());
-        }
-        writer
-            .write_all(key)
-            .and_then(|()| writer.flush())
-            .map_err(|error| format!("Dialog answer failed: {error}"))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 type AfterIdentitySample = Box<dyn FnOnce(Option<&Arc<str>>) + Send>;
 
@@ -1598,6 +1619,9 @@ struct ChunkProcessor {
     grok_hooks: grok_hooks::GrokHooks,
     codex_tools: codex_tools::CodexTools,
     ego_events: ego_events::EgoEvents,
+    writer_admission: writer::Admission,
+    #[cfg(test)]
+    writer_processes: Option<writer::RecordedProcesses>,
     /// `agent-tool` frames of the managed Pi extension and OpenCode plugin.
     agent_tools: crate::agent_tool_readout::ToolReadout,
     /// The tool readout last published, so only a change is sent.
@@ -1640,6 +1664,14 @@ struct ChunkProcessor {
     /// A busy hook cleared the choice; wait for a dialog-row repaint before
     /// admitting the same signature again, so stale screen cells cannot re-arm it.
     choice_prompt_needs_repaint: bool,
+    /// Input answered the last published choice. Enter in a form with several answers can
+    /// also move to its Submit row, and the form stays open (#3897-57d6).
+    choice_input_resolved: bool,
+    /// The last painted Claude question had its text row selected.
+    choice_text_row: bool,
+    /// Title of the Codex question whose notes are open on the screen. Its end may clear
+    /// only this question.
+    codex_notes_question: Option<String>,
     /// Session CWD for resolving relative plan-file paths
     session_cwd: Option<String>,
     /// Plan files awaiting creation on disk (agent announces before writing).
@@ -1682,6 +1714,9 @@ struct ChunkProcessor {
     codex_approval_question: Option<String>,
     /// A cancellation row painted since the current Codex approval began.
     codex_approval_canceled: bool,
+    /// Question raised from an OpenCode permission dialog on the screen. Its end
+    /// may clear only this question.
+    opencode_permission_question: Option<String>,
     /// Reusable screen snapshot handed to the post-lock consumers
     /// (`parse_slash_menu`, `parse_choice_prompt`, the question-dedup absence
     /// check and `rearm_awaiting_for_open_dialog`). Retained across chunks so
@@ -1715,6 +1750,7 @@ fn emit_session_toast(
             urgency: "normal".into(),
             origin_repo_path: None,
             origin_session_id: Some(session_id.into()),
+            question_id: None,
         },
     );
 }
@@ -1725,7 +1761,9 @@ fn alt_screen_toast_message(label: &str, agent_type: Option<&str>) -> String {
             "Set CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 and CLAUDE_CODE_DISABLE_AGENT_VIEW=1 (or disableAgentView in settings)."
         }
         Some("codex" | "grok") => "Start it with --no-alt-screen.",
-        Some("opencode") => "Start it with --mini.",
+        Some("opencode") => {
+            "Start it with \"opencode mini\", or with --mini if \"opencode --help\" lists that flag."
+        }
         _ => "Check the program for a no-alternate-screen option.",
     };
     format!(
@@ -1746,6 +1784,34 @@ impl ChunkProcessor {
             .or(self.codex_tools.wait_card())
             .or(self.ego_events.wait_card());
         publish_wait_request(state, session_id, wait_request, wait_card);
+        let command = claude.and_then(claude_hooks::ClaudeHooks::approval_command);
+        let changed = state
+            .session_maps
+            .session_states
+            .get(session_id)
+            .is_some_and(|s| {
+                s.choice_prompt.as_ref().is_some_and(|p| {
+                    let expected = (s.agent_type.as_deref() == Some("claude") && s.awaiting_input)
+                        .then_some(command)
+                        .flatten();
+                    p.command.as_deref() != expected
+                })
+            });
+        if !changed {
+            return;
+        }
+        if let Some(mut session) = state.session_maps.session_states.get_mut(session_id) {
+            let command = (session.agent_type.as_deref() == Some("claude")
+                && session.awaiting_input)
+                .then_some(command)
+                .flatten();
+            if let Some(prompt) = &mut session.choice_prompt {
+                prompt.command = command.map(str::to_owned);
+            }
+            session.name_choice_dialog();
+        }
+        // A client that keeps the old name gets `choice_changed` for each answer.
+        state.touch_session_inputs(session_id);
     }
 
     /// The newest live native tool of whichever owner holds one, as a
@@ -1791,20 +1857,31 @@ impl ChunkProcessor {
         }
         match edge {
             Some(ego_events::TurnEdge::Started) => {
+                // A compaction is no turn: a due retry follows it.
+                if !self.ego_events.compacting() {
+                    crate::api_retry::note_turn_started(state, session_id);
+                }
                 self.handle_tuic_state("busy", session_id, state)
             }
             Some(ego_events::TurnEdge::CompactionEnded) => {
                 self.handle_tuic_state("idle", session_id, state);
                 return true;
             }
-            // The coarse frame ego writes just before `turn_end` already
-            // closed a turn that owns nothing; closing it again here would
-            // drop an injection claim the idle edge just took.
-            Some(ego_events::TurnEdge::Ended)
-                if !self.ego_events.compacting() && ego_owns_work(state, session_id) =>
-            {
+            // Native turn_end closes ordinary and owned-work turns alike.
+            // ContextOverflow has its own edge: the producer keeps foreground
+            // busy until compaction or the ready composer's error settles it.
+            Some(ego_events::TurnEdge::Ended) if !self.ego_events.compacting() => {
                 self.retire_tools();
-                self.handle_tuic_state("idle", session_id, state);
+                let activity = if self.ego_events.outcome() == Some("failed") {
+                    if let Some(mut session) = state.session_maps.session_states.get_mut(session_id)
+                    {
+                        session.agent_error_transient = self.ego_events.provider_failed();
+                    }
+                    "error"
+                } else {
+                    "idle"
+                };
+                self.handle_tuic_state(activity, session_id, state);
                 return true;
             }
             _ => {}
@@ -1865,6 +1942,9 @@ impl ChunkProcessor {
             grok_hooks: grok_hooks::GrokHooks::default(),
             codex_tools: codex_tools::CodexTools::default(),
             ego_events: ego_events::EgoEvents::default(),
+            writer_admission: writer::Admission::default(),
+            #[cfg(test)]
+            writer_processes: None,
             agent_tools: crate::agent_tool_readout::ToolReadout::default(),
             published_tool: None,
             published_children: Vec::new(),
@@ -1882,6 +1962,9 @@ impl ChunkProcessor {
             last_choice_prompt_sig: None,
             slash_menu_visible: false,
             choice_prompt_needs_repaint: false,
+            choice_input_resolved: false,
+            choice_text_row: false,
+            codex_notes_question: None,
             session_cwd,
             pending_planfiles: Vec::new(),
             emitted_planfiles: std::collections::HashSet::new(),
@@ -1897,6 +1980,7 @@ impl ChunkProcessor {
             title_awaiting: false,
             codex_approval_question: None,
             codex_approval_canceled: false,
+            opencode_permission_question: None,
             screen_buf: Vec::new(),
             #[cfg(test)]
             after_identity_sample: None,
@@ -1911,6 +1995,10 @@ impl ChunkProcessor {
             "busy" | "prompt" => (SHELL_BUSY, "busy"),
             _ => return,
         };
+        if payload == "prompt" {
+            confirm_unread_answer(state, session_id);
+            crate::api_retry::note_turn_started(state, session_id);
+        }
         // Mark the refusal before the idle edge below: that edge starts the
         // queue flush and the orchestrator wake, which must already see it.
         // Idle keeps the mark, because ego repaints a refused composer with
@@ -1919,6 +2007,16 @@ impl ChunkProcessor {
             && let Some(mut session) = state.session_maps.session_states.get_mut(session_id)
         {
             session.agent_error = payload == "error";
+            // The receipt of the same failed turn can arrive before its report.
+            if payload != "error" {
+                session.agent_error_transient = false;
+                session.turn_failure = None;
+            }
+            // A finished subagent starts a turn with its result. Its own tool
+            // calls publish busy, so busy does not prove that it finished.
+            if payload == "prompt" {
+                session.subagent_running = false;
+            }
             // Native busy is evidence that the harness really started work. A
             // submitted prompt (or idle after a failed turn) is not recovery.
             // ego has no spinner StatusLine, so relying on that event alone
@@ -2103,6 +2201,42 @@ impl ChunkProcessor {
         state: &AppState,
     ) {
         self.process_safe_chunk(frames, silence, session_id, state, false);
+    }
+
+    fn refresh_writer(&mut self, state: &AppState, session_id: &str) {
+        #[cfg(test)]
+        if let Some(processes) = self.writer_processes.as_mut() {
+            self.writer_admission.refresh(
+                processes.root,
+                processes.foreground,
+                processes.shell_root,
+                processes,
+            );
+            return;
+        }
+        let Some(entry) = state.session_maps.sessions.get(session_id) else {
+            return;
+        };
+        let session = entry.lock();
+        let Some(root) = session._child.process_id() else {
+            return;
+        };
+        #[cfg(not(windows))]
+        let foreground = session.master.process_group_leader().map(|pid| pid as u32);
+        #[cfg(windows)]
+        let foreground = screen::deepest_descendant_pid(root);
+        drop(session);
+        let shell_root = state
+            .session_maps
+            .session_states
+            .get(session_id)
+            .is_some_and(|session| session.spawn_root_role == crate::state::SpawnRootRole::Shell);
+        self.writer_admission.refresh(
+            root,
+            foreground,
+            shell_root,
+            &mut writer::NativeProcesses::default(),
+        );
     }
 
     fn process_safe_chunk(
@@ -2471,6 +2605,10 @@ impl ChunkProcessor {
             }
         });
 
+        let opencode_permission = (screen_present && agent_type.as_deref() == Some("opencode"))
+            .then(|| crate::output_parser::opencode_dialog_text(&screen_buf))
+            .flatten();
+
         if startup_alt_screen {
             let label = state
                 .session_maps
@@ -2516,9 +2654,10 @@ impl ChunkProcessor {
 
         // Input bookkeeping runs outside this reader. Drain its actual choice
         // resolution before a following native request can choose a new owner.
-        if std::mem::take(&mut silence.lock().choice_input_resolved_pending)
-            && self.claude_hooks.resolve_permission_input()
-        {
+        let choice_input_resolved =
+            std::mem::take(&mut silence.lock().choice_input_resolved_pending);
+        self.choice_input_resolved |= choice_input_resolved;
+        if choice_input_resolved && self.claude_hooks.resolve_permission_input() {
             // Native waits have empty text: screen absence cannot retire that
             // dedup marker because every row contains the empty string.
             self.last_question_text = None;
@@ -2527,6 +2666,8 @@ impl ChunkProcessor {
         // Handle terminal events from alacritty (title, clipboard, PTY writes, OSC 133, TUIC)
         let mut tuic_events: Vec<ParsedEvent> = Vec::new();
         let mut claude_protocol_awaiting = false;
+        // The last `program-status` report of this chunk: does the program wait?
+        let mut program_waits = None;
         // Lifecycle markers retract recovery; they do not announce it. Track the
         // pending snapshot too, since these events are published after this loop.
         let mut recovery_active = state
@@ -2537,7 +2678,28 @@ impl ChunkProcessor {
         let mut explicit_idle_in_chunk = false;
         if !term_events.is_empty() {
             use crate::terminal_grid::{Osc133Event, TermEvent};
+            // Query replies must not wait for process-tree inspection. Their
+            // grid flags are already visible to the input writer at this point.
+            if (!self.writer_admission.anonymous()
+                || term_events
+                    .iter()
+                    .any(|event| matches!(event, TermEvent::Tuic { verb, .. } if verb == "writer")))
+                && term_events.iter().any(|event| {
+                    matches!(
+                        event,
+                        TermEvent::Tuic { .. }
+                            | TermEvent::Osc133 { .. }
+                            | TermEvent::Title(_)
+                            | TermEvent::ResetTitle
+                    )
+                })
+            {
+                self.refresh_writer(state, session_id);
+            }
             for evt in term_events {
+                let Some((evt, lifecycle_admitted)) = self.writer_admission.receive(evt) else {
+                    continue;
+                };
                 match evt {
                     TermEvent::Bell => {
                         state.emit_pty_event(crate::state::AppEvent::PtyBell {
@@ -2582,18 +2744,26 @@ impl ChunkProcessor {
                         // (cliclack path in output_parser) covers real approvals. Re-verify
                         // grok's title in default (non-always-approve) mode before removing.
                         let title_awaiting = title.contains("Action Required");
-                        if title_awaiting && !self.title_awaiting {
-                            let prompt_text = clean_action_required_title(&title);
+                        if lifecycle_admitted && title_awaiting && !self.title_awaiting {
                             if agent_type.as_deref() == Some("codex") {
-                                self.codex_approval_question = Some(prompt_text.clone());
-                                self.codex_approval_canceled = false;
+                                // The turn continued past the held Stop into a human wait.
+                                silence.lock().codex_stop_requested_at = None;
                             }
-                            tuic_events.push(ParsedEvent::Question {
-                                prompt_text,
-                                confident: true,
-                            });
+                            if self.last_choice_prompt_sig.is_none() {
+                                let prompt_text = clean_action_required_title(&title);
+                                if agent_type.as_deref() == Some("codex") {
+                                    self.codex_approval_question = Some(prompt_text.clone());
+                                    self.codex_approval_canceled = false;
+                                }
+                                tuic_events.push(ParsedEvent::Question {
+                                    prompt_text,
+                                    confident: true,
+                                });
+                            }
                         }
-                        self.title_awaiting = title_awaiting;
+                        if lifecycle_admitted {
+                            self.title_awaiting = title_awaiting;
+                        }
                         state.emit_pty_event(crate::state::AppEvent::PtyTitle {
                             session_id: session_id.to_string(),
                             title,
@@ -2608,7 +2778,9 @@ impl ChunkProcessor {
                         if let Some(a) = state.app_handle.read().as_ref() {
                             let _ = a.emit(&format!("pty-title-{session_id}"), "");
                         }
-                        self.title_awaiting = false;
+                        if lifecycle_admitted {
+                            self.title_awaiting = false;
+                        }
                     }
                     TermEvent::ClipboardStore(text) => {
                         #[cfg(feature = "desktop")]
@@ -2621,8 +2793,8 @@ impl ChunkProcessor {
                         params,
                         line,
                     } => {
-                        explicit_idle_in_chunk |= command == 'A';
-                        if command == 'A' && recovery_active {
+                        explicit_idle_in_chunk |= lifecycle_admitted && command == 'A';
+                        if lifecycle_admitted && command == 'A' && recovery_active {
                             recovery_active = false;
                             tuic_events.push(ParsedEvent::ProviderRecovery { recovery: None });
                         }
@@ -2630,7 +2802,9 @@ impl ChunkProcessor {
                             .session_maps
                             .has_osc133_integration
                             .insert(session_id.to_string(), ());
-                        self.handle_osc133_event(command, &params, session_id, state);
+                        if lifecycle_admitted {
+                            self.handle_osc133_event(command, &params, session_id, state);
+                        }
                         // Dual-emitted: there is no bus→window forwarder, so the
                         // desktop event and the bus push are two separate writes of
                         // one signal. The bus copy is what gives a browser/PWA
@@ -2689,10 +2863,17 @@ impl ChunkProcessor {
                         // its Stop hook, at an idle composer (#3582-533d).
                         "program-status" if payload == "busy" && silence.lock().hook_turns => {}
                         "claude-hook" if agent_type.as_deref() == Some("claude") => {
-                            if let Some(activity) = self
+                            let activity = self
                                 .claude_hooks
-                                .receive(&payload, self.tuic_session.as_deref())
+                                .receive(&payload, self.tuic_session.as_deref());
+                            if let Some(end) = self.claude_hooks.take_turn_end()
+                                && let Some(mut session) =
+                                    state.session_maps.session_states.get_mut(session_id)
                             {
+                                session.turn_failure = end.failure;
+                                session.subagent_running = end.subagent_running;
+                            }
+                            if let Some(activity) = activity {
                                 self.handle_tuic_state(activity, session_id, state);
                                 tuic_events
                                     .extend(tuic_state_awaiting_event(activity, line as i64));
@@ -2711,6 +2892,12 @@ impl ChunkProcessor {
                                 .receive(&payload, self.tuic_session.as_deref())
                             {
                                 explicit_idle_in_chunk |= activity == "idle";
+                                if self.grok_hooks.take_failure()
+                                    && let Some(mut session) =
+                                        state.session_maps.session_states.get_mut(session_id)
+                                {
+                                    session.turn_failure = Some("unknown".into());
+                                }
                                 self.handle_tuic_state(activity, session_id, state);
                                 // Queue every clear, including idle, in receipt order.
                                 // The accumulator may not have applied an earlier wait yet.
@@ -2761,6 +2948,13 @@ impl ChunkProcessor {
                             {
                                 session.last_error = Some(payload.clone());
                             }
+                        }
+                        // The cause of the `program-status` error that follows.
+                        // ego names its own cause in the `error` frame above.
+                        "program-error"
+                            if agent_type.as_deref().is_some_and(|agent| agent != "ego") =>
+                        {
+                            note_program_error(state, session_id, &payload);
                         }
                         "ego-recovery" if agent_type.as_deref() == Some("ego") => {
                             if let Some(event) =
@@ -2858,6 +3052,9 @@ impl ChunkProcessor {
                                 silence.lock().hook_turns = true;
                             }
                             if agent_type.as_deref() == Some("codex") {
+                                if payload == "awaiting" {
+                                    silence.lock().codex_stop_requested_at = None;
+                                }
                                 // A Codex child's prompt is not a lead turn (#2635-8052).
                                 if payload == "prompt" && self.codex_tools.take_child_prompt() {
                                     continue;
@@ -2898,31 +3095,48 @@ impl ChunkProcessor {
                                 );
                                 continue;
                             }
-                            // idle/busy drive the shell-state machine; awaiting is
-                            // ignored here (it's a separate field). The awaiting_input
-                            // field is driven by Question/UserInput events instead.
-                            if matches!(payload.as_str(), "idle" | "prompt" | "error") {
-                                self.codex_tools.clear();
-                                self.retire_tools();
-                            }
-                            explicit_idle_in_chunk |= matches!(payload.as_str(), "idle" | "error");
-                            // ego's turn frames own its shell state; its coarse
-                            // busy outside a turn is owned background work.
-                            let ego_turns = matches!(agent_type.as_deref(), None | Some("ego"))
+                            // Native ego foreground ownership begins at its first
+                            // turn or compaction, not session_start: startup still
+                            // reaches the ready composer through coarse idle.
+                            // After that boundary, nested coarse frames cannot
+                            // replace the native foreground lifecycle.
+                            let ego_session = matches!(agent_type.as_deref(), None | Some("ego"))
                                 && self.ego_events.session_active();
-                            if ego_turns {
+                            let ego_turns = ego_session && self.ego_events.foreground_owned();
+                            // After ContextOverflow the native turn is closed,
+                            // but foreground work waits for compaction admission.
+                            // If admission fails, ego's ready composer reports error.
+                            let ego_composer_error = ego_turns
+                                && payload == "error"
+                                && !self.ego_events.turn_active()
+                                && !self.ego_events.compacting();
+                            let coarse_shell = !ego_turns || ego_composer_error;
+                            if coarse_shell {
+                                if matches!(payload.as_str(), "idle" | "prompt" | "error") {
+                                    self.codex_tools.clear();
+                                    self.retire_tools();
+                                }
+                                explicit_idle_in_chunk |=
+                                    matches!(payload.as_str(), "idle" | "error");
+                            }
+                            // Coarse owned work belongs to the native session,
+                            // including busy emitted before its first turn_start.
+                            if ego_session {
                                 note_ego_owned_work(state, session_id, &payload);
+                                // Retain refusal metadata without closing an open
+                                // native turn before its matching turn_end.
+                                if ego_turns
+                                    && payload == "error"
+                                    && let Some(mut session) =
+                                        state.session_maps.session_states.get_mut(session_id)
+                                {
+                                    session.agent_error = true;
+                                }
                             }
                             // A Codex Stop-hook idle only requests the stop (#3160-8006).
                             let held_stop =
                                 payload == "idle" && defer_codex_stop(state, session_id);
-                            let compaction_holds_idle = ego_turns
-                                && self.ego_events.compacting()
-                                && matches!(payload.as_str(), "idle" | "error");
-                            if !(held_stop
-                                || ego_turns && payload == "busy"
-                                || compaction_holds_idle)
-                            {
+                            if coarse_shell && !held_stop {
                                 self.handle_tuic_state(&payload, session_id, state);
                             }
                             if matches!(payload.as_str(), "busy" | "idle" | "error")
@@ -2940,6 +3154,9 @@ impl ChunkProcessor {
                                     }
                                     _ => {}
                                 }
+                            }
+                            if verb == "program-status" {
+                                program_waits = Some(payload == "awaiting");
                             }
                             if let Some(evt) = tuic_state_awaiting_event(&payload, line as i64) {
                                 tuic_events.push(evt);
@@ -3061,6 +3278,25 @@ impl ChunkProcessor {
         // After this chunk's hook receipts: name the request a live wait belongs to.
         self.publish_wait(state, session_id);
         let mut events = tuic_events;
+        // The watcher asks only on a screen that this chunk leaves unread.
+        let screen_asks = program_waits.is_some_and(|waits| {
+            let unread = screen_activity == AgentScreenActivity::Unknown;
+            first_turn::note_wait_report(state, session_id, waits && unread)
+        });
+        // The plugin of OpenCode reports a permission without its text; the screen has it.
+        let permission_has_text = if screen_present {
+            opencode_permission.is_some()
+        } else {
+            self.opencode_permission_question.is_some()
+        };
+        if screen_asks
+            || permission_has_text
+            || (claude_protocol_awaiting && startup_dialog::answers_open_dialog(state, session_id))
+        {
+            events.retain(|event| {
+                !matches!(event, ParsedEvent::Question { prompt_text, .. } if prompt_text.is_empty())
+            });
+        }
         events.extend(self.publish_tool());
         events.extend(self.publish_ego_turn());
         // Hook-instrumented sessions get awaiting from OSC 7770; drop heuristic
@@ -3087,6 +3323,9 @@ impl ChunkProcessor {
         if terminal_output {
             let mut raw = Vec::new();
             raw_stream_events(&mut self.raw_carry, data, &mut raw);
+            if !self.writer_admission.anonymous() {
+                raw.clear();
+            }
             // A desktop notification (OSC 777 or OSC 9) only names that the
             // agent waits. When a native dialog or another confident wait is
             // already live, the screen or a hook owns it with the real title;
@@ -3266,6 +3505,7 @@ impl ChunkProcessor {
         let suggest_prompt_glyph = match agent_type.as_deref() {
             Some("claude") => Some('❯'),
             Some("ego") => Some('>'),
+            Some("opencode") => Some('›'),
             _ => None,
         };
         let suggest_floor = suggest_prompt_glyph
@@ -3378,10 +3618,14 @@ impl ChunkProcessor {
         {
             self.choice_prompt_needs_repaint = true;
         }
+        let text_row_before = self.choice_text_row;
+        let mut closed_notes = None;
         if let Some(screen) = screen_cache {
+            self.choice_text_row = agent_type.as_deref() == Some("claude")
+                && tuic_terminal::native_dialog::read_native_dialog(screen)
+                    .is_some_and(|dialog| dialog.text_row);
             let choice = if agent_type.as_deref() == Some("claude") {
                 crate::output_parser::parse_claude_ask_user_question(screen)
-                    .or_else(|| claude_hooks::permission_choices(screen))
                     .or_else(|| crate::output_parser::parse_choice_prompt(screen))
             } else if agent_type.as_deref() == Some("ego") {
                 let rows = ego_question_rows.as_deref().unwrap_or(screen);
@@ -3407,14 +3651,30 @@ impl ChunkProcessor {
                     })
             } else if agent_type.as_deref() == Some("agy") {
                 crate::output_parser::parse_agy_dialog(screen)
+            } else if agent_type.as_deref() == Some("codex") {
+                crate::output_parser::parse_choice_prompt(screen)
+                    .or_else(|| crate::output_parser::parse_codex_question_notes(screen))
             } else {
                 crate::output_parser::parse_choice_prompt(screen)
             };
+            if agent_type.as_deref() == Some("codex") {
+                let notes = match &choice {
+                    Some(ParsedEvent::Question { prompt_text, .. }) => Some(prompt_text.clone()),
+                    _ => None,
+                };
+                closed_notes = std::mem::replace(&mut self.codex_notes_question, notes)
+                    .filter(|_| choice.is_none());
+                if closed_notes.is_some() {
+                    self.last_question_text = None;
+                }
+            }
             // A native radio form can switch to free text without leaving the
             // question. Retire old buttons before publishing the text-only wait.
             if matches!(choice, Some(ParsedEvent::Question { .. }))
                 && self.last_choice_prompt_sig.take().is_some()
             {
+                // The form can open its text field again with the same title.
+                self.last_question_text = None;
                 events.push(ParsedEvent::ChoiceCleared);
             }
             match choice {
@@ -3424,6 +3684,7 @@ impl ChunkProcessor {
                 // being swallowed for the rest of the session.
                 None => {
                     self.choice_prompt_needs_repaint = false;
+                    self.choice_input_resolved = false;
                     if self.last_choice_prompt_sig.take().is_some() {
                         events.push(ParsedEvent::ChoiceCleared);
                     }
@@ -3470,10 +3731,11 @@ impl ChunkProcessor {
         // the user answering, the agent withdrawing the prompt, and a repaint that
         // scrolls it away all collapse into it.
         if let Some(screen) = screen_cache {
-            let prompt_gone = self
-                .last_question_text
-                .as_deref()
-                .is_some_and(|last| !screen.iter().any(|row| row.contains(last)));
+            let prompt_gone = self.last_question_text.as_deref().is_some_and(|last| {
+                // The title of the open notes can stand on several rows.
+                self.codex_notes_question.as_deref() != Some(last)
+                    && !screen.iter().any(|row| row.contains(last))
+            });
             if prompt_gone {
                 self.last_question_text = None;
             }
@@ -3521,6 +3783,19 @@ impl ChunkProcessor {
                     .is_none_or(|session| {
                         session.question_text.as_deref() != Some(dialog.text.as_str())
                     })
+            }) || opencode_permission.as_ref().is_some_and(|text| {
+                // Another request took the place of the one that is reported, or the
+                // plugin reported the wait before the dialog was painted.
+                self.opencode_permission_question
+                    .as_ref()
+                    .is_some_and(|reported| reported != text)
+                    || state
+                        .session_maps
+                        .session_states
+                        .get(session_id)
+                        .is_some_and(|session| {
+                            session.question_text.as_deref().is_some_and(str::is_empty)
+                        })
             });
             if unanswered_first_run_dialog.is_some() {
                 // The live native controls supply the one question for this tick.
@@ -3531,8 +3806,13 @@ impl ChunkProcessor {
                 pending_awaiting.unwrap_or(awaiting) && !needs_name,
                 has_choice && unanswered_first_run_dialog.is_none(),
                 pending_awaiting == Some(true) && unanswered_first_run_dialog.is_none(),
-                unanswered_first_run_dialog.map(|dialog| dialog.text.as_str()),
+                unanswered_first_run_dialog
+                    .map(|dialog| dialog.text.as_str())
+                    .or(opencode_permission.as_deref()),
             ) {
+                if opencode_permission.is_some() {
+                    self.opencode_permission_question = opencode_permission.clone();
+                }
                 // Clear the dedup: the badge is off, so this event must reach state.
                 self.last_question_text = None;
                 events.push(evt);
@@ -3708,8 +3988,15 @@ impl ChunkProcessor {
                         .unwrap_or_else(|| {
                             silence.lock().awaiting_rank() == Some(EvidenceRank::Protocol)
                         });
+                // The digit of the text row only selects that row, and Enter in its empty
+                // field does nothing.
+                let form_stays_open = self.choice_input_resolved
+                    && (*selection_mode
+                        == Some(crate::output_parser::ChoiceSelectionMode::ToggleEnter)
+                        || self.choice_text_row
+                        || text_row_before);
                 if self.last_choice_prompt_sig.as_deref() == Some(sig.as_str())
-                    && !(self.choice_prompt_needs_repaint
+                    && !((self.choice_prompt_needs_repaint || form_stays_open)
                         && dialog_row_repainted
                         && repaint_can_rearm)
                 {
@@ -3717,6 +4004,7 @@ impl ChunkProcessor {
                 }
                 self.last_choice_prompt_sig = Some(sig);
                 self.choice_prompt_needs_repaint = false;
+                self.choice_input_resolved = false;
             }
 
             // Resolve relative plan-file paths to absolute using session CWD.
@@ -3788,6 +4076,15 @@ impl ChunkProcessor {
             if let Ok(mut json) = serde_json::to_value(emit_event) {
                 if let Some(object) = json.as_object_mut() {
                     object.insert("_turn_epoch".to_string(), turn_epoch.into());
+                    if matches!(emit_event, ParsedEvent::ChoicePrompt { .. })
+                        && agent_type.as_deref() == Some("claude")
+                        && _identity_guard.as_ref().is_some_and(|s| {
+                            s.wait_request.as_deref() == self.claude_hooks.wait_request()
+                        })
+                        && let Some(command) = self.claude_hooks.approval_command()
+                    {
+                        object.insert("command".into(), command.into());
+                    }
                     if let ParsedEvent::Question { prompt_text, .. } = emit_event
                         && let Some(dialog) = unanswered_first_run_dialog
                         && dialog.text == *prompt_text
@@ -3830,6 +4127,23 @@ impl ChunkProcessor {
                     })
         {
             // A later tool question is not ours to clear.
+            state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+                session_id: session_id.to_string(),
+                parsed: serde_json::json!({
+                    "type": "protocol-question-cleared",
+                    "expected_question_text": prompt,
+                    "_turn_epoch": turn_epoch,
+                })
+                .into(),
+            });
+        }
+
+        // The dialog can also close without a typed line, for example when the
+        // request is answered from another client.
+        let closed_permission = (screen_present && opencode_permission.is_none())
+            .then(|| self.opencode_permission_question.take())
+            .flatten();
+        if let Some(prompt) = closed_permission.or(closed_notes) {
             state.emit_pty_event(crate::state::AppEvent::PtyParsed {
                 session_id: session_id.to_string(),
                 parsed: serde_json::json!({
@@ -4565,13 +4879,92 @@ pub(crate) fn record_submitted_line(
     content: String,
     line: i64,
 ) {
+    // First: the submission below marks the turn busy and retires the dialog.
+    note_answer_to_declared_question(state, session_id, &content);
+    record_line(state, session_id, content, line, true);
+}
+
+/// How long the native prompt of a submitted line can take to arrive: 39 ms in
+/// `claude-2.1.358-recalled-answer-3816.tcap`, more when the machine is loaded.
+const NATIVE_PROMPT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The user submitted a line. It answers the declared question unless a dialog
+/// takes it. A line that starts with a slash can be a path or a command of the
+/// client, so it waits for the native prompt like a line without text.
+fn note_answer_to_declared_question(state: &AppState, session_id: &str, content: &str) {
+    let dialog_answered = state
+        .session_maps
+        .silence_states
+        .get(session_id)
+        .is_some_and(|silence| silence.lock().dialog_just_answered());
+    let busy = state
+        .session_maps
+        .shell_states
+        .get(session_id)
+        .is_some_and(|shell| shell.load(Ordering::Acquire) == SHELL_BUSY);
+    let content = content.trim();
+    {
+        let Some(mut session) = state.session_maps.session_states.get_mut(session_id) else {
+            return;
+        };
+        // An idle agent can also carry a confident reminder, which owns no keys.
+        let dialog_takes_it = dialog_answered
+            || session.choice_prompt.is_some()
+            || (session.question_confident && busy);
+        if session.declared_question.is_none() || dialog_takes_it {
+            return;
+        }
+        if content.is_empty() || content.starts_with('/') {
+            session.unread_submit_at = Some(std::time::Instant::now());
+            return;
+        }
+    }
+    state.answer_declared_question(session_id);
+}
+
+/// A native prompt just after the user's own Enter confirms an answer that TUIC
+/// could not read or tell from a command. Without that Enter, a wake or a subagent started the turn.
+fn confirm_unread_answer(state: &AppState, session_id: &str) {
+    let confirmed = state
+        .session_maps
+        .session_states
+        .get_mut(session_id)
+        .and_then(|mut session| session.unread_submit_at.take())
+        .is_some_and(|at| at.elapsed() < NATIVE_PROMPT_WINDOW);
+    if confirmed {
+        crate::progress::answer_from_session(state, session_id);
+        state.answer_declared_question(session_id);
+    }
+}
+
+/// TUIC typed this line: it answers nothing, and the native prompt that follows it
+/// is not the user's. The mark of an outage stays until the agent starts a turn: a
+/// written Enter can stay in the composer, and then the next wake is still due.
+pub(crate) fn record_automatic_line(
+    state: &Arc<AppState>,
+    session_id: &str,
+    content: String,
+    line: i64,
+) {
+    if let Some(mut session) = state.session_maps.session_states.get_mut(session_id) {
+        session.unread_submit_at = None;
+    }
+    record_line(state, session_id, content, line, false);
+}
+
+fn record_line(state: &Arc<AppState>, session_id: &str, content: String, line: i64, by_user: bool) {
     note_submitted_input(state, session_id);
     state.automation_runtime.note_submitted_input(session_id);
     // A submitted line is user input: it lifts a refused turn's block on
     // automated input before the UserInput event republishes the state. The
     // turn is already busy, so no automated wake can claim the composer first.
-    if let Some(mut session) = state.session_maps.session_states.get_mut(session_id) {
+    // An automatic line leaves an outage marked: only the agent's own turn ends it.
+    if let Some(mut session) = state.session_maps.session_states.get_mut(session_id)
+        && (by_user || !session.failed_in_outage())
+    {
         session.agent_error = false;
+        session.agent_error_transient = false;
+        session.turn_failure = None;
     }
     if content.split_whitespace().count() >= 10 {
         state
@@ -4688,7 +5081,8 @@ pub(crate) fn spawn_reader_thread(
     let ticker_sync_active = Some(sync_active);
     let ticker_state = state.clone();
     let ticker_sid = session_id.clone();
-    std::thread::spawn(move || {
+    let (published, publication) = std::sync::mpsc::channel();
+    let ticker = std::thread::spawn(move || {
         // Frame serialize+emit is the Rust side of the echo→render path; keep it
         // in the high QoS band so output stays live under a saturating build.
         raise_thread_for_interactive_io();
@@ -4744,6 +5138,9 @@ pub(crate) fn spawn_reader_thread(
                 }
             }
             let now = std::time::Instant::now();
+            if !ticker_running.load(Ordering::Relaxed) {
+                break;
+            }
             let periodic_tick = now >= next_tick;
             priority_retry = None;
             if periodic_tick {
@@ -5013,10 +5410,21 @@ pub(crate) fn spawn_reader_thread(
         if let Some(vt) = ticker_state.grid.vt_log_buffers.get(&ticker_sid) {
             let mut g = vt.lock();
             g.force_stop_sync_if_buffered();
+            // No later tick can repair missed rows. Make the last frame
+            // self-contained, including any damage taken by an ordinary tick.
+            if grid_has_subscriber(&ticker_state, &ticker_sid) {
+                g.grid_force_full_damage();
+            }
             let frame = g.serialize_dirty_rows();
             drop(g);
-            send_grid_frame(&ticker_state, &ticker_sid, frame);
+            #[cfg(feature = "desktop")]
+            if desktop_grid_visible(&ticker_state, &ticker_sid) {
+                // Queue one last snapshot behind any outstanding IPC frame.
+                send_desktop_grid_frame(&ticker_state, &ticker_sid, frame.bytes.clone());
+            }
+            send_grid_frame_to_consumers(&ticker_state, &ticker_sid, frame, false);
         }
+        let _ = published.send(());
         ticker_state.grid.frame_dirty.remove(&ticker_sid);
         ticker_state.grid.sync_update_active.remove(&ticker_sid);
         ticker_state.grid.input_frame_priority.remove(&ticker_sid);
@@ -5164,7 +5572,7 @@ pub(crate) fn spawn_reader_thread(
             // Stop the ticker only once the EOF remainder is on the grid: its
             // final frame is the last one this session sends.
             running.store(false, Ordering::Relaxed);
-            frame_dirty.wake();
+            ticker.thread().unpark();
             #[cfg(test)]
             ordering_seams::reach(ordering_seams::Point::ReaderStopped, &session_id);
             // The remainder goes through the assembler, not straight out: it may
@@ -5189,6 +5597,12 @@ pub(crate) fn spawn_reader_thread(
                 drop(batch);
             }
 
+            // Exit releases both subscriptions. Allow one IPC watchdog window
+            // for publication, but never join a ticker stuck in a PTY reply write.
+            if let Err(error) = publication.recv_timeout(std::time::Duration::from_millis(500)) {
+                tracing::warn!(%session_id, %error, "Final grid publication not confirmed before exit");
+            }
+            crate::session_wake::republish_failed_resume(&state, &session_id);
             state.emit_pty_event(crate::state::AppEvent::PtyExit {
                 session_id: session_id.clone(),
             });
@@ -5200,26 +5614,6 @@ pub(crate) fn spawn_reader_thread(
                 );
             }
             tracing::info!(source = "pty", session_id = %session_id, "Session closed: process exited");
-            state.emit_pty_event(crate::state::AppEvent::SessionClosed {
-                session_id: session_id.clone(),
-                reason: "process_exit".to_string(),
-            });
-            #[cfg(feature = "desktop")]
-            if let Some(app) = state.app_handle.read().as_ref() {
-                let agent_type = state
-                    .session_maps
-                    .session_states
-                    .get(&session_id)
-                    .and_then(|s| s.agent_type.clone());
-                let _ = app.emit(
-                    "session-closed",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "reason": "process_exit",
-                        "agent_type": agent_type,
-                    }),
-                );
-            }
 
             mark_session_exited(&session_id, &state);
         })); // end catch_unwind
@@ -5239,7 +5633,7 @@ pub(crate) fn spawn_reader_thread(
             // reaches the code after its loop that removes this session's
             // grid_frame_dirty / sync_update_active entries.
             running.store(false, Ordering::Relaxed);
-            frame_dirty.wake();
+            ticker.thread().unpark();
             mark_session_exited(&sid_for_panic, &state_for_panic);
         }
     });
@@ -5623,4 +6017,27 @@ pub(crate) fn managed_launch_screen_ready(state: &AppState, session_id: &str) ->
         .silence_states
         .get(session_id)
         .is_some_and(|silence| silence.lock().cached_screen_activity == AgentScreenActivity::Ready)
+}
+
+/// A resumed session reached its composer or prompt. Silence alone is not enough
+/// for an agent with a screen adapter: a slow start is silent too.
+pub(crate) fn resumed_session_ready(state: &AppState, session_id: &str) -> bool {
+    let agent_type = state
+        .session_maps
+        .session_states
+        .get(session_id)
+        .and_then(|session| session.agent_type.clone());
+    if has_ready_screen_adapter(agent_type.as_deref()) {
+        return managed_launch_screen_ready(state, session_id)
+            || state
+                .session_maps
+                .silence_states
+                .get(session_id)
+                .is_some_and(|silence| silence.lock().native_state.activity().is_some());
+    }
+    state
+        .session_maps
+        .shell_states
+        .get(session_id)
+        .is_some_and(|shell| shell.load(Ordering::Acquire) == SHELL_IDLE)
 }

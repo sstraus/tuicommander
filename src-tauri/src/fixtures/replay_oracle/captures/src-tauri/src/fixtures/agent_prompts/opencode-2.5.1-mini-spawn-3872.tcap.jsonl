@@ -1,0 +1,3 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/opencode-2.5.1-mini-spawn-3872.tcap","agent":"opencode","geometry":[24,80]}
+{"record":11,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"ring_len":7850}

@@ -140,12 +140,15 @@ class CandidatePackageStaging(unittest.TestCase):
                     self.assertEqual(result.stderr, "")
 
     def test_compile_job_cap_is_local_to_linux_tests(self):
-        # Catches: the exit-143 mitigation leaks to packaging or misses the Tests command.
+        # Catches: the build cap leaks to packaging or misses either Linux test command.
         source = (ROOT / ".github/workflows/ci.yml").read_text()
         linux = source.split("\n  rust:\n", 1)[1].split("\n  check-remote:\n", 1)[0]
         tests = linux.split("- name: Tests\n", 1)[1].split("\n      - name:", 1)[0]
+        remote = source.split("\n  check-remote:\n", 1)[1]
+        headless = remote.split("- name: Headless tests\n", 1)[1].split("\n      - name:", 1)[0]
         self.assertIn('CARGO_BUILD_JOBS: "1"', tests)
-        self.assertEqual(source.count("CARGO_BUILD_JOBS:"), 1)
+        self.assertIn('CARGO_BUILD_JOBS: "1"', headless)
+        self.assertEqual(source.count("CARGO_BUILD_JOBS:"), 2)
 
 
 class LinuxUpdaterSelection(unittest.TestCase):
@@ -165,9 +168,7 @@ class LinuxUpdaterSelection(unittest.TestCase):
             self.data["platforms"][f"linux-aarch64{suffix}"] = entry
 
     def verify(self, data):
-        root = ROOT / ".tmp/tuic-tests"
-        root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=root) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "latest.json"
             path.write_text(json.dumps(data))
             with redirect_stdout(io.StringIO()):

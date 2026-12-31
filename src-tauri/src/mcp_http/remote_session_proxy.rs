@@ -202,7 +202,11 @@ mod tests {
                 serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
                     .unwrap();
             let path = std::path::Path::new(reply["path"].as_str().unwrap());
-            assert!(path.starts_with(owner.data_dir.join("attachments/pty-remote-upload")));
+            let directory = tuic_ipc::paths::canonicalize_verbatim(&owner.data_dir)
+                .unwrap()
+                .join("attachments")
+                .join("pty-remote-upload");
+            assert_eq!(path.parent(), Some(directory.as_path()));
             assert_eq!(reply["size"].as_u64().unwrap(), bytes.len() as u64);
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }

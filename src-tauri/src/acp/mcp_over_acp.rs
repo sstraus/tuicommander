@@ -3,7 +3,7 @@
 //!
 //! This is the stateless form of the MCP-over-ACP Draft RFD: the agent sends
 //! each MCP request as an `mcp/message` request that names the server, the
-//! inner request id, and the session whose work sent it; a request a tool call
+//! inner request id, and (except for discovery) the session whose work sent it; a request a tool call
 //! sends also names that tool call. There is no `mcp/connect` and no
 //! `mcp/disconnect`. MCP notifications travel as `mcp/message` notifications.
 //!
@@ -30,6 +30,7 @@ use parking_lot::Mutex;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 
+use super::bot_forks::BotForks;
 use super::{AcpMcpOrigin, McpBridgeError, McpBridgeHost, McpGrant};
 
 /// The `serverId` of the one `tuicommander` server a session is given.
@@ -41,16 +42,19 @@ pub const TUICOMMANDER_MCP_SERVER_ID: &str = "tuicommander";
 
 /// One `mcp/message` still being answered, and what stops it.
 struct Call {
-    session_id: String,
+    session_id: Option<String>,
     stop: oneshot::Sender<()>,
 }
 
 /// The MCP-over-ACP channel of one ACP connection.
 pub(super) struct AcpMcpChannel {
     grant: McpGrant,
+    /// The forks of a bot's conversation and their own host connection.
+    forks: Option<(Arc<BotForks>, McpGrant)>,
     /// Set once the agent advertised `session.mcp.acp`, so its sessions are
     /// given this server. Until then nothing was declared to address.
     declared: AtomicBool,
+    missing_session_id: AtomicBool,
     calls: Mutex<HashMap<u64, Call>>,
     next_call: AtomicU64,
     /// Forwards the host's unprompted MCP notifications to the agent.
@@ -62,14 +66,29 @@ impl AcpMcpChannel {
         host: Arc<dyn McpBridgeHost>,
         peer_id: Option<String>,
         origin: AcpMcpOrigin,
+        forks: Option<Arc<BotForks>>,
     ) -> Arc<Self> {
+        let forks = forks.map(|forks| {
+            let origin = AcpMcpOrigin {
+                bot_fork: true,
+                ..origin.clone()
+            };
+            let grant = McpGrant::new(Arc::clone(&host), peer_id.clone(), Some(origin));
+            (forks, grant)
+        });
         Arc::new(Self {
+            forks,
             grant: McpGrant::new(host, peer_id, Some(origin)),
             declared: AtomicBool::new(false),
+            missing_session_id: AtomicBool::new(false),
             calls: Mutex::new(HashMap::new()),
             next_call: AtomicU64::new(0),
             forwarder: Mutex::new(None),
         })
+    }
+
+    pub(super) fn missing_session_id(&self) -> bool {
+        self.missing_session_id.load(Ordering::Acquire)
     }
 
     /// Serve the channel: the agent advertised it, so sessions declare it.
@@ -81,7 +100,8 @@ impl AcpMcpChannel {
     /// takes as long as the tool does.
     ///
     /// # Errors
-    /// Refuses a request that names another server or no session. The
+    /// Refuses another server, or a request without a session unless it is
+    /// `server/discover` or `tools/list` setup on the declared TUIC server. The
     /// refusal text is fixed: it never repeats what the request carried.
     pub(super) fn message(
         self: &Arc<Self>,
@@ -96,20 +116,35 @@ impl AcpMcpChannel {
                     .data("mcp/message names a server this client never declared"),
             );
         }
-        let Some(session_id) = request.session_id.map(|id| id.0.to_string()) else {
+        let session_id = request.session_id.map(|id| id.0.to_string());
+        // Connection-wide discovery has no tool use to attribute. It still
+        // uses the declared server and the connection's existing peer/origin grant.
+        if session_id.is_none()
+            && !matches!(request.method.as_str(), "server/discover" | "tools/list")
+        {
+            self.missing_session_id.store(true, Ordering::Release);
+            tracing::debug!(
+                source = "acp_mcp",
+                method = %request.method,
+                "mcp/message refused: missing sessionId"
+            );
             return responder.respond_with_error(
                 Error::invalid_params().data("mcp/message requires the sessionId of its session"),
             );
-        };
+        }
         // The tool call that sent it, as `session/update` reported it.
         tracing::debug!(
             source = "acp_mcp",
-            session = %session_id,
+            session = session_id.as_deref().unwrap_or("-"),
             tool_call = request.tool_call_id.as_ref().map_or("-", |id| id.0.as_ref()),
             method = %request.method,
             "mcp/message"
         );
-        let reply = self.grant.message(request.method, request.params);
+        let grant = match (&self.forks, &session_id) {
+            (Some((forks, grant)), Some(session)) if forks.calls_from(session) => grant,
+            _ => &self.grant,
+        };
+        let reply = grant.message(request.method, request.params);
         let (stop, stopped) = oneshot::channel();
         let call = self.next_call.fetch_add(1, Ordering::Relaxed);
         self.calls.lock().insert(call, Call { session_id, stop });
@@ -154,7 +189,7 @@ impl AcpMcpChannel {
         let mut calls = self.calls.lock();
         let stopped: Vec<u64> = calls
             .iter()
-            .filter(|(_, call)| call.session_id == session_id)
+            .filter(|(_, call)| call.session_id.as_deref() == Some(session_id))
             .map(|(id, _)| *id)
             .collect();
         for id in stopped {
@@ -204,6 +239,9 @@ impl AcpMcpChannel {
             let _ = call.stop.send(());
         }
         self.grant.close();
+        if let Some((_, grant)) = &self.forks {
+            grant.close();
+        }
     }
 }
 

@@ -142,7 +142,10 @@ pub(super) fn session_wait_met(state: &AppState, session_id: &str, until: &str) 
         // tombstone TTL. Using only this signal avoids a false "exited" for a
         // never-created (typo'd) session id, which would otherwise return met
         // immediately because it isn't in `sessions`.
-        "exited" => state.session_maps.exit_codes.contains_key(session_id),
+        "exited" => {
+            state.session_maps.exit_codes.contains_key(session_id)
+                && !crate::pty::ended_by_suspend(state, session_id)
+        }
         // Default and "idle": shell state reached IDLE.
         _ => state
             .session_maps
@@ -244,7 +247,13 @@ pub(super) async fn handle_session_suspend(
     let state = state.clone();
     let session_id = session_id.to_owned();
     match tokio::task::spawn_blocking(move || {
-        crate::suspended_sessions::suspend(&state, &session_id, &serde_json::Value::Null)
+        crate::suspended_sessions::suspend_with_reason(
+            &state,
+            &session_id,
+            &serde_json::Value::Null,
+            "user",
+            true,
+        )
     })
     .await
     {
@@ -491,6 +500,8 @@ fn begin_session_submit(
             serde_json::json!({"error":"Action 'submit' requires non-empty 'input'"}),
         );
     }
+    let transaction = state.input_transaction(&session_id);
+    let _input = transaction.lock();
     let retained = match crate::session_wake::retained(&session_id) {
         Ok(record) => record,
         Err(error) => return BeginSubmission::Response(serde_json::json!({"error": error})),
@@ -502,6 +513,10 @@ fn begin_session_submit(
                     .map(|queued| (live, queued))
             }) {
                 Ok((live, queued)) => {
+                    let peer =
+                        crate::launch_service::session::live_tuic_session_for_pty(state, &live)
+                            .unwrap_or_else(|| live.clone());
+                    state.open_child_obligation(&peer, &Uuid::new_v4().to_string());
                     serde_json::json!({"status": "resuming", "session_id": live, "accepted": queued.accepted})
                 }
                 Err(error) => serde_json::json!({"status": "resume_failed", "error": error}),
@@ -576,6 +591,13 @@ fn begin_session_submit(
                 && let Some(kind) = crate::pty::agent_submission_prompt_kind(state, &session_id)
             {
                 response["prompt_kind"] = serde_json::json!(kind);
+            }
+            if human_reply
+                && reason == "selection_required"
+                && let Some(option) =
+                    crate::pty::dialog_answer::named_option(state, &session_id, text)
+            {
+                response["option"] = serde_json::json!(option);
             }
             BeginSubmission::Response(response)
         }
@@ -689,23 +711,23 @@ pub(super) async fn submit_session(
             });
         }
     };
+    finish_session_submit(state, begin, pty_description).await
+}
+
+async fn finish_session_submit(
+    state: &Arc<AppState>,
+    begin: BeginSubmission,
+    pty_description: PtyDescriptionUpdate,
+) -> serde_json::Value {
     let started = match begin {
         BeginSubmission::Response(response) => return response,
         BeginSubmission::Started(started) => started,
     };
     // The coordinator answers a BLOCKED child through the terminal.
-    state.blocked_children.remove(&started.session_id);
-    state.reported_children.remove(&started.session_id);
-    if state
-        .session_maps
-        .session_parent
-        .contains_key(&started.session_id)
-    {
-        state.child_obligations.insert(
-            started.session_id.clone(),
-            crate::agent_health::Obligation::open(&started.submission_id),
-        );
-    }
+    let peer =
+        crate::launch_service::session::live_tuic_session_for_pty(state, &started.session_id)
+            .unwrap_or_else(|| started.session_id.clone());
+    state.open_child_obligation(&peer, &started.submission_id);
     apply_pty_description(state, &started.session_id, pty_description);
 
     let deadline =
@@ -1264,7 +1286,7 @@ fn handle_session_unpaged(
                     Some(session)
                 })
                 .collect();
-            match crate::suspended_sessions::list() {
+            match crate::suspended_sessions::list_ended(state) {
                 Ok(records) => sessions.extend(records.into_values().map(|record| {
                     serde_json::json!({
                         "session_id": record.session_id, "tuic_session": record.tuic_session,
@@ -1766,10 +1788,24 @@ fn handle_session_unpaged(
         SessionAction::Close {
             session_id: reference,
         } => {
-            let resolved = match resolve_session_id(state, reference) {
+            let mut resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
                 Err(e) => return e,
             };
+            let mut suspended = None;
+            if !state.session_maps.sessions.contains_key(&resolved) {
+                suspended = match crate::session_wake::retained(reference) {
+                    Ok(record) => record,
+                    Err(error) => return serde_json::json!({"error": error}),
+                };
+                // The old PTY id of a session that already runs again names the new PTY.
+                if let Some(live) = suspended
+                    .as_ref()
+                    .and_then(|record| state.live_pty_for_peer(&record.tuic_session))
+                {
+                    resolved = live;
+                }
+            }
             let session_id = resolved.as_str();
             // Self-close guard: prevent an agent from closing its own session.
             if let Some(sid) = mcp_session_id
@@ -1777,6 +1813,21 @@ fn handle_session_unpaged(
                 && own_pty.value() == session_id
             {
                 return serde_json::json!({"error": "Cannot close own session. Use exit to terminate yourself."});
+            }
+            if !state.session_maps.sessions.contains_key(session_id) {
+                // Before the tombstone: a suspended session leaves one under its old PTY id.
+                if let Some(record) = suspended {
+                    return match super::suspended_routes::forget(state, &record.tuic_session) {
+                        Ok(true) => serde_json::json!({"ok": true}),
+                        Ok(false) => {
+                            serde_json::json!({"error": "Session changed during the close; try again"})
+                        }
+                        Err(error) => serde_json::json!({"error": error}),
+                    };
+                }
+                if !state.grid.vt_log_buffers.contains_key(session_id) {
+                    return serde_json::json!({"error": "Session not found"});
+                }
             }
             let reason = if args.get("reason").and_then(|v| v.as_str()) == Some(IDLE_CLOSE_REASON) {
                 IDLE_CLOSE_REASON
@@ -1798,11 +1849,7 @@ fn handle_session_unpaged(
             if !state.session_maps.session_parent.contains_key(&resolved) {
                 return serde_json::json!({"error": "keep_open applies only to managed child sessions"});
             }
-            if enabled {
-                state.keep_open_sessions.insert(resolved);
-            } else {
-                state.keep_open_sessions.remove(&resolved);
-            }
+            state.set_keep_open(&resolved, enabled);
             serde_json::json!({"ok": true, "keep_open": enabled})
         }
         SessionAction::Kill {
@@ -1860,11 +1907,11 @@ fn handle_session_unpaged(
             session_id: reference,
         } => {
             match crate::session_wake::retained(reference) {
-                Ok(Some(record)) => {
+                Ok(Some(record)) if state.live_pty_for_peer(&record.tuic_session).is_none() => {
                     return serde_json::json!({"state": "hibernated", "tuic_session": record.tuic_session, "agent_type": record.agent_type});
                 }
                 Err(error) => return serde_json::json!({"error": error}),
-                Ok(None) => {}
+                Ok(_) => {}
             }
             let resolved = match resolve_session_id(state, reference) {
                 Ok(id) => id,
@@ -2121,7 +2168,12 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
         Err(error) => return serde_json::json!({"error": error.to_string()}),
     };
     match action {
-        AgentAction::Question { question } => {
+        AgentAction::Question {
+            question,
+            options,
+            id,
+            answer,
+        } => {
             if !caller.is_owner() {
                 return serde_json::json!({"error":"Questions use the same local or authenticated access as normal agent mail"});
             }
@@ -2130,15 +2182,25 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
             else {
                 return serde_json::json!({"error":"Register the bot MCP connection before asking a question"});
             };
-            let result = crate::bots::questions::request_at(
-                &crate::db::path(crate::db::TUIC_DB),
-                &peer,
-                &question,
-                crate::db::retention::now_ms(),
-            );
+            let path = crate::db::path(crate::db::TUIC_DB);
+            let now = crate::db::retention::now_ms();
+            let result = match (question, id, answer) {
+                (Some(question), None, None) => crate::bots::questions::request_with_options_at(
+                    &path, &peer, &question, &options, now,
+                )
+                .map(|ticket| serde_json::json!({"ticket":ticket})),
+                (None, Some(id), Some(answer)) if options.is_empty() => {
+                    crate::bots::questions::settle_at(&path, &peer, &id, &answer, now).map(
+                        |(ticket, settled)| serde_json::json!({"ticket":ticket,"settled":settled}),
+                    )
+                }
+                _ => {
+                    return serde_json::json!({"error":"Supply question to ask, or id and answer to settle"});
+                }
+            };
             crate::boss_attention::changed(state);
             match result {
-                Ok(ticket) => serde_json::json!({"ticket":ticket}),
+                Ok(reply) => reply,
                 Err(error) => serde_json::json!({"error":error}),
             }
         }
@@ -2157,6 +2219,12 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
                 Err(error) => return error,
             };
             execute_spawn_request(state, caller, request, mcp_session_id, managed_parent_cwd)
+        }
+        AgentAction::Quotas {} => {
+            if !caller.is_owner() {
+                return serde_json::json!({"error":"Quota inventory is restricted to localhost or authenticated connections"});
+            }
+            to_json_or_error(crate::provider_quota_transport::all(state))
         }
         AgentAction::ListRunConfigs {} => {
             super::mcp_transport::to_json_or_error(crate::config::read_agent_run_configs())
@@ -2179,4 +2247,160 @@ pub(super) fn handle_agent_unified_with_parent_cwd(
         }
         _ => serde_json::json!({"error":"Action requires the agent transport dispatcher"}),
     }
+}
+
+/// The phone retries one acceptance identity across replies and the existing FIFO.
+/// Reserve before starting work; a dropped HTTP receiver does not cancel the write
+/// or lose its receipt. Rejections before a write release the identity for retry.
+pub(super) async fn submit_phone_reply(
+    state: &Arc<AppState>,
+    session_id: String,
+    body: super::SubmitAgentReplyRequest,
+) -> serde_json::Value {
+    let Some(key) = body.idempotency_key.clone() else {
+        if body.composer_action.is_some() {
+            return composer_operation(state, session_id, body).await;
+        }
+        return submit_session(
+            state,
+            session_id,
+            body.input,
+            body.timeout_ms,
+            PtyDescriptionUpdate::Unchanged,
+            true,
+        )
+        .await;
+    };
+    if key.is_empty() || key.len() > 128 {
+        return serde_json::json!({"submitted":false,"error":"Invalid idempotency key"});
+    }
+    if !state.session_maps.sessions.contains_key(&session_id) {
+        return serde_json::json!({"submitted":false,"retry_safe":true,"reason":"session_not_found"});
+    }
+    {
+        let mut keys = state
+            .recent_queue_keys
+            .entry(session_id.clone())
+            .or_default();
+        if let Some(recent) = keys.iter().find(|recent| recent.key == key) {
+            return recent.reply.clone().unwrap_or_else(|| {
+                serde_json::json!({
+                    "status":"accepted", "submitted":true, "acknowledged":false,
+                    "retry_safe":false, "reason":"previously_accepted"
+                })
+            });
+        }
+        if keys.len() == 128 {
+            keys.pop_front();
+        }
+        keys.push_back(crate::state::CommandAcceptance {
+            key: key.clone(),
+            reply: Some(serde_json::json!({
+                "status":"pending", "submitted":false, "acknowledged":false,
+                "retry_safe":false, "reason":"request_in_flight",
+                "detail":"The previous send is still being checked. Retry with the same draft."
+            })),
+        });
+    }
+    let state = Arc::clone(state);
+    // Own the receipt independently of the HTTP connection's lifetime.
+    let worker = tokio::spawn(async move {
+        let result = if body.composer_action.is_some() {
+            composer_operation(&state, session_id.clone(), body).await
+        } else {
+            submit_session(
+                &state,
+                session_id.clone(),
+                body.input,
+                body.timeout_ms,
+                PtyDescriptionUpdate::Unchanged,
+                true,
+            )
+            .await
+        };
+        if let Some(mut keys) = state.recent_queue_keys.get_mut(&session_id) {
+            if result["submitted"] == true || result["retry_safe"] == false {
+                if let Some(recent) = keys.iter_mut().find(|recent| recent.key == key) {
+                    recent.reply = Some(result.clone());
+                }
+            } else {
+                keys.retain(|recent| recent.key != key);
+            }
+        }
+        state
+            .recent_queue_keys
+            .remove_if(&session_id, |_, keys| keys.is_empty());
+        result
+    });
+    match worker.await {
+        Ok(result) => result,
+        Err(error) => {
+            serde_json::json!({"submitted":false,"retry_safe":false,"detail":error.to_string()})
+        }
+    }
+}
+
+// One transaction covers revision comparison, replacement and the submission claim.
+async fn composer_operation(
+    state: &Arc<AppState>,
+    id: String,
+    body: super::SubmitAgentReplyRequest,
+) -> serde_json::Value {
+    let worker_state = Arc::clone(state);
+    let begin = tokio::task::spawn_blocking(move || {
+        let state = worker_state;
+        let transaction = state.input_transaction(&id);
+        let _input = transaction.lock();
+        let snapshot = state.composer_snapshot(&id);
+        let response = |reason: &str| BeginSubmission::Response(serde_json::json!({
+            "submitted":false,"retry_safe":true,"reason":reason,"composer":snapshot,
+            "detail":"The host composer changed or is unknown after navigation. Your phone draft was kept; submit or clear the native composer before retrying."
+        }));
+        if !state.session_maps.sessions.contains_key(&id) { return response("session_not_found"); }
+        let action = body.composer_action.as_deref().unwrap_or("snapshot");
+        if state.session_maps.session_states.get(&id).is_none_or(|session| session.agent_type.is_none()) { return response("not_agent_session"); }
+        if action == "snapshot" { return BeginSubmission::Response(serde_json::json!({"accepted":true,"composer":snapshot})); }
+        if !matches!(action, "replace" | "queue" | "reply") { return response("invalid_composer_action"); }
+        if action != "replace" && body.input.is_empty() { return response("empty_input"); }
+        if snapshot["known"] != true { return response("composer_unknown"); }
+        if snapshot["revision"].as_u64() != body.expected_revision { return response("composer_changed"); }
+        if crate::pty::dialog_answer::typed_reply_would_select(&state, &id) {
+            return if action == "reply" { begin_session_submit(&state, &id, &body.input, body.timeout_ms, true) }
+                else { response("selection_required") };
+        }
+        // The phone may still show the declared question after its owner starts work.
+        // Reuse the user queue for that reply; a native dialog still owns its keys.
+        let queue_reply = action == "reply"
+            && state.session_maps.shell_states.get(&id).is_some_and(|shell| shell.load(std::sync::atomic::Ordering::Relaxed) == crate::pty::SHELL_BUSY)
+            && state.session_maps.session_states.get(&id).is_some_and(|session| session.declared_question.is_some() && !session.awaiting_input && session.choice_prompt.is_none());
+        let text = snapshot["text"].as_str().unwrap_or("");
+        if queue_reply && !text.is_empty() { return response("partial_composer"); }
+        let action = if queue_reply { "queue" } else { action };
+        let written = if action == "replace" {
+            // Clear and text are distinct writes for raw-mode editors, inside one transaction.
+            super::session::write_pty_input(&state, &id, "\x15").and_then(|_| {
+                std::thread::sleep(crate::pty::injection_clear_gap());
+                let payload = if body.input.contains('\n') { format!("\x1b[200~{}\x1b[201~", body.input) } else { body.input.clone() };
+                super::session::write_pty_input(&state, &id, &payload)
+            })
+        } else if !text.is_empty() { super::session::write_pty_input(&state, &id, "\x15") } else { Ok(()) };
+        if let Err(detail) = written { return BeginSubmission::Response(serde_json::json!({"submitted":false,"retry_safe":false,"detail":detail})); }
+        if action == "reply" { return begin_session_submit(&state, &id, &body.input, body.timeout_ms, true); }
+        if action == "queue" {
+            let enqueue = if queue_reply { crate::pty::enqueue_declared_reply } else { crate::pty::enqueue_user_command };
+            return BeginSubmission::Response(match enqueue(&state, &id, &body.input, None) {
+                Ok(queued) => {
+                    if queued.accepted {
+                        state.session_maps.composer_revisions.entry(id.clone()).or_insert((0, true)).0 += 1;
+                    }
+                    serde_json::json!({"status":if queued.typed {"submitted"} else {"queued"},"submitted":true,"accepted":queued.accepted,"typed":queued.typed,"acknowledged":false,"queued":queued.queued,"composer":state.composer_snapshot(&id)})
+                },
+                Err(detail) => serde_json::json!({"submitted":false,"retry_safe":true,"detail":detail,"composer":state.composer_snapshot(&id)})
+            });
+        }
+        BeginSubmission::Response(serde_json::json!({"accepted":true,"composer":state.composer_snapshot(&id)}))
+    }).await.unwrap_or_else(|error| BeginSubmission::Response(
+        serde_json::json!({"submitted":false,"retry_safe":false,"detail":error.to_string()})
+    ));
+    finish_session_submit(state, begin, PtyDescriptionUpdate::Unchanged).await
 }

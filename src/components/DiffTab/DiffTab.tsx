@@ -3,7 +3,6 @@ import { usePty } from "../../hooks/usePty";
 import { useRepository } from "../../hooks/useRepository";
 import { t } from "../../i18n";
 import { invoke } from "../../invoke";
-import { getModifierSymbol } from "../../platform";
 import { appLogger } from "../../stores/appLogger";
 import { diffTabsStore } from "../../stores/diffTabs";
 import { editorTabsStore } from "../../stores/editorTabs";
@@ -109,19 +108,34 @@ export const DiffTab: Component<DiffTabProps> = (props) => {
 		if (!contentRef) return null;
 		const rows = Array.from(contentRef.querySelectorAll("tr")) as HTMLTableRowElement[];
 		const info = new Map<HTMLTableRowElement, RowInfo>();
-		// DEFERRED (2026-10-25) — the renderer can omit the first hunk header at line 1;
-		// selection then has no hunk index. This predates the control geometry migration.
-		let hunkIdx = -1;
-		let lineCount = 0;
-		for (const r of rows) {
-			if (r.querySelector("[class*='diff-line-hunk']")) {
-				hunkIdx++;
-				lineCount = 0;
-				info.set(r, { hunkIdx, lineIdx: -1, isChange: false });
-			} else {
-				info.set(r, { hunkIdx, lineIdx: lineCount, isChange: isChangeLine(r) });
-				lineCount++;
-			}
+		// Split view renders two independent tables, including placeholder rows.
+		// Match source line numbers and operators, not the DOM row order.
+		const sourceLines = new Map<string, RowInfo>();
+		hunks().forEach((hunk, hunkIdx) => {
+			const lines = hunk.split("\n");
+			const headerIdx = lines.findIndex((line) => line.startsWith("@@"));
+			const header = lines[headerIdx]?.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+			if (!header) return;
+			let oldLine = Number(header[1]);
+			let newLine = Number(header[2]);
+			lines.slice(headerIdx + 1).forEach((line, lineIdx) => {
+				const operator = line[0];
+				if (operator === "+" || operator === "-") {
+					const number = operator === "+" ? newLine : oldLine;
+					sourceLines.set(`${operator}:${number}`, { hunkIdx, lineIdx, isChange: true });
+				}
+				if (operator === "+" || operator === " ") newLine++;
+				if (operator === "-" || operator === " ") oldLine++;
+			});
+		});
+		for (const row of rows) {
+			const operator = row.querySelector("[data-operator]")?.getAttribute("data-operator");
+			if (operator !== "+" && operator !== "-") continue;
+			const side = operator === "+" ? "new" : "old";
+			const numberAttribute = mode() === "split" ? "data-line-num" : `data-line-${side}-num`;
+			const number = row.querySelector(`[${numberAttribute}]`)?.getAttribute(numberAttribute);
+			const line = sourceLines.get(`${operator}:${number}`);
+			if (line) info.set(row, line);
 		}
 		rowCache = { rows, info };
 		return rowCache;
@@ -290,15 +304,6 @@ export const DiffTab: Component<DiffTabProps> = (props) => {
 
 	// --- Line-level selection ---
 
-	/** Detect whether a <tr> is an addition, deletion, or neither.
-	 *  The @git-diff-view library marks additions with data-line-new-num only,
-	 *  deletions with data-line-old-num only, and context lines with both. */
-	function isChangeLine(row: Element): boolean {
-		const hasNew = row.querySelector("[data-line-new-num]");
-		const hasOld = row.querySelector("[data-line-old-num]");
-		return !!hasNew !== !!hasOld;
-	}
-
 	/** Find which hunk and line index a DOM element belongs to (via the row cache). */
 	function findLineInfo(el: HTMLElement): { hunkIdx: number; lineIdx: number; isChange: boolean } | null {
 		const row = el.closest("tr") as HTMLTableRowElement | null;
@@ -425,8 +430,9 @@ export const DiffTab: Component<DiffTabProps> = (props) => {
 
 	// --- Comment on selected lines ---
 	const [commentVisible, setCommentVisible] = createSignal(false);
-	const [commentText, setCommentText] = createSignal("");
 	const [commentError, setCommentError] = createSignal<string | null>(null);
+	const [commentText, setCommentText] = createSignal("");
+	const [commentSending, setCommentSending] = createSignal(false);
 	let commentTextareaRef: HTMLTextAreaElement | undefined;
 
 	function handleCommentOpen() {
@@ -437,7 +443,7 @@ export const DiffTab: Component<DiffTabProps> = (props) => {
 
 	async function handleCommentSend() {
 		const text = commentText().trim();
-		if (!text) return;
+		if (!text || commentSending()) return;
 
 		const term = terminalsStore.findTerminalWithSession();
 		if (!term) {
@@ -451,6 +457,7 @@ export const DiffTab: Component<DiffTabProps> = (props) => {
 		const { lines, startLine, endLine } = extractSelectedLines(diff(), hIdx, selectedLines());
 		if (lines.length === 0) return;
 
+		setCommentSending(true);
 		try {
 			const lineRange = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
 			const sanitize = (s: string) => s.replace(/[\r\0]/g, "");
@@ -467,6 +474,8 @@ export const DiffTab: Component<DiffTabProps> = (props) => {
 		} catch (err) {
 			appLogger.error("git", "Failed to send comment to terminal", err);
 			setCommentError("Failed to send — see logs for details");
+		} finally {
+			setCommentSending(false);
 		}
 	}
 
@@ -645,8 +654,10 @@ export const DiffTab: Component<DiffTabProps> = (props) => {
 											commentTextareaRef = el;
 										}}
 										class={s.commentTextarea}
+										aria-label="Comment on selected lines"
 										placeholder="Write a comment about the selected lines..."
 										value={commentText()}
+										readOnly={commentSending()}
 										onInput={(e) => setCommentText(e.currentTarget.value)}
 										onKeyDown={handleCommentKeyDown}
 										rows={3}
@@ -655,11 +666,15 @@ export const DiffTab: Component<DiffTabProps> = (props) => {
 										<div class={s.commentErrorMsg}>{commentError()}</div>
 									</Show>
 									<div class={s.commentActions}>
-										<span class={s.commentHint}>{getModifierSymbol()}+Enter to send</span>
-										<Button variant="ghost" onClick={() => setCommentVisible(false)}>
+										<Button size="compact" variant="ghost" onClick={() => setCommentVisible(false)}>
 											Cancel
 										</Button>
-										<Button variant="primary" disabled={!commentText().trim()} onClick={handleCommentSend}>
+										<Button
+											size="compact"
+											variant="primary"
+											disabled={commentSending() || !commentText().trim()}
+											onClick={() => void handleCommentSend()}
+										>
 											Send
 										</Button>
 									</div>

@@ -9,7 +9,7 @@ async fn critic_codex_profile_named_review_keeps_task_submission() {
         let binary = root.path().join("codex");
         std::fs::write(
             &binary,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGV_OUTPUT\"\nread -r release\n",
+            "#!/bin/sh\n[ -n \"$ARGV_OUTPUT\" ] || exit 0\nprintf '%s\\n' \"$@\" > \"$ARGV_OUTPUT.tmp\" && mv \"$ARGV_OUTPUT.tmp\" \"$ARGV_OUTPUT\"\nread -r release\n",
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -58,19 +58,26 @@ async fn critic_codex_profile_named_review_keeps_task_submission() {
     }
 }
 
-// Catches: prefill-only agent identity steals a named wrapper's positional task.
+// Catches: prefill-only agent identity steals a named wrapper's positional task, a wrapper
+// gets the prompt option of its agent, or a run config of the agent itself loses it.
 #[cfg(unix)]
 #[tokio::test]
 async fn critic_named_wrappers_deliver_positional_task_for_every_agent() {
     use std::os::unix::fs::PermissionsExt;
-    for agent in [
+    let wrappers = [
         "claude", "codex", "agy", "grok", "opencode", "amp", "cursor", "goose", "droid", "pi",
         "ego",
-    ] {
+    ]
+    .map(|agent| (agent, "wrapper", "run\nperform the task\n"));
+    let direct = [
+        ("agy", "agy", "run\n-i\nperform the task\n"),
+        ("goose", "goose", "run\n-t\nperform the task\n"),
+    ];
+    for (agent, program, expected) in wrappers.into_iter().chain(direct) {
         let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
         let output = root.path().join("argv");
-        let binary = root.path().join("wrapper");
-        std::fs::write(&binary, "#!/bin/sh\nif [ \"${1-}\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > \"$ARGV_OUTPUT\"\n").unwrap();
+        let binary = root.path().join(program);
+        std::fs::write(&binary, "#!/bin/sh\nif [ \"${1-}\" = --version ]; then exit 0; fi\n[ -n \"$ARGV_OUTPUT\" ] || exit 0\nprintf '%s\\n' \"$@\" > \"$ARGV_OUTPUT.tmp\" && mv \"$ARGV_OUTPUT.tmp\" \"$ARGV_OUTPUT\"\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _config = crate::config::set_config_dir_override(root.path().join("config"));
         let cfg = serde_json::from_value(
@@ -94,8 +101,8 @@ async fn critic_named_wrappers_deliver_positional_task_for_every_agent() {
         assert!(spawned.get("error").is_none(), "{agent}: {spawned}");
         let actual = wait_for_file_content_async(&output, std::time::Duration::from_secs(60)).await;
         assert!(
-            actual.ends_with("run\nperform the task\n"),
-            "agent {agent}: wrapper subcommand and task must remain positional; argv={actual:?}"
+            actual.ends_with(expected),
+            "agent {agent}, program {program}: argv={actual:?}"
         );
         assert!(
             !state
@@ -372,7 +379,7 @@ fn suspend_refusal_names_the_work_a_suspend_would_cut() {
     assert_eq!(suspend_refusal(&starting), Some("agent working"));
     let mut background = suspend_candidate(Some("claude"), Some("idle"), Some("busy"));
     background.background_work = true;
-    assert_eq!(suspend_refusal(&background), Some("agent working"));
+    assert_eq!(suspend_refusal(&background), Some("background job running"));
     let mut asking = suspend_candidate(Some("claude"), Some("awaiting_input"), Some("busy"));
     asking.awaiting_input = true;
     assert_eq!(suspend_refusal(&asking), Some("waiting for input"));
@@ -680,20 +687,28 @@ async fn launch_packet_carries_the_child_contract_for_every_host() {
          {{name}} reports to {{parent}} from {{cwd}} as {{agent_type}}.",
     )
     .unwrap();
-    insert_managed_test_session(&state, TEST_UUID_B, parent_repo.to_str().unwrap());
+    // A self-registering parent announces TUIC_SESSION, not its PTY map key.
+    insert_managed_test_session(&state, TEST_UUID_A, parent_repo.to_str().unwrap());
+    state.bind_live_pty(TEST_UUID_B, TEST_UUID_A);
     state
         .mcp
         .to_session
         .insert("contract-parent-protocol".into(), TEST_UUID_B.into());
 
-    for agent_type in ["claude", "ego"] {
+    for (agent_type, explicit_cwd) in [
+        ("claude", Some(&child_repo)),
+        ("ego", Some(&child_repo)),
+        ("claude", None),
+        ("ego", None),
+    ] {
+        let expected_cwd = explicit_cwd.unwrap_or(&parent_repo);
         let spawned = handle_agent(
             &state,
             "127.0.0.1:1".parse().unwrap(),
             &serde_json::json!({
                 "action":"spawn", "agent_type":agent_type, "binary_path":"/bin/sh",
                 "name":format!("{agent_type}-child"), "prompt":"Fix story 1",
-                "cwd":child_repo, "args":["-c", "read contract_input", "{prompt}"]
+                "cwd":explicit_cwd, "args":["-c", "read contract_input", "{prompt}"]
             }),
             Some("contract-parent-protocol"),
         );
@@ -701,17 +716,34 @@ async fn launch_packet_carries_the_child_contract_for_every_host() {
             .as_str()
             .unwrap_or_else(|| panic!("{agent_type} spawn failed: {spawned}"));
         let captured = crate::prompt_receipt::read_receipt(&state, session_id);
+        let child_cwd = state
+            .session_maps
+            .sessions
+            .get(session_id)
+            .unwrap()
+            .lock()
+            .cwd
+            .clone();
         let _ = handle_session(
             &state,
             &serde_json::json!({"action":"kill", "session_id":session_id}),
             None,
         );
         let prompt = captured.unwrap().sections[0].text.clone();
+        assert_eq!(
+            prompt
+                .lines()
+                .filter(|line| *line == "## Child Contract")
+                .count(),
+            1,
+            "{agent_type}: split parent ids must deliver exactly one native contract:\n{prompt}"
+        );
+        assert_eq!(child_cwd.as_deref(), expected_cwd.to_str());
         let contract = format!(
             "Rust tests run through build-slot.sh --remote.\n\
              You may commit on your branch.\n\
              {agent_type}-child reports to {TEST_UUID_B} from {} as {agent_type}.",
-            child_repo.display()
+            expected_cwd.display()
         );
         let at = prompt
             .find(&contract)
@@ -1066,7 +1098,7 @@ async fn agent_spawn_layers_caller_env_and_protects_peer_identity() {
         .unwrap();
     let output = root.path().join("child-env");
     let command = format!(
-        "printf '%s|%s|%s|%s|%s|%s' \"$CLAUDE_CONFIG_DIR\" \"$TUIC_SESSION\" \"$TUIC_PARENT\" \"$LAYER\" \"$ONLY_RUN\" \"$CARGO_INCREMENTAL\" > '{}'",
+        "recording='{}'; printf '%s|%s|%s|%s|%s|%s' \"$CLAUDE_CONFIG_DIR\" \"$TUIC_SESSION\" \"$TUIC_PARENT\" \"$LAYER\" \"$ONLY_RUN\" \"$CARGO_INCREMENTAL\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"",
         output.display()
     );
     let _config = crate::config::set_config_dir_override(root.path().join("tuic-config"));
@@ -1122,10 +1154,36 @@ async fn agent_spawn_layers_caller_env_and_protects_peer_identity() {
     );
 }
 
+// Catches: launch creates a machine-specific folder convention in a fresh home.
+#[test]
+fn managed_claude_tmpdir_requires_existing_temp_root() {
+    let home = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let mut cmd = CommandBuilder::new("claude");
+    cmd.env_clear();
+    cmd.env("HOME", home.path());
+    apply_managed_claude_tmpdir(&mut cmd, Some("claude")).unwrap();
+    assert_eq!(cmd.get_env("CLAUDE_CODE_TMPDIR"), None);
+    assert!(!home.path().join("Gits").exists());
+
+    std::fs::create_dir(home.path().join("Gits")).unwrap();
+    apply_managed_claude_tmpdir(&mut cmd, Some("claude")).unwrap();
+    assert_eq!(cmd.get_env("CLAUDE_CODE_TMPDIR"), None);
+    assert!(!home.path().join("Gits/.tmp").exists());
+
+    std::fs::write(home.path().join("Gits/.tmp"), "not a directory").unwrap();
+    apply_managed_claude_tmpdir(&mut cmd, Some("claude")).unwrap();
+    assert_eq!(cmd.get_env("CLAUDE_CODE_TMPDIR"), None);
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("Gits/.tmp")).unwrap(),
+        "not a directory"
+    );
+}
+
 // Catches: managed Claude background output falls back to the system temp directory.
 #[test]
 fn managed_claude_tmpdir_creates_default_before_spawn() {
     let home = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    std::fs::create_dir_all(home.path().join("Gits/.tmp")).unwrap();
     let mut cmd = CommandBuilder::new("claude");
     cmd.env_clear();
     cmd.env("HOME", home.path());
@@ -1145,6 +1203,7 @@ fn managed_claude_tmpdir_creates_default_before_spawn() {
 #[test]
 fn managed_claude_tmpdir_preserves_explicit_environment() {
     let home = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    std::fs::create_dir_all(home.path().join("Gits/.tmp")).unwrap();
     let custom = home.path().join("custom");
     let mut cmd = CommandBuilder::new("claude");
     cmd.env_clear();
@@ -1152,13 +1211,14 @@ fn managed_claude_tmpdir_preserves_explicit_environment() {
     cmd.env("CLAUDE_CODE_TMPDIR", custom.as_os_str());
     apply_managed_claude_tmpdir(&mut cmd, Some("claude")).unwrap();
     assert_eq!(cmd.get_env("CLAUDE_CODE_TMPDIR"), Some(custom.as_os_str()));
-    assert!(!home.path().join("Gits").exists());
+    assert!(!home.path().join("Gits/.tmp/claude").exists());
 }
 
 // Catches: a Claude-only default changes other agents or anonymous executable spawns.
 #[test]
 fn managed_claude_tmpdir_leaves_other_agents_unchanged() {
     let home = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    std::fs::create_dir_all(home.path().join("Gits/.tmp")).unwrap();
     for agent in [Some("codex"), Some("goose"), None] {
         let mut cmd = CommandBuilder::new("agent");
         cmd.env_clear();
@@ -1166,14 +1226,15 @@ fn managed_claude_tmpdir_leaves_other_agents_unchanged() {
         apply_managed_claude_tmpdir(&mut cmd, agent).unwrap();
         assert!(cmd.get_env("CLAUDE_CODE_TMPDIR").is_none());
     }
-    assert!(!home.path().join("Gits").exists());
+    assert!(!home.path().join("Gits/.tmp/claude").exists());
 }
 
 // Catches: a failed default-directory creation silently launches Claude into system temp.
 #[test]
 fn managed_claude_tmpdir_rejects_unusable_default_directory() {
     let home = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    std::fs::write(home.path().join("Gits"), "not a directory").unwrap();
+    std::fs::create_dir_all(home.path().join("Gits/.tmp")).unwrap();
+    std::fs::write(home.path().join("Gits/.tmp/claude"), "not a directory").unwrap();
     let mut cmd = CommandBuilder::new("claude");
     cmd.env_clear();
     cmd.env("HOME", home.path());
@@ -1187,10 +1248,11 @@ fn managed_claude_tmpdir_rejects_unusable_default_directory() {
 #[tokio::test]
 async fn managed_claude_spawn_passes_tmpdir_to_child_with_env_precedence() {
     let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    std::fs::create_dir_all(root.path().join("Gits/.tmp")).unwrap();
     let _config = crate::config::set_config_dir_override(root.path().join("config"));
     let output = root.path().join("child-env");
     let command = format!(
-        "printf '%s' \"$CLAUDE_CODE_TMPDIR\" > '{}'",
+        "recording='{}'; printf '%s' \"$CLAUDE_CODE_TMPDIR\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"",
         output.display()
     );
     let configured = root.path().join("configured");
@@ -2787,7 +2849,7 @@ fn empty_managed_spawn_has_no_initial_task_delivery() {
             model: Some("chosen-model"),
             print_mode: false,
             output_format: None,
-            default_template: true,
+            delivery: SpawnPromptDelivery::DefaultTemplate,
         })
         .unwrap();
         assert_eq!(args, ["--model", "chosen-model"], "{agent_type}");
@@ -2802,7 +2864,7 @@ fn empty_managed_spawn_has_no_initial_task_delivery() {
             model: None,
             print_mode: false,
             output_format: None,
-            default_template: false,
+            delivery: SpawnPromptDelivery::Explicit,
         })
         .unwrap();
         assert_eq!(args, flags, "{agent_type}");
@@ -2811,7 +2873,7 @@ fn empty_managed_spawn_has_no_initial_task_delivery() {
     // Explicit prompt placeholders remain caller-owned; no generated context
     // or automatic PTY delivery may replace an explicitly empty argument.
     assert_eq!(
-        substitute_prompt_in_args(&["--message={prompt}".into()], &prompt),
+        substitute_prompt_in_args("claude", &["--message={prompt}".into()], &prompt),
         ["--message="]
     );
     let task = build_spawn_prompt("inspect", Some("parent-456"), "child-123", "worker", None);
@@ -2823,7 +2885,7 @@ fn empty_managed_spawn_has_no_initial_task_delivery() {
         model: None,
         print_mode: false,
         output_format: None,
-        default_template: true,
+        delivery: SpawnPromptDelivery::DefaultTemplate,
     })
     .unwrap();
     assert_eq!(args, [] as [String; 0]);
@@ -3950,7 +4012,7 @@ async fn managed_codex_spawn_trusts_its_new_cwd_without_writing_user_config() {
     let script = root.path().join("codex");
     let argv = root.path().join("argv");
     let submitted = root.path().join("submitted");
-    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nstty -echo\nprintf 'Starting Codex\\n'\nsleep 0.1\nprintf '› \\n'\nIFS= read -r text\nprintf '%s' \"$text\" > '{}'\nexec cat >/dev/null\n", argv.display(), submitted.display())).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nrecording='{}'; printf '%s\\n' \"$@\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"\nstty -echo\nprintf 'Starting Codex\\n'\nsleep 0.1\nprintf '› \\n'\nIFS= read -r text\nrecording='{}'; printf '%s' \"$text\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"\nexec cat >/dev/null\n", argv.display(), submitted.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         tuic_ipc::process::background_command(&script)
@@ -4049,7 +4111,7 @@ async fn managed_codex_trust_opt_out_preserves_normal_launch() {
     std::fs::create_dir(&cwd).unwrap();
     let script = root.path().join("codex");
     let argv = root.path().join("argv");
-    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nexec cat >/dev/null\n", argv.display())).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nrecording='{}'; printf '%s\\n' \"$@\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"\nexec cat >/dev/null\n", argv.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         tuic_ipc::process::background_command(&script)
@@ -4116,7 +4178,7 @@ async fn managed_codex_wrapper_trusts_only_its_spawn_cwd_and_submits_prompt() {
         ),
     )
     .unwrap();
-    std::fs::write(&child, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncase \"$*\" in\n  *'trust_level=\"trusted\"'*) sleep 0.1; printf 'Starting Codex\\n› \\n' ;;\n  *) printf 'Do you trust this directory?\\n'; exec cat >/dev/null ;;\nesac\nstty -echo\nIFS= read -r text\nprintf '%s' \"$text\" > '{}'\nexec cat >/dev/null\n", argv.display(), submitted.display())).unwrap();
+    std::fs::write(&child, format!("#!/bin/sh\nrecording='{}'; printf '%s\\n' \"$@\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"\ncase \"$*\" in\n  *'trust_level=\"trusted\"'*) sleep 0.1; printf 'Starting Codex\\n› \\n' ;;\n  *) printf 'Do you trust this directory?\\n'; exec cat >/dev/null ;;\nesac\nstty -echo\nIFS= read -r text\nrecording='{}'; printf '%s' \"$text\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"\nexec cat >/dev/null\n", argv.display(), submitted.display())).unwrap();
     for path in [&wrapper, &child] {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -4193,7 +4255,7 @@ async fn managed_codex_wrapper_opt_out_leaves_trust_prompt() {
     std::fs::create_dir(&cwd).unwrap();
     let wrapper = root.path().join("custom-launcher");
     let argv = root.path().join("child-argv");
-    std::fs::write(&wrapper, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'Do you trust this directory?\\n'\nexec cat >/dev/null\n", argv.display())).unwrap();
+    std::fs::write(&wrapper, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nrecording='{}'; printf '%s\\n' \"$@\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"\nprintf 'Do you trust this directory?\\n'\nexec cat >/dev/null\n", argv.display())).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let _config = crate::config::set_config_dir_override(root.path().join("tuic-config"));
     let mut agents = crate::config::AgentsConfig::default();
@@ -4269,6 +4331,22 @@ fn recorded_claude_trust_output(path: &std::path::Path) -> (u16, u16) {
     capture.geometry.unwrap()
 }
 
+/// The recorded repaint of the same dialog after Down: "Yes" is selected.
+#[cfg(unix)]
+fn recorded_claude_trust_yes_selected(path: &std::path::Path) {
+    let capture = crate::pty_capture::decode_capture(include_bytes!(
+        "../fixtures/agent_prompts/claude-first-run-3017.tcap"
+    ))
+    .unwrap();
+    let repaint = capture
+        .records
+        .into_iter()
+        .skip_while(|record| record.direction != crate::pty_capture::CaptureDirection::Input)
+        .nth(1)
+        .unwrap();
+    std::fs::write(path, repaint.data).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_claude_spawn_accepts_only_its_startup_trust_dialog() {
@@ -4281,10 +4359,12 @@ async fn managed_claude_spawn_accepts_only_its_startup_trust_dialog() {
     std::fs::create_dir(&cwd).unwrap();
     let dialog = root.path().join("dialog.bin");
     let (rows, cols) = recorded_claude_trust_output(&dialog);
+    let yes_selected = root.path().join("yes-selected.bin");
+    recorded_claude_trust_yes_selected(&yes_selected);
     let script = root.path().join("claude");
     let accepted = root.path().join("accepted");
     let observed_keys = root.path().join("keys");
-    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --add-dir=*|--settings=*) shift;;\n    --add-dir|--settings|--append-system-prompt-file|--model) shift 2;;\n    --) shift; break;;\n    -*) shift;;\n    *) break;;\n  esac\ndone\nstty -echo -icanon -icrnl min 1 time 0\ncat '{}'\nkeys=$(dd bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$keys\" > '{}'\nif [ \"$keys\" = 1b5b420d ]; then printf '%s' \"$1\" > '{}'; fi\nexec cat >/dev/null\n", dialog.display(), observed_keys.display(), accepted.display())).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --add-dir=*|--settings=*) shift;;\n    --add-dir|--settings|--append-system-prompt-file|--model) shift 2;;\n    --) shift; break;;\n    -*) shift;;\n    *) break;;\n  esac\ndone\nstty -echo -icanon -icrnl min 1 time 0\ncat '{}'\nkeys=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n')\ncat '{}'\nkeys=$keys$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nrecording='{}'; printf '%s' \"$keys\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"\nif [ \"$keys\" = 1b5b420d ]; then recording='{}'; printf '%s' \"$1\" > \"$recording.tmp\" && mv \"$recording.tmp\" \"$recording\"; fi\nexec cat >/dev/null\n", dialog.display(), yes_selected.display(), observed_keys.display(), accepted.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         tuic_ipc::process::background_command(&script)
@@ -4306,7 +4386,7 @@ async fn managed_claude_spawn_accepts_only_its_startup_trust_dialog() {
     );
     assert!(spawned.get("error").is_none(), "spawn failed: {spawned}");
     let sid = spawned["session_id"].as_str().unwrap();
-    let task = wait_for_file_content_async(&accepted, std::time::Duration::from_secs(5)).await;
+    let task = wait_for_file_content_async(&accepted, std::time::Duration::from_secs(15)).await;
     let output = handle_session(
         &state,
         &serde_json::json!({"action":"output", "session_id":sid, "format":"raw", "limit": 4096}),
@@ -4349,7 +4429,7 @@ async fn managed_claude_trust_opt_out_leaves_dialog_waiting() {
         include_str!("../../tests/fixtures/agent-help/claude-2026-10-04.txt"),
     )
     .unwrap();
-    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nif [ \"$1\" = --help ]; then cat '{}'; exit 0; fi\nstty -echo -icanon -icrnl min 0 time 10\ncat '{}'\nkeys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$keys\" > '{}'\nexec cat >/dev/null\n", help.display(), dialog.display(), observed_keys.display())).unwrap();
+    std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nif [ \"$1\" = --help ]; then cat '{}'; exit 0; fi\nstty -echo -icanon -icrnl min 0 time 30\ncat '{}'\nkeys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nprintf '%s' \"$keys\" > '{}'\nexec cat >/dev/null\n", help.display(), dialog.display(), observed_keys.display())).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         tuic_ipc::process::background_command(&script)
@@ -4377,9 +4457,11 @@ async fn managed_claude_trust_opt_out_leaves_dialog_waiting() {
     );
     assert!(spawned.get("error").is_none(), "spawn failed: {spawned}");
     let sid = spawned["session_id"].as_str().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // The child samples three seconds: an answer comes from the session timer,
+    // which needs this runtime, one to two ticks after the paint.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !observed_keys.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let keys = std::fs::read_to_string(&observed_keys);
     let output = handle_session(
@@ -4464,7 +4546,7 @@ fn literal_codex_wrapper_default_keeps_positional_task_delivery() {
         model: None,
         print_mode: false,
         output_format: None,
-        default_template: false,
+        delivery: SpawnPromptDelivery::Explicit,
     })
     .unwrap();
     assert_eq!(
@@ -4490,7 +4572,7 @@ async fn literal_codex_default_does_not_ignore_settings_or_restore_removed_bypas
         // Publish only after printf finishes: the reader accepts the first non-empty read.
         std::fs::write(
             &binary,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGV_OUTPUT.tmp\" && mv \"$ARGV_OUTPUT.tmp\" \"$ARGV_OUTPUT\"\nread -r hold\n",
+            "#!/bin/sh\n[ -n \"$ARGV_OUTPUT\" ] || exit 0\nprintf '%s\\n' \"$@\" > \"$ARGV_OUTPUT.tmp\" && mv \"$ARGV_OUTPUT.tmp\" \"$ARGV_OUTPUT\"\nread -r hold\n",
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4538,6 +4620,39 @@ async fn literal_codex_default_does_not_ignore_settings_or_restore_removed_bypas
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_executable_as_agent_type_uses_the_codex_template() {
+    // Catches: the built-in template is looked up by the caller's spelling (a path,
+    // "Codex") instead of the resolved Codex identity, so the spawn is refused.
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let binary = root.path().join("codex");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\n[ -n \"$HOLD\" ] || exit 0\nread -r hold\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().join("config"));
+    let state = test_state();
+    let spawned = handle_agent(
+        &state,
+        "127.0.0.1:1".parse().unwrap(),
+        &serde_json::json!({"action": "spawn", "agent_type": binary, "env": {"HOLD": "1"},
+                               "prompt": "perform the task", "cwd": root.path()}),
+        None,
+    );
+    assert!(spawned.get("error").is_none(), "{spawned}");
+    let session = spawned["session_id"].as_str().unwrap();
+    let queued = state
+        .pending_injections
+        .get(session)
+        .and_then(|queue| queue.front().map(|item| item.text().to_string()));
+    kill_test_session(&state, session);
+    assert_eq!(queued.as_deref(), Some("perform the task"));
+}
+
 #[test]
 fn resolve_run_config_falls_back_to_agent_type() {
     let cfg = make_agents_config();
@@ -4567,14 +4682,14 @@ fn substitute_prompt_placeholder_present() {
         "{prompt}".to_string(),
         "--no-input".to_string(),
     ];
-    let result = substitute_prompt_in_args(&args, "fix the bug");
+    let result = substitute_prompt_in_args("claude", &args, "fix the bug");
     assert_eq!(result, vec!["-p", "fix the bug", "--no-input"]);
 }
 
 #[test]
 fn substitute_prompt_placeholder_absent_appends() {
     let args = vec!["--fast".to_string()];
-    let result = substitute_prompt_in_args(&args, "fix the bug");
+    let result = substitute_prompt_in_args("claude", &args, "fix the bug");
     assert_eq!(result, vec!["--fast", "fix the bug"]);
 }
 
@@ -4585,7 +4700,7 @@ fn substitute_prompt_multiple_placeholders() {
         "--echo".to_string(),
         "{prompt}".to_string(),
     ];
-    let result = substitute_prompt_in_args(&args, "hello");
+    let result = substitute_prompt_in_args("claude", &args, "hello");
     assert_eq!(result, vec!["hello", "--echo", "hello"]);
 }
 
@@ -4613,7 +4728,7 @@ fn ego_default_spawn_keeps_one_interactive_positional_prompt() {
             model: None,
             print_mode: false,
             output_format: None,
-            default_template: true,
+            delivery: SpawnPromptDelivery::DefaultTemplate,
         })
         .unwrap();
         assert_eq!(argv, expected, "prompt={prompt:?}");
@@ -4632,7 +4747,7 @@ fn ego_default_spawn_merges_model_without_claude_output_flags() {
         model: Some("ollama/qwen3"),
         print_mode: true,
         output_format: Some("json"),
-        default_template: true,
+        delivery: SpawnPromptDelivery::DefaultTemplate,
     })
     .unwrap();
     assert_eq!(argv, ["perform the task", "--model", "ollama/qwen3"]);
@@ -4655,7 +4770,7 @@ fn ego_explicit_spawn_args_remain_authoritative() {
             model: None,
             print_mode: false,
             output_format: None,
-            default_template: false,
+            delivery: SpawnPromptDelivery::Explicit,
         })
         .unwrap();
         assert_eq!(argv, expected);
@@ -4717,7 +4832,7 @@ fn codex_spawn_composition_preserves_model_with_explicit_args() {
         model: Some("gpt-5.6-terra"),
         print_mode: false,
         output_format: None,
-        default_template: false,
+        delivery: SpawnPromptDelivery::Explicit,
     })
     .unwrap();
 
@@ -4743,7 +4858,7 @@ fn direct_codex_explicit_args_without_agent_type_use_codex_semantics() {
         model: None,
         print_mode: false,
         output_format: None,
-        default_template: false,
+        delivery: SpawnPromptDelivery::Explicit,
     })
     .unwrap();
 
@@ -4762,7 +4877,7 @@ fn direct_codex_binary_path_without_args_defers_prompt() {
         model: Some("gpt-5.6-luna"),
         print_mode: false,
         output_format: None,
-        default_template: true,
+        delivery: SpawnPromptDelivery::DefaultTemplate,
     })
     .unwrap();
 
@@ -4786,6 +4901,56 @@ fn explicit_non_prefill_flags_append_prompt() {
 
     assert_eq!(argv, vec!["--verbose", "perform the task"]);
     assert!(deferred.is_none());
+}
+
+// Contract inputs: caller args and run-config args without a placeholder, with a model;
+// args that already end with the option for the task; a caller's own placeholder.
+// Catches: a bare prompt when args are set (agy exits at once), a doubled option, or a
+// changed command line of an agent with a positional prompt.
+#[test]
+fn a_task_after_extra_args_uses_the_prompt_option_of_the_agent() {
+    use SpawnPromptDelivery::{Explicit, RunConfig};
+    let cases = [
+        (
+            "agy",
+            Explicit,
+            "--effort low",
+            "--effort low --model m -i TASK",
+        ),
+        (
+            "agy",
+            RunConfig,
+            "--effort low",
+            "--effort low --model m -i TASK",
+        ),
+        ("agy", RunConfig, "", "--model m -i TASK"),
+        ("agy", Explicit, "-p {prompt}", "-p TASK --model m"),
+        ("goose", Explicit, "run -s", "run -s --model m -t TASK"),
+        ("claude", Explicit, "--verbose", "--verbose --model m TASK"),
+        ("grok", Explicit, "--verbose", "--verbose --model m TASK"),
+        ("ego", RunConfig, "--verbose", "--verbose --model m TASK"),
+        ("custom", Explicit, "--verbose", "--verbose --model m TASK"),
+    ];
+    for (agent_type, delivery, args, expected) in cases {
+        let args: Vec<String> = args.split_whitespace().map(String::from).collect();
+        let (argv, deferred) = compose_mcp_spawn_args(McpSpawnArgs {
+            agent_type,
+            args: &args,
+            prompt: "TASK",
+            model: Some("m"),
+            print_mode: false,
+            output_format: None,
+            delivery,
+        })
+        .unwrap();
+        assert_eq!(argv.join(" "), expected, "{agent_type}");
+        assert_eq!(deferred, None, "{agent_type}");
+    }
+    for option in ["-i", "--print"] {
+        let args = ["--effort".into(), "low".into(), option.into()];
+        let (argv, _) = finalize_explicit_spawn_args("agy", &args, "TASK");
+        assert_eq!(argv, ["--effort", "low", option, "TASK"]);
+    }
 }
 
 #[test]
@@ -4984,7 +5149,7 @@ fn direct_codex_executable_overrides_mismatched_bucket_semantics() {
         model: None,
         print_mode: false,
         output_format: None,
-        default_template: false,
+        delivery: SpawnPromptDelivery::Explicit,
     })
     .unwrap();
     assert_eq!(argv, vec!["--search"]);
@@ -5747,10 +5912,10 @@ async fn ego_conversational_submit_still_requires_idle() {
 }
 
 /// Catches: queue inventory diagnoses a parked automated wake using the direct
-/// human-command permission, hiding the progress wait that actually blocks it.
+/// human-command permission, hiding the native question that actually blocks it.
 #[cfg(unix)]
 #[test]
-fn session_list_reports_progress_wait_blocking_automated_wake() {
+fn session_list_reports_native_question_blocking_automated_wake() {
     let state = test_state();
     let sid = "listed-progress-wake";
     let bytes = install_atomic_submit_test_session(&state, sid);
@@ -5765,7 +5930,7 @@ fn session_list_reports_progress_wait_blocking_automated_wake() {
         &crate::state::AppEvent::PtyParsed {
             session_id: sid.into(),
             parsed: serde_json::json!({"type": "question", "confident": true,
-            "source": "progress-blocked", "prompt_text": "Which configuration should I use?"})
+            "source": "native-dialog", "prompt_text": "Which configuration should I use?"})
             .into(),
         },
     );
@@ -5790,7 +5955,7 @@ fn session_list_reports_progress_wait_blocking_automated_wake() {
     assert_eq!(row["queued_commands"], 1);
     assert_eq!(
         row["queue_blocker"], "awaiting_input",
-        "an automated wake cannot answer the conversational wait: {row}"
+        "an automated wake cannot answer the native question: {row}"
     );
     assert!(bytes.lock().unwrap().is_empty());
 }
@@ -5845,5 +6010,97 @@ fn every_addressed_session_action_without_an_address_gets_the_address_repair() {
                 .contains("requires 'session_id'"),
             "{args}: {error}"
         );
+    }
+}
+
+// N2: cached inventory and unknown-key refusals are identical through all transports.
+#[tokio::test]
+async fn quota_inventory_and_refresh_refusals_match_http_and_ipc() {
+    use crate::provider_quota::SubscriptionKey;
+    use crate::provider_quota_transport as quota;
+    let state = test_state();
+    let key = SubscriptionKey::new("ego", "gemini", "/fixture-home");
+    state.provider_quota.discover(std::slice::from_ref(&key));
+    let ipc = serde_json::to_value(quota::all(&state)).unwrap();
+    let mcp = handle_mcp_tool_call(
+        &state,
+        "127.0.0.1:1".parse().unwrap(),
+        "agent",
+        &serde_json::json!({"action":"quotas"}),
+        None,
+    )
+    .await;
+    let response =
+        super::super::provider_quota_routes::all(axum::extract::State(state.clone())).await;
+    let http: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp, ipc);
+    assert_eq!(http, ipc);
+    assert_eq!(
+        serde_json::json!([
+            ipc[0]["key"].clone(),
+            ipc[0]["state"].clone(),
+            ipc[0]["reason"].clone(),
+            ipc[0]["used_this_launch"].clone(),
+            ipc[0]["last_attempt_ms"].clone(),
+            ipc[0]["aliases"][0]["key"].clone()
+        ]),
+        serde_json::json!([key, "unavailable", "no value yet", false, null, key])
+    );
+    let unknown = SubscriptionKey::new("ego", "gemini", "/not-configured");
+    let expected = "Unknown quota account; select a key from the configured inventory";
+    assert_eq!(
+        quota::refresh(&state, &unknown).await.unwrap_err(),
+        expected
+    );
+    let mcp = handle_mcp_tool_call(
+        &state,
+        "127.0.0.1:1".parse().unwrap(),
+        "agent",
+        &serde_json::json!({"action":"quota_refresh","key":unknown}),
+        None,
+    )
+    .await;
+    assert_eq!(mcp, serde_json::json!({"error":expected}));
+    let request = serde_json::from_value(serde_json::json!({"key":unknown})).unwrap();
+    let response = super::super::provider_quota_routes::refresh(
+        axum::extract::State(state.clone()),
+        axum::Json(request),
+    )
+    .await;
+    let http: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(http["error"], expected);
+}
+
+// Catches: an unknown request starts a worker that can only report BLOCKED.
+#[test]
+fn spawn_unknown_request_starts_nothing() {
+    let state = test_state();
+    for id in ["R-9223372036854775807", "live-lifecycle-trial-one", ""] {
+        let response = handle_agent(
+            &state,
+            "127.0.0.1:1".parse().unwrap(),
+            &serde_json::json!({"action":"spawn", "prompt":"read the marker",
+                "work_item":{"source":"request", "id":id}}),
+            None,
+        );
+        assert_eq!(
+            response,
+            serde_json::json!({"error":format!(
+                "Request '{id}' does not exist; delegate a direct task with 'prompt' and omit 'work_item'"
+            )})
+        );
+        assert_eq!(state.session_maps.sessions.len(), 0);
+        assert_eq!(state.session_maps.live_pty_by_tuic_session.len(), 0);
+        assert_eq!(state.pending_injections.len(), 0);
     }
 }

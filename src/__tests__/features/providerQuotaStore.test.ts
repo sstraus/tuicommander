@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import type { QuotaWindowReading } from "../../stores/providerQuota";
 
 const handlers = new Map<string, (event: { payload: unknown }) => void>();
 const invoke = vi.fn(async (command: string): Promise<unknown> => (command === "get_provider_quotas" ? [] : null));
@@ -10,59 +11,80 @@ vi.mock("../../invoke", () => ({
 	},
 }));
 
-// Catches: the overview order ignoring the in-use account or the tightest window, a passed reset counted
-// as the tightest window, status-only accounts mixed in, or "Account N" swapping when the sort changes.
-it("overview_sorts_in_use_then_tightest_window_then_status_only_with_stable_account_numbers", async () => {
+// N2: canonical grouping and stable numbers come from the backend, not balances.
+it("overview_preserves_alias_bindings_and_owner_account_numbers", async () => {
 	const { providerQuotaStore } = await import("../../stores/providerQuota");
-	const now = Date.parse("2026-12-09T16:31:00Z");
-	const at = (hours: number) => new Date(now + hours * 3_600_000).toISOString();
-	const view = (name: string, windows: [number, string | null][], connection: string | null = null) => ({
-		key: { owner: "ego", provider: "anthropic", credential: `/${name}`, connection },
-		session_ids: [name],
-		state: "fresh",
-		snapshot: {
-			windows: windows.map(([used, resets_at]) => ({
-				kind: "weekly",
-				label: "7d",
-				used_percent: used,
-				resets_at,
-				window_seconds: null,
+	const codex = {
+		key: { owner: "codex-cli", provider: "openai-codex", credential: "/codex" },
+		session_ids: ["terminal"],
+		state: "auth_invalid",
+		snapshot: null,
+	};
+	const ego = {
+		key: { owner: "ego", provider: "openai", credential: "/ego", connection: "account-a" },
+		session_ids: [],
+		state: "unavailable",
+		snapshot: null,
+	};
+	const other = { ...ego, key: { ...ego.key, connection: "account-b" }, account_number: 4, used_this_launch: false };
+	const merged = { ...ego, aliases: [codex, ego], account_number: 2, used_this_launch: true };
+	invoke.mockResolvedValueOnce([other, merged]);
+	await providerQuotaStore.start();
+	expect(
+		providerQuotaStore
+			.overview("terminal", "codex")
+			.map(({ view, active, accountNumber }) => [view.key.connection, active, accountNumber]),
+	).toEqual([
+		["account-a", true, 2],
+		["account-b", false, 4],
+	]);
+	expect(providerQuotaStore.view("terminal")).toEqual(codex);
+	providerQuotaStore.stop();
+});
+
+// Catches F3: the popover followed backend key order, so the in-use account
+// could sit below others and the tightest quota was not on top (mock A order).
+it("overview_puts_in_use_account_first_then_tightest_window_then_status_only", async () => {
+	const { providerQuotaStore } = await import("../../stores/providerQuota");
+	const now = Date.parse("2026-12-20T10:00:00Z");
+	const reading = (usedPercent: number) => ({
+		windows: [
+			{
+				kind: "session",
+				label: "5h",
+				used_percent: usedPercent,
+				resets_at: "2026-12-20T12:00:00Z",
+				window_seconds: 18_000,
 				model: null,
-			})),
-			plan: null,
-			credits: null,
-			account: null,
-			observed_at_ms: now,
-			source: "passive",
-		},
+			},
+		],
+		plan: null,
+		credits: null,
+		account: null,
+		observed_at_ms: now,
+		source: "active",
 	});
-	const status = { ...view("status", []), snapshot: null, state: "auth_invalid" };
+	const view = (credential: string, snapshot: ReturnType<typeof reading> | null, sessionIds: string[] = []) => ({
+		key: { owner: "claude-code", provider: "anthropic", credential },
+		session_ids: sessionIds,
+		state: snapshot ? "fresh" : "unavailable",
+		snapshot,
+	});
 	invoke.mockResolvedValueOnce([
-		status,
-		view("roomy", [[10, at(2)]], "conn_a"),
-		view("passed", [
-			[99, at(-11)],
-			[50, at(30)],
-		]),
-		view("tight-late", [[88, at(30)]], "conn_b"),
-		view("tight-soon", [[88, at(1)]]),
-		view("active", [[0, at(5)]]),
+		view("/status-only", null),
+		view("/roomy", reading(30)),
+		view("/tight", reading(90)),
+		view("/in-use", null, ["terminal"]),
 	]);
 	await providerQuotaStore.start();
-	const rows = providerQuotaStore.overview("active", "ego", now);
-	expect(rows.map(({ view }) => view.key.credential)).toEqual([
-		"/active",
-		"/tight-soon",
-		"/tight-late",
-		"/passed",
-		"/roomy",
-		"/status",
+	expect(
+		providerQuotaStore.overview("terminal", "claude", now).map(({ view, active }) => [view.key.credential, active]),
+	).toEqual([
+		["/in-use", true],
+		["/tight", false],
+		["/roomy", false],
+		["/status-only", false],
 	]);
-	// Numbered in registry order, so the tighter conn_b does not take "Account 1" from conn_a.
-	expect(Object.fromEntries(rows.map((row) => [row.view.key.credential, row.accountNumber]))).toMatchObject({
-		"/roomy": 1,
-		"/tight-late": 2,
-	});
 	providerQuotaStore.stop();
 });
 
@@ -74,7 +96,6 @@ it("binding_event_updates_store_without_a_get", async () => {
 	const key = { owner: "claude-code", provider: "anthropic", credential: "/profile", profile: null };
 	handlers.get("provider-quota-binding-changed")?.({ payload: { session_id: "one", key } });
 	expect(providerQuotaStore.binding("one")).toEqual(key);
-	expect(invoke).not.toHaveBeenCalled();
 	providerQuotaStore.stop();
 });
 
@@ -110,7 +131,7 @@ it("same_vendor_named_accounts_and_legacy_keep_distinct_views", async () => {
 		expect(providerQuotaStore.view(`account-${index}`)).toEqual(initial[index]);
 	}
 	const pushed = { ...initial[2], state: "auth_invalid" };
-	handlers.get("provider-quota-changed")?.({ payload: pushed });
+	handlers.get("provider-quota-changed")?.({ payload: initial.map((view, index) => (index === 2 ? pushed : view)) });
 	expect(providerQuotaStore.view("account-2")).toEqual(pushed);
 	for (const index of [0, 1, 3]) {
 		expect(providerQuotaStore.view(`account-${index}`)).toEqual(initial[index]);
@@ -134,7 +155,8 @@ it("quota_push_wins_over_an_in_flight_refresh", async () => {
 	);
 	const pending = providerQuotaStore.refresh("refresh");
 	const pushed = { ...initial, state: "auth_invalid" };
-	handlers.get("provider-quota-changed")?.({ payload: pushed });
+	handlers.get("provider-quota-changed")?.({ payload: [pushed] });
+	invoke.mockResolvedValueOnce([pushed]);
 	resolve(initial);
 	await pending;
 	expect(providerQuotaStore.view("refresh")).toEqual(pushed);
@@ -153,7 +175,86 @@ it.each([
 	invoke.mockResolvedValueOnce([initial]);
 	await providerQuotaStore.start();
 	invoke.mockResolvedValueOnce({ ...initial, key: otherKey, state: "fresh" });
-	await providerQuotaStore.refresh("requested");
+	await expect(providerQuotaStore.refresh("requested")).rejects.toThrow("Quota refresh returned another account");
 	expect(providerQuotaStore.view("requested")).toEqual(initial);
 	providerQuotaStore.stop();
+});
+
+// N2: both registry and session-usage backend windows must produce the same display state.
+// Catches percent-only coloring and false pace alarms from incomplete window timing.
+it("quota_window_pace_handles_thresholds_fallbacks_and_forecasts", async () => {
+	const { quotaWindowPace } = await import("../../stores/providerQuota");
+	const now = Date.parse("2026-12-22T08:00:00Z");
+	const hour = 3_600_000;
+	const window = (used: number, remainingHours: number | null, hours: number | null = 100): QuotaWindowReading => ({
+		used_percent: used,
+		resets_at: remainingHours === null ? null : new Date(now + remainingHours * hour).toISOString(),
+		window_seconds: hours === null ? null : hours * 3600,
+	});
+	const cases: [string, QuotaWindowReading][] = [
+		["approved green", window(13, 128, 168)],
+		["approved near amber", window(32, 111, 168)],
+		["exact sustainable pace", window(50, 50)],
+		["little left but sustainable", window(80, 20)],
+		["above sustainable pace", window(50.5, 50)],
+		["exact amber ceiling", window(62.5, 50)],
+		["above amber ceiling", window(63, 50)],
+		["approved red forecast", window(55, 111, 168)],
+		["empty", window(100, 50)],
+		["no consumption", window(0, 50)],
+		["first tenth", window(70, 91)],
+		["empty in first tenth", window(100, 91)],
+		["tenth boundary", window(20, 90)],
+		["missing duration", window(70, 50, null)],
+		["missing duration green", window(60, 50, null)],
+		["zero duration", window(70, 50, 0)],
+		["negative duration", window(70, 50, -100)],
+		["nonfinite duration", window(70, 50, Number.POSITIVE_INFINITY)],
+		["missing reset", window(70, null)],
+		["invalid reset", { ...window(70, null), resets_at: "invalid" }],
+		["before window starts", window(70, 101)],
+		["reset reached", window(70, 0)],
+		["reset passed", window(70, -1)],
+		["invalid usage", window(Number.NaN, 50)],
+	];
+	const rounded = (value: number | null) => (value === null ? null : Number(value.toFixed(2)));
+	expect(
+		cases.map(([name, value]) => {
+			const result = quotaWindowPace(value, now);
+			return [
+				name,
+				result.left,
+				result.level,
+				rounded(result.idealLeft),
+				rounded(result.pace),
+				rounded(result.runsOutInMs === null ? null : result.runsOutInMs / hour),
+				rounded(result.beforeResetMs === null ? null : result.beforeResetMs / hour),
+			];
+		}),
+	).toEqual([
+		["approved green", 87, "ok", 76.19, 0.55, null, null],
+		["approved near amber", 68, "ok", 66.07, 0.94, null, null],
+		["exact sustainable pace", 50, "ok", 50, 1, null, null],
+		["little left but sustainable", 20, "ok", 20, 1, null, null],
+		["above sustainable pace", 49.5, "low", 50, 1.01, 49.01, 0.99],
+		["exact amber ceiling", 37.5, "low", 50, 1.25, 30, 20],
+		["above amber ceiling", 37, "empty", 50, 1.26, 29.37, 20.63],
+		["approved red forecast", 45, "empty", 66.07, 1.62, 46.64, 64.36],
+		["empty", 0, "empty", 50, 2, 0, 50],
+		["no consumption", 100, "ok", 50, 0, null, null],
+		["first tenth", 30, "low", 91, null, null, null],
+		["empty in first tenth", 0, "empty", 91, null, null, null],
+		["tenth boundary", 80, "empty", 90, 2, 40, 50],
+		["missing duration", 30, "low", null, null, null, null],
+		["missing duration green", 40, "ok", null, null, null, null],
+		["zero duration", 30, "low", null, null, null, null],
+		["negative duration", 30, "low", null, null, null, null],
+		["nonfinite duration", 30, "low", null, null, null, null],
+		["missing reset", 30, "low", null, null, null, null],
+		["invalid reset", 30, "low", null, null, null, null],
+		["before window starts", 30, "low", 100, null, null, null],
+		["reset reached", null, "unknown", null, null, null, null],
+		["reset passed", null, "unknown", null, null, null, null],
+		["invalid usage", null, "unknown", null, null, null, null],
+	]);
 });

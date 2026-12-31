@@ -68,6 +68,11 @@ pub(crate) fn marker_flags(
 /// Boss text (2026-10-22), verbatim. Present only when mdkb is installed.
 pub(crate) const MDKB_RULE: &str = "## Code search\nUse MDKB for all code searches, including exact strings, symbols, and surrounding context. Prefer targeted retrieval over reading entire files. Grep, rg, and Bash-based searches are fallback tools only when MDKB cannot cover the target. Do not attempt alternative search commands when a search is blocked.\n";
 
+/// Chart block rule (stories 3601-150c, 3602-4c4b). The AI Chat defaults and both
+/// built-in bot contracts carry the same text; a test keeps the copies equal.
+/// Children report to a parent, not to the user, so they do not get it.
+pub(crate) const CHART_RULE: &str = "Charts: when you compare numbers across items or over time (three or more values), show them in a fenced code block tagged `chart`. First line: a title with the unit. Then one row per item: the label, two spaces, a bar of █ characters, two spaces, the number. The largest value gets a bar 20 characters wide; scale the others in proportion (at least one █ for a value above zero). A zero value gets no bar. Pad labels and bars with spaces so the columns line up. Use plain numbers with a dot for decimals. At most 12 rows and 60 columns. For several series, or a trend over time, write a header row and one number column per series or per point in time instead of bars; tag a trend `chart line`, one row per series. Do not repeat the same numbers in a table. Write the block once.\n";
+
 const MCP_FALLBACK_RULE: &str = "If `mcp__tuicommander__*` returns CONNECTION_CLOSED or is missing, run `tuic mcp init` (full rules), then `tuic mcp <tool> '<json>'` in the shell; never replace TUIC work with native subagents.\n";
 
 /// 0 = not checked, 1 = absent, 2 = installed. The check only stats files, and
@@ -237,6 +242,12 @@ fn effective_text_with(
             }
         }
     }
+    if !spawned_child {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(CHART_RULE);
+    }
     text.push_str(MCP_FALLBACK_RULE);
     if mdkb {
         if !text.is_empty() {
@@ -345,6 +356,43 @@ fn has_flag(args: &[String], flags: &[&str]) -> bool {
 fn first_is(args: &[String], verbs: &[&str]) -> bool {
     args.first()
         .is_some_and(|first| verbs.contains(&first.as_str()))
+}
+
+/// Whether this launch opens the agent's terminal interface with `prompt` in its
+/// arguments: only then does a screen without a composer mean that a startup
+/// dialog holds the prompt. A child without a first prompt waits for the user,
+/// whose draft also hides the composer. A one-shot run (`codex exec`,
+/// `claude -p`) never paints a composer. A wrapper hides which form it runs, so
+/// it is not judged either.
+pub(crate) fn opens_interface_with_prompt(
+    agent: &str,
+    binary_path: &str,
+    args: &[String],
+    prompt: &str,
+) -> bool {
+    let direct = binary_path
+        .rsplit(['/', '\\'])
+        .next()
+        .and_then(|name| std::path::Path::new(name).file_stem()?.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(agent));
+    // Launch flags can precede the subcommand, so its position is not fixed.
+    let has_verb = |verbs: &[&str]| {
+        args.iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| verbs.contains(&arg.as_str()))
+    };
+    let one_shot = match agent {
+        "claude" => has_flag(args, &["-p", "--print"]),
+        "agy" => has_flag(args, &["-p", "--print", "--prompt"]),
+        "codex" => has_verb(&["exec", "e", "review"]),
+        "grok" => has_flag(args, &["-p", "--single", "--prompt-file", "--prompt-json"]),
+        "pi" => has_flag(args, &["-p", "--print", "--mode"]),
+        "goose" => has_verb(&["run"]) && !has_flag(args, &["-s", "--interactive"]),
+        "ego" | "opencode" => has_verb(&["run"]),
+        _ => false,
+    };
+    let has_prompt = !prompt.trim().is_empty() && args.iter().any(|arg| arg.contains(prompt));
+    direct && has_prompt && !one_shot
 }
 
 /// Where the flag goes, or `None` when this launch must not carry it: a
@@ -541,15 +589,6 @@ fn env_for(
 }
 
 /// Apply `env` to a structured spawn unless the caller already set the key.
-pub(crate) fn apply_env(
-    cmd: &mut portable_pty::CommandBuilder,
-    agent: &str,
-    args: &[String],
-    config_dir: &Path,
-) {
-    apply_env_for(cmd, agent, args, config_dir, false);
-}
-
 pub(crate) fn apply_env_for(
     cmd: &mut portable_pty::CommandBuilder,
     agent: &str,

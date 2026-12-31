@@ -208,7 +208,7 @@ export function dispatchNativeMenuAction(action: string, options: NativeMenuBrid
 			commandPaletteStore.toggle();
 			break;
 		case "activity-dashboard":
-			shortcutHandlers.toggleActivityDashboard();
+			shortcutHandlers.toggleAgentsTab();
 			break;
 		case "error-log":
 			errorLogStore.toggle();

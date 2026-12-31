@@ -204,10 +204,12 @@ fn named_debug_vault_ignores_and_does_not_mutate_default_legacy_entries() {
         named_vault.is_file(),
         "named instance must persist its own credentials file at {named_vault:?}"
     );
-    let named_contents = fs::read_to_string(&named_vault).unwrap();
+    let named_contents = fs::read(&named_vault).unwrap();
+    assert!(named_contents.starts_with(b"TUICDEV\x01"));
     assert!(
-        named_contents.contains(FORCED_VAULT_TOKEN),
-        "named vault must contain the value the named instance was forced to persist, got: {named_contents}"
+        !named_contents
+            .windows(FORCED_VAULT_TOKEN.len())
+            .any(|window| window == FORCED_VAULT_TOKEN.as_bytes())
     );
     assert_eq!(
         fs::read(&default_vault).unwrap(),
@@ -601,12 +603,12 @@ impl IsolatedEnv {
     }
 
     /// Matches `credentials.rs`'s `dev_store::file_path` named-instance branch:
-    /// `~/.tuicommander-dev/instances/<id>/credentials.json`.
+    /// `~/.tuicommander-dev/instances/<id>/credentials.enc`.
     fn named_vault(&self, id: &str) -> PathBuf {
         self.default_root()
             .join("instances")
             .join(id)
-            .join("credentials.json")
+            .join("credentials.enc")
     }
 
     fn platform_config(&self) -> PathBuf {
@@ -1157,6 +1159,9 @@ fn respond_to_one_authenticated_request(
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .expect("capturing stream blocking");
                     stream
                         .set_read_timeout(Some(Duration::from_millis(500)))
                         .ok();

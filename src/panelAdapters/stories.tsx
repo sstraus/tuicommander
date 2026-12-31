@@ -1,6 +1,7 @@
 import { emitTo } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { type Component, createEffect, createSignal, lazy, onCleanup, onMount, Show, Suspense } from "solid-js";
+import styles from "../components/StoriesDialog/StoriesDialog.module.css";
 import { initPanelWindow } from "../hooks/initPanelWindow";
 import { guardTauriUnlisten } from "../invoke";
 import { closePanel, type PanelAdapter } from "../panelRouter";
@@ -43,17 +44,19 @@ const DetachedStories: Component<{ params: URLSearchParams }> = (props) => {
 			.catch((error) => appLogger.warn("panel", "Failed to listen for Stories reveal", { error: String(error) }));
 	});
 	return (
-		<Show when={ready() && storiesUi.location()} keyed>
-			{(location) => (
-				<Suspense>
-					<StoriesDialog
-						project={location.project}
-						connectionId={location.connectionId}
-						mode="detached"
-						onClose={() => void closePanel("stories")}
-					/>
-				</Suspense>
-			)}
+		<Show when={ready()}>
+			<Show when={storiesUi.location()} fallback={<div class={styles.emptyState}>No repository selected</div>} keyed>
+				{(location) => (
+					<Suspense>
+						<StoriesDialog
+							project={location.project}
+							connectionId={location.connectionId}
+							mode="detached"
+							onClose={() => void closePanel("stories")}
+						/>
+					</Suspense>
+				)}
+			</Show>
 		</Show>
 	);
 };

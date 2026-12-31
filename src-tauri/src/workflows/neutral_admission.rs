@@ -190,8 +190,10 @@ impl<'a> HostRegistry<'a> {
         root: &NeutralPublication,
         children: &[NeutralPublication],
     ) -> Result<(), String> {
+        let handlers = self.available_handlers();
         for publication in std::iter::once(root).chain(children) {
-            for instance in &publication.definition.instances {
+            let catalog = &publication.pins.catalog(catalog, &handlers)?;
+            for (index, instance) in publication.definition.instances.iter().enumerate() {
                 let descriptor = catalog
                     .get(&instance.descriptor)
                     .ok_or("missing descriptor after pin verification")?;
@@ -210,8 +212,16 @@ impl<'a> HostRegistry<'a> {
                     adapter.publication(context, publication, descriptor, &resolved_instance)
                 };
                 invoke(*handler).map_err(|e| {
+                    let activity = publication.definition.control.nodes.iter().find_map(|(id, node)| {
+                        matches!(node, super::neutral_control::ControlNode::Activity { activity } if *activity == index)
+                            .then_some(id)
+                    });
+                    let location = match activity {
+                        Some(id) => format!("activity {id:?}, instance {index}"),
+                        None => format!("instance {index}"),
+                    };
                     format!(
-                        "host handler {}@{} refused: {e}",
+                        "host handler {}@{} refused: {e} [{location}]",
                         descriptor.handler.name, descriptor.handler.version
                     )
                 })?;

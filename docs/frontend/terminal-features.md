@@ -1,5 +1,27 @@
 # Terminal Features & Keyboard Shortcuts
 
+## Numeric chart bars
+
+The canvas terminal redraws consecutive, aligned `label  bars  number` rows at
+paint time, using the printed numbers rather than the model-drawn bar lengths.
+The shared chart parser validates the data. Fences often disappear in CLI
+rendering, so recognition uses the surviving bar shape: at least two rows,
+one numeric series, a common bar column, numbers that start or end in one
+column, at least one block glyph (`▀`-`▟`, `■`) in the run, room for a bar of at
+least 4 cells, and a complete unwrapped run. Runs drawn only with `==`, `##` or
+lone dashes and dots, numeric-only tables, trends, malformed rows, isolated
+bars, wrapped fragments, and runs with unavailable cache boundaries stay as
+printed. The layer does not exclude an agent's status line or input box; the
+bottom-zone cutoff is computed only in the backend.
+
+Only the bar region is covered by a pointer-transparent layer below selection
+and search highlights. Labels and numeric text remain visible. Bars share a
+zero baseline (including negative values), fit the available space and are
+capped at 20 cells. The layer follows viewport projection and smooth scroll;
+it is not used by the dedicated phone log view. Stored grid cells, copy,
+search, session output and durable logs retain exactly the printed text.
+
+
 ## Search result navigation
 
 Find, Next and Previous cancel an active smooth-scroll gesture and its queued
@@ -143,7 +165,7 @@ The active host of a split terminal handles its PTY metadata once, even when a h
 | Cmd+G | Branches tab |
 | Cmd+Shift+D | Git operations panel |
 | Cmd+Shift+E | Error log |
-| Cmd+Shift+A | Activity dashboard |
+| Cmd+Shift+A | Agents tab |
 | Cmd+Shift+W | Worktree manager |
 | Cmd+Shift+M | MCP servers popup |
 | Cmd+Shift+G | Diff scroll view |
@@ -179,7 +201,9 @@ Auto-copies selected text to clipboard when text is selected in terminal. Config
 Cmd+Click on URLs in terminal output opens them in the system browser. URL detection handled by the native terminal link parser. Dotted link underlines and solid hover underlines, including soft-wrapped file URLs, follow the text during smooth scrolling. Verified underlines remain visible when unrelated cells or full grid frames redraw; changed link text removes the old underline before asynchronous verification completes.
 
 ### File Path Click
-Clickable file paths in terminal output resolve against the terminal working directory when relative. Sentence periods are excluded from heuristic path targets, including paths in soft-wrapped lines. Existing files open in their viewer or editor; directories open in the File Browser.
+Resolved Windows file links use the ordinary path spelling, including when a candidate or working directory was restored with a verbatim prefix, so repository ownership and tab identity match paths from the File Browser.
+
+Clickable file paths in terminal output resolve against the terminal working directory when relative. Sentence periods are excluded from heuristic path targets, including paths in soft-wrapped lines. Existing files open in their viewer or editor; directories open in the File Browser. A leading `~/` uses the home directory on the terminal's owning machine. Hard-wrapped inline-code path fragments with matching indentation and a continuous text style are joined and verified through the same resolver before either row becomes a link.
 
 ### Tab Features
 - **Middle-click** closes tab

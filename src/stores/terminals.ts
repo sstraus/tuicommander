@@ -109,6 +109,7 @@ export interface TerminalData {
 	agentLaunchCommand: string | null;
 	agentProvider: string | null; // Model provider the agent session runs on (ego: from its session manifest); shown in the tooltip
 	pendingResumeCommand: string | null; // Set at restore time, consumed on first shell idle
+	resumePending?: boolean; // Restored agent that did not run in this PTY yet; its session id and saved record still count
 	pendingInitCommand: string | null; // Setup/run script to auto-execute on first shell idle
 	usageLimit: { percentage: number; limitType: string } | null; // Claude Code usage limit
 	lastDataAt: number | null; // Timestamp of last PTY output
@@ -231,6 +232,8 @@ export interface TerminalRef {
 	openComposeWithText: (text: string) => void;
 	/** Send text through the Compose send path (queues while the agent is busy). */
 	sendComposeText: (text: string) => Promise<void>;
+	/** Unsent Compose text, and whether Compose is open. */
+	composeDraft?: () => { text: string; open: boolean };
 	/** Insert text at the Compose caret (keeping the draft), opening Compose first when it is closed. */
 	quoteIntoCompose: (text: string) => void;
 	/** Search the terminal buffer for a query string (case-insensitive) */
@@ -321,6 +324,22 @@ function createTerminalsStore() {
 	// OSC titles repaint about once a second while an agent works; each RPC is a
 	// main-thread IPC on the desktop, so an unchanged name is not re-sent.
 	const syncedNames = new Map<string, string>();
+
+	/** Tell the backend the display name and its origin, so reconnect can distinguish a
+	 *  user-protected rename from a transient OSC/intent title. */
+	function syncName(id: string, origin: { fromSpawn?: true; isEcho?: true } = {}): void {
+		const terminal = state.terminals[id];
+		const sessionId = terminal?.sessionId;
+		if (!sessionId) return;
+		const { name, nameIsCustom: isCustom } = terminal;
+		const synced = JSON.stringify([sessionId, name, isCustom]);
+		if (syncedNames.get(id) === synced) return;
+		syncedNames.set(id, synced);
+		rpc("set_session_name", { sessionId, name, isCustom, ...origin }).catch(() => {
+			// A failed sync must not suppress the next attempt.
+			if (syncedNames.get(id) === synced) syncedNames.delete(id);
+		});
+	}
 
 	/** Apply a retained alias for `sessionId` to `termId`, if one arrived early. */
 	function consumePendingAlias(termId: string, sessionId: string): void {
@@ -451,7 +470,7 @@ function createTerminalsStore() {
 
 	// Non-reactive map for lastDataAt timestamps — avoids triggering the reactive
 	// graph on every PTY output (was 1 store write per second per active terminal).
-	// ActivityDashboard reads via getLastDataAt(); flushLastDataAt() syncs to store.
+	// startLastDataAtFlush() copies it to the store every 5 s.
 	const lastDataAtMap = new Map<string, number>();
 	let lastDataAtFlushTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -765,21 +784,15 @@ function createTerminalsStore() {
 				}
 				setState("terminals", id, data);
 			});
-			// Sync display name and its origin so reconnect can distinguish a
-			// user-protected rename from a transient OSC/intent title.
-			if ("name" in data) {
-				const sessionId = state.terminals[id]?.sessionId;
-				const name = data.name ?? null;
-				const isCustom = state.terminals[id]?.nameIsCustom ?? false;
-				const synced = JSON.stringify([sessionId, name, isCustom]);
-				if (sessionId && syncedNames.get(id) !== synced) {
-					syncedNames.set(id, synced);
-					rpc("set_session_name", { sessionId, name, isCustom }).catch(() => {
-						// A failed sync must not suppress the next attempt.
-						if (syncedNames.get(id) === synced) syncedNames.delete(id);
-					});
-				}
-			}
+			if ("name" in data) syncName(id);
+		},
+
+		/** Show a name that the backend announced. The echo repairs the backend record when an
+		 *  automatic title of this window arrived there after the announced name. */
+		applyAnnouncedName(id: string, name: string, nameIsCustom: boolean): void {
+			if (!has(id)) return;
+			setState("terminals", id, { name, nameIsCustom });
+			syncName(id, { isEcho: true });
 		},
 
 		/** Update session ID */
@@ -792,6 +805,12 @@ function createTerminalsStore() {
 				setState("terminals", id, "sessionId", sessionId);
 				if (sessionId) consumePendingAlias(id, sessionId);
 			});
+			// A restored tab knows its name before its PTY exists. An automatic name stays
+			// here: the agent sends its own title.
+			const terminal = state.terminals[id];
+			if (sessionId && (terminal?.nameIsCustom || terminal?.nameFromSpawn)) {
+				syncName(id, terminal.nameFromSpawn ? { fromSpawn: true } : {});
+			}
 		},
 
 		/** Apply a backend-assigned alias for a PTY session. The race-safe entry
@@ -1207,11 +1226,6 @@ function createTerminalsStore() {
 		touchLastDataAt(id: string, ts: number): void {
 			lastDataAtMap.set(id, ts);
 			startLastDataAtFlush();
-		},
-
-		/** Read last PTY output timestamp (non-reactive, for ActivityDashboard) */
-		getLastDataAt(id: string): number | null {
-			return lastDataAtMap.get(id) ?? state.terminals[id]?.lastDataAt ?? null;
 		},
 
 		/** Revision of the last shell-state event for snapshot freshness checks. */

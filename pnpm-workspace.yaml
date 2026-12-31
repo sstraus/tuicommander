@@ -27,24 +27,31 @@ allowBuilds:
 # live here. These pin transitive deps for security and to dedupe versions.
 overrides:
   # Pin the runtime sanitizer, including Mermaid's transitive copy.
-  dompurify: "3.4.17"
-  # Development-only dependency via Stryker.
-  qs: "6.16.0"
+  dompurify: "3.5.0"
+  # Development-only dependencies via Stryker.
+  qs: "~6.16.1"
+  # GHSA-w74x-v6f9-j3xg, GHSA-wjr9-j795-jxcr.
+  fast-uri: "^3.1.9"
+  cross-spawn: "^7.1.1"
+  # HTML parsing in the JSX build plugin and jsdom tests.
+  parse5: "^8.1.1"
   # Patched serialization and source-map lines (frontend advisory audit).
-  seroval: "^1.6.3"
+  # seroval < 1.6.11: GHSA-f86p-h4j2-7qgj, GHSA-9wx9-5pv9-3349.
+  seroval: "~1.6.11"
   source-map-js: "^1.2.2"
   "vite-plugin-purgecss>purgecss": "^8.0.0"
-  minimatch: ">=3.1.4"
+  # Development-only, via Stryker, whose newest release (10.2.0) still asks for
+  # ~10.2.4: GHSA-g3hv-75wg-m249 and GHSA-c859-jr93-m5j4 are fixed only in 11.
+  minimatch: "^11.0.8"
   brace-expansion: ">=1.1.13"
   picomatch: ">=4.0.4"
   "rollup-plugin-visualizer>picomatch": ">=4.0.4"
   # Keep the direct build dependency and all transitive consumers on one version.
   rollup: "4.62.2"
-  # vite-plugin-purgecss@0.2.13 pulls in vite 6.x (CVE: dev-server file read,
-  # path traversal) plus old postcss/ws. Pin the build-only vite to the patched line.
-  "vite-plugin-purgecss>vite": ">=6.4.3"
-  # happy-dom (test-only) pulls in ws < 8.20.1 (uninitialized memory disclosure).
-  ws: ">=8.20.1"
+  # Keep the direct build dependency and all dev-server consumers patched.
+  vite: "8.3.7"
+  # WebSocket dependency of happy-dom tests, not the remote transport.
+  ws: "^8.23.0"
   # esbuild < 0.28.1 (build/test-only, via vite + vitest) — GHSA-gv7w-rqvm-qjhr.
   # vite 8 is already latest and still resolves 0.27.7; pin to the patched line.
   esbuild: ">=0.28.1"

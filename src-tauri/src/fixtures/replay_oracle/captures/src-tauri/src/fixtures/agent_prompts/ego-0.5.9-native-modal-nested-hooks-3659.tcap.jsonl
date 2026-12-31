@@ -1,0 +1,22 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/ego-0.5.9-native-modal-nested-hooks-3659.tcap","agent":"ego","geometry":[45,140]}
+{"record":1,"event":{"type":"shell-state","state":"busy","agent_type":"ego"}}
+{"record":1,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":5,"event":{"type":"shell-state","state":"idle","agent_type":"ego"}}
+{"record":5,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":8,"event":{"type":"shell-state","state":"busy","agent_type":"ego"}}
+{"record":8,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":869,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":870,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":892,"event":{"type":"intent","text":"Running the terminal capture probe","title":"Terminal capture","_turn_epoch":0}}
+{"record":893,"event":{"type":"tool-activity","name":"exec","_turn_epoch":0}}
+{"record":898,"event":{"type":"tool-activity","name":null,"_turn_epoch":0}}
+{"record":901,"event":{"type":"tool-activity","name":"ask_question","_turn_epoch":0}}
+{"record":905,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":905,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Keep this native root modal open for the terminal capture?","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":907,"event":{"type":"choice-prompt","title":"background exec id: 01a2a875-25c4-75a4-a9ae-e95f53cfabbe Keep this native root modal open for the terminal capture?","options":[{"key":"1","label":"Finish capture","highlighted":true,"destructive":false}],"selection_mode":"navigate-enter","dismiss_key":"cancel","_turn_epoch":0}}
+{"record":907,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"background exec id: 01a2a875-25c4-75a4-a9ae-e95f53cfabbe Keep this native root modal open for the terminal capture?","confident":true,"last_question":"","choice_sig":"background exec id: 01a2a875-25c4-75a4-a9ae-e95f53cfabbe Keep this native root modal open for the terminal capture?|1","fullscreen":false}}
+{"record":908,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":908,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":"background exec id: 01a2a875-25c4-75a4-a9ae-e95f53cfabbe Keep this native root modal open for the terminal capture?|1","fullscreen":false}}
+{"record":909,"event":{"type":"user-input","content":"","line":55,"_turn_epoch":0}}
+{"record":910,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"ring_len":12720}

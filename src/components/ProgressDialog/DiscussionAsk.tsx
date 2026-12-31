@@ -2,7 +2,6 @@ import { type Component, createEffect, createSignal, on, Show } from "solid-js";
 import { t } from "../../i18n";
 import { appLogger } from "../../stores/appLogger";
 import { discussionStore } from "../../stores/discussion";
-import { terminalsStore } from "../../stores/terminals";
 import { toastsStore } from "../../stores/toasts";
 import { Button } from "../ui/Button";
 import { Textarea } from "../ui/Textarea";
@@ -11,9 +10,14 @@ import s from "./Discussion.module.css";
 /** Agents with a fork adapter in the backend (`discussion::resolve_target`). */
 const FORKABLE_AGENTS = new Set(["claude", "codex", "ego"]);
 
+export interface DiscussionSession {
+	sessionId?: string | null;
+	agentType?: string | null;
+	isRemote?: boolean;
+}
+
 /** Why a terminal cannot take a side question, or null when it can. */
-function unavailableReason(sessionId: string): string | null {
-	const terminal = Object.values(terminalsStore.state.terminals).find((term) => term.sessionId === sessionId);
+function unavailableReason(terminal: DiscussionSession | undefined): string | null {
 	if (!terminal) return t("discussion.noTerminal", "The terminal is closed.");
 	if (!terminal.agentType || !FORKABLE_AGENTS.has(terminal.agentType))
 		return t("discussion.unsupportedAgent", "Side questions support Claude, Codex and ego terminals for now.");
@@ -22,7 +26,8 @@ function unavailableReason(sessionId: string): string | null {
 }
 
 /** Ask the agent in the selected terminal a side question, answered in a fork. */
-export const DiscussionAsk: Component<{ sessionId: string }> = (props) => {
+export const DiscussionAsk: Component<{ sessionId: string; sessions: readonly DiscussionSession[] }> = (props) => {
+	const unavailable = () => unavailableReason(props.sessions.find((session) => session.sessionId === props.sessionId));
 	const [question, setQuestion] = createSignal("");
 	const [sending, setSending] = createSignal(false);
 	let input: HTMLTextAreaElement | undefined;
@@ -45,15 +50,16 @@ export const DiscussionAsk: Component<{ sessionId: string }> = (props) => {
 	};
 
 	return (
-		<Show
-			when={!unavailableReason(props.sessionId)}
-			fallback={<p class={`${s.hint} ${s.askHint}`}>{unavailableReason(props.sessionId)}</p>}
-		>
+		<Show when={!unavailable()} fallback={<p class={`${s.hint} ${s.askHint}`}>{unavailable()}</p>}>
 			<div class={s.ask}>
 				<Textarea
-					ref={input}
+					ref={(node) => {
+						input = node;
+					}}
 					autoGrow
 					value={question()}
+					readOnly={sending()}
+					aria-label={t("discussion.placeholder", "Ask about what the agent is doing…")}
 					placeholder={t("discussion.placeholder", "Ask about what the agent is doing…")}
 					onInput={(event) => setQuestion(event.currentTarget.value)}
 					onKeyDown={(event) => {

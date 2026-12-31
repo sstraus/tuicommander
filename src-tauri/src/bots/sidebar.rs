@@ -98,6 +98,45 @@ pub(crate) fn workers(state: &crate::AppState) -> Vec<Worker> {
         .collect()
 }
 
+const UNAVAILABLE: &str = "Bot session is unavailable; resume has not succeeded";
+
+/// The rows with the live state of every program. The conversation of a program that starts
+/// is not bound to its bot yet, so its open question is read by the id of the bot.
+pub(crate) fn rows(state: &crate::AppState, bots: &[Bot]) -> Result<Vec<Row>, BotError> {
+    let mut rows = rows_at(
+        &crate::db::path(crate::db::TUIC_DB),
+        &state.acp.chat_snapshots(),
+        bots,
+        workers(state),
+    )?;
+    for row in &mut rows {
+        // A resume shows the same state as the first start of a bot, and so does a quit of
+        // TUIC, which ends the process before the window closes.
+        if row.detail.as_deref() == Some(UNAVAILABLE)
+            && (state.acp.is_quitting() || state.bots.start_is_due(&row.id))
+        {
+            row.status = "idle";
+            row.detail = None;
+        }
+        let stands_still = row.status == "idle" || row.detail.as_deref() == Some(UNAVAILABLE);
+        if stands_still && start_waits_for_the_user(state, &row.id) {
+            row.status = "waiting";
+            row.detail = None;
+        }
+    }
+    Ok(rows)
+}
+
+fn start_waits_for_the_user(state: &crate::AppState, bot_id: &str) -> bool {
+    state.acp.peer_snapshot(bot_id).is_some_and(|program| {
+        program.settlement.is_none()
+            && program.attachments.iter().any(|attachment| {
+                !attachment.pending_elicitation_ids.is_empty()
+                    || !attachment.pending_permission_ids.is_empty()
+            })
+    })
+}
+
 pub(crate) fn rows_at(
     path: &Path,
     snapshots: &[crate::acp::AcpConnectionSnapshot],
@@ -105,7 +144,6 @@ pub(crate) fn rows_at(
     workers: Vec<Worker>,
 ) -> Result<Vec<Row>, BotError> {
     let conn = connect(path)?;
-    let refusals = runtime::refusals_at(path)?;
     let mut children = std::collections::BTreeMap::<String, Vec<Child>>::new();
     for mut worker in workers {
         let mut statement = conn.prepare("SELECT id FROM stories WHERE claim_session IN (?1,?2) UNION SELECT story_id FROM external_story_execution WHERE claim_session IN (?1,?2)").map_err(store_error)?;
@@ -139,11 +177,23 @@ pub(crate) fn rows_at(
                 })
                 .map(|attachment| (connection, attachment))
         });
-        let refusal = refusals
-            .iter()
-            .find(|(id, _, _)| id == &bot.id)
-            .map(|(_, _, reason)| reason.clone());
-        let (status, detail) = if let Some(reason) = refusal {
+        // Admission also refuses intentionally paused triggers; only retained failures
+        // make the sidebar row an error.
+        let (refusal, fault): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT refusal, fault FROM bot_runtime WHERE bot_id=?1",
+                [&bot.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(store_error)?
+            .unwrap_or_default();
+        // A refused program change stays in "Needs you", but the previous program works.
+        let refusal = match refusal {
+            Some(reason) if history::turn_since_refusal(&conn, &bot.id, &reason, true)? => None,
+            refusal => refusal,
+        };
+        let (status, detail) = if let Some(reason) = refusal.or(fault) {
             ("error", Some(reason))
         } else if live.is_some_and(|(connection, _)| connection.state == AcpConnectionState::Failed)
         {
@@ -161,10 +211,7 @@ pub(crate) fn rows_at(
         } else if bot.definition.current_session_binding.is_some()
             && live.is_none_or(|(connection, _)| connection.settlement.is_some())
         {
-            (
-                "error",
-                Some("Bot session is unavailable; resume has not succeeded".to_owned()),
-            )
+            ("error", Some(UNAVAILABLE.to_owned()))
         } else {
             ("idle", None)
         };

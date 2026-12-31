@@ -1,4 +1,4 @@
-use super::tests::{FakeServer, PEER, setup};
+use super::tests::{FakeServer, NO_AGENT_NOTICE, PEER, setup};
 use super::{mail::PendingMail, tool::Input};
 use axum::http::StatusCode;
 use serde_json::json;
@@ -174,10 +174,7 @@ async fn no_agent_message_gets_reaction_and_1955_reply_but_no_draft() {
     runtime.clear_registration();
     assert_eq!(runtime.deliver(mail(7)).await.unwrap()["accepted"], false);
     assert_eq!(reactions(&server), ["👀"]);
-    assert_eq!(
-        finals(&server),
-        ["No agent is listening. Ask an agent in TUICommander to register for Telegram."]
-    );
+    assert_eq!(finals(&server), [NO_AGENT_NOTICE]);
     assert!(
         server
             .requests()
@@ -528,6 +525,7 @@ async fn pty_exit_sends_one_stopped_notice() {
     let mut runtime = super::tests::outbound_tests::runtime(paths, server.address).await;
     let _pty = pty(&mut runtime).await;
     runtime.deliver(mail(7)).await.unwrap();
+    read(&runtime).await;
     runtime.state.session_maps.exit_codes.insert(PEER.into(), 1);
     runtime.tick().await;
     runtime.tick().await;
@@ -536,6 +534,50 @@ async fn pty_exit_sends_one_stopped_notice() {
         ["L’agente si è fermato prima di rispondere"]
     );
     assert_eq!(reactions(&server).last().unwrap(), "👎");
+}
+
+// Catches: an unread message stays in the inbox of an agent that left its shell,
+// or that agent gets it too when it returns to the shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn unread_message_moves_from_an_ended_terminal_agent_to_the_last_sender() {
+    use super::sender_tests::{SENDER, add_sender};
+    let (_dir, paths) = setup();
+    let server = FakeServer::start(vec![]).await;
+    let mut runtime = super::tests::outbound_tests::runtime(paths, server.address).await;
+    let _pty = pty(&mut runtime).await;
+    add_sender(&runtime).await;
+    let send = Input::Send {
+        text: "release ready".into(),
+        buttons: vec![],
+    };
+    runtime.tool(SENDER, "sender-mcp", send).await.unwrap();
+    runtime.deliver(mail(7)).await.unwrap();
+    let holds = |runtime: &Runtime, peer: &str| {
+        runtime
+            .state
+            .agent_inbox
+            .get(peer)
+            .is_some_and(|inbox| inbox.iter().any(|mail| mail.id == "tg:test-bot:7"))
+    };
+    assert!(holds(&runtime, PEER));
+    let agent = |runtime: &Runtime, agent: Option<&str>| {
+        let states = &runtime.state.session_maps.session_states;
+        states.get_mut(PEER).unwrap().agent_type = agent.map(Into::into);
+    };
+    agent(&runtime, None);
+    runtime.tick().await;
+    assert!(!holds(&runtime, PEER));
+    assert!(holds(&runtime, SENDER));
+    agent(&runtime, Some("claude"));
+    runtime.tick().await;
+    assert!(!holds(&runtime, PEER));
+    assert_eq!(
+        finals(&server)[1..],
+        [format!(
+            "1 kept message delivered to \"coordinator\" ({SENDER})."
+        )]
+    );
 }
 
 // Catches: a read-but-unanswered turn never notifies, or a later authoritative finish is rejected.
@@ -914,6 +956,9 @@ async fn telegram_latest_connected_ai_chat_wins_without_registration() {
     runtime.state.config.write().ai_chat_launches.insert(
         "latest-chat".into(),
         crate::acp_chat::ChatLaunch {
+            agent: crate::acp_chat::ChatAgent::Ego,
+            args: vec![],
+            env: Default::default(),
             executable: "ego".into(),
             profile: String::new(),
             master_prompt: String::new(),
@@ -1125,10 +1170,7 @@ async fn telegram_no_agent_reply_requires_no_live_owner_or_chat() {
         .ai_chat_peer_ids
         .insert("/offline".into(), PEER.into());
     assert_eq!(runtime.deliver(mail(7)).await.unwrap()["accepted"], false);
-    assert_eq!(
-        finals(&server),
-        ["No agent is listening. Ask an agent in TUICommander to register for Telegram."]
-    );
+    assert_eq!(finals(&server), [NO_AGENT_NOTICE]);
     assert!(runtime.requests.is_empty());
 }
 

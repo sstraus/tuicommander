@@ -143,13 +143,13 @@ fn neutral_inspect_reports_only_the_workflow_owned_acp_binding() {
     let (_dir, owner, run, at) = fixture(30, false);
     let initial = owner
         .store
-        .neutral_inspection_view(&run.run.id, 0, 1)
+        .neutral_inspection_view(&run.run.id, 0, 1, None, None)
         .unwrap();
     assert_eq!(initial["progress"]["acp_bindings"], serde_json::json!([]));
     let (run, call) = parent(&owner, &run, at);
     let bound = owner
         .store
-        .neutral_inspection_view(&run.run.id, 0, 1)
+        .neutral_inspection_view(&run.run.id, 0, 1, None, None)
         .unwrap();
     assert_eq!(
         bound["progress"]["acp_bindings"],

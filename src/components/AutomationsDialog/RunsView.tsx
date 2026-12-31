@@ -5,9 +5,11 @@ import { terminalsStore } from "../../stores/terminals";
 import { getSessionConnection } from "../../transportRuntime";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import s from "./AutomationsDialog.module.css";
-import type { AutomationRun } from "./contract";
-import { zonedTime } from "./ScheduleFields";
+import type { AutomationRun, RepairTarget } from "./contract";
+import { RunRow } from "./RunRow";
+import { runOutcome } from "./runOutcome";
 import { WorktreeCleanup } from "./WorktreeCleanup";
 
 /** Never resurrect a historical session or navigate to a different daemon. */
@@ -31,9 +33,19 @@ export function RunOutput(props: { run: AutomationRun }) {
 	return (
 		<section class={s.group} aria-label={t("automations.savedOutput", "Saved run output")}>
 			<h3>
-				{props.run.definition.name} — {props.run.status}
+				{props.run.definition.name} — {runOutcome(props.run.status, false)}
 			</h3>
-			<p>{t("automations.sessionUnavailable", "Live session unavailable. No replacement run was started.")}</p>
+			<p>{props.run.presentation?.cause}</p>
+			<p>
+				{t("automations.savedRecordNotice", "Saved run record. Opening this view does not start a replacement run.")}
+			</p>
+			<Disclosure summary={t("automations.technicalDetails", "Technical details")}>
+				<p>{props.run.reason || t("automations.reasonUnavailable", "No reason recorded")}</p>
+				<code>{props.run.id}</code>
+				<Show when={props.run.precheck}>
+					<pre class={s.output}>{props.run.precheck?.stderr.text || props.run.precheck?.stdout.text}</pre>
+				</Show>
+			</Disclosure>
 			<dl>
 				<dt>{t("automations.repository", "Repository")}</dt>
 				<dd>{props.run.definition.repository}</dd>
@@ -66,7 +78,7 @@ export function RunsView(props: {
 	store: AutomationsStore;
 	connectionId?: string;
 	onNavigate: () => void;
-	onFix: (id: string) => void;
+	onFix: (id: string, target: RepairTarget) => void;
 }) {
 	const [selected, setSelected] = createSignal<AutomationRun>();
 	return (
@@ -91,7 +103,7 @@ export function RunsView(props: {
 										<For each={Object.entries(summary().by_status)}>
 											{([status, count]) => (
 												<span>
-													{status}: {count}
+													{runOutcome(status as AutomationRun["status"], false)}: {count}
 												</span>
 											)}
 										</For>
@@ -111,49 +123,23 @@ export function RunsView(props: {
 			<ol>
 				<For each={props.store.allRuns()}>
 					{(run) => (
-						<li>
-							<strong>{run.definition.name}</strong>
-							<time>{zonedTime(run.created_ms, run.definition.timezone)}</time>
-							<strong class={s.runStatus} data-status={run.status}>
-								{run.status}
-							</strong>
-							<span>{run.definition.repository}</span>
-							<Show when={(run.failure_count ?? 1) > 1}>
-								<span>
-									{t("automations.failureCount", "Occurrences")}: {run.failure_count}
-								</span>
-							</Show>
-							<Show when={run.reason}>
-								<p>{run.reason}</p>
-							</Show>
-							<Show
-								when={
-									run.status === "failed" &&
-									props.store.items().some((item) => item.definition.id === run.definition.id)
+						<RunRow
+							run={run}
+							busy={props.store.busy()}
+							onFix={props.onFix}
+							onView={(run) => {
+								if (focusAutomationRun(run, props.connectionId)) props.onNavigate();
+								else {
+									setSelected(run);
+									void props.store
+										.run(run.id)
+										.then((whole) => setSelected((current) => (current?.id === run.id ? whole : current)))
+										.catch(() => undefined);
 								}
-							>
-								<Button type="button" onClick={() => props.onFix(run.definition.id)}>
-									{t("automations.fix", "Fix")}
-								</Button>
-							</Show>
+							}}
+						>
 							<WorktreeCleanup run={run} connectionId={props.connectionId} />
-							<Button
-								type="button"
-								onClick={() => {
-									if (focusAutomationRun(run, props.connectionId)) props.onNavigate();
-									else {
-										// The list row only holds an output excerpt: show it now, then the whole record.
-										setSelected(run);
-										void props.store
-											.run(run.id)
-											.then((whole) => setSelected((current) => (current?.id === run.id ? whole : current)))
-											.catch(() => undefined);
-									}
-								}}
-							>
-								{t("automations.viewRun", "View run")}
-							</Button>
-						</li>
+						</RunRow>
 					)}
 				</For>
 			</ol>

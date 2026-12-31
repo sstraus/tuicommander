@@ -5,17 +5,37 @@ pub mod hook_clock;
 pub mod http;
 pub mod paths;
 pub mod process;
+pub mod writer;
+
+/// The native MCP tools that discovery serves per action, as `<tool>_<action>`.
+/// The server dispatches those names and the stdio bridge derives their
+/// transport deadline from them, so both read this one rule.
+pub const SLICED_MCP_TOOLS: &[&str] = &["agent", "session", "repo", "ui"];
+
+/// Split an action's discovery name into its tool and action. The action is not
+/// checked here: the caller's filtered definition decides whether it exists.
+pub fn split_action_tool_name(name: &str) -> Option<(&'static str, &str)> {
+    SLICED_MCP_TOOLS.iter().find_map(|tool| {
+        let action = name.strip_prefix(tool)?.strip_prefix('_')?;
+        // `repo__list_issues` is an upstream server's tool, not native `repo` + `_list_issues`.
+        (!action.is_empty() && !action.starts_with('_')).then_some((*tool, action))
+    })
+}
 
 /// Backend deadlines shared with the CLI and stdio bridge.
 pub const SECRET_FORM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 pub const SECRET_CHILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long a password manager may take to answer for one saved key.
+pub const SECRET_PROVIDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Allow private entry/consent and execution to finish before transport expiry.
 pub fn secret_response_timeout(action: &str) -> Option<std::time::Duration> {
     let margin = std::time::Duration::from_secs(5);
     match action {
         "request" => Some(SECRET_FORM_TIMEOUT + margin),
-        "run" => Some(SECRET_FORM_TIMEOUT + SECRET_CHILD_TIMEOUT + margin),
+        "run" => {
+            Some(SECRET_FORM_TIMEOUT + SECRET_PROVIDER_TIMEOUT + SECRET_CHILD_TIMEOUT + margin)
+        }
         _ => None,
     }
 }

@@ -1,5 +1,7 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show } from "solid-js";
-import { Button } from "../../components/ui";
+import { getCtrlEnterSequence } from "../../agents";
+import { ComposeControl } from "../../components/shared/ComposeControl";
+import type { ComposeEditor } from "../../components/shared/composeControlLogic";
 import { uploadAttachment } from "../../services/uploadAttachment";
 import { appLogger } from "../../stores/appLogger";
 import { chatViewStore } from "../../stores/chatView";
@@ -7,26 +9,25 @@ import { terminalPromptDraft } from "../../stores/terminalPromptDraft";
 import { toastsStore } from "../../stores/toasts";
 import { HttpRpcError, rpc } from "../../transport";
 import { spacedUrlPaste } from "../../utils/pastedUrl";
-import { promptKeyAction } from "../../utils/promptKeybinding";
 import { randomUuid } from "../../utils/randomId";
-import { agentInputPayload, sendCommand, waitForAgentEnterGap } from "../../utils/sendCommand";
-import { sendNativeChoice } from "../../utils/sendNativeChoice";
-import { useBrowserDictation } from "../useBrowserDictation";
-import { useKeyboardCorrection } from "../useKeyboardCorrection";
+import { waitForAgentEnterGap } from "../../utils/sendCommand";
+import { CHOICE_CHANGED, choiceSignature, sendNativeChoice } from "../../utils/sendNativeChoice";
 import type { ChoicePrompt, SlashMenuItem } from "../useSessions";
-import { loadDictationPartial, saveDictationPartial } from "../utils/dictationPartial";
+import { withAgentRequestDeadline } from "../utils/agentRequest";
+import { createDialogGuard } from "../utils/dialogGuard";
+import { composerSubmissionKey, loadDictationPartial, saveDictationPartial } from "../utils/dictationPartial";
 import { retryWrite } from "../utils/retryWrite";
+import { submitAgentReply } from "../utils/submitAgentReply";
 import { ChoicePromptOverlay } from "./ChoicePromptOverlay";
 import styles from "./CommandInput.module.css";
-import { MobileComposerMenu } from "./MobileComposerMenu";
-import { MobileDictationButton } from "./MobileDictationButton";
-import { createMobileSendTrace } from "./mobileSendTrace";
 import { SlashMenuOverlay } from "./SlashMenuOverlay";
 import { type ComposerInputKey, computeInputDelta, isPostSendGuardActive, isSupersetEcho } from "./syncGuards";
 
 interface CommandInputProps {
-	/** Chat drafts stay local so a busy Send belongs to the host FIFO. */
+	/** CLI and Chat share the same local agent draft. */
 	chatMode?: boolean;
+	/** False until an authoritative session snapshot is available. */
+	stateKnown?: boolean;
 	busy?: boolean;
 	/** Refresh the server-owned FIFO after an accepted enqueue. */
 	onQueued?: (sessionId: string) => void;
@@ -45,6 +46,8 @@ interface CommandInputProps {
 	slashItems?: SlashMenuItem[];
 	/** Active numbered choice dialog parsed from agent output. */
 	choicePrompt?: ChoicePrompt;
+	/** Visibility does not change the active question or its delivery capabilities. */
+	choicePromptVisible?: boolean;
 	/** Native free-text question, opened explicitly by the user. */
 	questionText?: string;
 	/** The Codex question panel has been opened with Shift+Left in this view. */
@@ -52,72 +55,48 @@ interface CommandInputProps {
 	/** Managed agent waiting for a free-text answer. */
 	managedSession?: boolean;
 	awaitingInput?: boolean;
+	/** Keep a queued reply bound to the open question, independent of its presentation. */
+	replyToQuestion?: boolean;
 	sessionExists?: boolean;
 	/** Registers character insertion through the same path as composer typing. */
 	onRegisterInsertText?: (fn: (text: string) => void) => void;
 	/** Routes keybar completion/history through the composer input request. */
 	onRegisterInputKey?: (fn: (key: ComposerInputKey) => void) => void;
+	onRegisterSubmit?: (fn: (intent?: "ctrl") => boolean) => void;
 }
 
 export function CommandInput(props: CommandInputProps) {
-	const keyboardCorrection = useKeyboardCorrection();
 	const promptDraft = createMemo(() => terminalPromptDraft(props.sessionId));
 	// Offer a restored typed or dictated draft without writing on mount. The PTY may
 	// have changed while this client was away; reconcile it on the first explicit edit/send.
 	const restoredPartial = loadDictationPartial(props.sessionId);
 	const [value, setValue] = createSignal(restoredPartial);
 	const [submitting, setSubmitting] = createSignal(false);
-	const [queueMenu, setQueueMenu] = createSignal(false);
-	let pressTimer: ReturnType<typeof setTimeout> | undefined;
-	let held = false;
-	let sendButton: HTMLButtonElement | undefined;
-	const sendTrace = createMobileSendTrace(
-		() => sendButton,
-		() => ({ held, pressTimer: pressTimer !== undefined }),
-	);
-	function cancelPress() {
-		clearTimeout(pressTimer);
-		pressTimer = undefined;
-	}
-	onCleanup(cancelPress);
-	function startPress(event: PointerEvent) {
-		if (event.button !== 0 || submitting() || uploading()) return;
-		cancelPress();
-		held = false;
-		pressTimer = setTimeout(() => {
-			held = true;
-			setQueueMenu(true);
-			sendTrace.record("queue-open");
-		}, 500);
-	}
 	async function queueDraft() {
 		const draft = textareaEl?.value ?? value();
 		const text = draft.trim();
-		if (!text || submitting() || uploading() || props.sessionExists === false) return;
+		if (!text || !stateKnown() || submitting() || uploading() || props.sessionExists === false) return false;
 		const sessionId = props.sessionId;
-		cancelPress();
-		setQueueMenu(false);
-		browserDictation.cancel();
+		textareaEl?.cancelDictation();
 		setSubmitting(true);
 		try {
-			if (localChatDraft()) await parkChatDraft();
-			else await lastInputWrite;
-			const result = await rpc<{ accepted: boolean; typed: boolean }>("enqueue_agent_command", {
-				sessionId,
-				text,
-				...(localChatDraft() ? { idempotencyKey: randomUuid() } : { expectedDraft: draft }),
-			});
+			const result = localAgentDraft()
+				? await composerOperation("queue", text, submissionKey(text))
+				: await withAgentRequestDeadline((signal) =>
+						rpc<{ accepted: boolean; typed: boolean }>(
+							"enqueue_agent_command",
+							{ sessionId, text, expectedDraft: draft },
+							undefined,
+							signal,
+						),
+					);
+			if (disposed) return false;
 			if (!result.accepted) throw new Error("Queue was not accepted");
 			props.onQueued?.(sessionId);
-			if (localChatDraft()) void chatViewStore.refreshQueue(sessionId).catch(() => {});
-			syncedText = "";
+			if (localAgentDraft()) void chatViewStore.refreshQueue(sessionId).catch(() => {});
+			forgetNativeDraft();
 			inputRequest = null;
 			lastSendAt = Date.now();
-			setValue("");
-			if (textareaEl) {
-				textareaEl.value = "";
-				textareaEl.style.height = "auto";
-			}
 			toastsStore.add(
 				"Prompt queued",
 				result.typed ? "Submitted at the ready window" : "Waiting for the next ready window",
@@ -130,6 +109,7 @@ export function CommandInput(props: CommandInputProps) {
 				"error",
 				true,
 			);
+			return false;
 		} finally {
 			setSubmitting(false);
 		}
@@ -137,28 +117,117 @@ export function CommandInput(props: CommandInputProps) {
 	const [uploading, setUploading] = createSignal<string | null>(null);
 	const [choiceSending, setChoiceSending] = createSignal(false);
 	const [codexNotesMode, setCodexNotesMode] = createSignal(false);
-	const localChatDraft = () => !!props.chatMode && !!props.agentType && !props.awaitingInput;
+	const stateKnown = () => props.stateKnown ?? props.agentType !== undefined;
+	const localAgentDraft = () => !!props.agentType;
+	const submissionKey = (text: string) => composerSubmissionKey(props.sessionId, text, randomUuid);
+	// A question gets the text as one checked reply, never one character at a time:
+	// a dialog takes the first letter or the Enter as an answer.
 	const atomicReply = () =>
-		props.managedSession && props.awaitingInput && !props.choicePrompt && !props.codexQuestionOpen && !codexNotesMode();
+		props.managedSession && props.awaitingInput && !props.codexQuestionOpen && !codexNotesMode();
+	const textQuestion = () => atomicReply() && !props.choicePrompt;
 	// A multi-question form replaces its prompt without an empty frame between
 	// the answered question and the next one, so a new prompt re-arms the buttons too.
 	// Keyed on content, not object identity: an identical snapshot redelivered
 	// while an answer is in flight must not re-arm the buttons.
-	const choiceSignature = createMemo(() => {
-		const prompt = props.choicePrompt;
-		if (!prompt) return null;
-		return JSON.stringify([prompt.title, prompt.options.map((option) => [option.key, option.label])]);
-	});
+	const openDialog = createMemo(() => choiceSignature(props.choicePrompt));
 	createEffect(() => {
-		choiceSignature();
+		openDialog();
 		setChoiceSending(false);
 	});
-	let textareaEl: HTMLTextAreaElement | undefined;
-	// The local draft baseline, including explicitly requested PTY completions
-	// and history replacements. Every edit computes its delta from this text.
-	// Until the first local edit, the PTY may already hold a desktop draft.
-	// Reconcile that snapshot without importing it into the visible composer.
-	let syncedText: string | null = null;
+	const dialog = createDialogGuard(() => props.choicePrompt);
+	// The text answers the dialog that was open when the person began to type it.
+	// Nobody knows that for a restored draft, so it answers no choice dialog before an edit.
+	let typedForDialog: string | null = null;
+	let typedForKnown = !!restoredPartial;
+	createEffect(
+		on(
+			value,
+			(text) => {
+				if (text && !typedForKnown) typedForDialog = dialog.seen();
+				typedForKnown = !!text;
+			},
+			{ defer: true },
+		),
+	);
+	function refuseReply(reason: string) {
+		toastsStore.add("Reply not sent", reason, "error", true);
+	}
+	let textareaEl: ComposeEditor | undefined;
+	let syncedText: string | null = null; // Plain shells still stream their edits.
+	type HostComposer = { text: string; revision: number; known: boolean };
+	let hostComposer: HostComposer | undefined;
+	function forgetNativeDraft() {
+		syncedText = "";
+		hostComposer = undefined;
+	}
+	async function readHost(signal: AbortSignal) {
+		const result = await rpc<{ composer: HostComposer }>(
+			"submit_agent_reply",
+			{
+				sessionId: props.sessionId,
+				input: "",
+				composerAction: "snapshot",
+			},
+			undefined,
+			signal,
+		);
+		if (disposed) throw new Error("This composer is closed");
+		const draft = textareaEl?.value ?? value();
+		const host = result.composer;
+		if (!host?.known)
+			throw new Error(
+				"Native input is unknown after navigation. Submit or clear it before retrying; your phone draft is kept.",
+			);
+		if (host.text && !draft) {
+			if (!(textareaEl?.value ?? value())) {
+				setValue(host.text);
+				if (textareaEl) textareaEl.value = host.text;
+			}
+		} else if (host.text && host.text !== draft && host.revision !== hostComposer?.revision) {
+			throw new Error("The agent has a different draft. Check the session before sending.");
+		}
+		hostComposer = host;
+		return host;
+	}
+	function refreshHost() {
+		hostComposer = undefined;
+		if (!disposed) void withAgentRequestDeadline((signal) => readHost(signal)).catch(() => {});
+	}
+	async function expectedNativeRevision(signal: AbortSignal) {
+		await lastInputWrite?.catch(() => {});
+		signal.throwIfAborted();
+		return (await readHost(signal)).revision;
+	}
+	async function composerOperation(action: "replace" | "queue" | "reply", text: string, key?: string) {
+		return withAgentRequestDeadline(async (signal) => {
+			if (action !== "replace") await lastInputWrite?.catch(() => {});
+			signal.throwIfAborted();
+			const expectedRevision =
+				action !== "replace"
+					? (await readHost(signal)).revision
+					: (hostComposer?.revision ?? (await readHost(signal)).revision);
+			try {
+				const result = await rpc<{ accepted: boolean; submitted?: boolean; typed: boolean; composer?: HostComposer }>(
+					"submit_agent_reply",
+					{
+						sessionId: props.sessionId,
+						input: text,
+						composerAction: action,
+						expectedRevision,
+						idempotencyKey: key,
+					},
+					undefined,
+					signal,
+				);
+				if (!result.accepted && !result.submitted) throw new Error("The host did not accept the composer operation");
+				if (!disposed) hostComposer = result.composer;
+				return result;
+			} catch (error) {
+				refreshHost();
+				throw error;
+			}
+		});
+	}
 	let inputRequest: { kind: "completion" | "history"; armed: boolean } | null = null;
 	// Timestamp of the last Enter (send()). Within POST_SEND_GUARD_MS, all
 	// incoming ptyInputLine updates are ignored to prevent a lagging echo of
@@ -166,24 +235,9 @@ export function CommandInput(props: CommandInputProps) {
 	// before the shell advances the prompt.
 	let lastSendAt = 0;
 	let lastInputWrite: Promise<unknown> | undefined;
-	let draftChatMode = !!props.chatMode;
-	// The same textarea survives view switches. Transfer its known native draft,
-	// but never type a submitted prompt while its enqueue receipt is outstanding.
-	createEffect(
-		on(
-			() => [!!props.chatMode, submitting()] as const,
-			([chat, sending]) => {
-				if (sending || chat === draftChatMode) return;
-				draftChatMode = chat;
-				if (props.awaitingInput || props.sessionExists === false) return;
-				const transfer = chat ? parkChatDraft() : syncNativeDraft(textareaEl?.value ?? value());
-				void transfer.catch(() => {}); // writePty records failures; Send awaits the same write.
-			},
-		),
-	);
 
 	// PTY → textarea sync. The PWA textarea is the source of truth for user
-	// input; we stream deltas to the PTY via syncDelta(). Two gates:
+	// input; shells stream deltas, agents transfer only on explicit keys. Two gates:
 	//   1. Post-send guard — within POST_SEND_GUARD_MS of Enter, ignore every
 	//      PTY echo (suppresses the ghost flash of the just-sent command).
 	//   2. Strict-extension rule — outside the guard, accept a PTY update
@@ -193,7 +247,7 @@ export function CommandInput(props: CommandInputProps) {
 	// unsolicited history replacements, automated voice pastes) is ignored so the
 	// textarea can't be clobbered or resurrect a command already sent elsewhere.
 	createEffect(() => {
-		if (atomicReply()) return;
+		if (atomicReply() || localAgentDraft()) return;
 		const text = props.ptyInputLine ?? "";
 		if (!inputRequest?.armed || props.ptyInputLine == null) return;
 		if (inputRequest.kind === "completion") {
@@ -205,32 +259,24 @@ export function CommandInput(props: CommandInputProps) {
 		setValue(text);
 		if (textareaEl) {
 			textareaEl.value = text;
-			autoResize();
 		}
-		// Completion/history borrowed the native input; Chat retains the returned
-		// draft locally so the host FIFO is not blocked by its own partial input.
-		if (localChatDraft()) void parkChatDraft().catch(() => {});
 	});
 
 	onMount(() => {
+		if (localAgentDraft()) void withAgentRequestDeadline((signal) => readHost(signal)).catch(() => {});
 		if (!restoredPartial || !textareaEl) return;
 		textareaEl.value = restoredPartial;
-		autoResize();
 	});
 	// Keep the current composer text, so leaving the session or a reload does not lose it. A send empties it.
 	createEffect(on(value, (text) => saveDictationPartial(props.sessionId, text), { defer: true }));
 
-	function autoResize() {
-		if (!textareaEl) return;
-		textareaEl.style.height = "auto";
-		// Native field sizing follows wrapping without pinning the first paint's height.
-		if (globalThis.CSS?.supports?.("field-sizing", "content")) return;
-		textareaEl.style.height = Math.min(textareaEl.scrollHeight, 112.5) + "px";
-	}
-
-	function writePty(data: string) {
+	/** `composerText` marks typed text, which the host refuses while a dialog would take it. */
+	function writePty(data: string, composerText = false) {
 		const sessionId = props.sessionId;
-		const send = () => rpc("write_pty", { sessionId, data });
+		const send = () =>
+			localAgentDraft()
+				? withAgentRequestDeadline((signal) => rpc("write_pty", { sessionId, data, composerText }, undefined, signal))
+				: rpc("write_pty", { sessionId, data, composerText });
 		const write = lastInputWrite ? lastInputWrite.then(send) : send();
 		lastInputWrite = write;
 		void write.then(
@@ -240,7 +286,7 @@ export function CommandInput(props: CommandInputProps) {
 			(err: unknown) => {
 				if (lastInputWrite === write) {
 					lastInputWrite = undefined;
-					syncedText = null;
+					if (!localAgentDraft()) syncedText = null;
 				}
 				appLogger.warn("network", "Failed to write to PTY", { error: err });
 			},
@@ -254,73 +300,69 @@ export function CommandInput(props: CommandInputProps) {
 	 *  whole line, which previously caused a keystroke storm and visible mess. */
 	function syncDelta(newText: string) {
 		inputRequest = null;
-		if (atomicReply() || props.sessionExists === false) return;
-		if (localChatDraft()) {
-			void parkChatDraft().catch(() => {});
-			return;
+		if (!stateKnown() || atomicReply() || props.choicePrompt || props.sessionExists === false) return;
+		if (localAgentDraft()) {
+			if (!/^\/[^\s/]*$/.test(newText)) return;
 		}
 		void syncNativeDraft(newText).catch(() => {});
 	}
 
+	let nativeTransfer: { text: string; promise: Promise<void> } | undefined;
 	function syncNativeDraft(newText: string) {
-		const delta = computeInputDelta(syncedText ?? props.ptyInputLine ?? restoredPartial, newText);
-		syncedText = newText;
-		if (!delta) return lastInputWrite ?? Promise.resolve();
-		// A long unframed write loses all but the tail of its first read (#2915).
-		// Frame the inserted text only; the backspaces stay plain key events.
-		// DEFERRED (2026-11-08) — an agent may collapse a framed paste into one
-		// placeholder, so a later mid-text edit can over-delete; needs live evidence.
-		const erased = delta.length - delta.replace(/^\x7f+/, "").length;
-		return writePty(delta.slice(0, erased) + agentInputPayload(delta.slice(erased), props.agentType));
-	}
-
-	function parkChatDraft(): Promise<unknown> {
-		inputRequest = null;
-		// A null baseline is an unowned desktop draft, not permission to erase it.
-		return syncedText === null ? (lastInputWrite ?? Promise.resolve()) : syncNativeDraft("");
+		if (nativeTransfer?.text === newText) return nativeTransfer.promise;
+		const transfer = async () => {
+			if (disposed) return;
+			if (localAgentDraft()) {
+				await composerOperation("replace", newText);
+				return;
+			}
+			const before = syncedText ?? props.ptyInputLine ?? restoredPartial;
+			const delta = computeInputDelta(before, newText);
+			if (!delta) return;
+			syncedText = newText;
+			await rpc("write_pty", { sessionId: props.sessionId, data: delta, composerText: true });
+		};
+		const write = lastInputWrite ? lastInputWrite.then(transfer) : transfer();
+		lastInputWrite = write;
+		nativeTransfer = { text: newText, promise: write };
+		void write.then(
+			() => {
+				if (lastInputWrite === write) lastInputWrite = undefined;
+				if (nativeTransfer?.promise === write) nativeTransfer = undefined;
+			},
+			(error) => {
+				if (lastInputWrite === write) lastInputWrite = undefined;
+				if (nativeTransfer?.promise === write) nativeTransfer = undefined;
+				appLogger.warn("network", "Native draft transfer was not acknowledged", { error });
+			},
+		);
+		return write;
 	}
 
 	function updateInput(text: string) {
 		setValue(text);
-		autoResize();
 		syncDelta(text);
 	}
-
-	const browserDictation = useBrowserDictation({
-		sessionId: () => props.sessionId,
-		blocked: () => submitting() || !!props.serverVoiceRecording || props.sessionExists === false,
-		getDraft: () => textareaEl?.value ?? value(),
-		setDraft: (text) => {
-			if (textareaEl) textareaEl.value = text;
-			updateInput(text);
-		},
-		onRecording: (active) => props.onBrowserDictating?.(active),
-	});
 
 	createEffect(
 		on(
 			() => props.prefillValue,
 			(prefill) => {
-				if (!prefill?.text || !localChatDraft() || props.sessionExists === false || submitting() || !textareaEl) return;
-				browserDictation.cancel();
+				if (!prefill?.text || !localAgentDraft() || props.sessionExists === false || submitting() || !textareaEl)
+					return;
+				textareaEl?.cancelDictation();
 				inputRequest = null;
 				// Prefill is purely local: only the existing Send/Queue Action may touch the PTY.
 				setValue(prefill.text);
 				textareaEl.value = prefill.text;
 				textareaEl.focus();
-				autoResize();
 			},
 		),
 	);
 
-	function handleInput(e: InputEvent & { currentTarget: HTMLTextAreaElement }) {
-		browserDictation.cancel();
-		updateInput(e.currentTarget.value);
-	}
-
 	function insertText(text: string) {
 		if (props.sessionExists === false || submitting() || !textareaEl) return;
-		browserDictation.cancel();
+		textareaEl?.cancelDictation();
 		textareaEl.setRangeText(text, textareaEl.selectionStart, textareaEl.selectionEnd, "end");
 		updateInput(textareaEl.value);
 		textareaEl.focus();
@@ -331,10 +373,10 @@ export function CommandInput(props: CommandInputProps) {
 		disposed = true;
 	});
 	async function attachFiles(files: File[]): Promise<void> {
-		if (!files.length || uploading() || submitting() || atomicReply() || props.sessionExists === false) return;
+		if (!files.length || uploading() || submitting() || textQuestion() || props.sessionExists === false) return;
 		const sessionId = props.sessionId;
 		const ownsDraft = () => !disposed && props.sessionId === sessionId && props.sessionExists !== false;
-		browserDictation.cancel();
+		textareaEl?.cancelDictation();
 		setUploading(files[0].name);
 		try {
 			for (const file of files) {
@@ -358,7 +400,6 @@ export function CommandInput(props: CommandInputProps) {
 					syncDelta(next);
 					if (textareaEl) {
 						textareaEl.value = next;
-						autoResize();
 					}
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);
@@ -380,35 +421,40 @@ export function CommandInput(props: CommandInputProps) {
 		const prefix = slashIdx >= 0 ? current.slice(0, slashIdx) : "";
 		const text = prefix + command + " ";
 		setValue(text);
-		syncDelta(text);
+		if (localAgentDraft() && !atomicReply() && !props.choicePrompt) void syncNativeDraft(text).catch(() => {});
+		else syncDelta(text);
 		if (textareaEl) {
 			textareaEl.value = text;
 			textareaEl.focus();
-			autoResize();
 		}
 	}
 
 	function closeSlashMenu() {
 		setValue("");
 		if (textareaEl) textareaEl.value = "";
-		syncDelta("");
+		if (localAgentDraft() && !atomicReply() && !props.choicePrompt) {
+			void syncNativeDraft("").catch(() => {});
+		} else syncDelta("");
 	}
 
 	createEffect(() => {
-		if (textareaEl) props.onRegisterInsertText?.(insertText);
 		props.onRegisterInputKey?.(requestInputKey);
 	});
 
 	async function requestInputKey(key: ComposerInputKey) {
-		if (props.sessionExists === false || submitting()) return;
-		if (localChatDraft()) {
+		if (!stateKnown() || props.sessionExists === false || submitting()) return;
+		if (localAgentDraft() && key === "Tab" && showDropup()) {
+			const item = slashItems().find((item) => item.highlighted) ?? slashItems()[0];
+			if (item) handleSlashSelect(item.command);
+			return;
+		}
+		if (localAgentDraft() && !atomicReply() && !props.choicePrompt) {
 			const draft = textareaEl?.value ?? value();
 			try {
 				await syncNativeDraft(draft);
 				// An edit, Send or view switch can supersede the asynchronous transfer.
-				if (submitting() || !localChatDraft()) return;
+				if (disposed || submitting() || !localAgentDraft()) return;
 				if ((textareaEl?.value ?? value()) !== draft) {
-					await parkChatDraft();
 					return;
 				}
 			} catch {
@@ -428,6 +474,7 @@ export function CommandInput(props: CommandInputProps) {
 						: null
 					: { kind: "history" as const, armed: false };
 		inputRequest = request;
+		if (localAgentDraft()) hostComposer = undefined;
 		void writePty(data).then(
 			() => {
 				if (request && inputRequest === request) {
@@ -443,55 +490,28 @@ export function CommandInput(props: CommandInputProps) {
 		);
 	}
 
-	function restoreParkedAfterSend(sessionId: string) {
-		if (props.sessionId !== sessionId || (textareaEl?.value ?? value())) return;
-		const owner = terminalPromptDraft(sessionId);
-		if (!owner.parked()) return;
-		owner.restoreAfterSend();
-		if (textareaEl) textareaEl.value = owner.text();
-		updateInput(owner.text());
-	}
-
 	async function send() {
-		sendTrace.record("send");
 		const text = (textareaEl?.value ?? value()).trim();
-		if (!text || props.sessionExists === false || submitting() || uploading()) return;
+		if (!text || !stateKnown() || props.sessionExists === false || submitting() || uploading()) return false;
 		const sessionId = props.sessionId;
 		const agentType = props.agentType;
 
-		browserDictation.cancel();
+		textareaEl?.cancelDictation();
 
-		if (localChatDraft()) {
+		if (localAgentDraft() && !props.awaitingInput) {
 			setSubmitting(true);
 			const rollback = props.busy ? () => {} : chatViewStore.beginSubmission(sessionId, text);
 			try {
-				await parkChatDraft();
-				if (props.busy) {
-					await rpc("enqueue_agent_command", { sessionId, text, idempotencyKey: randomUuid() });
-					props.onQueued?.(sessionId);
-					void chatViewStore.refreshQueue(sessionId).catch(() => {});
-				} else {
-					await sendCommand(
-						(data) => rpc("write_pty", { sessionId, data }),
-						text,
-						agentType,
-						undefined,
-						true,
-						sessionId,
-					);
-				}
+				await composerOperation(props.replyToQuestion ? "reply" : "queue", text, submissionKey(text));
+				props.onQueued?.(sessionId);
+				if (disposed) return false;
+				void chatViewStore.refreshQueue(sessionId).catch(() => {});
 				// Preserve edits made while the request was outstanding.
 				if ((textareaEl?.value ?? value()).trim() === text) {
-					syncedText = "";
+					forgetNativeDraft();
 					inputRequest = null;
 					lastSendAt = Date.now();
-					setValue("");
-					if (textareaEl) {
-						textareaEl.value = "";
-						textareaEl.style.height = "auto";
-					}
 				}
-				restoreParkedAfterSend(sessionId);
 			} catch (error) {
 				rollback();
 				toastsStore.add(
@@ -500,69 +520,51 @@ export function CommandInput(props: CommandInputProps) {
 					"error",
 					true,
 				);
+				return false;
 			} finally {
 				setSubmitting(false);
 			}
 			return;
 		}
+		if (atomicReply() && typedForDialog !== dialog.open()) {
+			// The next edit is made at the dialog that is open now.
+			typedForKnown = false;
+			refuseReply("This text was not typed for the open question. Edit it or choose an option.");
+			return false;
+		}
 		const rollback = chatViewStore.beginSubmission(sessionId, text);
-		if (atomicReply()) {
+		const answeredDialog = openDialog();
+		if (localAgentDraft()) {
 			setSubmitting(true);
 			try {
-				const receipt = await rpc<{
-					status: string;
-					submitted: boolean;
-					acknowledged: boolean;
-					reason?: string;
-					detail?: string;
-				}>("submit_agent_reply", { sessionId, input: text });
-				if (!receipt.submitted) {
+				const sent = await submitAgentReply({
+					sessionId,
+					text,
+					idempotencyKey: submissionKey(text),
+					prepareInput: expectedNativeRevision,
+					composerAction: "reply",
+					onQueued: () => {
+						rollback();
+						props.onQueued?.(sessionId);
+						void chatViewStore.refreshQueue(sessionId).catch(() => {});
+					},
+					awaitingInput: () => props.awaitingInput,
+					answerWithOption: async (refusal) => {
+						const tapped = await tapNamedOption(sessionId, answeredDialog, refusal);
+						if (tapped) rollback();
+						return tapped;
+					},
+					onSelectionRequired: props.onSelectionRequired,
+				});
+				if (!sent) {
+					refreshHost();
 					rollback();
-					if (receipt.reason === "selection_required") props.onSelectionRequired?.(sessionId);
-					toastsStore.add(
-						"Reply not sent",
-						receipt.detail ?? receipt.reason ?? "The session is not ready for a reply",
-						"error",
-						true,
-					);
-					return;
+					return false;
 				}
-				if (!receipt.acknowledged) {
-					toastsStore.add(
-						"Reply sent",
-						"The agent did not acknowledge it yet. Check the session before retrying.",
-						"warn",
-						true,
-					);
-				}
-				setValue("");
-				if (textareaEl) textareaEl.value = "";
-				restoreParkedAfterSend(sessionId);
-			} catch (err) {
-				rollback();
-				let msg = err instanceof Error ? err.message : String(err);
-				if (err instanceof HttpRpcError) {
-					try {
-						const result: unknown = JSON.parse(err.body);
-						const reason =
-							typeof result === "object" && result !== null && "reason" in result ? result.reason : undefined;
-						const detail =
-							typeof result === "object" && result !== null && "detail" in result ? result.detail : undefined;
-						if (reason === "selection_required") props.onSelectionRequired?.(sessionId);
-						if (typeof detail === "string" && detail.trim()) msg = detail;
-						else if (reason === "session_not_found") msg = "This session has ended";
-						else if (reason === "agent_not_ready")
-							msg = props.awaitingInput
-								? "The agent is waiting for input. Check its question before retrying."
-								: "The agent is busy. Check the session before retrying.";
-						else if (reason === "partial_composer")
-							msg = "The agent already has a draft. Check the session before retrying.";
-						else if (err.status === 409) msg = "The session is not ready. Check it before retrying.";
-					} catch {
-						/* Keep the server error for a malformed response. */
-					}
-				}
-				toastsStore.add("Reply not sent", msg, "error", true);
+				if (disposed) return false;
+				forgetNativeDraft();
+				inputRequest = null;
+				lastSendAt = Date.now();
 			} finally {
 				setSubmitting(false);
 			}
@@ -574,11 +576,6 @@ export function CommandInput(props: CommandInputProps) {
 		lastSendAt = Date.now();
 		inputRequest = null;
 		syncedText = "";
-		setValue("");
-		if (textareaEl) {
-			textareaEl.value = "";
-			textareaEl.style.height = "auto";
-		}
 		let draftWritten = false;
 		try {
 			// Let the final live delta reach the PTY, then leave the agent's
@@ -586,83 +583,64 @@ export function CommandInput(props: CommandInputProps) {
 			await lastInputWrite;
 			draftWritten = true;
 			await waitForAgentEnterGap(agentType);
-			await retryWrite(() => rpc("write_pty", { sessionId, data: "\r" }));
+			await retryWrite(() => rpc("write_pty", { sessionId, data: "\r", composerText: true }));
 			setCodexNotesMode(false);
 			// The restored draft is a live PTY write: keep it out of the Enter's read.
 			await waitForAgentEnterGap(agentType);
-			restoreParkedAfterSend(sessionId);
 		} catch (err) {
 			rollback();
 			// The PTY still holds the typed line. Keep the composer and the sync
 			// baseline on it, or the next edit is typed onto the stale command.
-			if (!(textareaEl?.value ?? value())) {
-				syncedText = draftWritten ? text : null;
-				setValue(text);
-				if (textareaEl) {
-					textareaEl.value = text;
-					autoResize();
-				}
-			}
-			const msg = err instanceof Error ? err.message : String(err);
+			syncedText = draftWritten ? (textareaEl?.value ?? value()) : null;
+			const msg = err instanceof HttpRpcError ? err.detail : err instanceof Error ? err.message : String(err);
 			appLogger.error("network", `Failed to send command after retries: ${msg}`);
 			toastsStore.add("Send failed", `Could not send command: ${msg}`, "error", true);
+			return false;
 		} finally {
 			setSubmitting(false);
 		}
 	}
 
-	function handleKeyDown(e: KeyboardEvent) {
-		if (e.isComposing || e.keyCode === 229) return;
-		if (promptKeyAction(e) === "park") {
-			e.preventDefault();
-			e.stopPropagation();
-			if (e.repeat || submitting() || props.sessionExists === false) return;
-			browserDictation.cancel();
-			const owner = promptDraft();
-			owner.set(textareaEl?.value ?? value());
-			owner.parkOrSwap();
-			const next = owner.text();
-			if (textareaEl) textareaEl.value = next;
-			updateInput(next);
-			return;
-		}
-		if (props.sessionExists === false) {
-			e.preventDefault();
-			return;
-		}
-		if (atomicReply() && e.key === "Tab") return;
-		if (atomicReply() && e.key === "Escape") {
-			e.preventDefault();
+	function inputKey(key: string) {
+		if (props.sessionExists === false) return true;
+		if (textQuestion() && key === "Tab") return false;
+		if (textQuestion() && key === "Escape") {
 			setValue("");
 			if (textareaEl) textareaEl.value = "";
-			return;
+			return true;
 		}
-		if (e.key === "Tab") {
-			e.preventDefault();
-			requestInputKey("Tab");
-			return;
+		if (key === "Tab") {
+			void requestInputKey("Tab");
+			return true;
 		}
-		if (promptKeyAction(e) === "send") {
-			e.preventDefault();
-			send();
-		}
-		if (e.key === "Escape") {
+		if (key === "Escape") {
 			inputRequest = null;
-			writePty("\x1b");
+			void writePty("\x1b");
 			syncedText = "";
 			setValue("");
-			if (textareaEl) {
-				textareaEl.value = "";
-			}
+			if (textareaEl) textareaEl.value = "";
+			return true;
 		}
+		return false;
 	}
 
 	const slashItems = () => props.slashItems ?? [];
 	const showDropup = () => props.sessionExists !== false && value().includes("/") && slashItems().length > 0;
-	const showChoicePrompt = () => !!props.choicePrompt && !codexNotesMode();
+	const showChoicePrompt = () => !!props.choicePrompt && props.choicePromptVisible !== false && !codexNotesMode();
 
-	async function handleChoiceSelect(key: string) {
-		if (choiceSending() || props.sessionExists === false) return;
+	/** The host refuses text at a choice dialog and names the option that the text means.
+	 *  A dialog that replaced the answered one gets no tap, also when its id is the same. The
+	 *  tap carries the dialog signature, so the host refuses it at a later change. */
+	async function tapNamedOption(sessionId: string, answeredDialog: string | null, refusal: unknown): Promise<boolean> {
+		const option = (refusal as { option?: { dialog_id?: string; key: string } } | null)?.option;
+		if (!option || props.sessionId !== sessionId) return false;
+		if (answeredDialog === null || openDialog() !== answeredDialog) return false;
+		if (props.choicePrompt?.dialog_id !== option.dialog_id) return false;
+		return handleChoiceSelect(option.key);
+	}
+
+	async function handleChoiceSelect(key: string): Promise<boolean> {
+		if (choiceSending() || props.sessionExists === false) return false;
 		// Acknowledgements can outlive the detail screen. Keep the whole answer
 		// bound to the session and dialog that owned the tap, not live props.
 		const sessionId = props.sessionId;
@@ -670,18 +648,20 @@ export function CommandInput(props: CommandInputProps) {
 		const agentType = props.agentType;
 		setChoiceSending(true);
 		try {
-			const write = (data: string) => rpc<void>("write_pty", { sessionId, data });
-			await sendNativeChoice(write, prompt, agentType, key, () => {
+			const write = (parts: string[], expectedChoiceSignature?: string) =>
+				rpc<void>("write_pty_parts", { sessionId, parts, expectedChoiceSignature });
+			const staysOpen = await sendNativeChoice(write, prompt, agentType, key, () => {
 				setCodexNotesMode(true);
 				textareaEl?.focus();
 			});
-			// Navigation reveals native rows; it does not submit the question.
-			if (prompt?.selection_mode === "navigate-only" && key !== "↵") setChoiceSending(false);
+			if (staysOpen) setChoiceSending(false);
+			return true;
 		} catch (err) {
 			setChoiceSending(false);
-			appLogger.warn("terminal", "ChoicePrompt sendPtyKey failed", { error: err });
+			appLogger.warn("terminal", "Native choice answer failed", { error: err });
 			const msg = err instanceof Error ? err.message : String(err);
 			toastsStore.add("Send failed", `Could not send choice: ${msg}`, "error", true);
+			return false;
 		}
 	}
 
@@ -700,7 +680,15 @@ export function CommandInput(props: CommandInputProps) {
 				</div>
 			</Show>
 			<Show when={showChoicePrompt()}>
-				<ChoicePromptOverlay prompt={props.choicePrompt!} disabled={choiceSending()} onSelect={handleChoiceSelect} />
+				<ChoicePromptOverlay
+					prompt={props.choicePrompt!}
+					disabled={choiceSending()}
+					onPress={dialog.press}
+					onSelect={(key) => {
+						if (dialog.stale()) refuseReply(CHOICE_CHANGED);
+						else void handleChoiceSelect(key);
+					}}
+				/>
 			</Show>
 			<Show when={showDropup() && !showChoicePrompt()}>
 				<SlashMenuOverlay
@@ -710,97 +698,116 @@ export function CommandInput(props: CommandInputProps) {
 					onClose={closeSlashMenu}
 				/>
 			</Show>
-			<MobileComposerMenu
-				disabled={submitting() || props.sessionExists === false}
-				uploading={!!uploading()}
-				onAttach={atomicReply() ? undefined : (files) => void attachFiles(files)}
-				onQueue={() => void queueDraft()}
-				queueDisabled={!value().trim()}
-				queueOnly={queueMenu()}
-				onClose={() => setQueueMenu(false)}
-				onCommands={!atomicReply() && (props.agentType || slashItems().length > 0) ? () => insertText("/") : undefined}
+			<ComposeControl
+				mobile
+				onRegisterSubmit={(submit) =>
+					props.onRegisterSubmit?.((intent) => {
+						if (intent === "ctrl" && localAgentDraft() && !props.choicePrompt) {
+							if (getCtrlEnterSequence(props.agentType) === "\n") insertText("\n");
+							else
+								void syncNativeDraft(textareaEl?.value ?? value())
+									.then(() => {
+										if (!disposed) {
+											hostComposer = undefined;
+											return writePty(getCtrlEnterSequence(props.agentType));
+										}
+									})
+									.catch(() => {});
+							return true;
+						}
+						if (!localAgentDraft() || props.choicePrompt || !(textareaEl?.value ?? value()).trim()) return false;
+						submit();
+						return true;
+					})
+				}
+				label="Command"
+				placeholder="Type a command..."
+				litWhenEmpty
+				ref={(editor) => {
+					textareaEl = editor;
+					props.onRegisterInsertText?.(insertText);
+				}}
+				port={{
+					identity: () => props.sessionId,
+					draft: promptDraft,
+					value,
+					setValue: updateInput,
+					captureValue: () => {
+						const sessionId = props.sessionId;
+						const current = () => !disposed && props.sessionId === sessionId;
+						return {
+							get: () => (current() ? value() : loadDictationPartial(sessionId)),
+							set: (text) => {
+								saveDictationPartial(sessionId, text);
+								if (current()) updateInput(text);
+							},
+						};
+					},
+					pending: submitting,
+					blocked: () => props.sessionExists === false || !!uploading(),
+					send,
+					inputKey,
+					dictation: {
+						sessionId: () => props.sessionId,
+						blocked: () => !!props.serverVoiceRecording,
+						onRecording: props.onBrowserDictating,
+					},
+					queue: {
+						enabled: () => !!props.agentType && !textQuestion(),
+						send: queueDraft,
+						count: () => chatViewStore.state.queued[props.sessionId]?.length ?? 0,
+						list: async () => {
+							await chatViewStore.refreshQueue(props.sessionId);
+							return chatViewStore.state.queued[props.sessionId] ?? [];
+						},
+						clear: async () => {
+							await rpc("clear_queued_agent_commands", { sessionId: props.sessionId });
+							await chatViewStore.refreshQueue(props.sessionId);
+						},
+						remove: async (commandId) => {
+							await rpc("remove_queued_agent_command", { sessionId: props.sessionId, commandId });
+							await chatViewStore.refreshQueue(props.sessionId);
+						},
+						canSteer: () => !props.awaitingInput,
+						steer: async (commandId) => {
+							const sessionId = props.sessionId;
+							try {
+								await rpc("send_queued_agent_command_now", { sessionId, commandId });
+							} finally {
+								await chatViewStore.refreshQueue(sessionId);
+							}
+						},
+						recall: async () => {
+							const sessionId = props.sessionId;
+							await chatViewStore.refreshQueue(sessionId);
+							const newest = chatViewStore.state.queued[sessionId]
+								?.filter((item) => item.kind === "user_command")
+								.at(-1);
+							if (!newest || props.sessionId !== sessionId) return null;
+							if (!(await rpc<boolean>("remove_queued_agent_command", { sessionId, commandId: newest.id })))
+								return null;
+							await chatViewStore.refreshQueue(sessionId);
+							return newest.text;
+						},
+					},
+					attachments: textQuestion()
+						? undefined
+						: {
+								pick: attachFiles,
+								pending: () => !!uploading(),
+								paste: (event, input) => {
+									const text = spacedUrlPaste(
+										event.clipboardData?.getData("text/plain") ?? "",
+										input.value.charAt(input.selectionEnd),
+									);
+									if (text !== null) {
+										event.preventDefault();
+										insertText(text);
+									}
+								},
+							},
+				}}
 			/>
-			{/* DEFERRED (2026-10-14) — aiChatDraft parking is an ACP singleton, not an independent PTY draft store. */}
-
-			<div class={styles.composer}>
-				<textarea
-					data-control-layout="composer"
-					ref={textareaEl}
-					class={styles.input}
-					placeholder="Type a command..."
-					onInput={handleInput}
-					onPaste={(event) => {
-						const input = event.currentTarget;
-						const text = spacedUrlPaste(
-							event.clipboardData?.getData("text/plain") ?? "",
-							input.value.charAt(input.selectionEnd),
-						);
-						if (text === null) return;
-						event.preventDefault();
-						insertText(text);
-					}}
-					onKeyDown={handleKeyDown}
-					autocomplete="off"
-					autocorrect={keyboardCorrection.enabled() ? "on" : "off"}
-					spellcheck={keyboardCorrection.enabled()}
-					autocapitalize={keyboardCorrection.enabled() ? "sentences" : "off"}
-					inputmode="text"
-					rows={1}
-					disabled={props.sessionExists === false || submitting()}
-				/>
-				<MobileDictationButton
-					dictation={browserDictation}
-					disabled={submitting() || !!props.serverVoiceRecording || props.sessionExists === false}
-				/>
-			</div>
-			<Button
-				shape="icon"
-				variant="primary"
-				circular
-				class={styles.send}
-				type="button"
-				aria-label="Send"
-				disabled={props.sessionExists === false || submitting() || !!uploading()}
-				aria-haspopup="menu"
-				aria-expanded={queueMenu()}
-				ref={sendButton}
-				onPointerDown={(event) => {
-					startPress(event);
-					sendTrace.start(event);
-				}}
-				onPointerMove={(event) => sendTrace.record("pointermove", event)}
-				onPointerUp={(event) => {
-					cancelPress();
-					sendTrace.record("pointerup", event);
-				}}
-				onPointerLeave={(event) => {
-					cancelPress();
-					sendTrace.record("pointerleave", event);
-				}}
-				onPointerCancel={(event) => {
-					cancelPress();
-					held = true;
-					sendTrace.record("pointercancel", event);
-				}}
-				onTouchStart={(event) => sendTrace.record("touchstart", event)}
-				onTouchMove={(event) => sendTrace.record("touchmove", event)}
-				onTouchEnd={(event) => sendTrace.record("touchend", event)}
-				onTouchCancel={(event) => sendTrace.record("touchcancel", event)}
-				onContextMenu={(event) => event.preventDefault()}
-				onClick={(event) => {
-					sendTrace.record("click", event);
-					if (held) {
-						held = false;
-						return;
-					}
-					setQueueMenu(false);
-					void send();
-				}}
-			>
-				<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-					<path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
-				</svg>
-			</Button>
 		</div>
 	);
 }

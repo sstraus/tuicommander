@@ -86,6 +86,7 @@ impl StoryStore {
         }
         let (visible_story_ids, columns) = project(&stories, filter);
         Ok(super::ProjectStoryView {
+            open_questions: None,
             stories,
             visible_story_ids,
             columns,

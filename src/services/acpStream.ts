@@ -16,6 +16,7 @@
 
 import { appLogger } from "../stores/appLogger";
 import { DEDICATED_WS_COMMANDS, isTauri } from "../transport";
+import { socketBaseUrl } from "../transport/clientPlatform";
 import type { AcpStreamFrame } from "../types/acp";
 
 /** A live subscription. Closing it twice is safe and does nothing the second time. */
@@ -67,8 +68,7 @@ async function openChannel({ connectionId, afterSequence, onFrame }: AcpStreamOp
 function socketUrl(connectionId: string, afterSequence: number): string {
 	const path = DEDICATED_WS_COMMANDS.get("acp_subscribe")?.({ connectionId, afterSequence });
 	if (!path) throw new Error("acp_subscribe has no WebSocket path; transport.ts and acpStream disagree");
-	const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-	return `${protocol}//${window.location.host}${path}`;
+	return `${socketBaseUrl()}${path}`;
 }
 
 function openSocket({ connectionId, afterSequence, onFrame, onDropped }: AcpStreamOptions): Promise<AcpStreamHandle> {

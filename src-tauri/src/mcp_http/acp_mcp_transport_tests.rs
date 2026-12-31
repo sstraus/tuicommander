@@ -18,7 +18,7 @@ fn the_default_stdio_server_runs_the_installed_bridge_for_the_peer() {
         config_dir: std::path::PathBuf::from("/tuic"),
         app_instance: None,
     };
-    let server = crate::acp::tuicommander_stdio_mcp_server(&bridge, PEER);
+    let server = crate::acp::tuicommander_stdio_mcp_server(&bridge, PEER, "tuicommander", false);
     let wire = serde_json::to_value(&server).unwrap();
     assert_eq!(wire["name"], "tuicommander");
     assert_eq!(wire["command"], bridge.command.to_string_lossy().as_ref());

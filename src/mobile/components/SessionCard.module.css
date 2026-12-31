@@ -1,4 +1,5 @@
 .card {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -103,17 +104,9 @@ button[data-control-layout="row"].cardMain {
   content: "\2387 ";
 }
 
-.snippet {
-  font-size: 13px;
-  color: var(--fg-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100%;
-}
-
 .subRow {
   display: flex;
+  min-height: 1lh;
   align-items: center;
   gap: 5px;
   font-size: 13px;
@@ -130,17 +123,20 @@ button[data-control-layout="row"].cardMain {
 }
 
 .subRowText {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .progressBar {
-  width: 40px;
+  position: absolute;
+  right: var(--radius-md);
+  bottom: 0;
+  left: var(--radius-md);
   height: 3px;
   border-radius: 2px;
   background: var(--bg-tertiary);
-  flex-shrink: 0;
   overflow: hidden;
 }
 
@@ -154,8 +150,7 @@ button[data-control-layout="row"].cardMain {
 }
 
 .usageLabel {
-  font-size: 13px;
-  color: var(--fg-secondary);
+  flex-shrink: 0;
 }
 
 .actions {
@@ -187,7 +182,6 @@ button[data-control-layout="row"].cardMain {
    and ends in an elbow at the last sibling. The card margin (6px) is bridged so the line
    reads as one continuous group. */
 .child {
-  position: relative;
   margin-left: 36px;
   width: calc(100% - 48px);
 }

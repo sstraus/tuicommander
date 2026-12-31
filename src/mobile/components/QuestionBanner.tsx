@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import type { SessionInfo } from "../useSessions";
+import { phonePresentation } from "../utils/deriveStatus";
 import styles from "./QuestionBanner.module.css";
 
 interface QuestionBannerProps {
@@ -29,7 +30,7 @@ function BannerItem(props: { session: SessionInfo; onNavigate: (sessionId: strin
 }
 
 export function waitingSessions(sessions: SessionInfo[]): SessionInfo[] {
-	return sessions.filter((session) => session.state?.awaiting_input);
+	return sessions.filter((session) => phonePresentation(session.state).needsYou);
 }
 
 export function QuestionBanner(props: QuestionBannerProps) {

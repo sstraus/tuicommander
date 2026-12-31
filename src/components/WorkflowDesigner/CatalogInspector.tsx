@@ -1,4 +1,5 @@
 import { For, type JSX, Show } from "solid-js";
+import { Disclosure } from "../ui/Disclosure";
 import { Select } from "../ui/Select";
 import type { ActivityDescriptor, ActivityInstance } from "./catalogTypes";
 import { SchemaFields } from "./SchemaFields";
@@ -22,8 +23,7 @@ export function CatalogInspector(props: {
 				</p>
 			</Show>
 			{props.children}
-			<details>
-				<summary>Configuration</summary>
+			<Disclosure summary="Configuration">
 				<SchemaFields
 					schema={props.descriptor.config}
 					values={props.instance.config}
@@ -40,9 +40,8 @@ export function CatalogInspector(props: {
 						<For each={props.descriptor.execution_policies}>{(policy) => <option value={policy}>{policy}</option>}</For>
 					</Select>
 				</label>
-			</details>
-			<details>
-				<summary>Contract</summary>
+			</Disclosure>
+			<Disclosure summary="Contract">
 				<dl class={s.fieldList}>
 					<dt>Catalog</dt>
 					<dd>
@@ -55,17 +54,15 @@ export function CatalogInspector(props: {
 				</dl>
 				<Show when={props.descriptor.subject}>
 					{(subject) => (
-						<details>
-							<summary>Operation subject constraints</summary>
+						<Disclosure summary="Operation subject constraints">
 							<pre>{JSON.stringify(subject(), null, 2)}</pre>
-						</details>
+						</Disclosure>
 					)}
 				</Show>
-				<details>
-					<summary>Schema and handler contract</summary>
+				<Disclosure summary="Schema and handler contract">
 					<pre>{JSON.stringify(props.descriptor, null, 2)}</pre>
-				</details>
-			</details>
+				</Disclosure>
+			</Disclosure>
 		</section>
 	);
 }

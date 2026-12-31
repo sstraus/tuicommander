@@ -106,5 +106,24 @@
   text-align: center;
 }
 
+.indexHint {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.5;
+}
+
+.command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.command code {
+  font-family: var(--font-mono);
+  color: var(--fg-primary);
+}
+
 .nested1 { padding-left: 24px; }
 .nested2 { padding-left: 36px; }

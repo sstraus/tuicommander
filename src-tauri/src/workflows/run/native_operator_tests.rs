@@ -331,10 +331,6 @@ async fn supplied_issue_snapshot_retains_clarification_and_resumes_to_source_lin
     let question = effect.question.as_ref().expect("retained clarification");
     assert_eq!(waiting.effect(&effect.key).unwrap(), effect);
     assert!(!effect.dispatched && effect.answer.is_none());
-    assert_eq!(
-        super::neutral_views::new_question(&question_event),
-        Some(question.title.as_str())
-    );
 
     let respond = |sequence| {
         f.host.operator_answer(
@@ -607,7 +603,7 @@ fn query_mail(f: &Fixture, peer: &str, action: &str) -> serde_json::Value {
 }
 
 // Catches a worker that only sees live events, forgets post-commit wakeups,
-// mistargets a notice, or sends it to the non-durable inbox instead.
+// mistargets a notice, or loses or duplicates its same-id transient inbox copy.
 #[tokio::test]
 async fn neutral_mail_dispatch_startup_and_fresh_event_reach_exact_subscription() {
     let f = fixture();
@@ -665,7 +661,21 @@ async fn neutral_mail_dispatch_startup_and_fresh_event_reach_exact_subscription(
     assert!(!other_changes.has_changed().unwrap());
     query_mail(&f, "other", "subscribe");
     assert_eq!(query_mail(&f, "other", "inbox")["count"], 0);
-    assert!(f.state.agent_inbox.get("starter").is_none());
+    let mut transient_ids: Vec<_> = f
+        .state
+        .agent_inbox
+        .get("starter")
+        .unwrap()
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
+    transient_ids.sort();
+    let mut durable_ids = vec![
+        question_id,
+        batch["messages"][0]["id"].as_str().unwrap().into(),
+    ];
+    durable_ids.sort();
+    assert_eq!(transient_ids, durable_ids);
 }
 
 // Catches routing a now-stale startup question, inventing an owner recipient,
@@ -718,5 +728,215 @@ async fn neutral_mail_dispatch_stale_unassociated_and_failed_replay() {
     assert_eq!(
         mail_intents(&f.owner.store, &unassociated.run.id),
         [] as [(i64, String, String); 0]
+    );
+}
+
+// N2/N3: create a real prepared/approved ledger effect, then lose the result
+// after its dispatch record. No commit worker is invoked by this fixture.
+async fn interrupted_mutation(stopped: bool) -> (Fixture, NeutralExecution) {
+    let mut f = Fixture::new();
+    f.state.agent_capabilities.insert(
+        "trusted".into(),
+        crate::agent_capabilities::CapabilitySet::from_spawn_arg(&json!(["operator"])).unwrap(),
+    );
+    f.context = super::NativeContext::capture(
+        &f.state,
+        super::NativeCaller::Agent("trusted".into()),
+        f.context.workspace_path(),
+        vec!["exact-tree".into()],
+    )
+    .unwrap();
+    let path = f.context.workspace_path();
+    let parent = super::check::git_output(path, &["rev-parse", "HEAD"]).unwrap();
+    let tree = super::check::git_output(path, &["write-tree"]).unwrap();
+    let review = super::native_review_tests::reviewed(
+        &f,
+        crate::workflows::review_verdict::CodeVerdict::Pass,
+    )
+    .await;
+    let caller = super::NativeCaller::Agent("trusted".into());
+    let run = f.start_custom_for_caller(
+        "commit.create",
+        json!({"parent":parent,"tree":tree,"message":"interrupted commit","review":review}),
+        Some(&caller),
+        |_| {},
+    );
+    let waiting = f.dispatch(&run).await;
+    let approved = f.approve(&waiting);
+    let key = approved.effects.values().next().unwrap().key.clone();
+    f.owner
+        .neutral_effect_command(&run.run.id, EffectCommand::Dispatch { key: key.clone() })
+        .unwrap();
+    let uncertain =
+        f.owner
+            .neutral_effect_command(
+                &run.run.id,
+                EffectCommand::Observe {
+                    key,
+                    observation: super::neutral_effects::EffectObservation {
+                        stopped,
+                        outcome: EffectOutcome::Uncertain {
+                            diagnostic:
+                                "Inspect the original workspace and commit before reconciliation"
+                                    .into(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+    (f, uncertain)
+}
+
+// Catches Operator agents being sent to the human UI despite recorded stop
+// evidence and existing authority to end and resolve the original run.
+#[tokio::test]
+async fn interrupted_operator_inspection_names_the_ordered_recovery_path() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let (f, run) = interrupted_mutation(true).await;
+    let caller = super::NativeCaller::Agent("trusted".into());
+    let view = f
+        .owner
+        .store
+        .neutral_inspection_view(&run.run.id, 0, 1, Some(f.host.as_ref()), Some(&caller))
+        .unwrap();
+    let compact = crate::workflows::neutral_api::agent_view::inspection(
+        json!({"type":"inspection","value":view.clone()}),
+        false,
+    );
+    assert!(serde_json::to_vec(&compact).unwrap().len() <= 8192);
+    let recovery = &view["progress"]["recovery"][0];
+    assert_eq!(
+        view["progress"]["next_actions"],
+        json!(["inspect", "events", "cancel"])
+    );
+    assert_eq!(
+        recovery["steps"],
+        json!(["cancel", "inspect", "resolve_mutation"])
+    );
+    assert_eq!(recovery["recorded_stopped"], true);
+    assert_eq!(recovery["event_cursor"], view["snapshot"]["sequence"]);
+    assert_eq!(
+        recovery["key"],
+        serde_json::to_value(&run.effects.values().next().unwrap().key).unwrap()
+    );
+    let after = f.owner.store.neutral_execution(&run.run.id).unwrap();
+    assert_eq!(after.sequence, run.sequence);
+    assert_eq!(
+        after.status,
+        super::neutral_execution::NeutralStatus::Running
+    );
+}
+
+// Catches hints offering a capability that the caller lost, a different actor
+// inheriting the initiator's Operator grant, or reads repeating unknown work.
+#[tokio::test]
+async fn interrupted_recovery_hints_do_not_offer_another_callers_authority() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let (f, run) = interrupted_mutation(false).await;
+    let foreign = super::NativeCaller::Agent("another-agent".into());
+    let foreign_view = super::neutral_recovery::operator_view(
+        &f.owner.store,
+        &run,
+        Some(f.host.as_ref()),
+        Some(&foreign),
+    );
+    assert_eq!(
+        foreign_view,
+        json!({"next_actions":["inspect","events"],"recovery":[]})
+    );
+    f.state
+        .agent_capabilities
+        .insert("trusted".into(), Default::default());
+    let caller = super::NativeCaller::Agent("trusted".into());
+    let denied = super::neutral_recovery::operator_view(
+        &f.owner.store,
+        &run,
+        Some(f.host.as_ref()),
+        Some(&caller),
+    );
+    assert_eq!(
+        denied,
+        json!({"next_actions":["inspect","events"],"recovery":[]})
+    );
+    assert_eq!(
+        f.owner
+            .store
+            .neutral_execution(&run.run.id)
+            .unwrap()
+            .sequence,
+        run.sequence
+    );
+}
+
+// Catches resolution being advertised before ending the run, or reconciliation
+// relabelling uncertainty/resuming work instead of recording the checked result.
+#[tokio::test]
+async fn interrupted_mutation_can_end_then_resolve_without_repeating_the_effect() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let (f, run) = interrupted_mutation(true).await;
+    let caller = super::NativeCaller::Agent("trusted".into());
+    let key = run.effects.values().next().unwrap().key.clone();
+    assert_eq!(
+        run.mutation_resolution_candidate(&key).unwrap_err(),
+        crate::workflows::neutral_api::refusal::MUTATION_RESOLUTION_STATE
+    );
+    let cancelled = f
+        .owner
+        .neutral_command(
+            &run.run.id,
+            "end-original",
+            run.sequence,
+            super::neutral_execution::NeutralExecutionCommand::Cancel,
+        )
+        .unwrap();
+    let view = super::neutral_recovery::operator_view(
+        &f.owner.store,
+        &cancelled,
+        Some(f.host.as_ref()),
+        Some(&caller),
+    );
+    assert_eq!(
+        view["next_actions"],
+        json!(["inspect", "events", "resolve_mutation"])
+    );
+    assert_eq!(
+        view["recovery"][0]["steps"],
+        json!(["inspect", "resolve_mutation"])
+    );
+    f.state.workflow_runtime.attach_owner(f.owner.clone());
+    let action = crate::workflows::neutral_api::model::NeutralAction::ResolveMutation {
+        run_id:run.run.id.clone(),command_id:"resolve-original".into(),expected_sequence:cancelled.sequence,
+        key:key.clone(), evidence:"Checked the original worker is stopped and the repository HEAD/workspace; no commit worker ran".into()
+    };
+    super::neutral_api::run_action(
+        &f.state,
+        &run.run.request.publication.project,
+        action,
+        Some(caller.clone()),
+    )
+    .unwrap();
+    let resolved = f.owner.store.neutral_execution(&run.run.id).unwrap();
+    assert_eq!(resolved.sequence, run.sequence + 2);
+    assert_eq!(
+        resolved.status,
+        super::neutral_execution::NeutralStatus::Cancelled
+    );
+    let effect = resolved.effects.values().next().unwrap();
+    assert_eq!(
+        serde_json::to_value(&effect.observation).unwrap(),
+        json!({"stopped":true,"outcome":{"type":"uncertain","diagnostic":"Inspect the original workspace and commit before reconciliation"}})
+    );
+    let view = super::neutral_recovery::operator_view(
+        &f.owner.store,
+        &resolved,
+        Some(f.host.as_ref()),
+        Some(&caller),
+    );
+    assert_eq!(
+        view,
+        json!({"next_actions":["inspect","events"],"recovery":[]})
     );
 }

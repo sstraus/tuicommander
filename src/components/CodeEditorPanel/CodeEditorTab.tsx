@@ -45,6 +45,7 @@ import { isAbsolutePath, joinPath, pathDirname } from "../../utils/pathUtils";
 import { markPerf } from "../../utils/perfTrace";
 import { ContextMenu, createContextMenu } from "../ContextMenu";
 import e from "../shared/editor-header.module.css";
+import { FilePathLabel } from "../shared/FilePathLabel";
 import { createSearchVisibility } from "../shared/SearchBar";
 import { Button } from "../ui/Button";
 import s from "./CodeEditorTab.module.css";
@@ -912,9 +913,7 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 					contextMenu.open(ev);
 				}}
 			>
-				<span class={e.filename} title={props.filePath}>
-					{props.filePath}
-				</span>
+				<FilePathLabel path={props.filePath} fullPath={absPath()} />
 				<Show when={currentSymbol()}>
 					<span class={e.breadcrumb} title={currentSymbol()!}>
 						<span class={e.breadcrumbSep}>{"›"}</span>
@@ -941,6 +940,10 @@ export const CodeEditorTab: Component<CodeEditorTabProps> = (props) => {
 								: t("codeEditor.openMarkdown", "Open rendered Markdown")
 						}
 					>
+						<svg width="16" height="10" viewBox="0 0 208 128" fill="currentColor" aria-hidden="true">
+							<rect x="5" y="5" width="198" height="118" rx="12" fill="none" stroke="currentColor" stroke-width="12" />
+							<path d="M30 98V30h20l20 25 20-25h20v68h-20V59L70 84 50 59v39H30zm125 0l-30-33h20V30h20v35h20l-30 33z" />
+						</svg>
 						{t("codeEditor.markdown", "Markdown")}
 					</Button>
 				</Show>

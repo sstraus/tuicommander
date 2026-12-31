@@ -22,6 +22,16 @@ function withinRoot(path: string, root: string): boolean {
 	return file === directory || file.startsWith(`${directory}/`);
 }
 
+/** The details sheet has something to show; without it the header does not open an empty sheet. */
+export function hasSessionDetails(state?: SessionState): boolean {
+	return (
+		!!state?.agent_intent ||
+		!!displayTask(state?.current_task, state?.agent_type) ||
+		!!state?.current_tool ||
+		(state?.active_sub_tasks ?? 0) > 0
+	);
+}
+
 export function SessionHeaderOverlay(props: SessionHeaderOverlayProps) {
 	const [entries, setEntries] = createSignal<ProgressEntry[]>([]);
 	const [loading, setLoading] = createSignal(false);

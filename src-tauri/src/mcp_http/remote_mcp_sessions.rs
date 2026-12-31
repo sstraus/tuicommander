@@ -113,7 +113,9 @@ pub(super) async fn call_with_caller(
     };
     // Resolve against the daemon's actual session registry. This accepts aliases
     // without guessing which host a desktop-local alias belongs to.
-    let direct_id = uuid::Uuid::parse_str(id).is_ok();
+    // A close always reads it: a UUID can be the stable identity of the caller's own PTY.
+    let action = args["action"].as_str().unwrap_or("");
+    let direct_id = action != "close" && uuid::Uuid::parse_str(id).is_ok();
     url.set_path("/sessions");
     credential(state, host, &mut url);
     let rows = if direct_id {
@@ -150,10 +152,11 @@ pub(super) async fn call_with_caller(
             Some(id) => id,
             None => return failure(host, "invalid session identity"),
         },
+        // A suspended or exited session has no row; the daemon resolves its reference.
+        [] if action == "close" => id,
         [] => return failure(host, format!("session '{id}' was not found")),
         _ => return failure(host, format!("session '{id}' is ambiguous")),
     };
-    let action = args["action"].as_str().unwrap_or("");
     if action == "close" && own_pty == Some(canonical) {
         return failure(
             host,

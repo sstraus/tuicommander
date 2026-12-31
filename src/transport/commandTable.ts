@@ -31,12 +31,11 @@ type CommandTableEntry = { map: (args: Record<string, unknown>, p: ArgEncoder) =
  */
 export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 	bot_question: { map: (args) => ({ method: "POST", path: "/bots/questions", body: args.input }) },
+	bot_model_settings: { map: (args) => ({ method: "POST", path: "/bots/model-settings", body: args.input }) },
 	bot_request: { map: (args) => ({ method: "POST", path: "/bots/requests", body: args.input }) },
+	bot_contract: { map: (args) => ({ method: "POST", path: "/bots/contract", body: args.request }) },
 	create_bot: { map: (args) => ({ method: "POST", path: "/bots", body: args.input }) },
 	bot_hand: { map: (args) => ({ method: "POST", path: "/bots/hand", body: args.input }) },
-	bot_cutover: {
-		map: (args, p) => ({ method: "POST", path: `/bots/${p("id")}/cutover`, body: { repositories: args.repositories } }),
-	},
 	bot_workspace: { map: (_args, p) => ({ method: "GET", path: `/bots/${p("id")}/workspace` }) },
 	get_bot: { map: (_args, p) => ({ method: "GET", path: `/bots/${p("id")}` }) },
 	suggest_bot_notes_folder: {
@@ -48,14 +47,35 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args, p) => ({ method: "DELETE", path: `/bots/${p("id")}`, body: { confirmed: args.confirmed } }),
 	},
 	bot_session: { map: (_args, p) => ({ method: "POST", path: `/bots/${p("id")}/session` }) },
-	bot_submit: { map: (args, p) => ({ method: "POST", path: `/bots/${p("id")}/work`, body: { text: args.text } }) },
+	bot_submit: {
+		map: (args, p) => ({
+			method: "POST",
+			path: `/bots/${p("id")}/work`,
+			body: {
+				text: args.text,
+				...(args.steerTurnId ? { steerTurnId: args.steerTurnId } : {}),
+				...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
+			},
+		}),
+	},
+	bot_fork: { map: (_args, p) => ({ method: "POST", path: `/bots/${p("id")}/fork` }) },
+	bot_fork_history: {
+		map: (args, p) => ({ method: "GET", path: `/bots/${p("id")}/fork?from=${args.from}` }),
+	},
+	bot_fork_close: { map: (_args, p) => ({ method: "DELETE", path: `/bots/${p("id")}/fork` }) },
 	bot_rotate: { map: (_args, p) => ({ method: "POST", path: `/bots/${p("id")}/rotate` }) },
 	bot_pause: { map: (args, p) => ({ method: "POST", path: `/bots/${p("id")}/pause`, body: { paused: args.paused } }) },
 	bot_stop_children: { map: (_args, p) => ({ method: "POST", path: `/bots/${p("id")}/stop-children` }) },
-	bot_history: { map: (_args, p) => ({ method: "GET", path: `/bots/${p("id")}/history` }) },
+	bot_history: {
+		map: (args, p) => ({
+			method: "GET",
+			path: `/bots/${p("id")}/history${args.from == null ? "" : `?from=${Number(args.from)}`}`,
+		}),
+	},
 	bot_mark_read: {
 		map: (args, p) => ({ method: "POST", path: `/bots/${p("id")}/read`, body: { through: args.through } }),
 	},
+	bot_check_setup: { map: (_args, p) => ({ method: "POST", path: `/bots/${p("id")}/check-setup` }) },
 	boss_attention: { map: () => ({ method: "GET", path: "/agents/attention" }) },
 	answer_outside_request: {
 		map: (args) => ({
@@ -73,6 +93,8 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 	},
 	account_secret_form: { map: (args) => ({ method: "POST", path: "/accounts/secret-form", body: args.request }) },
 	account_action: { map: (args) => ({ method: "POST", path: "/accounts/action", body: args.request }) },
+	vault_overview: { map: () => ({ method: "GET", path: "/vault/keys" }) },
+	vault_open: { map: (args) => ({ method: "POST", path: "/vault/open", body: { add: args.add } }) },
 	telegram_settings: { map: () => ({ method: "GET", path: "/config/telegram" }) },
 	telegram_setup: { map: (args) => ({ method: "PUT", path: "/config/telegram", body: { change: args.change } }) },
 	secret_form_submit: { map: (args) => ({ method: "POST", path: "/secrets/forms/submit", body: args.submission }) },
@@ -495,7 +517,11 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args) => ({
 			method: "POST",
 			path: `/sessions/${args.sessionId ?? args.id}/write`,
-			body: { data: args.data },
+			body: {
+				data: args.data,
+				expected_choice_signature: args.expectedChoiceSignature,
+				composer_text: args.composerText,
+			},
 		}),
 	},
 	force_retry_provider_recovery_command: {
@@ -508,7 +534,19 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args) => ({
 			method: "POST",
 			path: `/sessions/${encodeURIComponent(String(args.sessionId))}/submit`,
-			body: { input: args.input },
+			body: {
+				input: args.input,
+				...(args.idempotencyKey != null ? { idempotency_key: args.idempotencyKey } : {}),
+				...(args.composerAction != null ? { composer_action: args.composerAction } : {}),
+				...(args.expectedRevision != null ? { expected_revision: args.expectedRevision } : {}),
+			},
+		}),
+	},
+	answer_yes_no: {
+		map: (args) => ({
+			method: "POST",
+			path: `/sessions/${encodeURIComponent(String(args.sessionId))}/answer`,
+			body: { yes: args.yes },
 		}),
 	},
 	// Not `write_pty` with the parts joined: the backend runs its per-input
@@ -520,7 +558,11 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args) => ({
 			method: "POST",
 			path: `/sessions/${args.sessionId ?? args.id}/write-parts`,
-			body: { parts: args.parts },
+			body: {
+				parts: args.parts,
+				expected_choice_signature: args.expectedChoiceSignature,
+				composer_text: args.composerText,
+			},
 		}),
 	},
 	enqueue_agent_command: {
@@ -553,7 +595,7 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 		map: (args) => ({
 			method: "PUT",
 			path: `/sessions/${args.sessionId}/name`,
-			body: { name: args.name, isCustom: args.isCustom },
+			body: { name: args.name, isCustom: args.isCustom, fromSpawn: args.fromSpawn, isEcho: args.isEcho },
 		}),
 	},
 	resize_pty: {
@@ -916,6 +958,16 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 	},
 	sync_open_markdown_tabs: {
 		map: (args) => ({ method: "PUT", path: "/config/open-markdown-tabs", body: { tabs: args.tabs } }),
+	},
+	close_open_markdown_tab: {
+		map: (args) => ({ method: "DELETE", path: "/repo/open-markdown-tabs", body: { cwd: args.cwd, id: args.id } }),
+	},
+	resolve_open_markdown_tab_close: {
+		map: (args) => ({
+			method: "POST",
+			path: "/config/open-markdown-tabs/close-result",
+			body: { requestId: args.requestId, reason: args.reason },
+		}),
 	},
 	// --- Config: pane layout ---
 	load_pane_layout: { map: () => ({ method: "GET", path: "/config/pane-layout" }) },
@@ -1530,6 +1582,7 @@ export const COMMAND_TABLE: Record<string, CommandTableEntry> = {
 			method: "POST",
 			path: "/agent/discover-session",
 			body: {
+				sessionId: args.sessionId,
 				agentType: args.agentType,
 				cwd: args.cwd,
 				claimedIds: args.claimedIds,
@@ -2780,6 +2833,9 @@ export const INTENTIONALLY_UNMAPPED: ReadonlySet<string> = new Set<string>([
 	// A native window identity grants nonce bootstrap. HTTP clients use the
 	// capability link shown only in that window, never a discoverable bootstrap.
 	"secret_form_bootstrap",
+	// Saved keys change only in the private native window; an
+	// HTTP route would let an agent replace a key (#3694-5446).
+	"vault_change",
 	// Owner grant for literal terminal reads (#2643-6b38). Models reach loopback
 	// HTTP and MCP, so only the native window may grant it.
 	"set_terminal_literal_reads",

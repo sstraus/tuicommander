@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, type JSX, Show } from "solid-js";
 import type { WorkItemFieldSchema } from "../../../types/work-items.gen";
+import { Disclosure } from "../../ui/Disclosure";
 import { Input } from "../../ui/Input";
 import styles from "./TasksCreate.module.css";
 
@@ -17,10 +18,14 @@ export function TaskCreateOptional(props: {
 	const matches = createMemo(() => props.fields.filter(shown).length);
 	return (
 		<Show when={props.fields.length > 0}>
-			<details class={styles.optional}>
-				<summary>
-					Optional fields ({props.fields.length}){invalid() > 0 ? ` · ${invalid()} invalid` : ""}
-				</summary>
+			<Disclosure
+				class={styles.optional}
+				summary={
+					<>
+						Optional fields ({props.fields.length}){invalid() > 0 ? ` · ${invalid()} invalid` : ""}
+					</>
+				}
+			>
 				<Input
 					type="search"
 					aria-label="Filter optional fields"
@@ -36,7 +41,7 @@ export function TaskCreateOptional(props: {
 				<div class={styles.fields}>
 					<For each={props.fields}>{(field) => <div hidden={!shown(field)}>{props.children(field)}</div>}</For>
 				</div>
-			</details>
+			</Disclosure>
 		</Show>
 	);
 }

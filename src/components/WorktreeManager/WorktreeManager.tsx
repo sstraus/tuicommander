@@ -58,13 +58,17 @@ export interface WorktreeActions {
 }
 
 export const WorktreeManager: Component<{ actions?: WorktreeActions }> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const isOpen = () => worktreeManagerStore.state.isOpen;
 
 	// Escape-to-close is handled centrally (stores/modalStack): registering routes
 	// Escape to the manager close AND stops it reaching the terminal underneath.
 	createEffect(() => {
 		if (!isOpen()) return;
-		registerModal(() => worktreeManagerStore.close());
+		registerModal(
+			() => worktreeManagerStore.close(),
+			() => modalRoot,
+		);
 	});
 
 	// Orphan worktree detection (with cancellation guard for rapid open/close)
@@ -229,7 +233,7 @@ export const WorktreeManager: Component<{ actions?: WorktreeActions }> = (props)
 	return (
 		<Show when={isOpen()}>
 			<div class={s.overlay} onClick={() => worktreeManagerStore.close()}>
-				<div class={s.panel} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={s.panel} onClick={(e) => e.stopPropagation()}>
 					<div class={s.header}>
 						<h3>Worktree Manager</h3>
 						<Button variant="ghost" aria-label="Close" class={s.close} onClick={() => worktreeManagerStore.close()}>

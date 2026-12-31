@@ -372,6 +372,10 @@ pub struct EgoProvider {
     pub name: String,
     pub credential: EgoCredential,
     pub models: Vec<EgoModel>,
+    /// Numbered accounts from `ego auth status --json`; empty when ego could
+    /// not say, which is not evidence that there are none.
+    #[serde(default)]
+    pub accounts: Vec<crate::ego_accounts::EgoAccount>,
 }
 
 /// Everything the Providers tab renders, assembled here rather than there.
@@ -512,6 +516,7 @@ fn project(
             credential: per_provider.get(&name).cloned().unwrap_or(fallback.clone()),
             name,
             models,
+            accounts: Vec::new(),
         })
         .collect();
 
@@ -644,11 +649,44 @@ pub(crate) async fn providers_in(
             }
         }
     }
+    attach_accounts(&mut answer, read_accounts(context).await);
     answer.diagnostic = match (catalogue_note, diagnostic) {
         (Some(catalogue), Some(health)) => Some(format!("{catalogue} {health}")),
         (catalogue, health) => catalogue.or(health),
     };
     Ok(answer)
+}
+
+/// `ego auth status --json`, or nothing when ego could not answer: accounts
+/// enrich the credential rows and never block model selection.
+async fn read_accounts(
+    context: &ConfigContext,
+) -> std::collections::BTreeMap<String, Vec<crate::ego_accounts::EgoAccount>> {
+    let args = ["auth".into(), "status".into(), "--json".into()];
+    match run_at(&context.program, &args, Some(&context.workspace)).await {
+        Ok(raw) => crate::ego_accounts::parse(&raw).unwrap_or_default(),
+        Err(_) => Default::default(),
+    }
+}
+
+/// Put each provider's accounts on its row. A provider with accounts and no
+/// catalogue row gets a row: an expired login is what empties the catalogue.
+fn attach_accounts(
+    answer: &mut EgoProviders,
+    mut accounts: std::collections::BTreeMap<String, Vec<crate::ego_accounts::EgoAccount>>,
+) {
+    for provider in &mut answer.providers {
+        provider.accounts = accounts.remove(&provider.name).unwrap_or_default();
+    }
+    for (name, accounts) in accounts {
+        answer.providers.push(EgoProvider {
+            name,
+            credential: EgoCredential::Missing,
+            models: Vec::new(),
+            accounts,
+        });
+    }
+    answer.providers.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 /// The CLI returns exit 2 with either the unscoped or provider-specific

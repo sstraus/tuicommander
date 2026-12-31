@@ -52,10 +52,7 @@ impl RunStore {
         {
             return Err("invalid backwards automation transition".into());
         }
-        // A dismissal covers one displayed state; a new state is a new notice.
-        if run.status != next {
-            run.attention_dismissed_ms = None;
-        }
+        run.cause_code = details.cause_code.or_else(|| RunCause::for_status(next));
         run.status = next;
         run.updated_ms = now_ms;
         if !next.is_open() {
@@ -140,6 +137,7 @@ impl RunStore {
                 .collect::<Result<Vec<_>, String>>()?
         };
         for mut run in runs {
+            run.cause_code = Some(RunCause::Execution);
             run.status = RunStatus::Interrupted;
             run.updated_ms = now_ms.max(run.updated_ms);
             run.finished_ms = Some(run.updated_ms);

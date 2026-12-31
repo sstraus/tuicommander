@@ -10,12 +10,15 @@ import { settingsStore } from "../../stores/settings";
 import { terminalsStore } from "../../stores/terminals";
 import { toastsStore } from "../../stores/toasts";
 import { themeGeneration } from "../../themes";
+import { isTauri } from "../../transport";
 import { writeClipboard } from "../../utils/clipboard";
 import { classifyFile } from "../../utils/filePreview";
 import { attachIframeKeyForwarder } from "../../utils/iframeKeyForwarder";
 import { IFRAME_SEARCH_SCRIPT } from "../../utils/iframeSearch";
 import { handleOpenUrl } from "../../utils/openUrl";
 import { assignTabToActiveGroup } from "../../utils/paneTabAssign";
+import { pathDirname } from "../../utils/pathUtils";
+import { localHtmlBaseUrl, rewriteLocalHtmlAssets } from "../../utils/repoImageUrl";
 import { ContextMenu, createContextMenu } from "../ContextMenu/ContextMenu";
 import { PLUGIN_BASE_CSS } from "./pluginBaseStyles";
 import { resolveTuicPath } from "./resolveTuicPath";
@@ -493,7 +496,7 @@ export const PluginPanel: Component<PluginPanelProps> = (props) => {
 	// scroll position, focus and in-page state of the old one are gone. Two
 	// equality checks keep an unchanged render from paying that — the store skips
 	// a `tabs[id].html` write to the same string, and this signal skips an
-	// identical srcdoc — and PluginPanel.test.tsx locks both in.
+	// identical srcdoc.
 	//
 	// The host deliberately does NOT try to swap the body in place instead. It
 	// cannot do that transparently: innerHTML never runs the <script> tags most
@@ -505,10 +508,11 @@ export const PluginPanel: Component<PluginPanelProps> = (props) => {
 		const url = props.tab.url;
 		if (url?.startsWith("file://")) {
 			const filePath = decodeURIComponent(url.replace(/^file:\/\//, ""));
-			const dirPath = filePath.substring(0, filePath.lastIndexOf("/") + 1);
+			const dirPath = `${pathDirname(filePath)}/`;
 			invoke<string>("read_external_file", { path: filePath })
 				.then((content) => {
-					const baseTag = `<base href="http://asset.localhost${dirPath}">`;
+					const baseTag = isTauri() ? `<base href="${localHtmlBaseUrl(dirPath)}">` : "";
+					if (!isTauri()) content = rewriteLocalHtmlAssets(content, dirPath);
 					const withBase = content.includes("<head")
 						? content.replace(/<head([^>]*)>/i, `<head$1>${baseTag}`)
 						: `${baseTag}${content}`;

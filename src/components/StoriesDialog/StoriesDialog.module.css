@@ -151,6 +151,26 @@ button.boardCard[data-control-layout="card"] small { color: var(--fg-muted); fon
 .metadata { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; font-size: var(--font-sm); }
 .metadata dt { color: var(--fg-secondary); }
 .metadata dd { margin: 0; overflow-wrap: anywhere; }
+.deliveryHeading { align-items: center; margin: 18px 0 12px; }
+.detail .deliveryHeading h4 { margin: 0; }
+.deliveryPermission { align-items: center; margin-bottom: 12px; font-size: var(--font-md); line-height: 1.4; }
+.deliveryPermission > span { flex: 1; min-width: 0; }
+.deliveryTestsOff { margin: 0 0 12px; color: var(--warning); font-size: var(--font-md); line-height: 1.4; }
+.deliverySwitch { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: var(--font-md); line-height: 1.4; }
+.deliverySwitch > div { flex: 1; min-width: 0; }
+.deliverySettings { align-items: center; }
+.deliveryField { width: 100%; }
+.deliveryHelp { color: var(--fg-secondary); font-size: var(--font-sm); }
+button + .deliveryHelp { margin-top: 8px; }
+[data-form-control] + .deliveryHelp { margin-top: 4px; }
+.deliveryCommands { margin-top: 12px; color: var(--fg-secondary); font-size: var(--font-sm); }
+.deliveryCommands dl { margin: 8px 0 0; }
+.deliveryActions { margin-top: 16px; }
+.deliveryRuns { margin: 16px 0 8px; }
+.dependencyRow .deliveryBranch { flex: 1 1 80px; text-align: end; color: var(--fg-secondary); font: var(--font-xs) var(--font-mono); }
+.branchName { display: flex; justify-content: flex-end; white-space: nowrap; }
+.branchName > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.branchName > :last-child { flex-shrink: 0; }
 .sessionId { display: block; color: var(--fg-secondary); font-size: var(--font-xs); overflow-wrap: anywhere; }
 .transitionHistory { padding-left: 20px; font-size: var(--font-sm); overflow-wrap: anywhere; }
 .transitionHistory li + li { margin-top: 8px; }
@@ -170,10 +190,10 @@ button.boardCard[data-control-layout="card"] small { color: var(--fg-muted); fon
 .stateBadge[data-state="active"] { border-color: var(--accent); }
 .stateBadge[data-state="done"] { border-color: var(--success); color: var(--success); }
 
-.storyListRow { composes: toolbar from "../ui/FormControls.module.css"; display: flex; flex-wrap: nowrap; gap: 8px; align-items: center; border-bottom: 1px solid var(--border); }
+.storyListRow { display: flex; gap: 8px; align-items: center; padding-right: 12px; border-bottom: 1px solid var(--border); }
 .storyListRow > button.item[data-control-layout="row"] { flex: 1 1 auto; min-width: 0; width: auto; border-bottom: 0; }
+.storyListRow > :last-child { flex-shrink: 0; }
 .phaseSelector { display: flex; align-items: center; gap: 8px; color: var(--fg-secondary); font-size: var(--font-xs); }
-.storyListRow > .phaseSelector { flex: 0 0 auto; box-sizing: border-box; margin: 0; padding: 0 12px 0 0; }
 /* Status tone reuses the board column palette. Text stays --fg-primary (AA on every theme); the tone is border plus a light tint. */
 .phaseSelector select { border-color: var(--phase-tone, var(--border)); background: color-mix(in srgb, var(--phase-tone, transparent) 14%, var(--bg-tertiary)); }
 .phaseSelector[data-status="ready"] { --phase-tone: var(--accent); }
@@ -183,6 +203,7 @@ button.boardCard[data-control-layout="card"] small { color: var(--fg-muted); fon
 .phaseSelector[data-status="done"] { --phase-tone: var(--success); }
 .phaseSelector[data-status="wont_fix"] select { border-style: dashed; color: var(--fg-muted); }
 .storyHeaderActions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 8px; }
+.storyHeaderActions > div { padding: 0; border-top: 0; }
 .detailHeader:has(.storyHeaderActions) { flex-wrap: wrap; justify-content: flex-start; }
 .detailHeader:has(.storyHeaderActions) > div:first-child { flex-basis: 100%; }
 .boardColumn[data-drop-allowed="true"] { outline: 1px dashed var(--accent); outline-offset: -2px; }
@@ -197,8 +218,13 @@ button.boardCard[data-control-layout="card"] { touch-action: pan-y; user-select:
 .dialog[data-mobile="true"] .content > [role="separator"] { display: none; }
 .dialog[data-mobile="true"] .detail { min-height: 0; }
 .dialog[data-mobile="true"] .headerTools { grid-column: 1 / -1; flex-wrap: wrap; }
-.dialog[data-mobile="true"] .storiesBar { flex-wrap: wrap; overflow-x: visible; }
-.dialog[data-mobile="true"] .storyListRow { flex-wrap: wrap; }
-.dialog[data-mobile="true"] .storyListRow > button.item[data-control-layout="row"] { flex-basis: 100%; }
-.dialog[data-mobile="true"] .storyListRow > .phaseSelector { margin: 0 12px 8px; padding: 0; }
+.dialog[data-mobile="true"] .storiesBar > select { flex: 1 1 0; min-width: 0; }
+.dialog[data-mobile="true"] .storiesBar[data-story-selected="true"] { display: none; }
+.dialog[data-mobile="true"] .content { display: flex; flex-direction: column; overflow-y: auto; }
+.dialog[data-mobile="true"] .planColumn { flex-shrink: 0; border-right: 0; }
+.dialog[data-mobile="true"] .planColumn select { flex: 1; min-width: 0; }
+.dialog[data-mobile="true"] .storyColumn { flex: 1 0 auto; border-right: 0; }
+.dialog[data-mobile="true"] .detail { flex-shrink: 0; }
+.mobileArchive { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px; }
+.mobileArchive > .planFooter { padding: 0; border-top: 0; }
 .dialog[data-mobile="true"] .backendDetails { position: fixed; top: auto; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); left: 12px; width: auto; max-height: min(60dvh, 480px); }

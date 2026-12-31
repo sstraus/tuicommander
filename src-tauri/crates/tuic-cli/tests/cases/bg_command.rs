@@ -33,6 +33,7 @@ fn bg_command(log: &std::path::Path) -> Command {
 }
 
 fn read_request(stream: &mut std::os::unix::net::UnixStream) -> (String, serde_json::Value) {
+    stream.set_nonblocking(false).unwrap();
     let request = tuic_test_support::read_http_request(stream).unwrap();
     (
         request.request_line,
@@ -917,10 +918,7 @@ fn bg_still_wakes_the_caller_when_the_host_predates_wake_origins() {
         let deadline = Instant::now() + Duration::from_secs(30);
         let accept = || loop {
             match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    return Some(stream);
-                }
+                Ok((stream, _)) => return Some(stream),
                 Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(50));
                 }

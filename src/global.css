@@ -1,6 +1,7 @@
 @import "./styles/foreground-tokens.css";
 @import "./styles/chat-tokens.css";
 @import "./styles/ready-actions.css";
+@import "./styles/native-buttons.css";
 
 /* TUICommander — Global Styles */
 
@@ -320,9 +321,7 @@ html {
   --tab-remote-rgb: 115, 115, 115;
 }
 
-/* On a light surface lightening the red lowers its contrast instead. Repo
-   colors are picked against a dark UI; shade them for repo names on white
-   (getRepoTextColor). */
+/* On a light surface lightening the red lowers its contrast instead. */
 [data-theme="vscode-light"] {
   /* These semantic tokens also label branch/PR markers, not just swatches. */
   --success-marker: #176f30;
@@ -331,7 +330,6 @@ html {
   --merged: #7540b0;
   --text-on-merged: #ffffff;
   --diff-del: var(--error);
-  --repo-text-shade: 40%;
 }
 
 html, body {
@@ -373,6 +371,11 @@ html[data-theme="vscode-light"] body {
 }
 
 ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* The square where two scroll bars meet is white by default. */
+::-webkit-scrollbar-corner {
   background: transparent;
 }
 

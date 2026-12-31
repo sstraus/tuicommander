@@ -395,6 +395,100 @@ async fn two_overlapping_disconnects_both_report_the_settlement() {
     );
 }
 
+/// The PID of the command that the fixture agent started.
+#[cfg(unix)]
+async fn started_command(fixture: &Fixture) -> libc::pid_t {
+    let pid_file = fixture.root().join("command.pid");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.parse().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the agent must start its command")
+}
+
+/// Whether the command still runs after the time that its new parent needs to
+/// reap it. Ends it when it does, so a failed test leaves nothing behind.
+#[cfg(unix)]
+async fn outlives(pid: libc::pid_t) -> bool {
+    for _ in 0..200 {
+        // SAFETY: signal 0 only asks whether the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // SAFETY: the PID is the child of this test's own agent.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    true
+}
+
+/// Catches (story 3834): a quit that kills the agent, so the command that the
+/// agent runs in a process group of its own stays alive after the app.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_quit_lets_the_agent_stop_its_running_command() {
+    let fixture = Fixture::with("command-until-eof");
+    let snapshot = fixture.connect().await;
+    let pid = started_command(&fixture).await;
+
+    fixture.manager.shutdown_all().await;
+
+    // SAFETY: signal 0 only asks whether the process exists; SIGKILL goes to the
+    // child of this test's own agent.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    if alive {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!alive, "the command must end with the app");
+    assert_eq!(
+        settled_snapshot(&fixture.manager, snapshot.connection_id)
+            .await
+            .state,
+        AcpConnectionState::Closed
+    );
+}
+
+/// Catches (story 3859): an agent that exits without stopping its command, so
+/// the command stays alive with no parent after a program change, a kill or a
+/// quit. The command of a connection that did not end keeps running.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_that_the_agent_leaves_running_ends_with_its_connection() {
+    let other = Fixture::with("command-left-running");
+    other.connect().await;
+    let other_command = started_command(&other).await;
+
+    for end in ["disconnect", "kill", "quit"] {
+        let fixture = Fixture::with("command-left-running");
+        let id = fixture.connect().await.connection_id;
+        let command = started_command(&fixture).await;
+        match end {
+            "disconnect" => {
+                fixture.manager.disconnect(id).await.expect("disconnect");
+            }
+            "kill" => {
+                fixture.manager.kill(id).await.expect("kill");
+            }
+            _ => fixture.manager.shutdown_all().await,
+        }
+        assert!(!outlives(command).await, "{end} left the command running");
+    }
+
+    // SAFETY: signal 0 only asks whether the process exists.
+    let other_runs = unsafe { libc::kill(other_command, 0) } == 0;
+    other.manager.shutdown_all().await;
+    assert!(other_runs, "the command of another connection must stay");
+    assert!(!outlives(other_command).await);
+}
+
 #[derive(Clone)]
 struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 

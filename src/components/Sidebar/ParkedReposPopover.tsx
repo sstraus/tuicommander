@@ -57,7 +57,6 @@ export const ParkedReposPopover: Component<ParkedReposPopoverProps> = (props) =>
 							class={s.parkedPopoverName}
 							onClick={() => props.onUnpark(repo.path)}
 							data-tooltip={`Unpark and switch to ${repo.displayName}`}
-							data-tooltip-pos="bottom"
 						>
 							{repo.displayName}
 						</Button>
@@ -70,7 +69,6 @@ export const ParkedReposPopover: Component<ParkedReposPopoverProps> = (props) =>
 							}}
 							aria-label="Unpark"
 							data-tooltip="Unpark"
-							data-tooltip-pos="bottom"
 							data-tooltip-align="right"
 						>
 							<svg width="12" height="12" viewBox="0 0 16 16" fill="none">
@@ -90,7 +88,6 @@ export const ParkedReposPopover: Component<ParkedReposPopoverProps> = (props) =>
 							onClick={() => props.onRemove(repo.path)}
 							aria-label={`Remove ${repo.displayName}`}
 							data-tooltip="Remove repository"
-							data-tooltip-pos="bottom"
 							data-tooltip-align="right"
 						>
 							<svg width="12" height="12" viewBox="0 0 16 16" fill="none">

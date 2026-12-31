@@ -3,8 +3,9 @@ import type { OrphanAssessment } from "./git/createRepositoryRefreshCoordinator"
 
 /** Which button the Enter key activates. Defaults to "confirm" for backward
  *  compatibility; destructive dialogs can set "cancel" so an accidental Enter
- *  takes the safe path instead of the primary (destructive) action. */
-export type ConfirmDefaultButton = "confirm" | "cancel";
+ *  takes the safe path instead of the primary (destructive) action. A dialog that
+ *  opens by itself sets "none": the user may be typing a line into a terminal. */
+export type ConfirmDefaultButton = "confirm" | "cancel" | "none";
 
 /** Outcome of a confirm dialog. "discard" is only reachable when a third
  *  (discard) button is configured, e.g. the Save / Don't Save / Cancel prompt. */
@@ -324,7 +325,7 @@ export function useConfirmDialog() {
 				okLabel: "Remove",
 				cancelLabel: "Keep",
 				kind: "warning",
-				defaultButton: "cancel",
+				defaultButton: "none",
 				autoConfirmMs: allSafe ? countdownSeconds * 1000 : undefined,
 			},
 			`orphan:${repoPath}`,

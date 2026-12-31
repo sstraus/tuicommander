@@ -186,14 +186,17 @@ impl StatusCache {
                     .strip_prefix(&entry.admin)
                     .ok()
                     .is_some_and(|rel| rel.as_os_str().is_empty() || rel.components().count() == 1);
+                // Git folders of the checkout's submodules: a commit or a moved
+                // HEAD there changes the parent's status without a file event.
+                let submodule = path.starts_with(entry.admin.join("modules"));
                 let working = owner == Some(root.as_path())
                     && !path.starts_with(&common)
                     && !path.starts_with(&entry.admin);
                 tracing::trace!(target: "monitoring_status",
-                    "event decision checkout={root:?} path={path:?} shared={shared} branch={branch} admin={admin} working={working} generation={} watching={} event={event:?}",
+                    "event decision checkout={root:?} path={path:?} shared={shared} branch={branch} admin={admin} submodule={submodule} working={working} generation={} watching={} event={event:?}",
                     state.generation, state.watching
                 );
-                if shared || branch || admin || working {
+                if shared || branch || admin || submodule || working {
                     state.generation = state.generation.wrapping_add(1);
                 }
             }
@@ -370,7 +373,7 @@ mod tests {
     fn monitoring_status_snapshot_keeps_unchanged_sibling_out_of_refresh() {
         let (_guard, repo) = setup_test_repo_with_commit();
         run_git(&repo, &["branch", "-M", "main"]);
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         std::fs::create_dir(repo.join("target")).unwrap();
         std::fs::write(repo.join("target/tracked.txt"), "one\n").unwrap();
         std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
@@ -378,7 +381,11 @@ mod tests {
         run_git(&repo, &["add", "-f", "target/tracked.txt"]);
         run_git(&repo, &["commit", "-m", "tracked excluded watcher fixture"]);
         let sibling_dir = tempfile::tempdir().unwrap();
-        let sibling = sibling_dir.path().canonical_path().unwrap().join("linked");
+        let sibling = sibling_dir
+            .path()
+            .canonicalize_verbatim()
+            .unwrap()
+            .join("linked");
         run_git(
             &repo,
             &[
@@ -489,7 +496,7 @@ mod tests {
         let index = crate::git::resolve_git_dir(&sibling)
             .unwrap()
             .join("index")
-            .canonical_path()
+            .canonicalize_verbatim()
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
@@ -566,15 +573,87 @@ mod tests {
         );
     }
 
+    /// Catches a checkout with a submodule that is read again by git at each refresh
+    /// (3957), and a kept status that hides a change inside the submodule.
+    #[test]
+    fn a_checkout_with_a_submodule_is_kept_until_the_submodule_changes() {
+        let dispatch = trace_dispatch();
+        let _trace = tracing::dispatcher::set_default(&dispatch);
+        let (_source_guard, source) = setup_test_repo_with_commit();
+        let (_guard, repo) = setup_test_repo_with_commit();
+        let repo = repo.canonicalize_verbatim().unwrap();
+        let allow = ["-c", "protocol.file.allow=always", "submodule"];
+        let source = source.to_str().unwrap();
+        run_git(&repo, &[&allow[..], &["add", source, "plugins"]].concat());
+        run_git(&repo, &["commit", "-m", "add the submodule"]);
+        let holder = tempfile::tempdir().unwrap();
+        let linked = holder.path().canonicalize_verbatim().unwrap().join("wt");
+        let add = ["worktree", "add", "-b", "linked", linked.to_str().unwrap()];
+        run_git(&repo, &add);
+        run_git(&linked, &[&allow[..], &["update", "--init"]].concat());
+
+        for checkout in [&repo, &linked] {
+            let cache = StatusCache::default();
+            cache.set_watching(&repo, checkout, true);
+            let plugins = checkout.join("plugins");
+            let git_dir = crate::git::resolve_git_dir(&plugins)
+                .unwrap()
+                .canonicalize_verbatim()
+                .unwrap();
+            let reads = |expected: usize, dirty: usize, step: &str| {
+                for _ in 0..2 {
+                    assert_cli_status(&cache, checkout);
+                }
+                assert_eq!(cache.read(checkout).1, Ok(dirty), "{step}");
+                let count = computations(checkout);
+                assert_eq!(count, expected, "{step}\n{}", captured_trace());
+            };
+            reads(1, 0, "nothing changed");
+
+            std::fs::write(plugins.join("edit.txt"), "edit\n").unwrap();
+            changed(&cache, &repo, &plugins.join("edit.txt"));
+            reads(2, 1, "an edit inside the submodule");
+
+            // No event from here: the signature alone must notice the move.
+            run_git(&plugins, &["add", "edit.txt"]);
+            run_git(&plugins, &["commit", "-m", "inside the submodule"]);
+            reads(3, 1, "a commit in the submodule");
+            run_git(&plugins, &["checkout", "--detach", "HEAD~1"]);
+            reads(4, 0, "the submodule's HEAD moved back");
+
+            changed(&cache, &repo, &git_dir.join("logs/HEAD"));
+            reads(5, 0, "an event in the submodule's git folder");
+
+            // A git folder that the watch does not cover: ask git each time.
+            let elsewhere = holder
+                .path()
+                .canonicalize_verbatim()
+                .unwrap()
+                .join(format!("elsewhere-{}", checkout == &repo));
+            std::fs::rename(&git_dir, &elsewhere).unwrap();
+            let link = format!("gitdir: {}\n", elsewhere.display());
+            std::fs::write(plugins.join(".git"), link).unwrap();
+            let worktree = plugins.to_str().unwrap();
+            let config = elsewhere.join("config");
+            let set = ["config", "-f", config.to_str().unwrap(), "core.worktree"];
+            run_git(&repo, &[&set[..], &[worktree]].concat());
+            reads(8, 0, "a git folder outside the watch");
+        }
+    }
+
     /// Catches Git directory metadata retiring every sibling's watch authority.
     #[test]
     fn monitoring_status_git_directory_metadata_preserves_sibling_but_not_index_writes() {
         let dispatch = trace_dispatch();
         let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let holder = tempfile::tempdir().unwrap();
-        let sibling = holder.path().canonical_path().unwrap().join("linked");
+        let sibling = holder
+            .path()
+            .canonicalize_verbatim()
+            .unwrap()
+            .join("linked");
         run_git(
             &repo,
             &[
@@ -587,7 +666,7 @@ mod tests {
         );
         let admin = crate::git::resolve_git_dir(&sibling)
             .unwrap()
-            .canonical_path()
+            .canonicalize_verbatim()
             .unwrap();
         let cache = StatusCache::default();
         cache.set_watching(&repo, &repo, true);
@@ -632,9 +711,13 @@ mod tests {
         let dispatch = trace_dispatch();
         let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let holder = tempfile::tempdir().unwrap();
-        let linked = holder.path().canonical_path().unwrap().join("linked");
+        let linked = holder
+            .path()
+            .canonicalize_verbatim()
+            .unwrap()
+            .join("linked");
         run_git(
             &repo,
             &[
@@ -647,7 +730,7 @@ mod tests {
         );
         let admin = crate::git::resolve_git_dir(&linked)
             .unwrap()
-            .canonical_path()
+            .canonicalize_verbatim()
             .unwrap();
         let cache = StatusCache::default();
         cache.set_watching(&repo, &repo, true);
@@ -674,9 +757,13 @@ mod tests {
         let dispatch = trace_dispatch();
         let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let holder = tempfile::tempdir().unwrap();
-        let sibling = holder.path().canonical_path().unwrap().join("linked");
+        let sibling = holder
+            .path()
+            .canonicalize_verbatim()
+            .unwrap()
+            .join("linked");
         run_git(
             &repo,
             &[
@@ -730,7 +817,7 @@ mod tests {
         use notify::EventKind;
         use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let directory = repo.join("directory");
         std::fs::create_dir(&directory).unwrap();
         let file = repo.join("file.txt");
@@ -762,7 +849,7 @@ mod tests {
         cache.set_watching(&repo, &repo, true);
         assert_cli_status(&cache, &repo);
         let event = notify::Event::new(EventKind::Modify(ModifyKind::Any))
-            .add_path(outside.path().canonical_path().unwrap());
+            .add_path(outside.path().canonicalize_verbatim().unwrap());
         assert!(!cache.event(&repo, &event));
         assert_cli_status(&cache, &repo);
         assert_cli_status(&cache, &repo);
@@ -775,7 +862,7 @@ mod tests {
         let dispatch = trace_dispatch();
         let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         std::fs::create_dir(repo.join("target")).unwrap();
         std::fs::write(repo.join("target/tracked.txt"), "one\n").unwrap();
         std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
@@ -825,7 +912,7 @@ mod tests {
         let dispatch = trace_dispatch();
         let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let cache = StatusCache::default();
         cache.set_watching(&repo, &repo, true);
         let now = std::time::Instant::now();
@@ -882,7 +969,7 @@ mod tests {
         let dispatch = trace_dispatch();
         let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let cache = StatusCache::default();
         cache.set_watching(&repo, &repo, true);
         cache
@@ -904,7 +991,7 @@ mod tests {
         let dispatch = trace_dispatch();
         let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let sources = tempfile::tempdir().unwrap();
         let ignore = sources.path().join("ignore");
         std::fs::write(&ignore, "hidden.txt\n").unwrap();
@@ -931,7 +1018,7 @@ mod tests {
         let dispatch = trace_dispatch();
         let _trace = tracing::dispatcher::set_default(&dispatch);
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let cache = StatusCache::default();
         cache.set_watching(&repo, &repo, true);
         let barrier = std::sync::Barrier::new(8);
@@ -950,9 +1037,13 @@ mod tests {
     #[test]
     fn monitoring_status_rejects_unproven_linked_admin_mapping() {
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         let holder = tempfile::tempdir().unwrap();
-        let sibling = holder.path().canonical_path().unwrap().join("linked");
+        let sibling = holder
+            .path()
+            .canonicalize_verbatim()
+            .unwrap()
+            .join("linked");
         run_git(
             &repo,
             &[
@@ -992,10 +1083,10 @@ mod tests {
     fn inventory_add_reuses_sibling(evict_main: bool) {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (_guard, repo) = setup_test_repo_with_commit();
-        let repo = repo.canonical_path().unwrap();
+        let repo = repo.canonicalize_verbatim().unwrap();
         run_git(&repo, &["branch", "-M", "main"]);
         let holder_guard = tempfile::tempdir().unwrap();
-        let holder = holder_guard.path().canonical_path().unwrap();
+        let holder = holder_guard.path().canonicalize_verbatim().unwrap();
         let sibling = holder.join("existing");
         let added = holder.join("added");
         run_git(
@@ -1034,6 +1125,30 @@ mod tests {
         watcher
             .watch(&sibling, notify::RecursiveMode::Recursive)
             .unwrap();
+        let wait_for = |path: &Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let event = rx
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "no mutating event for {}: {error}\n{}",
+                            path.display(),
+                            captured_trace()
+                        )
+                    });
+                if !crate::repo_watcher::is_ignorable_access(&event.kind)
+                    && event.paths.iter().any(|p| p == path)
+                {
+                    break;
+                }
+            }
+        };
+        // FSEvents can still deliver the first worktree's admin events
+        // after watch registration. Observe a later event before priming the cache.
+        let ready = repo.join(".git").join("watch-ready");
+        std::fs::write(&ready, b"ready").unwrap();
+        wait_for(&ready);
         cache.set_watching(&repo, &repo, true);
         cache.set_watching(&repo, &sibling, true);
         assert_eq!(cache.read(&sibling).1.unwrap(), 0);
@@ -1056,27 +1171,8 @@ mod tests {
         // Match notify's canonical watch-root spelling, not Git's gitdir text.
         let new_admin = crate::git::resolve_git_dir(&added)
             .unwrap()
-            .canonical_path()
+            .canonicalize_verbatim()
             .unwrap();
-        let wait_for = |path: &Path| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            loop {
-                let event = rx
-                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "no mutating event for {}: {error}\n{}",
-                            path.display(),
-                            captured_trace()
-                        )
-                    });
-                if !crate::repo_watcher::is_ignorable_access(&event.kind)
-                    && event.paths.iter().any(|p| p == path)
-                {
-                    break;
-                }
-            }
-        };
         // The existing worktrees parent is already watched. Newly created
         // children may predate inotify's recursive-watch installation, so the
         // authoritative inventory signal is creation of the admin directory.

@@ -25,6 +25,8 @@ pub(crate) enum ErrorCode {
     Forbidden,
     /// A native agent caller has no backend capability binding.
     CallerUnbound,
+    /// A first delivery start needs an explicit project test command.
+    DeliveryVerificationRequired,
 }
 
 /// RPC boundary representation shared by HTTP and desktop IPC. Keep the
@@ -51,7 +53,7 @@ impl RpcError {
 }
 
 impl ErrorCode {
-    pub(crate) const ALL: [ErrorCode; 9] = [
+    pub(crate) const ALL: [ErrorCode; 10] = [
         ErrorCode::StaleRevision,
         ErrorCode::NotFound,
         ErrorCode::HeadChanged,
@@ -61,6 +63,7 @@ impl ErrorCode {
         ErrorCode::Invalid,
         ErrorCode::Forbidden,
         ErrorCode::CallerUnbound,
+        ErrorCode::DeliveryVerificationRequired,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -74,6 +77,7 @@ impl ErrorCode {
             ErrorCode::Invalid => "invalid",
             ErrorCode::Forbidden => "forbidden",
             ErrorCode::CallerUnbound => "caller_unbound",
+            ErrorCode::DeliveryVerificationRequired => "delivery_verification_required",
         }
     }
 

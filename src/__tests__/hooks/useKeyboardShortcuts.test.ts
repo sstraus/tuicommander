@@ -62,7 +62,7 @@ function createMockHandlers(): ShortcutHandlers {
 		askSideQuestion: vi.fn(),
 		findInTerminal: vi.fn(),
 		toggleCommandPalette: vi.fn(),
-		toggleActivityDashboard: vi.fn(),
+		toggleAgentsTab: vi.fn(),
 		toggleWorktreeManager: vi.fn(),
 		toggleBranchSwitcher: vi.fn(),
 		toggleErrorLog: vi.fn(),
@@ -90,7 +90,7 @@ function createMockHandlers(): ShortcutHandlers {
 		openTasks: vi.fn(),
 		openBrowser: vi.fn(),
 		toggleComposePanel: vi.fn(),
-		detachActivityDashboard: vi.fn(),
+		detachAgentsTab: vi.fn(),
 		toggleProcessManager: vi.fn(),
 		toggleGenerators: vi.fn(),
 		showRemoteQr: vi.fn(),
@@ -598,6 +598,32 @@ describe("useKeyboardShortcuts", () => {
 			terminalsStore.setActive(id1);
 			return { id1, id2, g1, g2 };
 		}
+
+		it("keeps Alt+Arrow in a shared compose editor", () => {
+			const { g1 } = setupVerticalSplit();
+			const wrapper = document.createElement("div");
+			wrapper.className = "cm-editor";
+			const editor = document.createElement("div");
+			editor.contentEditable = "true";
+			editor.tabIndex = 0;
+			wrapper.append(editor);
+			document.body.append(wrapper);
+			try {
+				editor.focus();
+				const event = new KeyboardEvent("keydown", {
+					key: "ArrowRight",
+					altKey: true,
+					bubbles: true,
+					cancelable: true,
+				});
+				editor.dispatchEvent(event);
+				expect(paneLayoutStore.state.activeGroupId).toBe(g1);
+				expect(event.defaultPrevented).toBe(false);
+				expect(document.activeElement).toBe(editor);
+			} finally {
+				wrapper.remove();
+			}
+		});
 
 		it("Alt+ArrowRight navigates panes in vertical split", () => {
 			const { g2 } = setupVerticalSplit();

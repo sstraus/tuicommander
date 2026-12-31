@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 pub(super) const PEER: &str = "11111111-1111-4111-8111-111111111111";
+pub(super) const NO_AGENT_NOTICE: &str = "No agent is listening. Your message is kept and goes to the next agent that registers. Ask an agent in TUICommander to register for Telegram.";
 
 fn scratch() -> tempfile::TempDir {
     tempfile::Builder::new()

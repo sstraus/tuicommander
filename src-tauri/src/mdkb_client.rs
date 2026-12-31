@@ -101,6 +101,14 @@ mod platform {
             bail!("mdkb: Unix socket client not available on this platform")
         }
 
+        pub(crate) async fn connect_to(_path: Option<PathBuf>) -> Result<Self> {
+            Self::connect().await
+        }
+
+        pub fn peer_executable(&self) -> Option<PathBuf> {
+            None
+        }
+
         pub async fn call(&mut self, _method: &str, _params: Value) -> Result<Value> {
             bail!("mdkb: not available on this platform")
         }
@@ -272,6 +280,12 @@ mod platform {
             })
         }
 
+        /// The program file of the daemon at the other end, when readable.
+        pub fn peer_executable(&self) -> Option<PathBuf> {
+            let pid = self.stream.peer_cred().ok()?.pid()?;
+            tuic_core::process_info::exe(u32::try_from(pid).ok()?)
+        }
+
         /// Build a client on an already-connected socket with an explicit
         /// deadline. Tests use it to keep the suite fast.
         #[cfg(test)]
@@ -434,6 +448,23 @@ mod platform {
 }
 
 pub use platform::MdkbClient;
+
+/// Whether `root` already has an mdkb store. Every daemon request that carries a
+/// project root creates a missing store, which leaves untracked files in the user's
+/// project, so callers must check this before they send one.
+///
+/// mdkb keeps the store of a linked worktree in its main checkout. A submodule or
+/// a plain directory resolves to a parent without `.git` and owns its own store.
+pub(crate) fn has_mdkb_store(root: &str) -> bool {
+    let root = std::path::Path::new(root);
+    let main = crate::git::canonical_repo_root(root);
+    let owner = if main.join(".git").exists() {
+        main.as_path()
+    } else {
+        root
+    };
+    owner.join(".mdkb").is_dir()
+}
 
 impl MdkbClient {
     pub async fn external_list(&mut self, root: &str, source: &str) -> Result<Vec<ExternalRecord>> {
@@ -857,18 +888,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_connection_refused() {
-        let result = MdkbClient::connect().await;
-        // Will fail unless mdkb daemon is actually running — that's expected in test env
-        // The important thing is it doesn't panic
-        if let Err(err) = result {
-            // With no home directory there is no socket path to dial at all.
-            let want = if MdkbClient::socket_path().is_some() {
-                "mdkb: connect"
-            } else {
-                "no home directory"
-            };
-            assert!(err.to_string().contains(want), "{err}");
-        }
+        let dir = crate::test_support::short_socket_tempdir();
+        let err = MdkbClient::connect_to(Some(dir.path().join("absent.sock")))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mdkb: connect"), "{err}");
+        let err = MdkbClient::connect_to(None).await.unwrap_err();
+        assert!(err.to_string().contains("no home directory"), "{err}");
     }
 
     /// The mdkb binary this machine would actually talk to, or `None`.

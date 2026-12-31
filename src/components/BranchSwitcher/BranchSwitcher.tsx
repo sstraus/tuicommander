@@ -22,6 +22,7 @@ export interface BranchSwitcherProps {
 }
 
 export const BranchSwitcher: Component<BranchSwitcherProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [selectedIndex, setSelectedIndex] = createSignal(0);
 	const [branches, setBranches] = createSignal<BranchInfo[]>([]);
 	const [loading, setLoading] = createSignal(false);
@@ -99,7 +100,10 @@ export const BranchSwitcher: Component<BranchSwitcherProps> = (props) => {
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to close AND stops it reaching the terminal underneath. Arrow/Enter
 		// navigation is still handled by the local listener below.
-		registerModal(() => branchSwitcherStore.close());
+		registerModal(
+			() => branchSwitcherStore.close(),
+			() => modalRoot,
+		);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			const items = filteredBranches();
@@ -150,7 +154,7 @@ export const BranchSwitcher: Component<BranchSwitcherProps> = (props) => {
 	return (
 		<Show when={isOpen()}>
 			<div class={shared.overlayTop} onClick={() => branchSwitcherStore.close()}>
-				<div class={s.palette} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={s.palette} onClick={(e) => e.stopPropagation()}>
 					<div class={s.search}>
 						<Input
 							ref={inputRef}

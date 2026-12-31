@@ -65,7 +65,8 @@ export const RemoteAccessPanel: Component = () => {
 	const [raPort, setRaPort] = createSignal(9876);
 	const [raUsername, setRaUsername] = createSignal("");
 	const [raPassword, setRaPassword] = createSignal("");
-	const [raHasPassword, setRaHasPassword] = createSignal(false);
+	/** `undefined` = unknown: the HTTP transport never sends the password hash. */
+	const [raHasPassword, setRaHasPassword] = createSignal<boolean | undefined>();
 	const [raShowPassword, setRaShowPassword] = createSignal(false);
 	const [qrDataUrl, setQrDataUrl] = createSignal<string | null>(null);
 	const [tokenDuration, setTokenDuration] = createSignal(2592000);
@@ -168,7 +169,8 @@ export const RemoteAccessPanel: Component = () => {
 		setRaEnabled(value.enabled);
 		setRaPort(value.port);
 		setRaUsername(value.username);
-		setRaHasPassword(config.services.auth.password_hash.length > 0);
+		const passwordHash = config.services.auth.password_hash;
+		setRaHasPassword(passwordHash === undefined ? undefined : passwordHash.length > 0);
 		setTokenDuration(value.tokenDuration);
 		setIpv6Enabled(value.ipv6);
 		setRelayEnabled(value.relayEnabled);
@@ -333,8 +335,9 @@ export const RemoteAccessPanel: Component = () => {
 												placeholder={t("services.placeholder.username", "admin")}
 												onInput={(e) => setRaUsername(e.currentTarget.value)}
 												onChange={() => {
-													// Blank it out while a password is set and Basic Auth silently stops working.
-													const username = raHasPassword() ? normalizeAuthUsername(raUsername()) : raUsername().trim();
+													// Blank it out while a password is (or may be) set and Basic Auth silently stops working.
+													const username =
+														raHasPassword() === false ? raUsername().trim() : normalizeAuthUsername(raUsername());
 													setRaUsername(username);
 													saveConfigField((c) => {
 														c.services.auth.username = username;
@@ -591,7 +594,7 @@ export const RemoteAccessPanel: Component = () => {
 										<p class={s.hint}>
 											{t(
 												"services.hint.tailscaleEnableHttps",
-												"Enable HTTPS certificates in your Tailscale admin console to serve the PWA over HTTPS.",
+												"Enable HTTPS certificates in your Tailscale admin console to serve the PWA over HTTPS. The name of a second Tailscale on this computer works over HTTP only.",
 											)}
 										</p>
 									</Show>

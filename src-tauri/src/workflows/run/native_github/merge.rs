@@ -1,14 +1,15 @@
 //! Binding-opt-in merge; provider policy is read before a SHA-guarded write.
+use super::approval::{Head, allowed, review_is_enough};
 use super::{GitHubRequest, NativeBinding, NativeFailure};
 use crate::github_pr_api::{PrApi, RepoApi};
 use serde_json::{Value, json};
 
 // GitHub's published schema defines CLEAN as mergeable/passing commit status,
 // reviewDecision as the branch review policy, and latestReviews per user.
-const POLICY: &str = r#"query WorkflowMergePolicy($owner:String!,$name:String!,$number:Int!) {
+pub(in crate::workflows::run) const POLICY: &str = r#"query WorkflowMergePolicy($owner:String!,$name:String!,$number:Int!) {
   repository(owner:$owner,name:$name) { pullRequest(number:$number) {
     number state isDraft headRefOid baseRefOid baseRefName mergeStateStatus reviewDecision
-    headRepository { nameWithOwner }
+    headRefName headRepository { nameWithOwner }
     commits(last:1) { nodes { commit { oid statusCheckRollup { state } } } }
     latestReviews(first:100) { nodes { state commit { oid } } pageInfo { hasNextPage } }
   } }
@@ -19,7 +20,7 @@ pub(in crate::workflows::run) fn require_opt_in(
     invocation: &crate::workflows::run::neutral_runtime::NeutralInvocation,
 ) -> Result<(), String> {
     if !bound.context.standing_covered(&bound.store, invocation)? {
-        return Err("PR merge is disabled: the originating binding must opt in to pr.merge_pr; stop at mark-ready".into());
+        return Err("PR merge is disabled: the originating binding or factory project must opt in to pr.merge_pr, or the Owner must allow the bot to review and merge; stop at mark-ready".into());
     }
     Ok(())
 }
@@ -61,6 +62,10 @@ impl<'a> Evidence<'a> {
         }
     }
     fn require(&self, head: &str) -> Result<(), String> {
+        self.require_green(head)?;
+        self.require_approved(head)
+    }
+    fn require_green(&self, head: &str) -> Result<(), String> {
         if self.head != Some(head) || self.state != Some("OPEN") || self.draft != Some(false) {
             return Err("PR merge head moved, is closed, or is still draft".into());
         }
@@ -71,6 +76,9 @@ impl<'a> Evidence<'a> {
         {
             return Err("PR merge requires current green checks and a clean merge policy".into());
         }
+        Ok(())
+    }
+    fn require_approved(&self, head: &str) -> Result<(), String> {
         let reviews = self
             .reviews
             .as_ref()
@@ -93,6 +101,37 @@ impl<'a> Evidence<'a> {
     }
 }
 
+/// Whether the strict merge accepts this policy answer for `head`.
+pub(in crate::workflows::run) fn mergeable(policy: &Value, head: &str) -> bool {
+    Evidence::read(policy).require(head).is_ok()
+}
+
+/// The same without the approval, which `approval` can replace.
+pub(super) fn green(policy: &Value, head: &str) -> bool {
+    Evidence::read(policy).require_green(head).is_ok()
+}
+
+/// Whether `head` contains the tip of `base` that GitHub has now.
+pub(in crate::workflows::run) async fn contains_base(
+    api: &impl PrApi,
+    base: &str,
+    head: &str,
+) -> Result<bool, String> {
+    let tip = super::branch_head(api, base).await?;
+    let compared = api.read_current(&format!("compare/{tip}...{head}")).await?;
+    Ok(compared["behind_by"].as_u64() == Some(0))
+}
+
+/// GitHub answers CLEAN for an old branch when the repository does not require a
+/// current one. The checks then tested another combination than the merge makes, so
+/// a strict run proves itself that the head contains the tip of its base branch.
+async fn require_current_base(api: &impl PrApi, base: &str, head: &str) -> Result<(), String> {
+    if !contains_base(api, base, head).await? {
+        return Err("PR merge requires a branch that contains the tip of its base".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn publish(
     bound: &NativeBinding,
     key: &super::EffectKey,
@@ -100,6 +139,7 @@ pub(super) async fn publish(
     api: &RepoApi<'_>,
     number: u64,
     source: Option<&crate::workflows::run::neutral_trigger_store::TriggerIntent>,
+    artifact: super::artifact::Artifact,
 ) -> Result<Value, NativeFailure> {
     let (owner, name) = request
         .repository
@@ -111,7 +151,21 @@ pub(super) async fn publish(
     let policy = observed
         .pointer("/data/repository/pullRequest")
         .ok_or_else(|| "merge policy response missing".to_owned())?;
-    Evidence::read(policy).require(&request.commit)?;
+    let evidence = Evidence::read(policy);
+    evidence.require_green(&request.commit)?;
+    let head = Head {
+        account: &request.account,
+        repository: &request.repository,
+        number,
+        commit: &request.commit,
+    };
+    let run = &key.fence.run;
+    let unapproved = evidence.require_approved(&request.commit).err();
+    if let Some(missing) = &unapproved
+        && !review_is_enough(api, &bound.store, run, &head, policy).await?
+    {
+        return Err(NativeFailure::Refused(missing.clone()));
+    }
     if policy["number"] != number || policy["headRepository"]["nameWithOwner"] != request.repository
     {
         return Err(NativeFailure::Refused(
@@ -127,6 +181,10 @@ pub(super) async fn publish(
         ));
     }
     super::source::require_issue_ready_base(&bound.store, &key.fence.run, request, source, &pr)?;
+    let strict = super::source::is_strict(&bound.store, &key.fence.run)?;
+    if strict {
+        super::source::require_reviewed(&bound.store, &key.fence.run, request, source, number)?;
+    }
     // The branch can move independently of the PR's temporarily stale head.
     let branch = pr["head"]["ref"]
         .as_str()
@@ -139,8 +197,20 @@ pub(super) async fn publish(
             "PR merge published head moved or is not ready".into(),
         ));
     }
+    if strict {
+        let base = pr["base"]["ref"]
+            .as_str()
+            .ok_or_else(|| "PR merge base branch missing".to_owned())?;
+        require_current_base(api, base, &request.commit).await?;
+    }
     let snapshot = bound.store.neutral_execution(&key.fence.run)?;
     require_opt_in(bound, &snapshot.effect(key)?.invocation)?;
+    // The Owner can withdraw the permission during the reads above.
+    if unapproved.is_some() && !(strict && allowed(&bound.store, run, &head)?) {
+        return Err(NativeFailure::Refused(
+            "PR merge without an approval on GitHub is not allowed now".into(),
+        ));
+    }
     bound.context.authorize(
         &bound.store,
         key,
@@ -148,9 +218,7 @@ pub(super) async fn publish(
         request,
         None,
     )?;
-    bound
-        .context
-        .require_artifact(&request.commit, &request.tree)?;
+    artifact.require_current(bound, key, request)?;
     super::source::current(&bound.store, &key.fence.run, request)?;
     let merged = api
         .write_preserving_admission(

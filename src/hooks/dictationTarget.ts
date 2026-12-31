@@ -1,5 +1,6 @@
 import { EditorView } from "@codemirror/view";
 import { composeSubmit } from "../components/ComposePanel/composeSubmit";
+import { modalHoldsFocus } from "../stores/modalStack";
 import { terminalsStore } from "../stores/terminals";
 import { agentInputPayload, getShellFamily, sendCommand } from "../utils/sendCommand";
 
@@ -14,15 +15,19 @@ export interface DictationTarget {
 	) => Promise<void>;
 }
 
+const isTextField = (el: Element | null) =>
+	el instanceof HTMLInputElement ||
+	el instanceof HTMLTextAreaElement ||
+	!!el?.closest('.cm-editor, [contenteditable="true"]');
+
+/** A dialog is open and none of its text fields has the focus. The fallback target is then the terminal
+ *  behind it, and auto-send would also press Enter there. */
+export const isDictationBehindModal = () => modalHoldsFocus() && !isTextField(document.activeElement);
+
 /** Resolve the operator's destination synchronously, before recording can yield. */
-export function captureDictationTarget(fallbackInput?: HTMLTextAreaElement | null): DictationTarget {
+export function captureDictationTarget(fallbackInput?: HTMLElement | null): DictationTarget {
 	const focused = document.activeElement;
-	const el =
-		fallbackInput &&
-		!(focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) &&
-		!focused?.closest('.cm-editor, [contenteditable="true"]')
-			? fallbackInput
-			: focused;
+	const el = fallbackInput && !isTextField(focused) ? fallbackInput : focused;
 	const ownerId = el?.closest<HTMLElement>("[data-terminal-id]")?.dataset.terminalId;
 	const terminal = ownerId ? terminalsStore.get(ownerId) : terminalsStore.getActive();
 	const terminalId = terminal?.id ?? null;

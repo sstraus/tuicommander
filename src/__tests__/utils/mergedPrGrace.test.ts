@@ -19,7 +19,7 @@ vi.mock("../../stores/userActivity", () => ({
 
 describe("activePrStatus / mergedPrGrace", () => {
 	let activePrStatus: typeof import("../../utils/mergedPrGrace").activePrStatus;
-	let _resetMergedActivityAccum: typeof import("../../utils/mergedPrGrace")._resetMergedActivityAccum;
+	let _resetMergedActivityAccum: typeof import("../../stores/mergedPrActivity")._resetMergedActivityAccum;
 	beforeEach(async () => {
 		vi.resetModules();
 		vi.useFakeTimers();
@@ -40,7 +40,7 @@ describe("activePrStatus / mergedPrGrace", () => {
 
 		const mod = await import("../../utils/mergedPrGrace");
 		activePrStatus = mod.activePrStatus;
-		_resetMergedActivityAccum = mod._resetMergedActivityAccum;
+		({ _resetMergedActivityAccum } = await import("../../stores/mergedPrActivity"));
 	});
 
 	afterEach(() => {

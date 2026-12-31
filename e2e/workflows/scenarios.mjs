@@ -116,7 +116,7 @@ export const scenarios = {
     const started = await neutral(repo.path, { action: "start", request: startReq(h.pub.value, "s3-h", { value: 7 }) });
     const rid = started.value.snapshot.run.id;
     await waitFor("run", async () => { const i = await inspect(repo.path, rid); return terminal(i.snapshot) ? i : null; });
-    for (const action of [{ action: "inspect", run_id: rid, after_sequence: 0, limit: 500 }, { action: "events", run_id: rid, after_sequence: 0, limit: 500 }, { action: "inspect", run_id: rid, after_sequence: 3, limit: 2 }]) {
+    for (const action of [{ action: "inspect", run_id: rid, full: true, after_sequence: 0, limit: 500 }, { action: "events", run_id: rid, after_sequence: 0, limit: 500 }, { action: "inspect", run_id: rid, full: true, after_sequence: 3, limit: 2 }]) {
       const viaH = await neutral(repo.path, action);
       const viaM = await viaMcp(action);
       assert.deepEqual(viaM, viaH, `${action.action} (after ${action.after_sequence}) differs between MCP and HTTP`);

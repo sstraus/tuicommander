@@ -14,11 +14,6 @@
   gap: 6px;
 }
 
-.hint {
-  color: var(--fg-muted);
-  font-size: var(--font-xs);
-}
-
 .error {
   color: var(--error);
   margin: 0;

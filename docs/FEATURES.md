@@ -1,5 +1,15 @@
 # TUICommander — Complete Feature Reference
 
+Bot settings include a wide two-column engagement-contract editor (phone Settings/Contract
+switch). One Save records fields and the shared role override, validates the six required
+headings, or removes the override after Reset to default. Running sessions retain their
+pinned text; no separate Boundary field remains in the form (#3591-80f0).
+
+- **Numeric terminal chart bars** — Redraw complete aligned bar-row runs from printed values at paint time; preserve copied/searched text, grid cells and durable output. Malformed, wrapped and numeric-only rows stay literal. See [Terminal chart bars](frontend/terminal-features.md#numeric-chart-bars).
+
+
+- **ACP v2 adapter conversations** — Select detected Codex or Claude ACP adapters for a new AI Chat, preserve their literal launch on reopen, query authentication without logging in, and show unknown prices honestly. MCP policy exclusions remain visible; paid turns are not yet certified. See [AI Chat adapters](user-guide/ai-chat.md#acp-v2-adapters).
+
 - **Workflow draft proposals** — Ask a project agent to change a route, input default or model step. Review the proposal before saving an inactive draft. [Agent guide](guides/workflow-engagement.md#conversational-drafts).
 
 - **Isolated workflow workers** — Run-owned linked checkouts, lease-bounded worker concurrency, typed merge/conflict/uncertain integration, owner-only graph correction, and stop-proof checkout release (#3472-b982).
@@ -13,6 +23,16 @@ See [Factory workers](backend/workflows.md#ci-wait-and-factory-workers).
 
 ## Bots (2.1.6)
 
+Bot fact routing uses native project identity/status, bounded open issue/PR reads,
+published review evidence and exact local commit facts. Known runs use full native
+inspection and commit-bound verification evidence before more code execution.
+These read-only project actions reuse the existing Git/GitHub adapters and add no
+execution or permission grant (#3980-996c).
+
+Phone bot conversations use the session header layout: back, state and name,
+a short role/crew/context subtitle, and the shared bot menu. The app title and
+zero-count **Needs you** label are hidden in that view (#3742-601c).
+
 Bot conversations retain their drafts across failed workspace polls and refresh actions. Saved launch edits apply on the next launch, and inspected recorder faults can be acknowledged by pausing and resuming triggers. Workers can read handed request references with `tuic request R-n`.
 
 One Orchestrator coordinates across repositories; one Architect handles project
@@ -25,15 +45,21 @@ setup, lifecycle and boundaries.
 
 ## Current features
 
+- **ACP v1 programs** — Bots and AI Chat offer agy and Grok through the shared ACP client. Grok shows a notice that its own approve-everything setting prevents refusing actions in TUIC. Live bot bridges use the same story, workflow and bound voice scope, without changing project delivery permissions (#3937-3641).
+- **Bot working folders** — Set a Working folder in the create/edit form. A new bot without a chosen folder gets its own TUIC-created folder; existing folders do not change and deletion leaves files intact (#3950-f83e). The session adds only external notes; bot story calls select an explicit registered repository and pathless calls return the repository list (#3692-6b61).
+
+- **Delegation question recovery** — Native child questions reach the parent immediately, and hand receipts keep the structured question/answer trail. The inline receipt trail keeps related attempts separate and its pending badge jumps to the first unanswered question on desktop and phone. Direct hands use normal report mail to wake the bot, without a separate decision ledger or reminder. Unfinished hands stay visible with their reason after restart; state reads write nothing (#3712-4f29).
 - **Reference-based handoffs** — Agent spawn and workflow start carry a source identifier, contract version and optional separately marked engagement note; workers read the current item themselves (#3488-b7a6).
 - **Architect entry (2.1.6)** — A separate Command Palette entry opens the Architect bot tab, or the shared create form preset to Architect. AI Chat is not replaced or migrated (#3493-c5a3).
 
 - **Mobile Bots group (2.1.6)** — Sessions lists bot identities, status and child count; tapping opens the same bot transcript in Chat. Needs you labels bot-owned entries with their bot name and retains source-owned phone answer controls (#3500-4f37).
 - **Global bot conversation tabs (2.1.6)** — Cross-repository, splittable bot tabs with crew/trigger/context chips, read-only information, a shared creation/edit form and separate native workflow verification cards ([Bots guide](user-guide/bots.md#global-conversation-tab), #3492-5f8b).
+- **Bot conversation compaction** — The free context of a bot is below its message field, or in the **+** menu on the phone. Its box has **Compact context**, one command for ego, Codex, Claude and each program that announces `/compact`; the session stays the same (#3934-7679). See the [Bots guide](user-guide/bots.md#compact-the-conversation-of-a-bot).
+- **Bot conversation fork** — **Fork conversation** in the bot menu opens a second conversation in the bot's process, in a tab beside the main one on desktop and phone. It answers only the user and has the bot's permissions; triggers, mail, wakes and history stay with the main conversation (#3936-ee27). See the [Bots guide](user-guide/bots.md#fork-the-conversation-of-a-bot).
 
 
 - **Bot record API (2.1.6 foundation)** — Durable Orchestrator/Architect identities with one active bot per type, session-binding history and 30-day deleted-history retention. Available through IPC and HTTP; see the Bots guide for session lifecycle (#3484-da93).
-- **Engagement-contract launch foundation (2.1.6)** — Shipped Orchestrator/Architect contracts, machine overrides and per-session content versions through PTY/ACP launch instructions. Generic workers receive standing directives, not the bot role. The lifecycle menu uses a persisted launch snapshot ([details](backend/engagement-contracts.md), #3485-648b).
+- **Engagement-contract launch foundation (2.1.6)** — Generic Orchestrator/Architect contracts, machine overrides and per-session content versions through PTY/ACP launch instructions. Generic workers receive standing directives, not the bot role. The lifecycle menu uses a persisted launch snapshot ([details](backend/engagement-contracts.md), #3485-648b).
 
 
 Native workflow merge is off by default. An enabled binding can grant `pr.merge_pr`; current passing checks, complete exact-head approvals, the retained destination branch and a SHA-guarded merge are mandatory. Without the grant, workflows stop at mark-ready (#3453-6d66).
@@ -70,6 +96,10 @@ reported explicitly; this authoring view does not establish native runtime parit
 
 Internal correction metanode contracts retain the selected publication, durable correction limit and source-bound assessment data. The neutral loop owns admission/replay; native committed-candidate review/check assessment and generation fences refuse stale evidence. MCP exposes pinned criteria and the region through the existing neutral action; Designer renders criteria, selected child publication, correction limits and generated contracts; retained scope iteration drives the displayed consumed correction count (#016-358f).
 
+- **Workflow ACP ownership foundation** — Typed runtime selection and connection-bound
+  worker receipts share the existing journal. Adapter starts remain explicitly refused;
+  permission, sandbox and mediated-tool enforcement is not enabled (#3982-d959).
+
 - **Configured neutral workflow adapters** — One installed native provider
   delegates saved script/HTTP operations, configured mediated model requests,
   installed Jira/GitLab project bindings and the enabled Telegram alias. Catalog
@@ -91,7 +121,7 @@ See [the script interface](backend/workflow-script-interface.md).
   destinations and method semantics; bounded cursor output feeds collections.
   Configured host composition is installed; authenticated public start binds trusted backend callers. See [the contract](backend/workflow-http-connectors.md).
 
-- Forced steering: Chat Send now and Compose Steer can interrupt Claude Code, Codex or ego; urgent peer mail only steers supported Claude Code or ego terminals.
+- Forced steering: Chat Send now and Compose Steer can interrupt Claude Code, Codex or ego; urgent peer mail only steers supported Claude Code or ego terminals. Working ego terminals with negotiated Kitty disambiguation use Ctrl+Enter instead of Escape for urgent mail and queued Send now; nonnegotiating terminals keep the confirmed-idle path.
 
 Prompt composers share Enter/Ctrl+Enter to send, Shift+Enter for newline, and
 Cmd+S/Ctrl+S to park or swap drafts without sending.
@@ -131,6 +161,7 @@ AI Chat automatically connects on opening, restores the selected conversation, a
 
 AI Chat uses a compact composer card: repository pinning and draft parking in the header, an input/send row, and live context plus clickable model/effort/mode details in the footer. Conversation actions remain in **⋯** (#2394-e3c4).
 
+- **Markdown light background** — Toggle **Light** in the Markdown tab header for a white background and dark text in rendered and Live views. The global, per-client UI preference is remembered across tabs and restarts; source editing is unchanged.
 - Select text in a Markdown file and use **Send to AI Chat** to append its path, source line range and quoted text to an open conversation, without sending. Desktop and mobile share the selection action. Source lines follow the selected rendered block and ignore invisible Markdown link destinations (#2361-8099). Desktop and mobile selection changes reuse the current document's reference-link definitions; a source edit refreshes them on the next selection (#2434-73ec).
 
 - The owning daemon starts allowlisted GitHub issue intake without a UI. Intake keeps all-issue polling across client filter and stop calls, re-reads configuration on repository/settings events and its 30-second tick, and reports unregistered entries in daemon logs (#2323-c294).
@@ -192,6 +223,8 @@ Native workflow backend definitions support bounded Fork/all-Join regions, neste
 **Last verified:** 2026-09-16  
 **Recent feature delta:** See the [Unreleased](https://github.com/sstraus/tuicommander/blob/main/CHANGELOG.md#unreleased) changelog section for what changed recently. Keep this page focused on the current state; do not duplicate the full changelog here.
 
+AI Chat and bots share one composer on desktop and phone. Enter and the main action queue input during a running turn; a separate Steer command cancels and replaces that turn. On the phone, a dot on the plus button shows a running turn, and Stop and Steer are in its menu. Queued rows offer Cancel and Steer, and stay with delivery receipts through history refresh, session rotation and reconnect.
+
 Desktop AI Chat uses the terminal composer’s pin and blue play buttons. The pin highlights a parked draft; tooltips identify Park, Restore, Swap, Send and Steer. Mobile Park and Stop share the input row with Attach and Send.
 
 AI Chat image paste discovers capabilities on first use and shares clipboard precedence with Ideas, terminal Compose, and terminal input: Finder image filenames allow attachments, while substantive text takes priority. An empty text clipboard flavor does not suppress an available image.
@@ -219,6 +252,18 @@ colours, visible focus, disabled states and touch sizing. Tasks, Settings, Autom
 Git and chat forms also share Input and Textarea controls. Desktop fields are 36px;
 mobile fields retain 44px touch targets. The Tasks List, Board and Roadmap switch
 supports arrow keys, Home and End.
+
+## Tasks loading and failure states
+
+Board discovery and first-page loads show a state card instead of a blank panel.
+Discovery names the provider concept and account; first-page loading names the board.
+An empty board directory names the provider concept and actual searched owners,
+then offers Provider settings as one next action.
+Failed requests show the provider error and Retry; loaded boards remain visible
+under a stale-data banner with their last-load time (#3623-c3c7).
+List and Roadmap use the same cards. Failed first loads do not show zero-result
+counts or empty timelines; failed refreshes retain loaded tasks with a stale-data
+banner. Successful empty queries offer a next step (#3624-78ef).
 
 ## Tasks create
 
@@ -312,6 +357,12 @@ Durable workflow run storage records event history, pinned graph revisions, node
 
 ## 1. Terminal Management
 
+Sessions opened from a browser page survive closing or reloading that page. They keep
+counting toward the session limit until their terminal tab is explicitly closed; closing
+the tab ends the session and removes its saved agent record. Reloading reattaches to
+surviving sessions rather than launching replacements.
+
+
 - **Unobstructed terminal Find** — Search opens below the Context and CLI/Chat switch row. Search controls wrap inside narrow panes while the view switch remains reachable.
 
 - **Bounded input frame priority** — Desktop and browser/PWA input can wake the existing grid ticker after reader-applied output, without waiting for animation rate floors. A rolling send budget preserves output coalescing; newer reader work retains its bounded retry across a send. Desktop receipt gates and synchronized output remain in force.
@@ -352,7 +403,7 @@ Right-click an HTTP(S) terminal link (including localhost) and choose **Start in
 - Session persistence across app restarts (lazy restore on branch click); only agent tabs are restored — plain shell tabs are discarded and a fresh terminal is spawned instead
 - Orchestrated PTYs show a task description above the terminal alongside the last submitted user prompt; MCP callers can supply `pty_description`, while spawn-only orchestration schemas fall back to a compact summary of the task prompt without changing agent launch or prompt-delivery behavior
 - Managed-agent automation submits a command with one MCP `session action=submit` call: an idle empty composer is claimed atomically, raw-mode text/Enter framing cannot interleave with another writer, and the same response reports terminal acknowledgement or a precise non-retryable timeout. The action never queues or overwrites a draft; `session action=input` remains write-only compatibility, with a text-to-Enter gap for detected agent sessions
-- Agent session restore shows a clickable banner ("Agent session was active — click to resume") instead of auto-injecting the resume command; Space/Enter resumes, other keys dismiss
+- Agent session restore shows a clickable banner ("Agent session was active — click to resume", or "click to start a new one" when Grok or Antigravity would start without a conversation) instead of auto-injecting the resume command; Space/Enter resumes, other keys dismiss
 - Foreground process detection (macOS: `libproc`, Windows: `CreateToolhelp32Snapshot`)
 - PTY environment: `TERM=xterm-256color`, `COLORTERM=truecolor`, `LANG=en_US.UTF-8`. A parent `NO_COLOR` is stripped (`sanitize_pty_parent_env`) so a TUICommander launched from Codex does not leak that opt-out into independent sessions; per-command flags and per-agent environment can still request monochrome deliberately
 - Pause/resume PTY output (`pause_pty` / `resume_pty` Tauri commands) — suspends reader thread without killing the session
@@ -374,7 +425,7 @@ Expanded tool rows use theme colours for Bash/execute commands, flags, strings a
 - **Terminal Chat suggested replies** — On desktop and mobile web, clicking a reply published in the transcript sends it (queued while the agent is busy); Alt+click fills and focuses the composer instead. On mobile web, Markdown file links open in the session file viewer.
 - **Terminal Chat reading layout** — One reading card per turn with whole-answer Copy on hover or focus. The green bar encloses adjacent CLI-owned answer blocks in an outer region, not the whole message, on desktop and mobile. A marked item at any nesting level puts its intact outer list inside the rail; unmarked items remain context without acquiring answer ownership. Bullets and numbering always stay to the right of the rail; 96-character answer and 80-character prompt limits, collapsible two-line terminal pastes, and compact system notices. Tool activity stays in its collapsed row; Claude Bash uses its description when present. No time separators are shown because transcript entries carry no timestamp.
 - **Codex tool activity** — Trusted native tool hooks restore Working for the exact session and turn. Native user-input questions set Input and settle on their own result, prompt replacement, stop, interruption or exit. Background tools preserve open human approvals; permission-owner hooks await upstream support (#2626-f570, #2695-41da).
-- **Current tool readout** — The mobile session card and details sheet show the tool an agent runs now, from verified native metadata of Claude, Codex, Grok, ego terminals, Pi and OpenCode. Name only (64 characters), never arguments; one tool end never hides another live tool; turn, session and shell end clear it. Metadata only, never a state change (#2636-5551).
+- **Current tool readout** — The mobile session details sheet shows the tool an agent runs now, from verified native metadata of Claude, Codex, Grok, ego terminals, Pi and OpenCode. Name only (64 characters), never arguments; one tool end never hides another live tool; turn, session and shell end clear it. Metadata only, never a state change (#2636-5551).
 - **Codex hook trust** — Explicit global installation trusts only exact TUIC definitions returned by the installed CLI and verifies native readback. Missing support or unverified trust shows review in `/hooks`, never an operational badge. Status reads do not grant trust.
 - **Codex terminal Chat** — Completed rollout messages and tools use the shared ACP transcript after a native SessionStart hook supplies exact ownership. Live PID, rollout id and cwd are validated on every read; heuristic IDs never enable Chat. Requires trusted TUIC native hooks on macOS/Linux; unsupported or unbound terminals keep Chat unavailable.
 - **Intermediate Chat text** — Assistant text that a tool call follows in the same turn renders smaller in the terminal Chat view, AI Chat and mobile chat, but keeps the normal readable text colour in dark and light themes; the last text of a turn keeps the normal size. Switch it off in **Settings → Appearance → Chat → Mute Intermediate Text** (`chat_mute_intermediate_text`, default on).
@@ -447,7 +498,8 @@ Expanded tool rows use theme colours for Bash/execute commands, flags, strings a
 - File paths in terminal output are auto-detected and become clickable links; a sentence period after a path is excluded from its filesystem target
 - Terminal directory links open the File Browser at the resolved directory; missing paths show a notification without opening a tab
 - Existing absolute paths outside registered repositories, including files under hidden directories, open in the native Markdown viewer or editor from terminal links
-- Paths validated against filesystem before activation (Rust `resolve_terminal_path`)
+- Paths validated against filesystem before activation (Rust `resolve_terminal_path`); `~/` names the home directory on the terminal's owning machine
+- Inline-code paths hard-wrapped across equally indented rows with a continuous text style open as one complete path
 - `.md`/`.mdx` → opens in Markdown panel; preview-capable files (HTML, PDF, images, video, audio, plain text/data) → open in the Preview tab (section 3.15); all other code files → open in the built-in code editor
 - `file://` URLs are recognized in addition to plain paths — the prefix is stripped and the path resolved like any other
 - Verified terminal link underlines remain visible during unrelated spinner redraws, including wrapped links and file paths beside a changing tool indicator.
@@ -593,8 +645,9 @@ A terminal tab can be suspended from its context menu (**Suspend Tab**) or with 
 - **Kept on the tab** — cwd, worktree, alias, `tuic_session`, agent type, agent session id and launch command. The tab shows a `zz` badge and a **Suspended** notice with a **Resume** button.
 - **Resume** — the button and menu ask Rust to verify the saved agent session against its launch profile and open a replacement PTY in the same folder. A shell tab reopens its shell; the frontend attaches the returned PTY without sending another command.
 - **Persistence** — Rust writes `suspended-sessions.json` in the config directory before ending the PTY. Records keyed by `tuic_session` retain cwd, worktree, alias, agent type, agent session id, launch command, pane slot and reason (`user`, reserved `idle_hibernate`). A recreated frontend lists these records and renders suspended tabs without starting processes.
-- **Refusals** — working/starting agents, background work, unanswered questions, queued commands, busy shells, exited sessions and non-resumable agents remain protected by Rust checks.
+- **Refusals** — working/starting agents, background work, unanswered questions, queued commands, busy shells, exited sessions and non-resumable agents remain protected by Rust checks. A refused **Suspend Tab** shows the reason that Rust returned.
 - **MCP verdict** — `session action=suspend` returns `{ok:true}` after Rust persists and ends the PTY, including when no UI is attached. Refusals return `Cannot suspend: <reason>`.
+- **Close** — closing the tab, or MCP `session action=close`, deletes the saved record, removes the tab in every connected client and tells the parent agent once.
 - **Event** — `session-suspended` carries `{record}` over desktop events and SSE before the PTY closes. The IPC/HTTP `suspended_session_action` endpoint supports listing, suspending, resuming, forgetting and metadata synchronization.
 
 ---
@@ -711,7 +764,7 @@ Needs you, Active, and Delivered share the same nested heading and row layout in
 ## 3. Panels
 
 ### 3.1 Panel System
-- **Needs you** opens the Inbox in the right panel. Search requests, unread results and live activity across projects, or filter by agent, bot and status. Opening a result marks only that entry as read.
+- **Needs you** opens the Inbox in the right panel. **To answer** holds what waits for a reply; **To fix** holds failures, lost connections and manual checks. **Clear all** empties **To read** without deleting anything from Progress. Search requests and results across projects, or filter by agent, bot and status. Live work is in the **Agents** tab beside it. Opening a result marks only that entry as read.
 - File Browser, Markdown, Diff, and Plan panels are **mutually exclusive** — opening one closes the others
 - Ideas panel is independent (can be open alongside any of the above)
 - Subtle fade transition when closing side panels (opacity + transform animation)
@@ -742,7 +795,7 @@ Replaced by the Git Panel's Changes tab (section 3.8). `Cmd+Shift+D` now opens t
   - **Block comments**: move through the gutter left of a heading, paragraph, individual list item (including task and nested items), quote, table, or code block to highlight its exact Markdown source and reveal its comment button. List-item markers sit on an indented continuation line below the chosen item's own content, preserving the list. Block anchors use the renderer's raw-source ranges, so links and inline HTML do not depend on matching rendered text back to Markdown
   - After each save, block ranges and highlights are refreshed from the updated source even when the visible Markdown is unchanged by the invisible comment markers. Consecutive comments remain attached to the items that were selected.
   - **Send to agent**: the Markdown topbar lists live agents belonging to the same repository. Sending queues one file-scoped instruction through the existing agent idle gate; an idle agent receives it immediately, while a busy agent receives it at its next idle window. After a successful send, Agent and Send hide until a new tweak comment, checkbox change or saved text edit. Edits saved while a send is pending keep the controls available for another send. Failed sends keep the controls available for retry
-  - **View / edit / delete**: commented passages and blocks are highlighted; hovering one shows the comment in a tooltip, clicking it reopens the popover to edit or delete. Deleting removes the saved marker and its highlight, closes the popover, and leaves other comments intact, including comments on rendered Mermaid diagrams, even when the rendered Markdown text is unchanged
+  - **View / edit / delete**: commented passages and blocks are highlighted; hovering one shows the comment in a tooltip, clicking it reopens the popover to edit or delete. Deleting removes the saved marker and its highlight, closes the popover, and leaves other comments intact, including comments on rendered Mermaid diagrams and charts, even when the rendered Markdown text is unchanged. Rendered charts keep their fenced-block source identity so all following paragraphs remain available for whole-block comments
   - **Storage**: comments live *inside* the `.md` source as HTML-comment markers. Inline comments wrap their source text with `tweak:begin` / `tweak:end`; block comments use a `tweak:block` marker immediately before the target block, while list-item comments use a `tweak:item` marker within that item. Both forms are invisible to standard Markdown renderers, survive round-trips, and are committed with the file. The only escaped sequence is `-->` (→ `--&gt;`)
   - **Save failures**: Markdown files opened by absolute path use the external file writer. A failed comment save shows an error toast and keeps the comment popover and draft open for retry.
   - **LLM-friendly**: the first comment added to a file prepends an invisible HTML-comment header explaining inline, block, and list-item markers, so an AI agent reading the raw file understands them without external context. Existing files with the older header remain readable and editable. The intended workflow is "human highlights + comments → agent applies the feedback to the highlighted text → agent removes the markers"
@@ -913,27 +966,21 @@ Tabbed side panel with five tabs: Changes, Log, Stashes, Branches, PR. Replaces 
 - **QR for Remote Mobile Connection**: opens a large black-on-white QR (in a dialog) that a phone can scan to launch the mobile companion PWA. Reuses the Settings → Remote Access connect flow (`get_connect_url` — token stays server-side); shows a hint when Remote Access is disabled and a network picker for multi-IP machines. Failed local IP discovery shows a wrapped inline error and Retry without closing the dialog
 - Powered by `actionRegistry.ts` (`ACTION_META` map)
 
-### 3.12 Activity Dashboard (`Cmd+Shift+A`)
+### 3.12 Agents tab (`Cmd+Shift+A`)
 
-Background agent rows identify the parent when available. Recent automation activity shows scheduled/manual origin, the recorded outcome and **Continue here** to open the saved run.
+The right panel has two tabs, **Inbox** and **Agents**. **Agents** shows every session of every repository in one tree. It replaces the Activity Dashboard.
 
-Agent tabs, sidebar rows, mobile sessions and the Activity Dashboard distinguish
-**Background** from idle when a ready composer still has tracked work.
-- Open from the status bar **Agents** ticker by clicking its label or counts, or focus it and press Enter or Space. The cycle badge advances tickers without opening the dashboard
-- Real-time view of all active terminal sessions in a compact list
-- The inline overlay stays close to the detached window's compact width and fits narrow main windows
-- An oversized saved detached Activity window opens at its compact 550×650 default after restart; smaller saved sizes remain available
-- Each row shows: terminal name, repository display name badge (plus the branch for linked worktrees; folder name outside a repository), agent type, status, last activity time
-- A PTY spawned by another agent (`agent action=spawn`) shows the same monochrome robot-head icon in the dashboard and nested sidebar row. Its tooltip and accessible name read `Spawned by <parent tab name>`, resolved from either the parent's PTY ID or live TUIC identity; an absent parent tab reads `Spawned by external agent`
-- Sub-rows (up to one shown per terminal, in priority order):
-  - `currentTask` (gear icon) — current agent task from status-line parsing (e.g. "Reading files"). Suppressed for Claude Code (spinner verbs are decorative)
-  - `agentIntent` (crosshair icon) — LLM-declared intent via `intent:` token
-  - `lastPrompt` (speech bubble icon) — last user prompt (>= 10 words). Shown only when no `agentIntent` is present
-- Status color codes: green=working, yellow=waiting, red=rate-limited, gray=idle
-- Ready input composers remain gray/idle when an agent leaves a long-lived background terminal running
-- Rate limit indicators with countdown timers
-- Click any row to switch to that terminal and close the dashboard. Sessions outside registered repositories open their own Global Workspace tabs; the previous repository tab keeps its session. Opening an existing session focuses its tab without creating another session.
-- Relative timestamps auto-refresh ("2s ago", "1m ago")
+- Open it with `Cmd+Shift+A` (again to close it), from the command palette, from the **Tools** menu or from the status bar **Agents** ticker (click, Enter or Space). The cycle badge advances tickers without opening the panel. While the sidebar is hidden, the ticker also shows how many items wait for an answer, for example **1 to answer**, and then opens the Inbox
+- Blocks, in this order: **Bots** with their workers, **Agents** with each coordinator above its workers, **Terminals** for shells without an agent. Blocks and groups fold independently of the sidebar
+- A worker that waits or is blocked stays under its coordinator. The sidebar section moves it up to **Needs you** instead
+- Each row shows the name, the state, the repository and branch, the agent type, the intent and the time since the last activity. The last prompt replaces a missing intent
+- More lines when there is something to show: the current task (not for Claude Code, whose status verbs are decorative), the number of running sub-tasks, and the last error in red
+- The globe on a top-level row adds the terminal to the Global Workspace or removes it. It is blue when the terminal is there
+- A click on a row opens the terminal and leaves the panel open. Sessions outside registered repositories open their own Global Workspace tabs
+- The footer shows the number of terminals and how many work. **Recent runs** opens the runs in the Automations window
+- After a failed health read, a line with **Refresh health** shows at the top
+- Agent tabs, sidebar rows, the Agents tab and mobile sessions use the same backend state. A ready composer with tracked background work counts as working
+- The panel detaches to its own window with both tabs
 
 ### 3.13 Error Log Panel (`Cmd+Shift+E`)
 - Centralized log of all errors, warnings, and info messages across the app
@@ -978,11 +1025,14 @@ Agent tabs, sidebar rows, mobile sessions and the Activity Dashboard distinguish
 - Toggle again to restore the previous layout
 
 ### 3.17 Detachable Panels
-- Any panel (AI Chat, Activity Dashboard, Git Panel, Plans and Stories) can be detached into a separate OS window
+- Any panel (AI Chat, Git Panel, Inbox and Agents, Plans and Stories) can be detached into a separate OS window
 - Generic system via `open_panel_window` / `close_panel_window` Rust commands with per-panel adapters
-- Two-tier sync: self-sufficient panels (Git Panel) call Rust directly; projection panels (Activity Dashboard) receive state snapshots via `emitTo` at 1 Hz
+- Self-sufficient panels (Git Panel, Inbox and Agents) call Rust directly. The Agents tab also gets a small snapshot of what only the main window knows, sent when it changes
 - Shared `PanelWindowControls` component provides consistent detach/reattach/close buttons across all panels
 - Closing a detached window automatically restores the panel to the main window
+- A detached window opens again with its last size and place, inside its monitor and no larger than the work area; when that monitor is gone, it opens on the monitor of the main window
+- A window saved by a version with the Activity Dashboard opens on the Agents tab after a restart
+- The detached Inbox shows the same sections, filters and read marks as the docked one. Opening an entry focuses the main window on its source, and the Inbox counter in the sidebar focuses the detached window
 - Tab bar "Detach to Window" context menu entry for per-tab detach (PTY session stays alive in Rust)
 - Markdown document tabs use the same panel-window commands with a window per document; their file path is passed to the detached viewer, which reads from disk and routes linked files back to the main window.
 - Generic lifecycle functions: `togglePanel()`, `detachPanel()`, `reattachPanel()` replace per-panel callsites
@@ -1023,7 +1073,7 @@ Agent tabs, sidebar rows, mobile sessions and the Activity Dashboard distinguish
 - **Git / Plugins** — PR events (merged, closed, CI failed…), background git operation results, worktree events, plugin messages and retained toasts
 - **Full journal ↗** in the footer opens the Progress journal (by project and agent)
 - **Automatic agent toast cards** — MCP toast notices show a transient card only while their origin terminal tab is active. Settings → Notifications → **Show cards from the active terminal** defaults on and is saved per client; turning it off restores urgent-only cards. Urgent notices always show a card, and notices without an origin session remain bell-only unless urgent.
-- **Transient toast placement** — top-right of the terminal area, offset left of a docked panel, with at most two visible cards. Same-kind notices in the same repository/session within five seconds show a ×N summary; every new member restarts its dismissal timer. Errors take a visible slot ahead of informational cards. Tall cards scroll within the upper region so their action buttons remain reachable without covering the bottom input. Clicking a card dismisses it; navigation uses its explicit action.
+- **Transient toast placement** — top-right of the terminal area, offset left of a docked panel and below the header of an open bot tab, with at most two visible cards. Same-kind notices in the same repository/session within five seconds show a ×N summary; every new member restarts its dismissal timer. **Needs you** notices of different questions stay separate, because each one ends with its question. Errors take a visible slot ahead of informational cards. Tall cards scroll within the upper region so their action buttons remain reachable without covering the bottom input. The close button or a click on the card dismisses it; navigation uses its explicit action. An open menu of a trigger button lies in front of the cards.
 
 ### 4.6 IDE Launcher
 
@@ -1050,6 +1100,7 @@ Agent tabs, sidebar rows, mobile sessions and the Activity Dashboard distinguish
 - Unified agent badge with priority cascade:
   1. Rate limit warning (highest): count + countdown timer when sessions are rate-limited
   2. Matching agent Usage API ticker: live utilization from the active provider. Click the badge to compare detected accounts, including the agent that holds each account, remaining quota, reset times and reported credit balances. The panel offers the active session dashboard when available.
+     - Quota tracks on desktop and phone use one consumption-pace rule, with an ideal-pace tick and a projected-exhaustion tooltip. Green is at or below 1.0×, amber through 1.25×, red above 1.25× or empty. The first 10% of a window and windows without timing keep the percent-left colors.
   3. PTY usage limit: weekly/session percentage from terminal output detection
   4. Agent name (lowest): icon + name of detected agent
   - The remaining-credits ticker keeps the last good quota during transient read failures. The first two actual failed reads stay quiet; from the third, it adds `retry`. Without a previous value it shows `updating` before that threshold. A successful read or newer passive quota clears the warning. Authentication and response-contract errors remain immediate. This display policy does not change provider reads, retry timing or cooldowns.
@@ -1077,7 +1128,7 @@ Agent tabs, sidebar rows, mobile sessions and the Activity Dashboard distinguish
 - File Browser (folder icon) — `Cmd+E`
 - Markdown (MD icon) — `Cmd+Shift+M`
 - Git (diff icon) — `Cmd+Shift+D` (opens Git Panel)
-- Mobile session header: handset for two-way voice calls; composer dictation keeps its microphone.
+- Mobile session header: handset for two-way voice calls; composer dictation keeps its microphone. During a call with an activation phrase, a line above the terminal keys says which phrase to start with, and that a turn was heard but not sent.
 - Mic button (when dictation enabled): hold to record, release to transcribe
 
 ---
@@ -1111,10 +1162,10 @@ The terminal context menu offers **Inspect Launch Instructions…**. Collapsible
 ### 6.1 Supported Agents
 | Agent | Binary | Resume Command |
 |-------|--------|----------------|
-| Claude Code | `claude` | `claude --resume <uuid>` (session-aware) / `claude --continue` (fallback) |
-| Antigravity CLI | `agy` | `agy --conversation <uuid>` (session-aware) / `agy --continue` (fallback) |
+| Claude Code | `claude` | `claude --resume <uuid>` (session-aware) / `claude --resume` (fallback: the Claude session list) |
+| Antigravity CLI | `agy` | `agy --conversation <uuid>` (session-aware) / `agy` (fallback: starts without a conversation) |
 | OpenCode | `opencode` | `opencode -c` |
-| Codex CLI | `codex` | `codex resume <uuid>` (session-aware) / `codex resume --last` (fallback) |
+| Codex CLI | `codex` | `codex resume <uuid>` (session-aware) / `codex resume` (fallback: the Codex session list) |
 | Amp | `amp` | `amp threads continue` |
 | Cursor Agent | `cursor-agent` | `cursor-agent resume` |
 | Goose | `goose` | `goose session --resume --name <uuid>` (session-aware) / `goose session --resume` (fallback) |
@@ -1122,10 +1173,10 @@ The terminal context menu offers **Inspect Launch Instructions…**. Collapsible
 | pi | `pi` | `pi --continue` |
 | Git (background) | `git` | — |
 
-The per-agent **Prevent alternate screen** setting defaults on. New TUIC shells export Claude's environment control and, after a supported-CLI probe, the Codex/Grok `--no-alt-screen`, OpenCode `--mini` and Antigravity `--settings={"altScreenMode":"never"}` choices for manually typed commands. A timed-out help probe is cached for that binary version and its child process tree is stopped, so later launches do not repeat the delay. One Rust policy also covers menu, IPC/HTTP/MCP, worktree, and resume launches. A CLI without a verified control receives no invented option; an unexpected alternate-screen entry emits one warning per session.
+The per-agent **Prevent alternate screen** setting defaults on. New TUIC shells export Claude's environment control and, after a supported-CLI probe, the Codex/Grok `--no-alt-screen`, OpenCode `mini` subcommand (or `--mini` where the CLI lists it) and Antigravity `--settings={"altScreenMode":"never"}` choices for manually typed commands. A timed-out help probe is cached for that binary version and its child process tree is stopped, so later launches do not repeat the delay. One Rust policy also covers menu, IPC/HTTP/MCP, worktree, and resume launches. A CLI without a verified control receives no invented option; an unexpected alternate-screen entry emits one warning per session.
 
 ### 6.1.1 Session-Aware Resume
-On Windows, resume skips console hosts and uses the PowerShell call operator for quoted program paths. Git and chat launches use ordinary Windows paths where possible and keep existing workspace identities. Background commands do not open console windows.
+On Windows, resume skips console hosts and uses the PowerShell call operator for quoted program paths. An agent with its own configuration folder resumes in PowerShell and cmd.exe through a child PowerShell that sets the folder for that agent only. Git and chat launches use ordinary Windows paths where possible and keep existing workspace identities. Background commands do not open console windows.
 
 When an agent is detected running in a terminal, TUICommander automatically discovers its session ID from the filesystem and stores it per-terminal (`agentSessionId`). On restore, this enables session-specific resume instead of generic fallback commands.
 
@@ -1175,7 +1226,7 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 
 ### 6.4 Question Detection
 
-- OpenCode 2.2.3 private `--standalone` launches use the native v2 plugin interface. Native form and permission waits settle by request/session ownership on answer, cancel, rejection or execution/session shutdown, without requiring another tool. The shared background service remains uninstrumented.
+- OpenCode 2.2.3 and 2.5.1 private `--standalone` launches use the native v2 plugin interface. Native form and permission waits settle by request/session ownership on answer, cancel, rejection or execution/session shutdown, without requiring another tool. The shared background service remains uninstrumented.
 
 - ego question titles exclude preceding diagnostics and working rows. Default-mode command approvals expose native keys and preserve the refusal explanation wait.
 - Ego terminal project-trust prompts (`? [y/N]`) expose mobile Yes/No controls and an Input state, including hard-wrapped project paths.
@@ -1305,7 +1356,7 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 
 - **Managed Codex**: automatic mail and lifecycle notices stay in the inbox if no active reader claims them. Urgent mail does not interrupt or type into an unverified thread. Background command results remain visible and cancellable as held in Compose, even if a different agent takes over the terminal. Explicit input still works.
 - **Ego interactive spawn**: the built-in MCP spawn fallback sends the task as one positional argument, without the headless `run` subcommand. Explicit arguments and named run profiles keep precedence.
-- **Claude background output**: managed MCP peers default to `CLAUDE_CODE_TMPDIR=$HOME/Gits/.tmp/claude/`, created before spawn; explicit inherited, run-config or caller values take precedence.
+- **Claude background output**: when `$HOME/Gits/.tmp` already exists, managed MCP peers default to `CLAUDE_CODE_TMPDIR=$HOME/Gits/.tmp/claude/` and create the `claude` subdirectory before spawn. Otherwise TUIC sets no default and creates no directory. Explicit inherited, run-config or caller values take precedence.
 - Agent-to-agent coordination when multiple agents are spawned in parallel, carried by the `agent` MCP tool — there is no separate `messaging` tool
 - **Identity**: Each agent uses its `$TUIC_SESSION` env var (stable tab UUID) as its messaging identity. A headerless external caller may `register` without `tuic_session` to be issued an MCP-scoped UUID, or supply a stable UUID to reclaim an existing identity
 - **Actions**: `register` (announce presence, or rename/re-project an auto-bound peer), `list_peers` (discover other agents, optional `path` filter), `send` (message a peer by `to` = tuic_session), `inbox` (poll for messages), `wait` (block until new mail)
@@ -1322,7 +1373,7 @@ Every terminal tab has a stable UUID (`tuicSession`) injected as the `TUIC_SESSI
 - Selected result files appear under the reply with a size and Open and Save as actions. Mobile Chat uses the conversation’s workspace to locate its files, and browsers with PDF support can preview PDFs in the file viewer. Missing files keep an unavailable card.
 
 - Selected screenshots and diagrams can appear between reply paragraphs in AI Chat and Terminal Chat. Select a figure to inspect it without leaving the conversation. AI Chat can keep a screenshot review outcome on this device.
-- **Transient reasoning** — After ego accepts and dispatches a prompt, AI Chat shows an italic **Processing** placeholder, then the public reasoning text of that turn in italics as it streams. The transient row disappears when the answer starts, the turn ends or fails, or its stream closes; the stored thought stays available in the transcript. Late chunks never revive a finished turn or appear in another conversation. Desktop and mobile use the same projection; private provider continuation data is never displayed.
+- **Reasoning visibility** — Public reasoning keeps the live **Working…** indicator visible. Finished reasoning does not add transcript rows. Desktop and mobile use the same projection; private provider continuation data is never displayed.
 - When no ego executable is configured, AI Chat offers the detected path with **Use this**. Only confirmation saves it; **Configure ego** remains available.
 
 AI Chat keeps the active conversation usable while saved-conversation discovery is pending or fails. Background saved-tab load failures do not replace the selected conversation’s state. **New chat** opens a fresh session without first replaying the saved conversation, so an old greeting title or refused replay cannot block it.
@@ -1366,7 +1417,7 @@ one configured ego binary and speaks ACP to it, per
   the terminal file opener and directory paths open the file browser, including
   from a detached chat. Transcript focus gives `Cmd/Ctrl+A` (select this
   transcript), `Cmd/Ctrl+F` (find), and `Cmd/Ctrl+K` (clear this tab's view)
-- **Streamed answers**, reasoning folded into a disclosure, one collapsed tool
+- **Streamed answers**, no finished reasoning rows, one collapsed tool
   activity line per turn with calls and outputs expandable, and the agent's plan
   replaced whole each time it changes. The view follows new output while the
   reader is at the bottom; collapsed tool rows keep full commands in details
@@ -1393,7 +1444,10 @@ one configured ego binary and speaks ACP to it, per
   **Files** screen, using the chat workspace as the path base.
 - **Permission requests** are answered with one of the option ids ego published.
   An ACP v2 request shows its plain-text title, its sanitized Markdown description
-  and its subject (tool call, or command with working directory). A request the
+  and its subject (tool call, or command with working directory). A request for an
+  MCP tool also shows its server, when the text does not name it, and the arguments
+  of the call, one per line; long ones scroll above the answer buttons
+  (#3867-3243, #3945-a9d9). A request the
   agent withdraws with `$/cancel_request` closes as cancelled (#3235-21b5).
   Small single-choice **elicitations** use direct answer buttons; other elicitations
   are drawn as a form, and only in `form` mode — the client
@@ -1444,7 +1498,7 @@ What went with the embedded engine (#784-0aec) and did not come back here:
 - Options parsed by regex with optional cursor marker (`❯`, `›`, `>`). Title heuristics require `?` or a verb prefix (`proceed`, `confirm`, `do you want`, …) to avoid matching Markdown numbered lists. Minimum two options
 - Destructive labels (`no`, `cancel`, `reject`, `abort`, `deny`, `don't`) flagged for styling
 - Piped into `SessionState.choice_prompt`; dispatched to plugins via `pluginRegistry.dispatchStructuredEvent("choice-prompt", …)`; rendered as PWA overlay
-- Single-key replies routed through `sendPtyKey()` (`src/utils/sendCommand.ts`) — never `text + \r`. Desktop listener plays a warning sound when the prompt arrives on an inactive tab
+- Native replies routed through `sendNativeChoice()` (`src/utils/sendNativeChoice.ts`) as one guarded request — never a command submission. Desktop listener plays a warning sound when the prompt arrives on an inactive tab
 
 ---
 
@@ -1557,7 +1611,7 @@ Keep and automatic cleanup are host-owned. A fingerprint-bound Keep is shared ac
 - Title, number, link to GitHub
 - Author, timestamps, state, merge readiness, review decision
 - CI check details, labels, line changes; Description shows its size ("N lines") while collapsed
-- Conversation: top-level comments and review summaries, oldest first, with a "New since your last visit" divider (backend `visit_work_item`); a comment box pinned under the tab body posts through the work-item provider, with a Markdown preview, and keeps its draft per PR across worktree switches
+- Conversation: top-level comments and review summaries, oldest first, with a "New since your last visit" divider (backend `visit_work_item`); a comment box pinned under the tab body posts through the work-item provider, with a Markdown preview, and keeps its draft per PR across worktree switches; changing PRs hides the previous conversation and refuses comments until the selected PR resolves
 - Apply suggestion: writes a thread's suggested change to the file in the focused worktree only while the target lines still match the review hunk; otherwise it refuses with the reason. Undo restores the lines under the same check (`apply_review_suggestion`)
 - Agent: pastes one thread, fenced and labeled untrusted (`pr_thread_agent_prompt`), into the focused terminal without pressing Enter; refused when the focused terminal is not an agent
 - Conversational bots (no built-in list): typing `@` or `/` in the comment box completes the bots on this PR and the commands they advertise in their own comments, shown as plain text; picking one only fills the box. A command you sent waits for the bot's reply with a pending row, re-reading the conversation every 15 s for at most 10 min. Bot replies sit under the command that addressed them (labeled "grouped" when only time order links them; "asks you" for a question back), with an Oldest first view one click away. A task checkbox in a bot comment toggles between `[ ]` and `[x]` on GitHub, refused when the comment changed since it was shown or you cannot edit it (`toggle_pr_comment_checkbox`)
@@ -1729,6 +1783,7 @@ The `tuic-dictation` Rust crate implements audio, transcription and speech; the 
 - Mic button in status bar: hold to record, release to transcribe
 - On macOS, releasing Fn stops microphone capture in Rust before the WebView handles the event. A late Fn start is refused. DOM hotkeys release on blur if key-up was lost; native Fn follows physical key state. The file log records release-to-stop latency without storing spoken text.
 - The destination and selection are captured at key-press time, before asynchronous work. Explicit editors take priority. In terminal Chat, Compose, transcript or BODY focus delivers to Compose through a CodeMirror transaction; Auto-send then uses its normal Send action once, while disabled Auto-send leaves an editable draft. Other fields stay review-only. CLI uses the captured PTY session with existing auto-send behavior. Focus and tab changes do not redirect the text.
+- While a dialog is open and none of its text fields has the focus, a recording does not start and the status bar asks for a field. The hotkey still stops hands-free and a running recording.
 - Long Claude CLI dictation uses bracketed paste to preserve its beginning, with or without Auto-send. Short dialog answers remain key events.
 - If the target disappears or the draft changes before delivery, the transcript stays in a sticky error message and the Messages bell for recovery. Delivery logs contain metadata without spoken text.
 
@@ -1983,7 +2038,7 @@ The navigation groups the global pages by task. Each group is a static label row
 - Power management: prevent sleep when busy, auto-standby timeout, content indexing strategy
 - Updates: auto-check, update channel, check now. Beta builds migrate old saved Stable preferences to Beta once; later explicit channel choices are preserved
 - TUIC CLI install/uninstall (see **21**), Code Intelligence (MDKB, see **14.8**)
-- ego executable (**ego** section, after Code Intelligence): the ego binary the AI Chat panel talks to over ACP. Desktop: status line with Install latest (downloads the latest ego release binary, installs it like MDKB and selects it)/Select…/Clear; browser: a text field. Always shown, also while Experimental Features is off
+- ego executable (**ego** section, after Code Intelligence): the ego binary the AI Chat panel talks to over ACP. Desktop: status line with Install latest (downloads the latest ego release binary, installs it like MDKB and selects it)/Select…/Clear; browser: a text field. Always shown, also while Experimental Features is off. AI Chat and Bot launch requests detect ego on this host when the setting is empty; direct ego ACP connections still require an explicit setting.
 - Default IDE, custom launchers (see **4.5**)
 - Experimental Features: one master toggle, no sub-flags. It opts in to the AI Chat panel, the **AI Chat** settings page (**11.8**) and SSH Tunnels. The three AI sub-flags went with the embedded engine (#784-0aec)
 
@@ -2043,6 +2098,7 @@ ego's own configuration; the `ego_executable` path and the `ai_chat_workspace` f
 - Per-provider rows: how many models are usable, and ego's own words for why the rest are not (once per distinct reason)
 - Credential state from `ego doctor`: stored, expired (ego renews it on its next run), missing, or "could not read the store" — which is deliberately not the same as an empty store
 - **No API key enters TUICommander**: none is stored, none reaches the OS keyring, and no provider HTTP call is made from this process. `ego auth login <provider>` runs in a terminal tab opened by the provider's Login button, typed as a command and answered by the person in the terminal, so the secret never passes through TUICommander
+- **Renew where the failure shows**: after an AI Chat or bot turn fails with ego's provider error (code 1020, `data.kind` `provider`), the transcript asks `ego auth status --json` and offers **Renew <provider> account N** for each account ego reports expired. It runs `ego auth login <provider> --account N --renew` in a terminal tab and reads the status again after the command exits. The error text is never parsed
 - `model` is the only writable key, exposed as its own operation rather than a key/value pair, so no caller over IPC or HTTP can reach `sandbox` or `permissions.judge`
 - Four failure states, each distinct: ego not configured (names the field to fill), a configured path that will not start, an ego command that failed (shown with the command, exit code and its verbatim output), and a transport fault that is not attributed to ego
 
@@ -2164,12 +2220,15 @@ Buffer eviction is reported; it does not create another output store.
 ### 14.8 Code Intelligence (MDKB integration)
 - Go-to-definition: Cmd+Click on symbols in the editor navigates to the definition via `mdkb_goto_definition`. Holding Cmd (macOS) / Ctrl underlines the symbol under the cursor (`cm-hover-link`) as a click affordance; the underline clears on release or when the pointer leaves the editor, and its position is remapped through edits so it never goes stale
 - Find references: Shift+F12 finds all callers of a symbol via `mdkb_references` (uses code_graph callers query)
-- Symbol outline: file-level symbol tree via `mdkb_outline` (functions, types, structs)
+- Symbol outline: file-level symbol tree via `mdkb_outline` (functions, types, structs). When mdkb is installed and the project has no index, the empty Outline says so and shows `mdkb init` with a **Copy** button; TUICommander never creates the index by itself (#3797-ff17)
 - Install/uninstall managed from Settings → General → Code Intelligence
-- `is_available()` checks binary existence on disk (not cached path) — survives external uninstalls
-- The daemon ping version must match the installed binary; an older detached daemon is restarted automatically after upgrades
+- `is_available()` checks binary existence on disk (not cached path) — survives external uninstalls. When the selected file is gone, TUICommander looks for another installed copy without an app restart
+- With several installed copies, TUICommander takes the newest one, whatever the folder order; the choice and its reason are in the log
+- An mdkb daemon older than the installed copy is restarted automatically after upgrades, and the log shows the old and new version and path. A newer daemon is used as it is and never replaced (#3930-fb9b)
+- A named instance (for example `make agent-test`) uses the running daemon of the user as it is and never restarts it
 - Homebrew-managed installs show `brew uninstall mdkb` guidance instead of silent failure
 - Graceful fallback: all commands return empty results when mdkb is unavailable
+- A project without an mdkb store (no `.mdkb` folder in its main checkout) gets empty results and no request is sent, because the daemon creates a missing store and leaves untracked files. Run `mdkb init` in the project to enable these features
 - A daemon that goes silent cannot wedge the app: every request/response exchange is bounded (10 s), the liveness probe runs on a shorter 2 s leash, and a connection cut short by a deadline is abandoned rather than reused — a half-read stream would answer the next question with the previous reply
 - The shared daemon lock is held only either side of a query, never across it, so one stalled call cannot make unrelated Code Intelligence calls wait out its deadline. Daemon startup stays exclusive on purpose, so two callers never race two spawns
 
@@ -2178,6 +2237,7 @@ Buffer eviction is reported; it does not create another output store.
 
 ### 14.9 Tailscale HTTPS
 - Auto-detects Tailscale daemon and FQDN via `tailscale status --json` (cross-platform)
+- With two Tailscale backends on one Mac, the desktop app trusts the name of the second one when it is running and has an address of that machine; that name works over HTTP only
 - Headless daemon refreshes Tailscale Host trust every 30 seconds, recovering late startup and removing stale names after rename or stop
 - Provisions TLS certificates from Tailscale Local API (Unix socket on macOS/Linux, CLI on Windows)
 - HTTP+HTTPS dual-protocol on same port via `axum-server-dual-protocol`
@@ -2267,7 +2327,7 @@ Terminal Compose uses `Enter` to send, `Ctrl+Enter` or `Shift+Enter` for a new l
 | `Cmd+J` | Task queue |
 | `Cmd+Shift+E` | Error log |
 | `Cmd+Shift+W` | Worktree manager |
-| `Cmd+Shift+A` | Activity dashboard |
+| `Cmd+Shift+A` | Agents tab |
 | `Cmd+Shift+M` | MCP servers popup (per-repo) |
 | `Cmd+I` | Toggle compose panel |
 | `Cmd+Alt+L` | Toggle outline panel |
@@ -2512,7 +2572,7 @@ the desktop for the session repository. Each entry shows its title and relative
 path and opens the existing mobile Markdown viewer. Desktop opens and closes
 update the list through SSE; worktree files retain their original checkout.
 
-Waiting terminal ego questions show **Input**, including narrow terminals whose selector footer wraps mid-word. Native selectors open automatically when a new question arrives or a waiting session opens. Tap the question icon in the session header to hide or reopen the full question and its wrapping options. A `selection_required` reply refusal reopens the controls and preserves the draft without sending an answer. Single-choice submits one option; multiple-choice toggles options until **Submit answers**; free-text uses the composer. The card overlays the terminal without reserving rows. Native choice dialogs hide suggested actions while their answer controls are open. Other waiting reports show their current suggested actions instead of generic Yes/No confirmations.
+Waiting terminal ego questions show **Input**, including narrow terminals whose selector footer wraps mid-word. Native selectors and free-text questions open automatically when a new question arrives or a waiting session opens; a free-text question has no **Yes** and **No** keys. Tap the question icon in the session header to hide or reopen the full question and its wrapping options. A `selection_required` reply refusal reopens the controls and preserves the draft without sending an answer. Single-choice submits one option; multiple-choice toggles options until **Submit answers**; free-text uses the composer. The card overlays the terminal without reserving rows. Native choice dialogs hide suggested actions while their answer controls are open. Other waiting reports show their current suggested actions instead of generic Yes/No confirmations.
 
 Phone-optimized progressive web app for monitoring AI agents remotely. Separate SolidJS entry point (`src/mobile/`) served by the existing HTTP server at `/mobile`.
 
@@ -2543,7 +2603,7 @@ Unsupported actions are hidden. Menus close on outside tap or Escape and use
 - The new-session sheet selects Claude Code, Codex, or Antigravity, searches repositories, and opens the created agent session. Its close button and backdrop dismiss the sheet.
 - Question banners identify the session and repository; the AWAITING tile is the only awaiting total and opens the first waiting session.
 - Elevated session cards with agent icon, status badge, project/branch, relative time
-- Rich sub-rows per card: agent intent (crosshair icon) or last prompt (speech bubble), current task (gear icon) with inline progress bar, usage limit percentage
+- Rich sub-rows per card: agent intent (crosshair icon) or last prompt (speech bubble), usage limit percentage. The progress bar lies on the bottom edge of the card and does not change its height; the session details sheet shows the current task
 - Question state highlighted via inset gold box-shadow
 - Pull-to-refresh spinner via touch events
 - Loading skeletons during initial data fetch
@@ -2582,8 +2642,8 @@ Unsupported actions are hidden. Menus close on outside tap or Escape and use
 - Slash menu overlay: the keybar `/` inserts at the composer selection through the same input path as typing; both sync to the PTY and show only detected agent menu entries with navigation. Surrounding draft text is preserved. Removed commands are hidden, and the close button dismisses the menu. Picking a command fills the input; submitting waits for the agent's Enter gap
 - Quick-action chips: Yes, No, y, n, Enter, Ctrl-C
 - **Mobile terminal queue:** CLI and Chat share the pending prompt list. An older host without the queue-read endpoint does not show an error when there is no pending count or accepted local enqueue. Other queue-read failures remain visible and retryable.
-- **TerminalKeybar:** 44 px tall, horizontally scrollable row of `/`, Ctrl, Tab, Esc, arrow and Enter keys above the main input, with no visible scrollbar. Ctrl opens a menu for Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter; Ctrl+C and Ctrl+D are danger-coloured. A choice sends once and closes the menu; an outside tap or Escape dismisses without sending. Ctrl+Enter follows the agent registry: CSI-u submits in Claude Code and inserts a newline in OpenCode; LF supplies the newline fallback for Codex, Goose, Grok and pi; CSI-u steers a busy turn in current ego. Uninstalled agents use documented newline fallbacks or conservative CSI-u. When the agent is awaiting input without native choices or suggested actions, it adds Yes/No quick-reply buttons. Current suggested actions take priority over these generic confirmations without clearing the Input state. Tab and Up/Down still reach a waiting terminal picker when no parsed choices exist, without importing picker text into a local answer draft. The composer input and Send button also have 44 px touch targets. After the session ends, the keybar and composer are disabled and the stale status badge is hidden
-- **CLI command widget:** agent-specific quick commands (e.g., `/compact` for Claude Code and `/status` for Codex) accessible via expandable button
+- **TerminalKeybar:** 44 px tall, horizontally scrollable row of `/`, Ctrl, Tab, Esc, arrow and Enter keys above the main input, with no visible scrollbar. Ctrl opens a menu for Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter; Ctrl+C and Ctrl+D are danger-coloured. A choice sends once and closes the menu; an outside tap or Escape dismisses without sending. Ctrl+Enter follows the agent registry: CSI-u submits in Claude Code and inserts a newline in OpenCode; LF supplies the newline fallback for Codex, Goose, Grok and pi; CSI-u steers a busy turn in current ego. Uninstalled agents use documented newline fallbacks or conservative CSI-u. When the agent is awaiting input without native choices or suggested actions, it adds Yes/No quick-reply buttons. On a dialog, each button moves to the row that means it, waits until the screen shows that row as selected, and then confirms it; when the rows cannot be read for certain, it types nothing and shows a message. A question without a dialog gets `y` or `n` and Enter. Current suggested actions take priority over these generic confirmations without clearing the Input state. Tab and Up/Down still reach a waiting terminal picker when no parsed choices exist, without importing picker text into a local answer draft. The composer input and Send button also have 44 px touch targets. After the session ends, the keybar and composer are disabled and the stale status badge is hidden
+- **CLI command widget:** agent-specific quick commands (e.g., `/compact` for Claude Code and `/status` for Codex) accessible via expandable button. While the agent waits for input, a command, an idea or a suggested action is sent as a reply, like the composer: an open dialog refuses it, the reason is shown and the text stays available
 - Text command input with 16px font (prevents iOS auto-zoom), `inputmode="text"`
 - **Offline retry queue:** `write_pty` calls that fail due to network disconnection are queued and retried when connectivity resumes
 - Back navigation to session list
@@ -2674,7 +2734,7 @@ Unsupported actions are hidden. Menus close on outside tap or Escape and use
 - ACP interaction pushes link to `/mobile?repo=…&session=…`, selecting the correct Chat conversation; answered requests and ordinary ACP activity do not push
 - Visible notifications use one tag per session, so a new question replaces only that session's earlier notification; generic alerts keep a separate shared tag
 - Delivery gate: push is sent when the desktop window is unfocused or macOS HID input has been idle for at least two minutes. An active desktop suppresses duplicate alerts; platforms without HID idle information retain the focus gate
-- **Silence subagent sounds and notifications** also suppresses question and completion pushes from parented sessions. Exit events retain their spawn parentage until the state accumulator applies them; parent and user-started sessions are unaffected.
+- **Silence subagent sounds and notifications** suppresses completion pushes from parented sessions. A child question reaches the user after its parent has had five minutes to answer, independently of this mute. Exit events retain their spawn parentage until the state accumulator applies them.
 - Question and completion pushes share one 30-second limit per session
 - ACP interaction pushes use the same 30-second limit for each conversation
 - A managed session's free-text mobile reply uses the atomic `session submit` path and retains the draft if the session rejects it. It can answer a confident question while queued automated messages stay parked. Numbered choices keep their key-input path. For Codex `request_user_input`, the session header opens the queued question; its title and options appear in the transient choice overlay, and numbered answers use one PTY key. The `Other` choice opens Codex notes for a typed answer. The control uses the existing header, preserving all terminal rows
@@ -2687,7 +2747,7 @@ Mobile terminal queued prompts have a **Hide** action beside the existing FIFO c
 
 ### 18.9 Notification Sounds
 - Choose a local WAV or Ogg Vorbis file per event in desktop [notification settings](user-guide/settings.md). Preview it with the play button. Playback lasts up to four seconds. Unusable files fall back to the built-in tone. Browser and mobile clients use tones only.
-- Session notification sounds play only while the Sessions list and PWA document are visible; session detail, Chat, Files, Progress, Activity, and Settings remain silent. Muted transitions are tracked without replay, and deferred completions recheck visibility and the host subagent-silence setting before playback. Parented sessions follow **Silence subagent sounds and notifications** without replaying muted transitions. Mobile startup loads the host notification snapshot before subscribing to settings refresh, so a fresh PWA respects the saved host preference.
+- Completion, rate-limit and error sounds play only while the Sessions list and PWA document are visible; question notices can sound on any visible phone screen. For these session transitions, session detail, Chat, Files, Progress, Activity, and Settings remain silent. Muted transitions are tracked without replay, and deferred completions recheck visibility and the host subagent-silence setting before playback. Parented sessions follow **Silence subagent sounds and notifications** without replaying muted transitions. Mobile startup loads the host notification snapshot before subscribing to settings refresh, so a fresh PWA respects the saved host preference.
 - Audio playback via Rust `rodio` crate (Tauri command `play_notification_sound`), replacing the previous Web Audio API approach
 - Eliminates AudioContext suspend issues on WebKit and works in headless/remote modes
 - Native tones end on an exact zero-amplitude sample and keep the output stream alive for a 100 ms silent tail, avoiding end-of-chime clicks when CoreAudio releases a short-lived stream
@@ -2864,12 +2924,11 @@ and their child processes may continue.
 
 ### 20.7 Frontend Bundle Splitting
 - Vite `manualChunks`: terminal, codemirror, diff-view, markdown as separate chunks
-- SettingsPanel, ActivityDashboard, HelpPanel lazy-loaded with `lazy()` + `Suspense`
+- SettingsPanel, HelpPanel lazy-loaded with `lazy()` + `Suspense`
 - PTY read buffer increased from 4KB to 64KB for natural batching
 
 ### 20.8 Conditional Timers
 - StatusBar 1s timer only active when merged PR countdown or rate limit is displayed
-- ActivityDashboard snapshot signal uses default equality check (no forced re-render every 10s)
 
 ### 20.9 Profiling Infrastructure
 - Scripts in `scripts/perf/`: IPC latency, PTY throughput, CPU recording, Tokio console, memory snapshots
@@ -3117,7 +3176,7 @@ and their child processes may continue.
   connection at a time: manual and automatic updates both show in-progress,
   and overlapping requests over IPC, HTTP, or MCP receive an error.
 
-- **Daemon version guidance** — Show the last `/health.build` version in every retained runtime state. A semantic version older than the client warns before authentication succeeds. Host refusals explain that an outdated daemon may be responsible and recommend installing the current `tuic-remote` and restarting the service. A bare 403 carries no version; without a prior health observation, the version stays unknown. Explicit disconnect clears the observation.
+- **Daemon version guidance** — Show the last `/health.build` version in every retained runtime state. A semantic version older than the client warns before authentication succeeds. Host refusals explain that an older version may be responsible and recommend updating TUICommander on that machine (the desktop app or `tuic-remote`) and restarting it. A bare 403 carries no version; without a prior health observation, the version stays unknown. Explicit disconnect clears the observation.
 
 ### 24.2 Storage
 - Connections persisted in `<config_dir>/connections.json`
@@ -3178,7 +3237,7 @@ and their child processes may continue.
 
 ---
 
-Remote host cards name DNS, refused connections, timeout, TLS, and authentication failures. A 403 Untrusted Host explains that the daemon rejected the host name and stops automatic connection retries until an explicit Connect attempt. The cause remains visible without a retry delay. Repeated identical failure states do not add warnings. When a short name cannot resolve, a matching running Tailscale peer supplies its advertised full DNS name. Retryable failures show the automatic retry delay; active attempts clear the previous failure.
+Remote host cards name DNS, refused connections, timeout, TLS, and authentication failures. A 403 Untrusted Host explains that the other machine rejected the host name and stops automatic connection retries until an explicit Connect attempt. The cause remains visible without a retry delay. Repeated identical failure states do not add warnings. When a short name cannot resolve, a matching running Tailscale peer supplies its advertised full DNS name. Retryable failures show the automatic retry delay; active attempts clear the previous failure.
 
 ## 25. Generators
 
@@ -3216,7 +3275,7 @@ agent over the Agent Client Protocol (v1). No frontend surface yet.
   answers them without freezing the connection, and listed so a client that was
   not running when they were asked still finds them
 - ego's own extensions: `_it.straus.ego/pause`, `_it.straus.ego/resume`, `_it.straus.ego/compact`, each gated
-  on the version ego advertised
+  on the version ego advertised. An agent without the last one compacts with the `/compact` command that it announces
 
 ### 26.2 Where it is reachable
 - Desktop: 23 `acp_*` Tauri commands (`docs/api/tauri-commands.md`)
@@ -3288,11 +3347,17 @@ The `secret` MCP tool opens a separate native form for requested sensitive
 fields and returns names/status only. Approved argv commands receive values in
 the child environment; pipe output is masked for exact and common encoded
 values, including wraps. User consent binds exact argv, names
-and directory. Values and templates live only until exit. One-time nonce links
+and directory. Form values live only until exit. One-time nonce links
 support browser entry on the existing application origin and transport. Use
 HTTPS for phone entry. TUIC inspection and capture calls are gated while a form
 is open; toasts and remote upstreams stay available. See
 [Private secret forms](user-guide/secrets.md) for limits and consent.
+
+### Vault
+
+**Settings > Vault** lists keys that agents use by name, with the last use. A private
+native window adds, replaces and deletes keys. Every agent on this machine can use a saved
+key without a question. Agents get names, never a value. See [Vault](user-guide/secrets.md#vault) (#3694-5446).
 
 Workflow safety includes owned check-tree teardown, credential-derived operator authority, and receipt-based plan completion that reopens after canonical ref movement.
 
@@ -3309,12 +3374,27 @@ live AI Chat peer. Explicit registration always has priority over that fallback.
 Any MCP-bound TUIC agent opts in with `telegram register`; one volatile
 registration replaces the previous agent with one native notice. It ends on
 MCP session end, PTY close, foreground-agent exit or daemon restart.
-Allowlisted private text arrives as native peer mail. Without an agent the bot
-replies "No agent is listening. Ask an agent in TUICommander to register for Telegram." and drops the text; strangers stay silent.
+Allowlisted private text arrives as native peer mail. With neither, the last
+agent that wrote to the phone receives the text, also after a restart. If that
+agent is gone, the bot says that it keeps the message (at most 100) and delivers
+it when the agent returns or another agent registers; strangers stay silent.
+When an agent ends with an unread message, the message goes to another agent in
+the same order, then to the coordinator of the ended agent, or is kept.
 The registered agent can stream concise activity, send exact replies and offer
-opaque buttons. Any live MCP-bound agent can send notifications without registering or taking inbound ownership. Non-owner sends carry server-derived `[session name] [alias: TUIC address]` on every chunk (terminal alias, or stable peer ID without a terminal), allow no buttons, and are limited to one send per 30 seconds per peer. Telegram Replies to that prefix reach the unique live exact-name sender; other replies and new messages use the inbound owner, then live AI Chat. Unavailable named targets retain their name, address, quoted original and reply in fallback mail; the bot names the receiving session, or the unavailable target when nobody can receive it. Proactive sends use one allowlisted destination. Only the polling
-cursor persists; live mint deployment remains pending. See
+opaque buttons. Any live MCP-bound agent can send notifications without registering or taking inbound ownership. Non-owner sends carry server-derived `[session name] [alias: TUIC address]` on every chunk (terminal alias, or stable peer ID without a terminal), allow no buttons, and are limited to one send per 30 seconds per peer. Telegram Replies to that prefix reach the unique live exact-name sender; other replies and new messages use the inbound owner, then live AI Chat. Unavailable named targets retain their name, address, quoted original and reply in fallback mail; the bot names the receiving session, or keeps the message and names the unavailable target when nobody can receive it. Proactive sends use one allowlisted destination. The polling
+cursor, the last sender and kept messages persist for ordinary agent mail; question-answer receipts persist separately. Live mint deployment remains pending. See
 [Telegram channel](design/telegram-channel.md).
+### Telegram question answers
+
+Bot question tickets accept up to eight short answer labels. When the user is
+away, their Telegram notices offer those labels as buttons; free-text tickets
+accept a reply to the same message. Explicit progress yes/no questions offer
+Yes and No. Stored per-message routing survives restart and several open
+questions. Answers use the existing ticket/progress commands exactly once;
+answered messages show the result without buttons. Repeated notices send a new message and clear the older buttons; one receipt keeps the newest message ID. The private-chat allowlist and destination stay unchanged.
+Native permissions, outside requests, secrets and UI confirmations receive no
+new Telegram buttons. Desktop and phone bot tickets keep the existing composer.
+
 ### Telegram Settings
 
 Mobile Settings does not offer Telegram setup.
@@ -3434,6 +3514,8 @@ Automation execution now reconciles task, PTY and progress completion evidence,
 retains bounded final output, and expires active runs at their persisted deadline.
 If stopping one run fails, it stays active while other runs still enforce their
 deadlines. Reconciliation reports the stop errors after processing those runs.
+A run whose Claude, Codex or ego agent reports an unavailable login stops at once and fails with a
+reason that names the saved profile (#3780-f90b).
 Blocked runs remain active; idle alone does not prove success. Rust restart required.
 
 Event-run details retain durable publication outcomes and exact pre-POST intent.
@@ -3455,8 +3537,10 @@ the prepared launch prompt, counting escaped stdout bytes before framing/marker.
 
 ### Automation runs view
 
-Desktop and phone Needs you notices show secondary last-success metadata with
-compact, individually named Retry and Dismiss actions. Dismiss hides only the
+Desktop and phone Needs you notices have compact, individually named Retry and
+Dismiss actions. A small × marks a dismissible row and becomes Dismiss on hover or
+keyboard focus without a change of row size; the phone keeps a × with a 44px touch
+area (#3807-3e4e). The desktop also shows the last success. Dismiss hides only the
 current attention state of the saved run; history and the automation remain.
 A changed run status or a later failed run can surface a new notice, and other
 open clients refresh after dismissal.
@@ -3696,6 +3780,12 @@ Force retry. Managed parents receive recovery entry/exit notices. MCP session
 
 Telegram Settings includes a newest-first, process-local log of the last 20 inbound/outbound events with safe outcomes and 60-character redacted previews. This memory-only log clears on restart and does not include draft refresh traffic.
 
+Managed ego recovery keeps retrying and receives supervisor stage `recovering`.
+After five minutes, the parent gets one report with the child identity, recovery
+start and latest provider error. Older numeric-only recovery snapshots remain
+accepted and explicitly identify an unavailable cause (#3671-caaa).
+
+
 ### Telegram request streaming (1959-162a)
 
 Telegram replies now use TUIC-driven receipt (👀), working (👨‍💻), waiting (🤔), answered (👍) and failed (👎) reactions. An ephemeral native draft shows Italian status lines or unapproved agent previews; it refreshes while work continues and the final reply replaces it. Acknowledgement of work requires inbox Read and a new recipient turn. PTY intent/activity and AI Chat assistant chunks share request correlation; finish remains authoritative after draft retirement. Telegram-mail-woken AI Chat turns automatically send their settled assistant text if finish has not answered. Queue and no-reply notices occur at ten minutes and sixty seconds after Read respectively. Restart keeps no request history. Phone rendering requires a live check after the backend restart.
@@ -3857,7 +3947,8 @@ Native story commits feed an optional read-only mdkb daemon projection under
 subject revision. Desktop and headless hosts compare ID/revision inventories on
 connection, retry unavailable daemons every 30 seconds, and retain deletion
 tombstones. Story mutations do not depend on daemon availability. Closed and
-archived stories stay searchable. No story file is written to the project;
+archived stories stay searchable. Projects without an mdkb store are skipped, so
+the sync never creates a `.mdkb` folder. No story file is written to the project;
 plans and the story mutation API are unchanged. See the native stories guide.
 
 ## Archived worktree retention
@@ -3954,7 +4045,7 @@ The Voice target picker includes attached AI Chat sessions, docked or detached. 
 
 Native Windows does not install or inject TUIC's external POSIX status hooks. Hook state returns `unsupported`, and hook/status setters reject changes before writing preferences or user hook files. Saved preferences and existing hooks remain intact. Settings hides these controls based on the owning backend response, including remote machines. External agents retain heuristic detection; ego keeps native PTY OSC signals and its separate ACP path.
 
-- Claude permission attention: native permission requests and permission notifications set waiting for input; matching tool outcomes and native dialog answers retract it. Ordinary idle notices remain idle, and unrelated tools preserve open dialogs.
+- Claude permission attention: native permission requests and permission notifications set waiting for input; matching tool outcomes, resolved native batches and native dialog answers retract it. Ordinary idle notices remain idle, and unrelated tools preserve open dialogs.
 
 Workflow rule controls use the existing Designer: independent duplicates retain template origin/version, discard restores the latest publication, review caps and exact Agent contracts are editable, and typed command/decision contracts are validated before publication. Plans and Stories offers explicit routing import and live/replay pin inspection.
 
@@ -3970,7 +4061,7 @@ AI Chat suggested replies record one accepted choice across viewers of the activ
 
 AI Chat requests open their exact card from **Needs you** or a phone notification and show the retained answer receipt once settled.
 
-On the phone, **Needs you** opens session questions and workflow approvals in their existing views and shows manual checks and Fabbrica items from the same attention snapshot as the sidebar. Use the full sidebar for PRs, reports, Active and Delivered, or to act on those read-only items.
+On the phone, **Needs you** is a label with a count in the top bar and takes no other space. A tap opens a sheet from the bottom: questions first, the oldest on top, then failures, then checks (#3777-1957). It opens session questions and workflow approvals in their existing views and shows manual checks and Fabbrica items from the same attention snapshot as the sidebar. Use the full sidebar for PRs, reports, Active and Delivered, or to act on those read-only items.
 
 Stories that wait for manual checks, unanswered workflow questions and Fabbrica items are listed under **Needs you** in the sidebar **Agents** section (see Sidebar › Agents section); Plans and Stories no longer has its own strip. A manual check opens its story, a workflow question opens Run history on its run. The activity bell shows history and system alerts, not live waiting items. An unreadable source hides its items without clearing them, and the section says which source it could not read. Activity Dashboard shows agent health (failures, input delivery stalls and host-owned stalled flags) alongside background activity.
 
@@ -4017,7 +4108,7 @@ host entries. These remain internal contracts, not executable authoring features
 
 ### Automatic story backend selection
 
-Plans and Stories identifies TUIC native or Wiz with automatic/explicit provenance, availability, version and reason. Passive Wiz markers select a globally user-approved installed connector; no per-repository command map is required. Generic stories folders do not select Wiz. Unapproved, changed or failed connectors remain visible and fail closed. Explicit bindings and existing records remain supported. Capabilities and provenance refresh with project and repository changes.
+Plans and Stories identifies TUIC native or Wiz with automatic/explicit provenance, availability, version and reason. Passive Wiz markers select a globally user-approved installed connector; no per-repository command map is required. Generic stories folders do not select Wiz. Unapproved, changed or failed connectors remain visible and fail closed, except that a project with a non-archived native plan stays native while no connector approval has ever been saved on this host. Explicit bindings and existing records remain supported. Capabilities and provenance refresh with project and repository changes.
 
 - Story backend discovery retains open native work before connector approval, exposes
   human native/automatic overrides, pins active-run selection across restarts, resolves
@@ -4093,6 +4184,35 @@ Bot tabs keep drafts, focus and transcript cards during refreshes and stop polli
 
 Inbox wakes share pause admission. Confirmed deletion drains the closed ACP journal, and child-stop includes live workers carrying the bot identity even after an intermediate parent exits. Unread/refusal metadata stays inside one binding projection so partial tool and message updates remain continuous.
 
+The bot Harness control offers ego, Codex ACP and Claude ACP using the same
+launch identities as AI Chat. Adapter launches keep literal argv/environment
+and receive the pinned engagement contract through ACP v2 `systemPrompt`;
+missing instruction-channel support refuses launch. Reconnects and workers
+retain the saved contract version. A saved Harness change moves the bot by itself, when
+its running turn ends: the bot keeps its identity, history and open tickets and continues
+in a new session of the selected program. If that program cannot start, the bot goes back to
+the previous program and session and shows the reason (#3809-5cb7).
+**Permissions** in the bot form is one setting per bot with the same four choices for ego,
+Codex and Claude: Ask, Auto-edit, Auto (reviewed) and Full access. TUIC sets it on every
+session, so the settings of the program do not change it (#3933-f50c).
+Auto (reviewed) bots on ego use the native-tool permission rule: proven session server identity,
+effective native calls with known retained input, no upstream calls (including native-looking
+prefixes) or permission changes. Malformed native inputs
+reach the unchanged execution validator and return a correction error before dispatch,
+not a human permission question. The saved mode is read on every request; ordinary
+sessions do not use the rule (#3971-e545). The selected Review and merge grant also covers
+the installed exact-head review publisher, including verification comments, without
+changing its project, workflow or head scope. Native tool discovery lists each action's
+required fields and alternatives compactly, including complete decoder requirements
+for automation, secret and messaging actions; plan creation names its required
+repo-relative source file (#3978-4f30).
+
+
+Direct user tasks use `agent action=spawn prompt="<task>"` without `work_item`;
+bot-launched children still receive Worker standing directives. Request references
+must identify an existing TUIC request (`R-<number>`), or spawn is refused before
+a worker, worktree or launch receipt is created.
+
 The Command Palette's Bots dialog exposes backend-owned ACP main sessions,
 restart/resume with saved launch configuration, idle/context-exhaustion rotation
 with an exact carried-text divider, retained binding provenance and a since-you-left
@@ -4117,7 +4237,10 @@ existing lifetime rather than adding a retention clock. Workers can read a recei
 
 Bot-attributed native questions stay visible with conversation panels closed.
 Workflow escalations and failed triggers use their existing backend records;
-trigger items keep reason, last success and the normal Retry action. Desktop,
+automation items keep the reason, saved failure time, last success and the normal Retry action,
+and separate a failed launch from a launched run that failed, timed out or waits. A story
+delivery that ends blocked, failed, expired or limited stays until a newer delivery, a finished
+story or Dismiss; any other run that ended this way stays until Dismiss. Desktop,
 phone and Telegram read one snapshot. Lost workers are reported without resume.
 
 ### Automation native targets (#3496-0bf7)
@@ -4133,8 +4256,12 @@ A plain question ticket returns immediately and its answer travels by normal
 user mail. It is not an ACP permission, an action gate or a grant. The ticket
 keeps its requesting bot/session, first answer and mail receipt ID in the shared
 database; desktop and phone use one answer command.
+A bot can explicitly settle its own ticket by ID after a chat answer; settlement keeps any existing answer and sends no reply mail.
+The Architect contract opens one ticket for each product decision it needs from the user;
+chat text alone creates no ticket (#3782-e6a2).
 
-Orchestrator cutover (#3494-04f2) records a registered repository set on the existing bot, refuses overlapping registered coordinators in either transition, and reuses native gate/lost/escalation conversation projections. No capacity scheduler is added.
+The Orchestrator covers all registered repositories and reuses native gate, lost-worker
+and escalation conversation projections. No capacity scheduler is added.
 
 Hand work by reference from branch, PR, failing CI, story and issue contexts, the command palette or `tuic hand`; unavailable targets show a reason. Open a receipt in the named bot tab or check its chip on the source worktree. Controls and notifications use the selected language. Completed receipts persist across turns. If a restart interrupts worker tracking, the receipt moves to **Needs you**.
 
@@ -4154,3 +4281,49 @@ missing, repeated or changed criteria are refused before a merge intent is recor
 ## Custom mods
 
 **Custom mods.** Add a local JavaScript or CSS file, review its changes, and approve it in the native dialog to load it without restarting. Manage mods in Settings → Manage plugins → Custom. See [Custom mods](custom-mods.md).
+
+### Shared account quota inventory
+
+The provider quota registry groups proven account identities once in Rust, retains source
+aliases and their independent access diagnostics, and keeps used-since-launch membership
+in memory. Coordinators and bots read the complete cached inventory through `agent quotas`
+and request one account source's current state with `agent quota_refresh`; HTTP and desktop
+use the same operations. Unused sources are discovered, not perpetually quota-polled.
+
+The popover defaults to **Used since launch**, with an explicit **All configured**
+segment and bounded **Check now** for unused rows. Account causes and observation
+age remain visible independently of quota numbers; the dashboard action names its
+actual terminal-specific destination.
+
+### Shared automation failure notices (#3714-1d4b)
+
+Dismissed, replaced and deleted-definition failures disappear from Needs you and
+the Inbox. Run history remains available.
+
+### Reliable question delivery
+
+Needs you keeps each unanswered Progress yes/no question and each current terminal question. One backend sweep owns the initial notice and up to six repeats (two minutes, then ten-minute intervals). It retries phone push when the user leaves the desktop, sends configured Telegram text without an agent registration, and escalates child questions after five minutes. The visible and queued desktop cards of a question go away when the question ends; the entry in the bell stays. Phone push registration is checked against the server before Settings shows Enabled. See [Question delivery](user-guide/bots.md#question-delivery).
+
+### Model and reasoning of a running bot
+
+The line below the message field of a bot shows its model and effort and opens the session
+settings window of AI Chat. A change is for the open session; **Set as default** keeps it over a
+new session and a restart. A bot on ego also has **Auto (most credit)**, which selects the model
+when a session opens. See [Bots](user-guide/bots.md#model-and-reasoning-of-a-running-bot)
+(#3935-0239).
+
+### Project-pinned bot delivery
+
+- A request can keep one delivery off GitHub with `start_delivery publish:false`,
+  without changing the standing grant. The choice survives resume; local target
+  integration stays unchanged. `delivery_runs include_policy:true` lets the bot
+  read its granted project's effective default with project identity before start
+  (#3969-6b46).
+
+Stories > Delivery workflow can allow the Orchestrator for one registered project
+and published revision. The user sees the exact commands and can withdraw the pin.
+A refused bot start opens one Needs you item that links to the story; allowing the
+revision closes it and wakes the bot. After you decline, ask again: the bot tries the
+delivery again and does not offer a direct worker instead (#3785-9fbd).
+Other trigger, automation, shell and worker-capability routes are not restricted
+by this permission. See [Bots](user-guide/bots.md#allow-the-orchestrator-to-start-story-delivery).

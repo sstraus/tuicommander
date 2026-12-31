@@ -1,20 +1,13 @@
-use crate::pty::spawn_reader_thread;
-use crate::{AppState, MAX_CONCURRENT_SESSIONS, PtySession};
+use crate::AppState;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use parking_lot::Mutex;
-use portable_pty::{CommandBuilder, PtySize};
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-#[cfg(feature = "desktop")]
-use tauri::Emitter;
 #[cfg(all(test, unix))]
 use tuic_ipc::paths::CanonicalPath as _;
-use uuid::Uuid;
 
 use super::guards::CallerAuthority;
 use super::types::*;
@@ -265,25 +258,6 @@ pub(super) async fn spawn_agent_session(
     if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
-    if state.session_maps.sessions.len() >= MAX_CONCURRENT_SESSIONS {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({"error": "Max concurrent sessions reached"})),
-        )
-            .into_response();
-    }
-
-    let prompt = match body.handoff.prompt(&body.prompt, None) {
-        Ok(prompt) => prompt,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error":error})),
-            )
-                .into_response();
-        }
-    };
-
     // Determine binary path
     let binary_path = if let Some(ref path) = body.binary_path {
         let p = std::path::Path::new(path);
@@ -358,246 +332,44 @@ pub(super) async fn spawn_agent_session(
         )
             .into_response();
     }
-    let session_id = Uuid::new_v4().to_string();
-    if let Err(error) = crate::agent_capabilities::save_root(&state.data_dir, &session_id) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":error})),
-        )
-            .into_response();
-    }
-
-    let attachment_dir =
-        match crate::attachments::prepare_session_directory(&state.data_dir, "pty", &session_id) {
-            Ok(directory) => directory,
-            Err(error) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": error})),
-                )
-                    .into_response();
-            }
-        };
-
-    let scoped_environment = match body
-        .scope
-        .as_deref()
-        .map(|scope| state.secrets.scope_environment(scope))
-        .transpose()
-    {
-        Ok(environment) => environment,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": error})),
-            )
-                .into_response();
-        }
-    };
-    let scoped_environment = Arc::new(scoped_environment);
-    let spawn_secrets = Arc::clone(&scoped_environment);
-    let spawn_binary_path = binary_path.clone();
-    let spawn_args = body.args.clone();
-    let spawn_prompt = prompt;
-    let spawn_model = body.model.clone();
-    let spawn_output_format = body.output_format.clone();
-    let spawn_print_mode = body.print_mode;
-    let spawn_cwd = body.cwd.clone();
-    let spawn_env = body.env.clone();
-    let spawn_state = Arc::clone(&state);
-    let spawn_session_id = session_id.clone();
-    let spawn_agent_type = body
-        .agent_type
-        .clone()
-        .unwrap_or_else(|| "claude".to_string());
-    let launch_receipt = Arc::new(Mutex::new(None));
-    let captured_receipt = Arc::clone(&launch_receipt);
-    let (pair, child) = match crate::pty::spawn_pty_pair_with_retry_async(
-        PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
+    use crate::launch_service::spawn::{SpawnError, SpawnOrigin, SpawnRequest};
+    let mut request = SpawnRequest::new(SpawnOrigin::OwnerHttp, body.prompt);
+    request.handoff = body.handoff;
+    request.binary_path = Some(binary_path);
+    request.agent_type = body.agent_type;
+    request.args = body.args;
+    request.model = body.model;
+    request.print_mode = body.print_mode.unwrap_or(false);
+    request.output_format = body.output_format;
+    request.cwd = body.cwd;
+    request.env = body.env;
+    request.scope = body.scope;
+    request.rows = rows;
+    request.cols = cols;
+    request.pty_description = None;
+    match crate::launch_service::spawn::spawn_agent(
+        state,
+        crate::launch_service::Authority::Caller {
+            owner: caller.is_owner(),
         },
-        move || {
-            let mut cmd = CommandBuilder::new(crate::windows_launch::resolve_launch_program(
-                &spawn_binary_path,
-                std::env::var_os("PATH").as_deref(),
-            ));
-            crate::pty::sanitize_pty_parent_env(&mut cmd);
-
-            let mut launch_args = Vec::new();
-            if let Some(ref args) = spawn_args {
-                launch_args.extend(args.iter().cloned());
-            } else {
-                if spawn_print_mode.unwrap_or(false) {
-                    launch_args.push("--print".to_string());
-                }
-                if let Some(ref format) = spawn_output_format {
-                    launch_args.push("--output-format".to_string());
-                    launch_args.push(format.clone());
-                }
-                if let Some(ref model) = spawn_model {
-                    launch_args.push("--model".to_string());
-                    launch_args.push(model.clone());
-                }
-                launch_args.push(spawn_prompt.clone());
-            }
-            crate::pty::apply_agent_screen_env(&mut cmd, &spawn_env);
-            let final_args = crate::agent_hook_launch::launch_args(
-                &spawn_agent_type,
-                &spawn_binary_path,
-                &launch_args,
-                &crate::config::config_dir(),
-                &attachment_dir,
-            );
-            crate::launch_instructions::apply_env(
-                &mut cmd,
-                &spawn_agent_type,
-                &launch_args,
-                &crate::config::config_dir(),
-            );
-            *captured_receipt.lock() = Some(crate::prompt_receipt::PromptReceipt::capture(
-                &spawn_prompt,
-                "TUIC HTTP agent spawn",
-                &final_args,
-                spawn_cwd.as_deref(),
-                false,
-            ));
-            for arg in final_args {
-                cmd.arg(arg);
-            }
-
-            for (key, value) in &spawn_env {
-                cmd.env(key, value);
-            }
-
-            if let Some(environment) = spawn_secrets.as_ref() {
-                environment.apply_to(&mut cmd);
-            }
-
-            crate::pty::bind_pty_identity(&spawn_state, &mut cmd, &spawn_session_id, None);
-
-            if let Some(ref cwd) = spawn_cwd {
-                cmd.cwd(crate::cli::expand_tilde(cwd));
-            }
-            cmd
-        },
+        request,
     )
     .await
     {
-        Ok(pair_and_child) => pair_and_child,
-        Err(e) => {
-            state.unbind_live_pty(&session_id);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e})),
-            )
-                .into_response();
+        Ok(child) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({"session_id":child.session_id})),
+        )
+            .into_response(),
+        Err(error) => {
+            let status = match error {
+                SpawnError::Capacity => StatusCode::TOO_MANY_REQUESTS,
+                SpawnError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(serde_json::json!({"error":error.to_string()}))).into_response()
         }
-    };
-
-    let writer = match pair.master.take_writer() {
-        Ok(w) => w,
-        Err(e) => {
-            state.unbind_live_pty(&session_id);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Failed to get PTY writer: {}", e)})),
-            )
-                .into_response();
-        }
-    };
-
-    let reader = match pair.master.try_clone_reader() {
-        Ok(r) => r,
-        Err(e) => {
-            state.unbind_live_pty(&session_id);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Failed to get PTY reader: {}", e)})),
-            )
-                .into_response();
-        }
-    };
-
-    if let Some(environment) = scoped_environment.as_ref() {
-        state.secrets.bind_scope(&session_id, environment);
     }
-    let paused = Arc::new(AtomicBool::new(false));
-    // Pre-set the session's agent type so the PTY reader's agent_active gate turns
-    // on immediately and intent/suggest protocol tokens are parsed from the first
-    // line of output. Seeded before registration because that is what publishes
-    // `session-created`.
-    let mut session_state = crate::state::SessionState {
-        spawn_root_role: crate::state::SpawnRootRole::DirectProgram,
-        ..Default::default()
-    };
-    if let Some(ref agent_type) = body.agent_type {
-        session_state.hook_instrumented = crate::pty::hook_instrumented_for(
-            &crate::config::load_agents_config(),
-            Some(agent_type.as_str()),
-        );
-        session_state.seed_configured_agent(Some(agent_type.clone()));
-    }
-    state
-        .session_maps
-        .session_states
-        .insert(session_id.clone(), session_state);
-
-    // Buffers, alias, metrics, grid watch and the session-created broadcast,
-    // sharing one helper with session::spawn_pty_session so the VT screen can only
-    // ever be built at the geometry the PTY was opened with.
-    crate::launch_service::session::register_pty_session(
-        &state,
-        &session_id,
-        PtySession {
-            launch_receipt: launch_receipt.lock().take(),
-            writer: Arc::new(Mutex::new(writer)),
-            master: pair.master,
-            _child: child,
-            paused: paused.clone(),
-            worktree: None,
-            initial_cwd: body.cwd.clone(),
-            cwd: body.cwd.clone(),
-            display_name: None,
-            display_name_is_custom: false,
-            display_name_from_spawn: false,
-            is_remote: true,
-            shell: binary_path.clone(),
-        },
-        rows,
-        cols,
-        body.agent_type.clone(),
-        None,
-        None,
-    );
-
-    crate::prompt_receipt::adopt_mcp_instructions(&state, &session_id);
-    #[cfg(feature = "desktop")]
-    let state_ref = state.clone();
-    spawn_reader_thread(reader, paused, session_id.clone(), state, None);
-
-    #[cfg(feature = "desktop")]
-    if let Some(app) = state_ref.app_handle.read().as_ref() {
-        crate::launch_service::session::emit_native_agent_session_created(
-            |event, payload| {
-                let _ = app.emit(event, payload);
-            },
-            &state_ref,
-            &session_id,
-            body.cwd.as_deref(),
-            body.agent_type.as_deref(),
-            None,
-            None,
-        );
-    }
-
-    (
-        StatusCode::CREATED,
-        Json(serde_json::json!({"session_id": session_id})),
-    )
-        .into_response()
 }
 
 #[cfg(test)]

@@ -47,6 +47,13 @@ pub type McpReply = Pin<Box<dyn Future<Output = Result<Value, McpBridgeError>> +
 
 /// Whatever serves the `tuicommander` MCP server to ego.
 pub trait McpBridgeHost: Send + Sync {
+    /// Observe retained mail for one attended ACP connection, regardless of
+    /// whether that agent uses MCP over ACP or the stdio bridge. The manager
+    /// stops the watcher when the connection settles.
+    fn watch_peer(&self, _peer_id: &str) -> Option<tokio::task::JoinHandle<()>> {
+        None
+    }
+
     /// Whether this peer has a live MCP connection subscribed to its inbox.
     fn has_inbox_subscriber(&self, peer_id: &str) -> bool;
 

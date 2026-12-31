@@ -32,7 +32,7 @@ struct SavedOperation {
 }
 
 impl WorkflowStore {
-    fn check_reusable_operation(
+    pub(super) fn check_reusable_operation(
         &self,
         project: &str,
         descriptor: &ActivityDescriptor,
@@ -154,9 +154,8 @@ impl WorkflowStore {
             .map_err(|e| format!("commit reusable operation: {e}"))
     }
 
-    /// Load an exact version for registration in a host-built project catalog.
-    /// Build one backend-owned project catalog. Register all verified rows before
-    /// resolving subflow targets, so dependency order is not lexicographic order.
+    /// Build the verified descriptor catalog without reading unrelated targets.
+    /// Publication and start resolve only their selected subflow closure.
     /// Host entries are never replaced, even by byte-identical stored entries.
     pub(crate) fn build_project_catalog(
         &self,
@@ -164,6 +163,20 @@ impl WorkflowStore {
         host_catalog: &WorkflowCatalog,
         registry: &HostRegistry<'_>,
     ) -> Result<WorkflowCatalog, String> {
+        let (catalog, operations) = self.load_project_catalog(project, host_catalog, registry)?;
+        let handlers = registry.available_handlers();
+        for descriptor in &operations {
+            catalog.resolve_pinned(&catalog.pin(&descriptor.id)?, &handlers)?;
+        }
+        Ok(catalog)
+    }
+
+    pub(super) fn load_project_catalog(
+        &self,
+        project: &str,
+        host_catalog: &WorkflowCatalog,
+        registry: &HostRegistry<'_>,
+    ) -> Result<(WorkflowCatalog, Vec<ActivityDescriptor>), String> {
         if !crate::fs::is_absolute_on_any_platform(project) || project.len() > 4096 {
             return Err("invalid reusable operation project".into());
         }
@@ -193,10 +206,7 @@ impl WorkflowStore {
             catalog.register(descriptor.clone())?;
             operations.push(descriptor);
         }
-        for descriptor in &operations {
-            self.check_reusable_operation(project, descriptor, &catalog, registry)?;
-        }
-        Ok(catalog)
+        Ok((catalog, operations))
     }
 }
 

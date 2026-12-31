@@ -23,7 +23,7 @@ const notFound = (id) => new RpcError(-32004, `not_found: ${id}`);
 const invalid = (message) => new RpcError(-32602, message);
 
 function load() {
-  if (!existsSync(storePath)) return { seq: 0, plans: [{ id: 'default', title: 'Default' }], stories: [] };
+  if (!existsSync(storePath)) return { plans: [{ id: 'default', title: 'Default' }], stories: [] };
   return JSON.parse(readFileSync(storePath, 'utf8'));
 }
 
@@ -33,11 +33,10 @@ function save(db) {
   renameSync(tmp, storePath);
 }
 
-// The version covers the content only, never the change sequence.
+// The version covers the stored content.
 function versioned(record) {
-  const { changed_seq: _seq, ...content } = record;
-  const version = createHash('sha256').update(JSON.stringify(content)).digest('hex');
-  return { ...content, version };
+  const version = createHash('sha256').update(JSON.stringify(record)).digest('hex');
+  return { ...record, version };
 }
 
 function findStory(db, id) {
@@ -47,8 +46,6 @@ function findStory(db, id) {
 }
 
 function touch(db, story) {
-  db.seq += 1;
-  story.changed_seq = db.seq;
   save(db);
   return versioned(story);
 }
@@ -88,7 +85,7 @@ const methods = {
   initialize({ protocol }) {
     if (protocol !== PROTOCOL) throw invalid(`protocol ${protocol} not supported`);
     const capabilities = Object.fromEntries(
-      ['list_plans', 'list_stories', 'get_story', 'create_story', 'apply', 'append_note', 'changes', ...OPS]
+      ['list_plans', 'list_stories', 'get_story', 'create_story', 'apply', 'append_note', ...OPS]
         .map((name) => [name, true]),
     );
     capabilities.set_fields_problem = true;
@@ -132,13 +129,7 @@ const methods = {
     story.notes.push({ at: new Date().toISOString(), text: String(text) });
     return touch(db, story);
   },
-  changes({ cursor }) {
-    const db = load();
-    const after = Number.parseInt(cursor ?? '', 10);
-    if (!Number.isInteger(after) || after > db.seq) return { rescan_required: true, cursor: String(db.seq) };
-    const changed = db.stories.filter((s) => (s.changed_seq ?? 0) > after).map((s) => s.id);
-    return { changed, cursor: String(db.seq) };
-  },
+
 };
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);

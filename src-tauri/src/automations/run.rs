@@ -116,8 +116,36 @@ pub(crate) enum TargetBinding {
     },
 }
 
+/// A persisted repair destination, assigned at the failing boundary, never from reason text.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunCause {
+    RunConfig,
+    Repository,
+    Schedule,
+    Precheck,
+    Duration,
+    Execution,
+}
+
+impl RunCause {
+    pub(crate) fn for_status(status: RunStatus) -> Option<Self> {
+        match status {
+            RunStatus::Failed | RunStatus::Interrupted | RunStatus::Unknown => {
+                Some(Self::Execution)
+            }
+            RunStatus::TimedOut => Some(Self::Duration),
+            RunStatus::SkippedPrecheck => Some(Self::Precheck),
+            RunStatus::SkippedExpired | RunStatus::SkippedMissed => Some(Self::Schedule),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct AutomationRun {
+    #[serde(default)]
+    pub cause_code: Option<RunCause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target_binding: Option<TargetBinding>,
     pub id: String,
@@ -151,9 +179,18 @@ pub struct AutomationRun {
     pub attention_dismissed_ms: Option<i64>,
 }
 
+impl AutomationRun {
+    /// Whether dispatch bound the run to its target. `started_ms` cannot tell: it is
+    /// saved before the workspace, precheck and launch steps.
+    pub(crate) fn launched(&self) -> bool {
+        self.session_id.is_some() || self.task_id.is_some() || self.target_binding.is_some()
+    }
+}
+
 /// Fields learned after reservation; terminal records reject later mutations.
 #[derive(Clone, Debug, Default)]
 pub struct RunDetails {
+    pub cause_code: Option<RunCause>,
     pub(crate) target_binding: Option<TargetBinding>,
     pub task_id: Option<String>,
     pub session_id: Option<String>,
@@ -207,13 +244,4 @@ impl SummaryWindow {
 pub struct RunSummary {
     pub total: u64,
     pub by_status: BTreeMap<RunStatus, u64>,
-}
-
-/// Compact actionable run projection for the Activity Dashboard.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct AutomationActivityAlert {
-    pub id: String,
-    pub name: String,
-    pub status: RunStatus,
-    pub at_ms: i64,
 }

@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { clientPlatform } from "../transport/clientPlatform";
 
 interface ChatTabs {
 	ids: string[];
@@ -12,7 +13,7 @@ const [byRoot, setByRoot] = createSignal<Record<string, ChatTabs>>({});
 
 function read(): Record<string, ChatTabs> {
 	try {
-		const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
+		const raw = JSON.parse(clientPlatform().storage.getItem(STORAGE_KEY) ?? "{}");
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
 		const valid: Record<string, ChatTabs> = {};
 		for (const [root, tabs] of Object.entries(raw)) {
@@ -51,7 +52,7 @@ function save(root: string, tabs: ChatTabs): void {
 	const next = { ...byRoot(), ...read(), [root]: { ...tabs, pinnedRepos, titles } };
 	setByRoot(next);
 	try {
-		localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+		clientPlatform().storage.setItem(STORAGE_KEY, JSON.stringify(next));
 	} catch {
 		// Keep the open document usable when storage is unavailable.
 	}
@@ -149,9 +150,5 @@ export const aiChatTabs = {
 	},
 };
 
-if (typeof window !== "undefined") {
-	aiChatTabs.refresh();
-	window.addEventListener("storage", (event) => {
-		if (event.key === STORAGE_KEY) aiChatTabs.refresh();
-	});
-}
+aiChatTabs.refresh();
+clientPlatform().onStorageChange(STORAGE_KEY, () => aiChatTabs.refresh());

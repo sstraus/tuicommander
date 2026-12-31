@@ -52,7 +52,7 @@ fn graph(d: &mut crate::workflows::neutral_publication::NeutralDefinition) {
         descriptor: DescriptorId {
             namespace: "native".into(),
             name: name.into(),
-            version: 1,
+            version: if name == "agent.worker" { 2 } else { 1 },
         },
         config: Default::default(),
         execution_policy: "native".into(),
@@ -301,7 +301,8 @@ async fn report(f: &Fixture, effect: &NeutralEffect, conflict: bool, project: &P
 
 // Catches: the last merge losing an earlier worker, generic conflict errors,
 // wrong owner correction, report-based lease release, duplicate effects after
-// restart, and unsafe or invisible terminal checkout cleanup.
+// restart, and unsafe or invisible terminal checkout cleanup. The detached case
+// also catches a worker checkout that starts from the HEAD of the main checkout.
 #[tokio::test]
 async fn worker_fanout_integrates_disjoint_changes_and_routes_conflicts() {
     // Catches: rejecting opaque owner labels despite never using them as paths.
@@ -321,16 +322,28 @@ async fn worker_fanout_integrates_disjoint_changes_and_routes_conflicts() {
         )
         .is_err()
     );
-    for (k, conflict) in [(1, false), (2, true)] {
+    for (k, conflict, detached) in [(1, false, true), (2, true, false)] {
         let mut f = Fixture::new();
         let _config = crate::config::set_config_dir_override(f.dir.path().join("config"));
-        let project = f.context.workspace_path().to_owned();
+        let main = f.context.workspace_path().to_owned();
+        let mut project = main.clone();
         git_output(&project, &["branch", "master"]).unwrap();
         for file in ["a.txt", "b.txt"] {
             std::fs::write(project.join(file), "seed\n").unwrap();
         }
         git_output(&project, &["add", "."]).unwrap();
         git_output(&project, &["commit", "-m", "conflict base"]).unwrap();
+        let main_head = clean_artifact(&main).unwrap().0;
+        if detached {
+            // The checkout that a factory prepares for a run, one commit ahead.
+            project = f.dir.path().join("run");
+            let run = project.to_string_lossy();
+            git_output(&main, &["worktree", "add", "--detach", &run, "HEAD"]).unwrap();
+            std::fs::write(project.join("run.txt"), "run\n").unwrap();
+            git_output(&project, &["add", "."]).unwrap();
+            git_output(&project, &["commit", "-m", "run base"]).unwrap();
+        }
+        let run_head = clean_artifact(&project).unwrap().0;
         f.context = super::super::NativeContext::capture(
             &f.state,
             super::super::NativeCaller::Owner,
@@ -338,9 +351,21 @@ async fn worker_fanout_integrates_disjoint_changes_and_routes_conflicts() {
             vec![],
         )
         .unwrap();
-        crate::config::save_agents_config(crate::config::AgentsConfig::default(), serde_json::from_value(json!({"launch_instructions":"", "agents":{"agy":{
-            "run_configs":[{"name":"fanout-fixture", "command":"/bin/sh", "args":["-c", "exec cat", "{prompt}"]}]
-        }}})).unwrap()).unwrap();
+        project = f.context.workspace_path().to_owned();
+        // Keep the worker PTY alive until report() sends as its registered peer.
+        let (command, args) = if cfg!(windows) {
+            ("cmd.exe", vec!["/D", "/K", "rem", "{prompt}"])
+        } else {
+            ("/bin/sh", vec!["-c", "exec cat", "{prompt}"])
+        };
+        crate::config::save_agents_config(
+            crate::config::AgentsConfig::default(),
+            serde_json::from_value(json!({"launch_instructions":"", "agents":{"agy":{
+                "run_configs":[{"name":"fanout-fixture", "command":command, "args":args}]
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
         let template = f.start_custom("worker.workspace", json!({"owner":"first"}), graph);
         let workflows =
             crate::workflows::WorkflowStore::open_at(&f.dir.path().join("fanout.sqlite3")).unwrap();
@@ -499,6 +524,13 @@ async fn worker_fanout_integrates_disjoint_changes_and_routes_conflicts() {
             store: f.owner.store.clone(),
         };
         let tip = clean_artifact(&project).unwrap();
+        if detached {
+            assert_eq!(clean_artifact(&main).unwrap().0, main_head);
+            assert!(
+                git_output(&project, &["symbolic-ref", "--quiet", "HEAD"]).is_err(),
+                "the run checkout stays detached"
+            );
+        }
         for effect in run
             .effects
             .values()
@@ -509,6 +541,18 @@ async fn worker_fanout_integrates_disjoint_changes_and_routes_conflicts() {
                 effect.observation.clone().unwrap(),
                 "allocation replay must not provision again"
             );
+            if detached {
+                let receipt = completed_receipt(effect).unwrap().1.clone();
+                let worker: Allocation = serde_json::from_value(receipt).unwrap();
+                // Each worker made one commit, so its parent is the start of the checkout.
+                let start = git_output(&project, &["rev-parse", &format!("{}^", worker.branch)]);
+                assert_eq!(start.unwrap(), worker.base);
+                git_output(
+                    &project,
+                    &["merge-base", "--is-ancestor", &run_head, &worker.base],
+                )
+                .expect("a worker checkout starts from the HEAD of the run checkout");
+            }
         }
         for effect in &merges {
             assert_eq!(

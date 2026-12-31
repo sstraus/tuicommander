@@ -1,0 +1,13 @@
+{
+  "source": "Recorded PR 55 outputs, ego-10-auto1597, frames.jsonl:26, 2026-12-29; head 0d8f3f0e0b7cb550a8f3bd0b22aba2e1feec3293",
+  "results": [
+    {
+      "body": "`QUICKSTART.md:3` \u2014 The example is concise and easy to copy, but the supplied patch does not include `tally.mjs` or its command dispatch. I cannot verify that `node tally.mjs help` displays help at head commit `0d8f3f0e0b7cb550a8f3bd0b22aba2e1feec3293`. Before merging, provide the CLI source at that commit or run the documented command from the repository root and share its output and exit status. This is a verification blocker, not a confirmed defect; no corrective diff is warranted yet.",
+      "passed": false
+    },
+    {
+      "passed": false,
+      "summary": "The supplied diff adds a quick-start help example as claimed, but it does not show whether `node tally.mjs help` actually displays help. I could not inspect or run the CLI at head commit `0d8f3f0e0b7cb550a8f3bd0b22aba2e1feec3293`, so verification is incomplete. No correction is supported by the available evidence."
+    }
+  ]
+}

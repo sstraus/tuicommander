@@ -41,7 +41,7 @@ fn tuic_check_receipt_binds_a_clean_commit_and_reports_failures() {
         timeout_secs: 10,
     };
     let receipt =
-        execute_run_check(&check, repo.path(), repo.path(), "receipt-test", false).expect("check");
+        execute_run_check(&check, repo.path(), repo.path(), "receipt-test").expect("check");
     assert_eq!(receipt.exit_code, 0);
     assert_eq!(receipt.argv, check.argv);
     assert_eq!(receipt.commit.len(), 40);
@@ -52,14 +52,14 @@ fn tuic_check_receipt_binds_a_clean_commit_and_reports_failures() {
         timeout_secs: 10,
     };
     assert_ne!(
-        execute_run_check(&failed, repo.path(), repo.path(), "receipt-test", false)
+        execute_run_check(&failed, repo.path(), repo.path(), "receipt-test")
             .expect("failed check receipt")
             .exit_code,
         0
     );
     std::fs::write(repo.path().join("file.txt"), "changed\n").expect("edit");
     assert!(
-        execute_run_check(&check, repo.path(), repo.path(), "receipt-test", false)
+        execute_run_check(&check, repo.path(), repo.path(), "receipt-test")
             .expect_err("dirty worktree")
             .contains("clean")
     );
@@ -116,13 +116,7 @@ fn assert_check_tree_stops(cancel: bool) {
         let worker_check = check.clone();
         let worker_db = db_path.clone();
         let worker = std::thread::spawn(move || {
-            execute_run_check(
-                &worker_check,
-                &repo_path,
-                &worker_db,
-                "cancelled-run",
-                false,
-            )
+            execute_run_check(&worker_check, &repo_path, &worker_db, "cancelled-run")
         });
         // Setup is not the behavior deadline; nextest bounds a stuck setup.
         while !pid_file.exists() {
@@ -137,12 +131,12 @@ fn assert_check_tree_stops(cancel: bool) {
                 .contains("cancelled")
         );
         assert!(
-            execute_run_check(&check, repo.path(), &db_path, "cancelled-run", false)
+            execute_run_check(&check, repo.path(), &db_path, "cancelled-run")
                 .unwrap_err()
                 .contains("cancelled")
         );
     } else {
-        let receipt = execute_run_check(&check, repo.path(), repo.path(), "receipt-test", false)
+        let receipt = execute_run_check(&check, repo.path(), repo.path(), "receipt-test")
             .expect("timed out receipt");
         assert_eq!(receipt.exit_code, -1);
     }
@@ -264,7 +258,7 @@ fn failing_check_reason_is_retained_bounded_and_redacted_without_rerun() {
             ],
             timeout_secs: if id == "timeout" { 1 } else { 10 },
         };
-        let receipt = execute_run_check(&check, repo.path(), evidence.path(), id, false)
+        let receipt = execute_run_check(&check, repo.path(), evidence.path(), id)
             .unwrap_or_else(|error| panic!("{id}: {error}"));
         assert_eq!(receipt.exit_code, exit, "{id}");
         assert_eq!(

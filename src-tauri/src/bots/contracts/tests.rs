@@ -43,7 +43,7 @@ fn changed_contract_updates_new_launch_without_rewriting_running_session() {
     let system_file = &system[1][1..];
     let original_file = std::fs::read_to_string(system_file).unwrap();
     assert!(original_file.contains("Exercise cross-repository judgment"));
-    // Catches an advertised Orchestrator mail address without role registration guidance.
+    // Catches missing guidance for the registration that the orchestrator tools need.
     assert!(original_file.contains("`agent action=register orchestrator=true`"));
     assert!(
         original_file
@@ -54,7 +54,7 @@ fn changed_contract_updates_new_launch_without_rewriting_running_session() {
     std::fs::create_dir_all(config.join("engagement-contracts")).unwrap();
     let override_path = config.join("engagement-contracts/orchestrator.md");
     let revised = include_str!("../../../engagement-contracts/orchestrator-contract.md")
-        .replace("revision 2", "revision 3")
+        .replace("revision 21", "revision 22")
         .replace(
             "Exercise cross-repository judgment",
             "Use revised cross-repository judgment",

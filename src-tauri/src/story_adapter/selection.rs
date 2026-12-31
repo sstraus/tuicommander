@@ -155,19 +155,26 @@ fn repository_owned(path: &Path, project: &Path) -> bool {
     path.starts_with(project) || path.starts_with(store_root(project))
 }
 
-fn stories_directory(project: &Path, config: &Path) -> PathBuf {
-    let setting = json(&project.join(".claude/settings.local.json"))
+fn project_stories_directory(project: &Path) -> Option<String> {
+    json(&project.join(".claude/settings.local.json"))
         .ok()
         .and_then(|v| v["wiz"]["storiesDirectory"].as_str().map(str::to_owned))
+}
+
+fn valid_stories_directory(setting: &str) -> bool {
+    !crate::fs::is_absolute_on_any_platform(setting)
+        && !setting.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn stories_directory(project: &Path, config: &Path) -> PathBuf {
+    let setting = project_stories_directory(project)
         .or_else(|| {
             json(&config.join("settings.json"))
                 .ok()
                 .and_then(|v| v["wiz"]["storiesDirectory"].as_str().map(str::to_owned))
         })
         .unwrap_or_else(|| "stories".into());
-    if crate::fs::is_absolute_on_any_platform(&setting)
-        || setting.split(['/', '\\']).any(|part| part == "..")
-    {
+    if !valid_stories_directory(&setting) {
         return "stories".into();
     }
     setting.into()
@@ -184,16 +191,20 @@ fn story_filename(name: &str) -> bool {
 
 fn detected(project: &Path, config: &Path) -> bool {
     let root = store_root(project);
-    if project.join(".wiz").is_dir() || root.join(".wiz").is_dir() {
+    if project_stories_directory(&root).is_some_and(|setting| valid_stories_directory(&setting)) {
         return true;
     }
     let directory = root.join(stories_directory(&root, config));
-    std::fs::read_dir(directory).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_file())
-                && story_filename(&entry.file_name().to_string_lossy())
+    [directory.clone(), directory.join("archive")]
+        .into_iter()
+        .any(|directory| {
+            std::fs::read_dir(directory).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.file_type().is_ok_and(|kind| kind.is_file())
+                        && story_filename(&entry.file_name().to_string_lossy())
+                })
+            })
         })
-    })
 }
 
 pub(crate) fn automatic(
@@ -286,13 +297,41 @@ fn resolve_detected(
             args: vec![entry.to_string_lossy().into_owned()],
         }))
     })();
-    match result {
-        Ok(command) => Ok((status, command)),
+    let command = match result {
+        Ok(command) => command,
         Err(error) => {
             status.unavailable(error);
-            Ok((status, None))
+            None
+        }
+    };
+    if !force && command.is_none() && !settings.join(APPROVAL_FILE).exists() {
+        // Native reads only: backend/trait lookups here would re-enter selection
+        // or start the connector before the human has approved it.
+        let has_native_plan = crate::stories::StoryStore::open()
+            .and_then(|store| store.list_plans(&project.to_string_lossy()))
+            .map(|plans| !plans.is_empty())
+            .map_err(|error| {
+                format!("Cannot read native stories during connector detection: {error}")
+            })?;
+        if has_native_plan {
+            let mut native = BackendStatus::native(false);
+            if status.generation.is_some() {
+                native.label = "TUIC native · Wiz detected, awaiting your approval".into();
+                native.reason = "Wiz connector detected; awaiting your approval. Native plans remain available.".into();
+            } else {
+                native.label = "TUIC native · Wiz detected".into();
+                native.reason = format!(
+                    "{}. Native plans remain available.",
+                    status.error.as_deref().unwrap_or(&status.reason)
+                );
+            }
+            native.installation = status.installation;
+            native.version = status.version;
+            native.generation = status.generation;
+            return Ok((native, None));
         }
     }
+    Ok((status, command))
 }
 
 // Runtime location is process identity, not durable approval identity. It is

@@ -1,12 +1,12 @@
 import { type Accessor, createEffect, on, onCleanup } from "solid-js";
 import { notificationManager } from "../notifications";
 import { notificationsStore } from "../stores/notifications";
+import { subscribeEvents } from "../transport";
 import type { SessionInfo } from "./useSessions";
 
 const SOUND_KEY = "tuic-mobile-sounds";
 
 interface PrevState {
-	awaiting: boolean;
 	rateLimited: boolean;
 	error: string | undefined;
 	completion: number;
@@ -32,6 +32,21 @@ export function useMobileNotifications(sessions: Accessor<SessionInfo[]>, isSess
 		disposed = true;
 		stopRemoteSync?.();
 	});
+	const notices = subscribeEvents({
+		"mcp-toast": (payload) => {
+			const notice = payload as { title?: string; sound?: string };
+			if (
+				notice.title === "Needs you" &&
+				notice.sound === "question" &&
+				document.visibilityState === "visible" &&
+				localStorage.getItem(SOUND_KEY) !== "false"
+			)
+				void notificationManager.playQuestion();
+		},
+	});
+	onCleanup(() => {
+		void notices.then((release) => release());
+	});
 	const isSilenced = (session: SessionInfo) =>
 		!!session.parent_session && notificationsStore.state.config.silence_remote_completions;
 	const prevStates = new Map<string, PrevState>();
@@ -47,17 +62,12 @@ export function useMobileNotifications(sessions: Accessor<SessionInfo[]>, isSess
 
 				const prev = prevStates.get(s.session_id);
 				const now: PrevState = {
-					awaiting: state.awaiting_input,
 					rateLimited: state.rate_limited,
 					error: state.last_error,
 					completion: state.completion?.sequence ?? 0,
 				};
 
 				if (prev && audible && !isSilenced(s)) {
-					// Question: wasn't awaiting, now is
-					if (!prev.awaiting && now.awaiting) {
-						notificationManager.playQuestion();
-					}
 					// Rate limited: wasn't, now is
 					if (!prev.rateLimited && now.rateLimited) {
 						notificationManager.playWarning();

@@ -1,12 +1,13 @@
-import { type Component, createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { type Component, createEffect, createMemo, createSignal, Show } from "solid-js";
 import { invoke } from "../../invoke";
 import { ChoicePromptOverlay } from "../../mobile/components/ChoicePromptOverlay";
+import { createDialogGuard } from "../../mobile/utils/dialogGuard";
 import { appLogger } from "../../stores/appLogger";
 import { chatViewAvailability, chatViewStore } from "../../stores/chatView";
 import { settingsStore } from "../../stores/settings";
 import { terminalsStore } from "../../stores/terminals";
 import { openFileLinkHere, resolveFileLink } from "../../utils/openFileLink";
-import { sendNativeChoice } from "../../utils/sendNativeChoice";
+import { CHOICE_CHANGED, sendNativeChoice } from "../../utils/sendNativeChoice";
 import { terminalActivityOf } from "../../utils/terminalActivityOf";
 import { isWorkingActivity } from "../../utils/terminalVisualState";
 import type { TranscriptSearchRef } from "../AIChatPanel/Transcript";
@@ -27,10 +28,6 @@ export const TerminalChatView: Component<{
 	onSearchRef?: (ref: TranscriptSearchRef | undefined) => void;
 	onRegisterScrollToBottom?: (jump: (() => void) | undefined) => void;
 }> = (props) => {
-	let disposed = false;
-	onCleanup(() => {
-		disposed = true;
-	});
 	const term = () => terminalsStore.get(props.terminalId);
 	const bound = () =>
 		term()?.sessionId === props.sessionId &&
@@ -53,6 +50,7 @@ export const TerminalChatView: Component<{
 	const signature = createMemo(() =>
 		JSON.stringify([
 			props.sessionId,
+			prompt()?.dialog_id,
 			prompt()?.title,
 			prompt()?.selection_mode,
 			prompt()?.dismiss_key,
@@ -63,6 +61,7 @@ export const TerminalChatView: Component<{
 			]),
 		]),
 	);
+	const dialog = createDialogGuard(prompt);
 	const [sending, setSending] = createSignal(false);
 	const [error, setError] = createSignal<string | null>(null);
 	createEffect(() => {
@@ -73,30 +72,21 @@ export const TerminalChatView: Component<{
 	async function select(key: string) {
 		const question = prompt();
 		if (!question || sending()) return;
+		if (dialog.stale()) {
+			setError(CHOICE_CHANGED);
+			return;
+		}
 		const sessionId = props.sessionId;
 		const owner = signature();
 		const agent = term()?.agentType;
-		const agentSession = term()?.agentSessionId;
-		const exactSession = term()?.exactAgentSessionId;
 		setSending(true);
 		try {
-			const write = async (data: string) => {
-				// Every continuation remains on its original live PTY and dialog. Never
-				// retarget an answer after terminal replacement or transcript fallback.
-				if (
-					disposed ||
-					!bound() ||
-					props.sessionId !== sessionId ||
-					signature() !== owner ||
-					term()?.agentType !== agent ||
-					term()?.agentSessionId !== agentSession ||
-					term()?.exactAgentSessionId !== exactSession
-				)
-					throw new Error("The native question changed; answer the current prompt instead.");
-				await invoke<void>("write_pty", { sessionId, data });
-			};
-			await sendNativeChoice(write, question, agent, key, () => terminalsStore.setViewMode(props.terminalId, "cli"));
-			if (signature() === owner && question.selection_mode === "navigate-only" && key !== "↵") setSending(false);
+			const write = (parts: string[], expectedChoiceSignature?: string) =>
+				invoke<void>("write_pty_parts", { sessionId, parts, expectedChoiceSignature });
+			const staysOpen = await sendNativeChoice(write, question, agent, key, () =>
+				terminalsStore.setViewMode(props.terminalId, "cli"),
+			);
+			if (signature() === owner && staysOpen) setSending(false);
 		} catch (err) {
 			if (signature() === owner) {
 				setSending(false);
@@ -149,7 +139,8 @@ export const TerminalChatView: Component<{
 						when={prompt()}
 						fallback={
 							<div class={s.fallbackBanner}>
-								{term()?.questionText}
+								{term()?.questionText?.trim() ||
+									"The agent is waiting for your answer. Open the CLI to read the prompt."}
 								<Button
 									variant="ghost"
 									type="button"
@@ -160,7 +151,15 @@ export const TerminalChatView: Component<{
 							</div>
 						}
 					>
-						{(question) => <ChoicePromptOverlay prompt={question()} embedded disabled={sending()} onSelect={select} />}
+						{(question) => (
+							<ChoicePromptOverlay
+								prompt={question()}
+								embedded
+								disabled={sending()}
+								onPress={dialog.press}
+								onSelect={select}
+							/>
+						)}
 					</Show>
 					<Show when={error()}>
 						<div role="alert" class={s.fallbackBanner}>

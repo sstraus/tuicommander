@@ -81,7 +81,7 @@ fn replacement_and_removal_update_form_masking() {
 async fn username_child_environment_remains_injected_without_output_masking() {
     let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
     let argv = vec![
-        tuic_ipc::paths::canonical_path(std::env::current_exe().unwrap())
+        tuic_ipc::paths::canonicalize_verbatim(std::env::current_exe().unwrap())
             .unwrap()
             .to_string_lossy()
             .into_owned(),
@@ -90,7 +90,8 @@ async fn username_child_environment_remains_injected_without_output_masking() {
         "--ignored".into(),
         "--nocapture".into(),
     ];
-    let cwd = tuic_ipc::paths::canonical_path(crate::test_support::test_temp_root()).unwrap();
+    let cwd =
+        tuic_ipc::paths::canonicalize_verbatim(crate::test_support::test_temp_root()).unwrap();
     let form = state
         .secrets
         .open(
@@ -136,6 +137,8 @@ async fn username_child_environment_remains_injected_without_output_masking() {
         &serde_json::json!({
             "action": "run", "names": ["TUIC_SECRET_FIXTURE"], "argv": argv, "cwd": cwd,
         }),
+        None,
+        true,
     )
     .await;
     assert_eq!(result["exit_code"], 0);

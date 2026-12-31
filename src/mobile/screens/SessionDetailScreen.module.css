@@ -40,12 +40,18 @@ button[data-control-layout="row"].headerInfo {
   cursor: pointer;
 }
 
+button[data-control-layout="row"].headerInfo:disabled { cursor: default; }
+
 .agentName {
   composes: ellipsis from "../mobileText.module.css";
   font-size: 15px;
   font-weight: 600;
   color: var(--fg-primary);
 }
+
+.nameRow { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
+
+.headerCrew { display: inline-flex; align-items: center; gap: 2px; vertical-align: middle; }
 
 .project {
   composes: ellipsis from "../mobileText.module.css";
@@ -74,11 +80,20 @@ button[data-control-layout="row"].headerInfo {
   background: var(--fg-muted);
 }
 
+.stateDot[data-state="working"],
 .stateDot[data-state="busy"],
 .stateDot[data-state="background"] { background: var(--activity); }
 .stateDot[data-state="idle"] { background: #4dbc80; }
+.stateDot[data-state="waiting"],
 .stateDot[data-state="question"] { background: #eabf53; }
 .stateDot[data-state="error"] { background: var(--accent-red, #f44747); }
+
+.headerStateDot {
+  composes: stateDot;
+  position: static;
+  flex-shrink: 0;
+}
+
 
 .headerAction { position: relative; color: var(--fg-primary); }
 
@@ -139,7 +154,7 @@ button[data-control-layout="row"].headerInfo {
   text-align: left;
 }
 
-.overflow button { justify-content: space-between; text-align: left; }
+.overflow > button { justify-content: space-between; text-align: left; }
 .overflow button:active { background: var(--bg-highlight); }
 .overflowInfo { color: var(--fg-muted); }
 .overflow .dangerAction { color: var(--accent-red, #f44747); }
@@ -181,7 +196,7 @@ button[data-control-layout="row"].headerInfo {
 
 .outputArea {
   position: relative;
-  flex: 1;
+  flex: 1 1 0px;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -229,7 +244,8 @@ button[data-control-layout="row"].headerInfo {
 .markdownSection { display: flex; flex-direction: column; border-block: 1px solid var(--border); }
 .markdownHeading, .markdownStatus { padding: 8px 12px; color: var(--fg-muted); font-size: 12px; }
 .markdownHeading { font-weight: 600; }
-button[data-control-layout="row"].markdownEntry { display: flex; width: 100%; min-height: 44px; padding: 8px 12px; border: 0; background: transparent; color: var(--fg-primary); text-align: left; font: inherit; cursor: pointer; flex-direction: column; align-items: stretch; justify-content: center; gap: 4px; }
+.markdownRow { display: flex; align-items: center; padding-right: 6px; }
+button[data-control-layout="row"].markdownEntry { display: flex; flex: 1; min-width: 0; min-height: 44px; padding: 8px 12px; border: 0; background: transparent; color: var(--fg-primary); text-align: left; font: inherit; cursor: pointer; flex-direction: column; align-items: stretch; justify-content: center; gap: 4px; }
 .markdownEntry span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .markdownPath { color: var(--fg-muted); font-size: 11px; }
 
@@ -248,6 +264,14 @@ button[data-control-layout="row"].markdownEntry { display: flex; width: 100%; mi
   flex-direction: column;
   gap: 1px;
   flex-shrink: 0;
+}
+
+.voiceNotice {
+  padding: 4px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--fg-secondary);
+  font-size: var(--font-sm);
 }
 
 .controls > :last-child {

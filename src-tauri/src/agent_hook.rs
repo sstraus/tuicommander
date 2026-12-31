@@ -202,10 +202,11 @@ pub(crate) fn claude_hook_map_on(t: &HookTransport) -> Vec<HookEntry> {
         ("Notification", "permission_prompt", claude_hook(t, None)),
         ("PostToolUse", "", claude_hook(t, None)),
         ("PostToolUseFailure", "", claude_hook(t, None)),
+        ("PostToolBatch", "", claude_hook(t, None)),
         ("Elicitation", "", claude_hook(t, Some("awaiting"))),
         ("ElicitationResult", "", claude_hook(t, Some("busy"))),
-        ("Stop", "", state_hook(t, "idle")),
-        ("StopFailure", "", state_hook(t, "idle")),
+        ("Stop", "", claude_hook(t, Some("idle"))),
+        ("StopFailure", "", claude_hook(t, Some("idle"))),
         ("SessionEnd", "", state_hook(t, "idle")),
     ]
 }

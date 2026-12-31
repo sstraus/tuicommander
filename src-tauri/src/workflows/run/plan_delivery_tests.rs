@@ -1,10 +1,9 @@
 //! Plan and story delivery through the public start, the production script
 //! adapter and real Git. Only the agent commands are local test programs.
-use super::native_host::NativeHost;
 use super::native_test_support::Fixture;
 use super::neutral_execution::{NeutralExecution, NeutralStatus};
 use super::neutral_runtime::NeutralHost;
-use super::plan_delivery::{Commands, install, story_input};
+use super::plan_delivery::{Commands, Settings, install, story_input};
 use super::runtime::RuntimeOwner;
 use super::{NativeCaller, NativeContext, check::git_output};
 use crate::stories::{NewPlan, NewStory, StoryOrigin, StoryStore};
@@ -17,6 +16,7 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::sync::Notify;
 
 /// Writes feature.txt: "fixed" once the prompt carries correction findings
@@ -87,7 +87,12 @@ fn install_with(f: &Fixture, project: &str, commands: &Commands) {
         &installed,
         &registry,
         context.as_ref(),
-        commands,
+        Settings {
+            commands,
+            target: None,
+            publish: false,
+        },
+        true,
     )
     .unwrap();
 }
@@ -97,6 +102,10 @@ fn start(state: &Arc<crate::state::AppState>, project: &str, story: &str, key: &
         state,
         project,
         NeutralAction::StartDelivery {
+            publish: None,
+            pull_request: None,
+            target_branch: None,
+            verify_command: None,
             story: story.into(),
             key: key.into(),
         },
@@ -157,9 +166,10 @@ fn desktop_plan_delivery_resources_match_the_embedded_scripts() {
         serde_json::from_str(&std::fs::read_to_string(crate_root.join("tauri.conf.json")).unwrap())
             .unwrap();
     let resources = config["bundle"]["resources"].as_array().unwrap();
-    let operations = super::plan_delivery::operations("/project").unwrap();
+    let mut operations = super::plan_delivery::operations("/project").unwrap();
     assert_eq!(operations.len(), 4);
-    for name in ["implement", "verify", "review", "deliver"] {
+    operations.push(super::delivery_merge::operation("/project").unwrap());
+    for name in ["implement", "verify", "review", "deliver", "merge"] {
         let descriptor = operations.iter().find(|op| op.id.name == name).unwrap();
         assert_eq!(descriptor.id.version, 1);
         let path = format!("resources/workflow-scripts/plan-delivery/{name}.py");
@@ -175,128 +185,6 @@ fn desktop_plan_delivery_resources_match_the_embedded_scripts() {
     }
 }
 
-// Catches: upgrading the root install to a later saved operation just because
-// its name matches. A fresh start (no previous request) must run the existing
-// publication with its pinned bytes, not the poison in a later version.
-#[tokio::test]
-async fn published_delivery_still_executes_its_pin_after_a_conflicting_later_version_is_saved() {
-    let config = scratch_config();
-    let _guard = crate::config::set_config_dir_override(config.path().into());
-    let (f, project) = setup();
-    f.state.workflow_runtime.attach_owner(f.owner.clone());
-    let path = f.context.workspace_path().to_owned();
-    let log = f.dir.path().join("implement.log");
-    install_with(&f, &project, &commands(&log, true));
-    let store = WorkflowStore::open().unwrap();
-    let installed = f.host.catalog(&project).unwrap();
-    let registry = f.host.registry();
-    let catalog = store
-        .build_project_catalog(&project, &installed, &registry)
-        .unwrap();
-    let original = store.list_neutral_drafts(&project).unwrap().pop().unwrap();
-    let mut conflicting = super::plan_delivery::operations(&project)
-        .unwrap()
-        .into_iter()
-        .find(|op| op.id.name == "deliver")
-        .unwrap();
-    let v1 = conflicting.id.clone();
-    assert_eq!(catalog.get(&v1), Some(&conflicting));
-    let pinned = catalog.pin(&v1).unwrap();
-    conflicting.id.version = 2;
-    let Some(ReusableTarget::Script {
-        invocation: Invocation::Shell { script, .. },
-    }) = &mut conflicting.target
-    else {
-        panic!("deliver must use a pinned shell invocation");
-    };
-    *script = "raise SystemExit('wrong script version')\n".into();
-    let v2 = conflicting.id.clone();
-    store
-        .save_reusable_operation(&project, 1, conflicting, &catalog, &registry)
-        .unwrap();
-    drop(store);
-
-    let before = commit_count(&path);
-    let story = story(&project);
-    let run = settled(&f.owner, &start(&f.state, &project, &story, "v1-upgrade")).await;
-    assert!(delivered(&run), "{:?}", run.status);
-    assert_eq!(calls(&log), 1);
-    assert_eq!(commit_count(&path), before + 1);
-    assert!(
-        run.effects
-            .values()
-            .any(|effect| effect.invocation.descriptor.id == v1)
-    );
-    let store = WorkflowStore::open().unwrap();
-    let catalog = store
-        .build_project_catalog(&project, &installed, &registry)
-        .unwrap();
-    assert_eq!(catalog.pin(&v1).unwrap(), pinned);
-    assert_ne!(catalog.pin(&v2).unwrap().sha256, pinned.sha256);
-    assert_eq!(
-        store.get_neutral_draft(&project, &original.id).unwrap(),
-        original
-    );
-}
-
-// Catches: delivery past a failed gate. A failed verification must run the
-// implementer again with the findings, and only a passing attempt commits.
-#[tokio::test]
-async fn failed_verification_loops_to_correction_before_one_delivery() {
-    let config = scratch_config();
-    let _guard = crate::config::set_config_dir_override(config.path().into());
-    let (f, project) = setup();
-    f.state.workflow_runtime.attach_owner(f.owner.clone());
-    let path = f.context.workspace_path().to_owned();
-    let log = f.dir.path().join("implement.log");
-    install_with(&f, &project, &commands(&log, false));
-    let story = story(&project);
-    let before = commit_count(&path);
-    let run = settled(&f.owner, &start(&f.state, &project, &story, "first")).await;
-    assert!(delivered(&run), "{:?}", run.status);
-    assert_eq!(calls(&log), 2, "the failed attempt was corrected once");
-    assert_eq!(commit_count(&path), before + 1);
-    assert_eq!(
-        git_output(&path, &["show", "HEAD:feature.txt"]).unwrap(),
-        "fixed"
-    );
-    let runs = neutral_action(
-        &f.state,
-        &project,
-        NeutralAction::DeliveryRuns { story },
-        Some(NativeCaller::Owner),
-    )
-    .unwrap();
-    let runs = serde_json::to_value(runs).unwrap();
-    assert_eq!(runs["value"][0]["run_id"], json!(run.run.id));
-    assert_eq!(runs["value"][0]["key"], json!("first"));
-}
-
-// Catches: the deliver step sweeping unrelated files (git add -A): an
-// untracked file that existed before the run must stay out of the commit.
-#[tokio::test]
-async fn untracked_file_present_before_the_run_stays_out_of_the_delivered_commit() {
-    let config = scratch_config();
-    let _guard = crate::config::set_config_dir_override(config.path().into());
-    let (f, project) = setup();
-    f.state.workflow_runtime.attach_owner(f.owner.clone());
-    let path = f.context.workspace_path().to_owned();
-    let log = f.dir.path().join("implement.log");
-    install_with(&f, &project, &commands(&log, false));
-    let story = story(&project);
-    std::fs::write(path.join("local-notes.txt"), "not part of the story").unwrap();
-    let run = settled(&f.owner, &start(&f.state, &project, &story, "untracked")).await;
-    assert!(delivered(&run), "{:?}", run.status);
-    let committed = git_output(&path, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
-    assert_eq!(committed.trim(), "feature.txt");
-    assert_eq!(
-        git_output(&path, &["status", "--porcelain"])
-            .unwrap()
-            .trim(),
-        "?? local-notes.txt"
-    );
-}
-
 // Catches: delivery past a failed gate when the correction budget runs out:
 // an exhausted loop must end blocked with no commit at all.
 #[tokio::test]
@@ -308,7 +196,7 @@ async fn verification_that_never_passes_ends_blocked_without_a_commit() {
     let path = f.context.workspace_path().to_owned();
     let log = f.dir.path().join("implement.log");
     let mut never = commands(&log, false);
-    never.verify = python("import sys\nsys.exit(1)\n", &[]);
+    never.verify = python("import sys\nprint('1 test failed')\nsys.exit(1)\n", &[]);
     install_with(&f, &project, &never);
     let story = story(&project);
     let before = commit_count(&path);
@@ -319,6 +207,10 @@ async fn verification_that_never_passes_ends_blocked_without_a_commit() {
             outcome: "blocked".into()
         }
     );
+    assert_eq!(
+        super::delivery_checkout::stop_reason(&run).as_deref(),
+        Some("The tests did not pass: 1 test failed")
+    );
     assert_eq!(calls(&log), 3, "every attempt of the bounded loop ran");
     assert_eq!(commit_count(&path), before);
     assert!(
@@ -328,7 +220,110 @@ async fn verification_that_never_passes_ends_blocked_without_a_commit() {
     );
 }
 
+// Catches: a blocked delivery that only the bot conversation reports, an item
+// that a dismissal, a newer delivery or a finished story leaves open, and an
+// item for a delivered or cancelled run.
+#[tokio::test]
+async fn blocked_delivery_opens_one_item_until_it_is_dismissed_replaced_or_done() {
+    use crate::stories::{StoryCommand, StoryStatus};
+    let config = scratch_config();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let (f, project) = setup();
+    f.state.workflow_runtime.attach_owner(f.owner.clone());
+    let path = f.context.workspace_path().to_owned();
+    let log = f.dir.path().join("implement.log");
+    let mut never = commands(&log, false);
+    never.verify = python("import sys\nsys.exit(1)\n", &[]);
+    install_with(&f, &project, &never);
+    let story = story(&project);
+    let items = || f.owner.store.attention_items().unwrap();
+
+    let first = settled(&f.owner, &start(&f.state, &project, &story, "first")).await;
+    let shown = items();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].id, format!("workflow:{}", first.run.id));
+    assert_eq!(
+        shown[0].kind,
+        crate::boss_attention::AttentionKind::DeliveryBlocked
+    );
+    assert_eq!(shown[0].title, "Write the feature file");
+    assert_eq!(shown[0].detail, "Last failed step: verify");
+    assert_eq!(shown[0].project, project);
+    assert_eq!(shown[0].story.as_ref().unwrap().id, story);
+    let ended = f.owner.store.neutral_events_after(&first.run.id, 0, 500);
+    let ended = ended.unwrap().last().unwrap().at_ms;
+    assert_eq!(shown[0].since_ms, Some(ended));
+    // Notices are sent again at every start, so an ended run stays out of them.
+    let mut notices = crate::boss_attention::BossAttention::default();
+    f.owner.store.add_questions(&mut notices).unwrap();
+    assert_eq!(notices.items, vec![]);
+
+    // Starting again replaces the item while the new run works; its cancel opens none.
+    let second = start_unbound(&f, &project, &story, "second");
+    assert_eq!(items(), vec![]);
+    let running = f.owner.store.neutral_execution(&second).unwrap();
+    f.owner
+        .neutral_command(
+            &second,
+            "cancel",
+            running.sequence,
+            super::neutral_execution::NeutralExecutionCommand::Cancel,
+        )
+        .unwrap();
+    assert_eq!(items(), vec![]);
+
+    let third = settled(&f.owner, &start(&f.state, &project, &story, "third")).await;
+    assert_eq!(items().len(), 1);
+    let dismiss = |caller| {
+        neutral_action(
+            &f.state,
+            &project,
+            NeutralAction::DismissEndedRun {
+                run_id: third.run.id.clone(),
+            },
+            caller,
+        )
+    };
+    assert!(dismiss(None).is_err());
+    assert_eq!(items().len(), 1);
+    // Catches: an item that nobody can close after its checkout was removed.
+    let removed = path.with_extension("removed");
+    std::fs::rename(&path, &removed).unwrap();
+    let foreign = neutral_action(
+        &f.state,
+        removed.with_extension("other").to_str().unwrap(),
+        NeutralAction::DismissEndedRun {
+            run_id: third.run.id.clone(),
+        },
+        Some(NativeCaller::Owner),
+    );
+    assert!(foreign.is_err());
+    assert!(dismiss(None).is_err());
+    assert_eq!(items().len(), 1);
+    dismiss(Some(NativeCaller::Owner)).unwrap();
+    assert_eq!(items(), vec![]);
+    std::fs::rename(&removed, &path).unwrap();
+
+    settled(&f.owner, &start(&f.state, &project, &story, "fourth")).await;
+    assert_eq!(items().len(), 1);
+    let stories = StoryStore::open().unwrap();
+    for command in [
+        StoryCommand::StartManual,
+        StoryCommand::CheckCriterion(0),
+        StoryCommand::SubmitReview,
+        StoryCommand::Approve,
+    ] {
+        let revision = stories.get_story(&story).unwrap().revision;
+        stories
+            .transition_from_local_api(&story, revision, command)
+            .unwrap();
+    }
+    assert_eq!(stories.get_story(&story).unwrap().status, StoryStatus::Done);
+    assert_eq!(items(), vec![]);
+}
+
 /// Drive one owner by hand until `stop` holds, as the actor would.
+#[cfg(unix)]
 async fn drive_until(
     owner: &Arc<RuntimeOwner>,
     id: &str,
@@ -390,64 +385,6 @@ fn start_unbound(f: &Fixture, project: &str, story: &str, key: &str) -> String {
     run.id
 }
 
-// Catches: recovery failing to restore the caller or repeating a committed effect.
-#[tokio::test]
-async fn restarted_owner_resumes_the_run_without_repeating_a_committed_effect() {
-    let config = scratch_config();
-    let _guard = crate::config::set_config_dir_override(config.path().into());
-    let (f, project) = setup();
-    let path = f.context.workspace_path().to_owned();
-    let log = f.dir.path().join("implement.log");
-    install_with(&f, &project, &commands(&log, true));
-    let story = story(&project);
-    let before = commit_count(&path);
-    let run_id = start_unbound(&f, &project, &story, "resume");
-    let run = f.owner.store.neutral_execution(&run_id).unwrap().run;
-    let implemented = |s: &NeutralExecution| {
-        s.effects
-            .values()
-            .any(|e| e.invocation.descriptor.id.name == "implement" && e.observation.is_some())
-    };
-    drive_until(&f.owner, &run.id, implemented).await;
-    assert_eq!(calls(&log), 1);
-
-    // Restart: a new owner and a new host with no caller binding.
-    let Fixture {
-        dir, state, owner, ..
-    } = f;
-    drop(owner);
-    let owner = RuntimeOwner::acquire(&dir.path().join("runs.sqlite3")).unwrap();
-    let host = NativeHost::install(&state).unwrap();
-    owner.neutral_host(host.clone());
-    state.workflow_runtime.attach_owner(owner.clone());
-    assert!(!host.bound(&run.id));
-    // Recovery restores the persisted caller binding and finishes without a new start.
-    let wake = Arc::new(Notify::new());
-    let recovery = super::neutral_runtime::actor(Arc::downgrade(&owner), &run.id, &wake);
-    tokio::time::timeout(Duration::from_secs(30), recovery)
-        .await
-        .expect("the restored run did not finish");
-    assert!(host.bound(&run.id), "the trusted binding was not restored");
-    assert!(delivered(&owner.store.neutral_execution(&run.id).unwrap()));
-
-    // A repeat start with the same story and key still returns the original run.
-    assert_eq!(start(&state, &project, &story, "resume"), run.id);
-    let finished = settled(&owner, &run.id).await;
-    assert!(delivered(&finished), "{:?}", finished.status);
-    assert_eq!(
-        calls(&log),
-        1,
-        "the committed implement effect never repeats"
-    );
-    assert_eq!(commit_count(&path), before + 1);
-    let delivers = finished
-        .effects
-        .values()
-        .filter(|e| e.invocation.descriptor.id.name == "deliver")
-        .count();
-    assert_eq!(delivers, 1);
-}
-
 #[path = "delivery_regression_tests.rs"]
 mod delivery_regression_tests;
 #[path = "delivery_workspace_tests.rs"]
@@ -497,6 +434,10 @@ fn concurrent_configured_deliveries_share_publication_and_workspace_hold() {
                     state,
                     project,
                     NeutralAction::StartDelivery {
+                        publish: None,
+                        pull_request: None,
+                        target_branch: None,
+                        verify_command: None,
                         story: story_id.clone(),
                         key: "first-start".into(),
                     },
@@ -565,169 +506,6 @@ fn concurrent_configured_deliveries_share_publication_and_workspace_hold() {
     }
 }
 
-// Catches a new request selecting an unverified legacy script, or a refusal
-// rewriting the publication already pinned by an existing request.
-#[test]
-fn new_delivery_refuses_unmarked_legacy_without_changing_retained_run() {
-    use crate::workflows::{catalog::ReusableTarget, command::Invocation};
-
-    let config = scratch_config();
-    let _guard = crate::config::set_config_dir_override(config.path().into());
-    let (f, project) = setup();
-    f.state.workflow_runtime.attach_owner(f.owner.clone());
-    let workflows = WorkflowStore::open().unwrap();
-    let installed = f.host.catalog(&project).unwrap();
-    let registry = f.host.registry();
-    install_legacy(&f, &project, &workflows);
-    install_with(&f, &project, &Commands::default());
-    let previous = workflows
-        .list_neutral_drafts(&project)
-        .unwrap()
-        .into_iter()
-        .find(|draft| draft.latest_published_revision > 0)
-        .expect("existing published delivery");
-
-    // Model a run admitted before the upgrade. On this runtime the actors
-    // scheduled by StartDelivery will not be polled, so no script can run.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let _runtime = runtime.enter();
-    let story = story(&project);
-    let run_id = start_unbound(&f, &project, &story, "retained");
-    let retained = f.owner.store.neutral_run(&run_id).unwrap();
-    assert_eq!(retained.request.publication.id, previous.id);
-    assert_eq!(
-        retained.request.publication.revision,
-        previous.latest_published_revision
-    );
-    assert!(retained.closure.descriptors.iter().any(|descriptor| {
-        descriptor.id.name == "deliver"
-            && matches!(&descriptor.target,
-                Some(ReusableTarget::Script { invocation: Invocation::Shell { script, .. } })
-                    if script.contains("# legacy delivery fixture"))
-    }));
-
-    let error = match neutral_action(
-        &f.state,
-        &project,
-        NeutralAction::StartDelivery {
-            story: story.clone(),
-            key: "fresh".into(),
-        },
-        Some(NativeCaller::Owner),
-    ) {
-        Ok(_) => panic!("fresh delivery admitted an unmarked legacy publication"),
-        Err(error) => error,
-    };
-    assert!(
-        error.contains("legacy delivery publication does not pin the current candidate scripts"),
-        "{error}"
-    );
-    let prefix = format!("{}{story}:", super::plan_delivery::RUN_PREFIX);
-    assert_eq!(
-        f.owner
-            .store
-            .neutral_runs_with_request_prefix(&project, &prefix)
-            .unwrap(),
-        vec![(run_id.clone(), format!("{prefix}retained"))]
-    );
-    assert_eq!(start(&f.state, &project, &story, "retained"), run_id);
-    assert_eq!(f.owner.store.neutral_run(&run_id).unwrap(), retained);
-    assert_eq!(
-        workflows.list_neutral_drafts(&project).unwrap(),
-        vec![previous.clone()]
-    );
-    let current = workflows
-        .build_project_catalog(&project, &installed, &registry)
-        .unwrap();
-    let publication = workflows
-        .get_neutral_publication(
-            &project,
-            &previous.id,
-            previous.latest_published_revision,
-            &current,
-            &registry.available_handlers(),
-        )
-        .unwrap();
-    assert_eq!(publication, retained.closure.root);
-}
-
-// Catches: a published graph routes an exhausted verification loop to deliver,
-// which commits a candidate that the real verifier rejected.
-#[tokio::test]
-async fn customized_delivery_cannot_commit_after_failed_verification() {
-    use crate::workflows::neutral_admission::NeutralAdmissionService;
-
-    let config = scratch_config();
-    let _guard = crate::config::set_config_dir_override(config.path().into());
-    let (f, project) = setup();
-    f.state.workflow_runtime.attach_owner(f.owner.clone());
-    let path = f.context.workspace_path().to_owned();
-    let log = f.dir.path().join("implement.log");
-    let mut never = commands(&log, false);
-    never.verify = python("import sys\nsys.exit(1)\n", &[]);
-    install_with(&f, &project, &never);
-
-    let store = WorkflowStore::open().unwrap();
-    let draft = store
-        .list_neutral_drafts(&project)
-        .unwrap()
-        .into_iter()
-        .find(|draft| draft.name == super::plan_delivery::NAME)
-        .unwrap();
-    let mut definition = serde_json::to_value(&draft.definition).unwrap();
-    definition["control"]["edges"]["correction"]["exhausted"] = json!("deliver");
-    let draft = store
-        .update_neutral_draft(
-            &project,
-            &draft.id,
-            draft.revision,
-            draft.name.clone(),
-            serde_json::from_value(definition).unwrap(),
-            draft.editor.clone(),
-        )
-        .unwrap();
-    let registry = f.host.registry();
-    let installed = f.host.catalog(&project).unwrap();
-    let catalog = store
-        .build_project_catalog(&project, &installed, &registry)
-        .unwrap();
-    let context = f.host.publication_context(&project).unwrap();
-    let publication = NeutralAdmissionService {
-        store: &store,
-        catalog: &catalog,
-        registry: &registry,
-    }
-    .publish_draft(Some(context.as_ref()), &draft)
-    .unwrap();
-
-    let before = git_output(&path, &["rev-parse", "HEAD"]).unwrap();
-    let run = settled(
-        &f.owner,
-        &start(&f.state, &project, &story(&project), "failed-custom-graph"),
-    )
-    .await;
-    assert_eq!(run.run.request.publication.revision, publication.revision);
-    assert_eq!(
-        calls(&log),
-        3,
-        "the verifier failure exhausted the correction loop"
-    );
-    assert_eq!(git_output(&path, &["rev-parse", "HEAD"]).unwrap(), before);
-    assert_eq!(
-        run.status,
-        NeutralStatus::Completed {
-            outcome: "blocked".into()
-        }
-    );
-    assert_eq!(
-        std::fs::read_to_string(path.join("feature.txt")).unwrap(),
-        "fixed"
-    );
-}
-
 // Catches: generic Start claiming a new delivery key, or the reservation
 // check preventing an exact retry of an already recorded request.
 #[test]
@@ -790,63 +568,5 @@ fn generic_start_cannot_create_a_delivery_key_but_can_replay_a_receipt() {
     assert_eq!(delivery.request.request_id, format!("{prefix}fresh"));
 }
 
-/// An installation saved before the candidate-tree scripts: the same version 1
-/// IDs, published with a deliver script that is not the current candidate.
-fn install_legacy(f: &Fixture, project: &str, store: &WorkflowStore) {
-    use crate::workflows::neutral_admission::NeutralAdmissionService;
-    let installed = f.host.catalog(project).unwrap();
-    let registry = f.host.registry();
-    let context = f.host.publication_context(project).unwrap();
-    let catalog = || {
-        store
-            .build_project_catalog(project, &installed, &registry)
-            .unwrap()
-    };
-    let operations = super::plan_delivery::operations(project).unwrap();
-    for mut operation in operations {
-        if operation.id.name == "deliver" {
-            let Some(ReusableTarget::Script {
-                invocation: Invocation::Shell { script, .. },
-            }) = &mut operation.target
-            else {
-                panic!("expected deliver script");
-            };
-            script.push_str("\n# legacy delivery fixture\n");
-        }
-        store
-            .save_reusable_operation(project, 0, operation, &catalog(), &registry)
-            .unwrap();
-    }
-    let child = NeutralAdmissionService {
-        store,
-        catalog: &catalog(),
-        registry: &registry,
-    }
-    .publish(
-        Some(context.as_ref()),
-        project,
-        "delivery-attempt",
-        0,
-        super::plan_delivery::attempt(&Commands::default()).unwrap(),
-    )
-    .unwrap();
-    let subflow = super::plan_delivery::subflow(&child).unwrap();
-    store
-        .save_reusable_operation(project, 0, subflow, &catalog(), &registry)
-        .unwrap();
-    let draft = store
-        .create_neutral_draft(
-            project,
-            super::plan_delivery::NAME.into(),
-            super::plan_delivery::root().unwrap(),
-            Default::default(),
-        )
-        .unwrap();
-    NeutralAdmissionService {
-        store,
-        catalog: &catalog(),
-        registry: &registry,
-    }
-    .publish_draft(Some(context.as_ref()), &draft)
-    .unwrap();
-}
+#[path = "plan_delivery_install_tests.rs"]
+mod install_tests;

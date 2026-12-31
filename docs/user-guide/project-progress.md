@@ -24,6 +24,8 @@ Seven kinds of entry. The list shows `done`, `blocked`, `question` and
 
 The **Inbox** in the sidebar shows completed work, answers, messages for you and the results of answered yes/no questions. It excludes messages between agents and your outgoing discussion prompts. Opening the Progress dialog does not clear Inbox dots.
 
+In **To read**, focus a report row and use **Arrow Up/Down** to move between rows, or **Home/End** to reach the first or last row.
+
 ## Side questions
 
 With a terminal selected, the box above the list asks the agent a question
@@ -77,9 +79,10 @@ The MCP `progress` tool uses these fields:
 
 The agent should also reply in chat so you can act without opening the journal.
 A `blocked` report marks the agent's tab as waiting for your answer. The mark
-clears when you reply in the terminal, or when the same terminal later reports
-`done` or starts another agent. A progress report never clears a question that
-the agent shows on its screen, such as an approval dialog.
+clears when you reply in the terminal, by voice or by mail, or when the same terminal
+later reports `done` or starts another agent. Work that TUICommander or another agent
+starts in that terminal does not clear it, and neither does your answer to an approval
+dialog. A progress report never clears a question that the agent shows on its screen.
 
 TUICommander adds the project, the time, the agent's name and the source PTY
 when it can identify one. The agent does not supply them.
@@ -105,13 +108,17 @@ Open the Progress dialog from the command palette (`progress`), with
 `Cmd/Ctrl+Shift+P`, or from **Terminal Progress** in the toolbar bell. The bell
 entry remains available when there are no unread updates; its badge counts
 entries that arrived since you last opened the dialog.
-An outcome toast's **Go to repo** action also opens the reporting terminal
-in its workspace when that terminal is still open. If it has closed, the
-action selects a surviving terminal in the repository's active workspace, preferring
+An outcome toast offers one navigation action. **Go to terminal** opens the
+reporting terminal in its workspace whenever that terminal is still open in the
+main window and is not the active terminal, including within the current repository.
+A terminal detached into a floating window uses the repository fallback instead. A toast
+from the active terminal has no navigation action. Without an open reporting
+terminal, **Go to repo** appears only for another registered repository; it
+selects a surviving terminal in that repository's active workspace, preferring
 the last active terminal. If none remains, it shows the empty terminal area.
-It never keeps another repository's Session Chat or composer active.
-Clicking the toast body closes it without changing the current repository or
-terminal. Use **Go to repo** when you want to navigate.
+It never selects an unregistered repository or keeps another repository's
+Session Chat or composer active. The close button and a click on the toast body
+close it without changing the current repository or terminal. Use the navigation action to jump.
 
 The dialog opens on the active PTY, newest first. The selector switches to
 another PTY in the project or **All repo**, which combines their histories.
@@ -217,3 +224,17 @@ Flow refreshes cache subagent metadata by modification time and file size.
 Unchanged metadata is not reopened; transcript byte cursors continue to read
 appended complete rows. Metadata and transcript caches expire after ten minutes
 without use.
+
+Claude Discussion forks and Flow subagent reads use the running process's exact
+PID-to-session registry binding. A newer transcript from another terminal is never
+a substitute. If the binding or its transcript is missing, Discussion and Flow
+report a missing exact Claude transcript binding instead of showing sibling work
+or an unexplained empty result.
+
+### Partial Flow reads
+
+If an open terminal has no exact transcript binding, Flow names that terminal and the reason above the diagram. Only that terminal’s transcript lanes are omitted; journal events and other terminals remain available. A later read failure shows an error above the last loaded diagram. The sidebar keeps its last worker lines and shows the reason in a notification when its flow read fails.
+
+### Ask a side question
+
+Select a live Claude, Codex or ego terminal in Progress to ask about its work. The editor is available on desktop and in the phone Progress tab. Send a question to get an answer from a fork without interrupting the terminal. Closed terminals, unsupported agents and remote terminals show why a side question is unavailable.

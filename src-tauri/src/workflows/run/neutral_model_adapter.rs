@@ -1,6 +1,6 @@
 //! Exact ACP requests; interrupted turns continue only as explicit new prompts.
 use super::factory_credentials::FactoryCredentials;
-use super::neutral_effects::{EffectCommand, NeutralEffect};
+use super::neutral_effects::{EffectCommand, EffectKey, NeutralEffect};
 use super::neutral_model_request::ModelRequest;
 use super::neutral_model_tools::ModelSession;
 use super::runtime::RuntimeOwner;
@@ -32,7 +32,7 @@ impl RuntimeOwner {
         runtime: &EgoAcpConfig,
         root: PathBuf,
         credentials: &FactoryCredentials,
-    ) -> Result<BTreeMap<String, Value>, String> {
+    ) -> Result<ModelRun, String> {
         let mut request = model_request(effect)?;
         let run = self.store.neutral_run(&effect.key.fence.run)?;
         request.instructions = run.request.handoff.prompt(&request.instructions, None)?;
@@ -47,12 +47,13 @@ impl RuntimeOwner {
             );
         }
         let host = super::neutral_model_mcp::ModelMcpHost::new(self, effect.key.clone())?;
-        run_request(
+        run_model_request(
             manager,
             &request,
             runtime,
             root,
             Some((credentials, self, &effect.key.fence.run)),
+            || self.admit_model_launch(&effect.key),
             host,
             |session| {
                 self.neutral_effect_command(
@@ -69,13 +70,48 @@ impl RuntimeOwner {
     }
 }
 
+/// A cancel settles an unbound model effect only while its invoke in this
+/// process has not passed the launch gate; the gate and the cancel share a lock.
+impl RuntimeOwner {
+    pub(super) fn model_launch_pending(&self, key: &EffectKey) {
+        self.model_launches.lock().insert(key.digest.clone(), false);
+    }
+
+    fn admit_model_launch(&self, key: &EffectKey) -> bool {
+        self.model_launches
+            .lock()
+            .get_mut(&key.digest)
+            .map(|launched| *launched = true)
+            .is_some()
+    }
+
+    /// True only when the invoke never reached the transport launch.
+    pub(super) fn withdraw_model_launch(&self, key: &EffectKey) -> bool {
+        self.model_launches.lock().remove(&key.digest) == Some(false)
+    }
+
+    pub(super) fn finish_model_launch(&self, key: &EffectKey) {
+        self.model_launches.lock().remove(&key.digest);
+    }
+}
+
 impl RuntimeOwner {
     async fn model_connection_env(
         &self,
         credentials: &FactoryCredentials,
         run: &str,
+        model: &str,
     ) -> Result<Option<BTreeMap<String, String>>, String> {
         if !credentials.enabled() {
+            return Ok(None);
+        }
+        // Split the literal ACP config value, never a profile or default model.
+        let (provider, _) = model
+            .split_once('/')
+            .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
+            .filter(|_| !model.chars().any(|c| c.is_whitespace() || c.is_control()))
+            .ok_or("model unavailable: explicit provider/model required for factory launch")?;
+        if provider != "openai-codex" {
             return Ok(None);
         }
         let check_live = || {
@@ -149,6 +185,13 @@ pub(super) async fn stop_model_transport(
     Ok(())
 }
 
+/// A model request either ran, or was refused before any process launched.
+pub(super) enum ModelRun {
+    Output(BTreeMap<String, Value>),
+    NotLaunched { diagnostic: String },
+}
+
+/// The request with a pre-launch refusal reported as an error.
 pub(super) async fn run_request(
     manager: &AcpClientManager,
     request: &ModelRequest,
@@ -158,12 +201,55 @@ pub(super) async fn run_request(
     host: Arc<dyn McpBridgeHost>,
     bind: impl FnOnce(ModelSession) -> Result<(), String>,
 ) -> Result<BTreeMap<String, Value>, String> {
+    match run_model_request(
+        manager,
+        request,
+        runtime,
+        root,
+        credentials,
+        || true,
+        host,
+        bind,
+    )
+    .await?
+    {
+        ModelRun::Output(output) => Ok(output),
+        ModelRun::NotLaunched { diagnostic } => Err(diagnostic),
+    }
+}
+
+/// The one site that decides whether a model process may have launched.
+#[allow(clippy::too_many_arguments)] // The launch gate sits between resolution and launch.
+pub(super) async fn run_model_request(
+    manager: &AcpClientManager,
+    request: &ModelRequest,
+    runtime: &EgoAcpConfig,
+    root: PathBuf,
+    credentials: Option<(&FactoryCredentials, &RuntimeOwner, &str)>,
+    admit: impl FnOnce() -> bool,
+    host: Arc<dyn McpBridgeHost>,
+    bind: impl FnOnce(ModelSession) -> Result<(), String>,
+) -> Result<ModelRun, String> {
     request.validate(runtime)?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(request.limits.timeout_ms);
     let env = match credentials {
-        Some((credentials, owner, run)) => owner.model_connection_env(credentials, run).await?,
+        Some((credentials, owner, run)) => {
+            match owner
+                .model_connection_env(credentials, run, &request.model)
+                .await
+            {
+                Ok(env) => env,
+                // Resolution precedes the launch: a refusal leaves nothing to stop.
+                Err(diagnostic) => return Ok(ModelRun::NotLaunched { diagnostic }),
+            }
+        }
         None => None,
     };
+    if !admit() {
+        return Ok(ModelRun::NotLaunched {
+            diagnostic: "model activity cancelled before its transport launched".into(),
+        });
+    }
     let connection = manager
         .connect_mediated(
             runtime,
@@ -322,7 +408,7 @@ pub(super) async fn run_request(
     // represented here as OS process/workspace reconciliation evidence.
     let shutdown = manager.disconnect(id).await.map_err(|e| e.message);
     match (result, shutdown) {
-        (Ok(value), Ok(_)) => Ok(value),
+        (Ok(value), Ok(_)) => Ok(ModelRun::Output(value)),
         (Err(error), _) => Err(error),
         (_, Err(error)) => Err(format!("model shutdown unconfirmed: {error}")),
     }

@@ -886,6 +886,90 @@ async fn claude_multi_question_capture_exposes_every_tab_to_mobile() {
     );
 }
 
+/// Live Claude 2.1.358 form with three questions. Every step closes with a
+/// labelled rule, and the two shorter steps leave blank rows above it.
+// Catches: the session leaves Needs you after the first answer, or a step
+// offers only Yes/No instead of its own options.
+#[tokio::test]
+async fn claude_form_above_a_closing_rule_awaits_input_on_every_step() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().to_path_buf());
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "claude-2.1.358-multi-question-closing-rule-3767.tcap",
+    ))
+    .expect("valid live capture");
+    let (rows, cols) = capture.geometry.expect("recorded terminal geometry");
+    let sid = "a837bdb5-a9c5-4124-bae1-5f4bfdb636e5";
+    let (state, silence) = chunk_trace_state(sid);
+    state.config.write().progress_tracking = false;
+    set_test_agent(&state, sid, "claude");
+    state
+        .session_maps
+        .session_states
+        .get_mut(sid)
+        .unwrap()
+        .hook_instrumented = true;
+    install_test_grid(&state, sid, rows, cols, 2000);
+    let mut processor = ChunkProcessor::new(None, Some(sid.into()));
+    let mut utf8 = Utf8ReadBuffer::new();
+    let mut escapes = EscapeAwareBuffer::new();
+    let mut rx = state.event_bus.subscribe();
+    let mut steps = Vec::new();
+    for record in capture.records {
+        match record.direction {
+            crate::pty_capture::CaptureDirection::Output => {
+                let data = escapes.push(utf8.push(&record.data));
+                processor.process_chunk(&data, &silence, sid, &state);
+            }
+            // Each recorded Enter answers the step then on screen.
+            crate::pty_capture::CaptureDirection::Input => {
+                let session = state.session_state_with_shell(sid).unwrap();
+                let labels = session.choice_prompt.map(|prompt| {
+                    prompt
+                        .options
+                        .into_iter()
+                        .map(|option| option.label)
+                        .collect::<Vec<_>>()
+                });
+                steps.push((session.awaiting_input, labels.unwrap_or_default()));
+                crate::state::resolve_choice_prompt_input(&state, sid, "\r");
+            }
+            crate::pty_capture::CaptureDirection::Reply => {}
+        }
+        while let Ok(event) = rx.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+    }
+    let expected: [&[&str]; 5] = [
+        &[
+            "Yes",
+            "Yes, and switch to auto mode · auto mode handles these prompts for you",
+            "No",
+        ],
+        &[
+            "Markdown con tabelle (Recommended)",
+            "CSV",
+            "JSON",
+            "Type something else",
+        ],
+        &[
+            "Alfabetico (Recommended)",
+            "Per importo decrescente",
+            "Per ordine di comparsa",
+            "Type something else",
+        ],
+        &["Sì (Recommended)", "No", "Type something else"],
+        &["Submit answers", "Cancel"],
+    ];
+    assert_eq!(
+        steps,
+        expected.map(|labels| (true, labels.iter().map(|l| l.to_string()).collect()))
+    );
+    // The capture ends after the submitted form left the screen.
+    let session = state.session_state_with_shell(sid).unwrap();
+    assert!(!session.awaiting_input && session.choice_prompt.is_none());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn protocol_awaiting_clears_on_protocol_busy_and_idle() {
     for (session_id, target, label) in [
@@ -948,6 +1032,8 @@ fn retraction_skips_a_session_with_a_live_choice_prompt() {
         ..Default::default()
     };
     session.choice_prompt = Some(crate::output_parser::ChoicePromptPayload {
+        command: None,
+        dialog_id: None,
         title: "Which approach should I use?".to_string(),
         options: vec![],
         selection_mode: None,
@@ -2921,6 +3007,55 @@ fn recorded_claude_draft_wait_starts_only_after_stashing() {
     }
 }
 
+// Catches: the digit that answers a real approval, or toggles a real checkbox before
+// Escape, stays in the tracked composer, so the idle agent refuses submit and mail
+// never wakes it (#3766-4847).
+#[test]
+fn recorded_dialog_digits_leave_no_composer_draft() {
+    use crate::pty_capture::CaptureDirection::{Input, Output};
+    for (owner, digit, title, label) in [
+        ("approval-digit", "1", "Do you want to proceed?", "Yes"),
+        ("checkbox-digit-cancel", "2", "Which fruits?", "[ ] Banana"),
+    ] {
+        let fixture = format!("claude-2.1.358-{owner}-3766.tcap");
+        let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(&fixture)).unwrap();
+        let (rows, cols) = capture.geometry.unwrap();
+        let (state, silence) = chunk_trace_state(owner);
+        set_test_agent(&state, owner, "claude");
+        install_test_grid(&state, owner, rows, cols, 1000);
+        let mut processor = ChunkProcessor::new(None, Some(owner.into()));
+        let mut rx = state.event_bus.subscribe();
+        let mut utf8 = Utf8ReadBuffer::new();
+        let mut escapes = EscapeAwareBuffer::new();
+        let mut answered_choices = Vec::new();
+        for record in capture.records {
+            match record.direction {
+                Input => {
+                    let input = std::str::from_utf8(&record.data).unwrap();
+                    if input == digit {
+                        let prompt = snapshot(&state, owner).choice_prompt.unwrap();
+                        let option = prompt.options.iter().find(|option| option.key == digit);
+                        answered_choices.push((prompt.title, option.unwrap().label.clone()));
+                    }
+                    crate::mcp_http::session::apply_input_bookkeeping(&state, owner, input);
+                }
+                Output => {
+                    let data = escapes.push(utf8.push(&record.data));
+                    processor.process_chunk(&data, &silence, owner, &state);
+                }
+                _ => continue,
+            }
+            while let Ok(event) = rx.try_recv() {
+                crate::state::tests_support::apply_replay_event(&state, &event);
+            }
+        }
+        assert_eq!(answered_choices, [(title.to_string(), label.to_string())]);
+        let session = snapshot(&state, owner);
+        assert!(!session.awaiting_input && session.choice_prompt.is_none());
+        assert!(!has_partial_user_input(&state, owner));
+    }
+}
+
 // Catches: startup controls leave user sessions idle, protocol waits stay unnamed,
 // or the startup owner clears another native request instead of its own wait.
 #[test]
@@ -2944,6 +3079,20 @@ fn recorded_startup_dialogs_name_waits_and_clear() {
                 "additional_directory_trust",
                 "external_imports",
             ],
+        ),
+        (
+            "claude-2.1.358-startup-lowercase-3815.tcap",
+            "claude",
+            vec![
+                "workspace_trust",
+                "additional_directory_trust",
+                "external_imports",
+            ],
+        ),
+        (
+            "claude-2.1.358-startup-wrapped-path-3815.tcap",
+            "claude",
+            vec!["workspace_trust", "external_imports"],
         ),
         ("codex-startup-3428.tcap", "codex", vec!["workspace_trust"]),
         ("codex-hook-trust-3428.tcap", "codex", vec!["hook_trust"]),

@@ -83,6 +83,19 @@ impl DiscoveredTerminal {
         path
     }
 
+    fn register(&self, uuid: &str) {
+        let session = self.state.session_maps.sessions.get("discovered").unwrap();
+        let pid = session.lock()._child.process_id().unwrap();
+        let cwd = self._scratch.path().to_str().unwrap();
+        let sessions = self._scratch.path().join("claude/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join(format!("{pid}.json")),
+            serde_json::json!({"pid": pid, "sessionId": uuid, "cwd": cwd}).to_string(),
+        )
+        .unwrap();
+    }
+
     fn snapshot(&self, cursor: Option<&ChatViewSnapshot>) -> Result<ChatViewSnapshot, String> {
         chat_view_snapshot(
             &self.state,
@@ -111,6 +124,7 @@ fn discovered_transcript_keeps_following_without_subagents_at_recheck() {
     let terminal = DiscoveredTerminal::new();
     let uuid = "11111111-1111-4111-8111-111111111111";
     let path = terminal.transcript(uuid, "before");
+    terminal.register(uuid);
     let subagents = terminal.project.join(uuid).join("subagents");
     std::fs::create_dir_all(&subagents).unwrap();
     let first = terminal.snapshot(None).expect("initial discovery");
@@ -241,12 +255,14 @@ async fn ticker_follows_appends_and_equal_size_transcript_replacement() {
 fn replacement_binding_then_appends_do_not_replay_the_old_file() {
     let terminal = DiscoveredTerminal::new();
     let old = terminal.transcript("11111111-1111-4111-8111-111111111111", "old");
+    terminal.register("11111111-1111-4111-8111-111111111111");
     let first = terminal
         .snapshot(None)
         .expect("initial discovery without subagents");
     assert_eq!(first.updates[0]["content"]["text"], "old");
     std::fs::remove_file(old).unwrap();
     let new = terminal.transcript("22222222-2222-4222-8222-222222222222", "new");
+    terminal.register("22222222-2222-4222-8222-222222222222");
     terminal
         .state
         .chat_views
@@ -278,6 +294,7 @@ fn unreadable_transcript_recovers_for_the_snapshot_consumer() {
     let terminal = DiscoveredTerminal::new();
     let uuid = "11111111-1111-4111-8111-111111111111";
     let path = terminal.transcript(uuid, "before");
+    terminal.register(uuid);
     let first = terminal.snapshot(None).expect("initial");
     let view = terminal
         .state
@@ -641,4 +658,153 @@ fn transcript_question_never_sets_a_wait_and_exit_drops_it() {
         terminal.state.chat_views.questions.lock().is_empty(),
         "exit drops the ledger"
     );
+}
+
+// Catches: a newer sibling transcript being accepted as this terminal's own conversation.
+#[cfg(unix)]
+#[test]
+fn exact_chat_source_and_text_projection_keep_owned_messages() {
+    let terminal = DiscoveredTerminal::new();
+    let root = "11111111-1111-4111-8111-111111111111";
+    let child = "22222222-2222-4222-8222-222222222222";
+    terminal.register(root);
+    terminal.transcript(child, "child-only");
+    assert_eq!(
+        terminal.snapshot(None).unwrap_err(),
+        "not_bound: no exact transcript binding for this terminal"
+    );
+    terminal.transcript(root, "root-only");
+    terminal.transcript(child, "newer-child-only");
+    let snapshot = terminal.snapshot(None).unwrap();
+    let messages: Vec<_> = snapshot
+        .updates
+        .iter()
+        .map(|u| {
+            (
+                u["messageId"].as_str().unwrap(),
+                u["content"]["text"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(messages, [(root, "root-only")]);
+
+    // Catches: adapter-specific stripping, deleted literal examples, lost inner
+    // paragraphs, or Copy receiving the projected text instead of the original.
+    let recorded: Value =
+        serde_json::from_str(include_str!("../fixtures/chat_view/paste-envelope.jsonl")).unwrap();
+    let paste = recorded["message"]["content"].as_str().unwrap();
+    let cases = [
+        (paste, "First paragraph.\n\nSecond paragraph.", true),
+        (
+            "<pasted_content id=\"a\">\n\ninner\n\n</pasted_content id=\"a\">",
+            "\ninner\n",
+            true,
+        ),
+        (
+            "\r\n<pasted_content id=\"a\">\r\ninner\r\n</pasted_content id=\"a\">\r\n",
+            "inner",
+            true,
+        ),
+        (
+            "<pasted_content id=\"a\">\ninner\n</pasted_content id=\"b\">",
+            "<pasted_content id=\"a\">\ninner\n</pasted_content id=\"b\">",
+            false,
+        ),
+        (
+            "<pasted_content id=\"a\">\ninner",
+            "<pasted_content id=\"a\">\ninner",
+            false,
+        ),
+        (
+            "> <pasted_content id=\"a\">\n> inner\n> </pasted_content id=\"a\">",
+            "> <pasted_content id=\"a\">\n> inner\n> </pasted_content id=\"a\">",
+            false,
+        ),
+        (
+            "```xml\n<pasted_content id=\"a\">\ninner\n</pasted_content id=\"a\">\n```",
+            "```xml\n<pasted_content id=\"a\">\ninner\n</pasted_content id=\"a\">\n```",
+            false,
+        ),
+        (
+            "const x = '<pasted_content id=\"a\">';",
+            "const x = '<pasted_content id=\"a\">';",
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for agent in [Agent::Claude, Agent::Codex, Agent::Grok, Agent::Ego] {
+        for (input, expected, projected) in cases {
+            let updates = projected_prompt(agent, input);
+            let summary: Vec<_> = updates
+                .iter()
+                .map(|u| {
+                    (
+                        u["sessionUpdate"].as_str(),
+                        u["content"]["text"].as_str(),
+                        u["_meta"]["it.straus.tuicommander/originalText"].as_str(),
+                    )
+                })
+                .collect();
+            // The native query wrapper decoder strips its own outer whitespace.
+            // Copy retains decoded source text, not format-specific transport syntax.
+            let decoded = if agent == Agent::Grok {
+                input.trim()
+            } else {
+                input
+            };
+            let expected = vec![(
+                Some("user_message_chunk"),
+                Some(expected),
+                projected.then_some(decoded),
+            )];
+            if summary != expected {
+                failures.push(format!("{agent:?}: {input:?}: {summary:?} != {expected:?}"));
+            }
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new());
+}
+
+/// Recorded source schemas with only the user payload changed for the contract matrix.
+#[cfg(unix)]
+fn projected_prompt(agent: Agent, text: &str) -> Vec<Value> {
+    let mut adapter = TranscriptAdapter::for_agent(agent);
+    let mut row: Value = match agent {
+        Agent::Claude => {
+            serde_json::from_str(include_str!("../fixtures/chat_view/paste-envelope.jsonl"))
+                .unwrap()
+        }
+        Agent::Codex => serde_json::from_str(
+            include_str!("../fixtures/chat_view/codex/completed.jsonl")
+                .lines()
+                .nth(1)
+                .unwrap(),
+        )
+        .unwrap(),
+        Agent::Grok => include_str!("../fixtures/chat_view/grok_chat_history.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["prompt_index"] == 0)
+            .unwrap(),
+        Agent::Ego => {
+            let rows: Vec<Value> = include_str!("../fixtures/chat_view/ego/transcript-v1.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            adapter.absorb(&rows[0].to_string());
+            rows.into_iter()
+                .find(|row| row["event"]["kind"] == "user_message")
+                .unwrap()
+        }
+    };
+    match agent {
+        Agent::Claude => row["message"]["content"] = Value::String(text.into()),
+        Agent::Codex => row["payload"]["item"]["content"][0]["text"] = Value::String(text.into()),
+        Agent::Grok => {
+            row["content"][0]["text"] =
+                Value::String(format!("<user_query>\n{text}\n</user_query>"))
+        }
+        Agent::Ego => row["event"]["text"] = Value::String(text.into()),
+    }
+    adapter.absorb(&row.to_string())
 }

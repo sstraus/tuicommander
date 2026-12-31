@@ -1,0 +1,7 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/codex-0.180.0-four-row-footer-3869.tcap","agent":"codex","geometry":[40,80]}
+{"record":0,"event":{"type":"shell-state","state":"busy","agent_type":"codex"}}
+{"record":0,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":57,"event":{"type":"shell-state","state":"idle","agent_type":"codex"}}
+{"record":57,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":57,"state":{"shell":2,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"ring_len":25508}

@@ -152,6 +152,8 @@ async fn model_cannot_enable_literal_or_reveal_scoped_secret() {
         &state,
         &serde_json::json!({"action": "put", "names": ["SCOPED"], "values": [scoped],
             "scope": "task-literal-2643", "ttl": 60}),
+        None,
+        true,
     )
     .await;
     assert_eq!(stored["status"], "stored", "{stored}");

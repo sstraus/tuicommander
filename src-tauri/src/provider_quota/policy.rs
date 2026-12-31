@@ -5,9 +5,8 @@
 
 use super::{Fingerprint, QuotaError, QuotaSnapshot, QuotaState};
 
-/// Minimum and maximum cooldown after a 429, in seconds.
+/// Minimum cooldown after a 429; an explicit longer provider cooldown is authoritative.
 pub(crate) const RATE_LIMIT_MIN_SECS: u64 = 120;
-pub(crate) const RATE_LIMIT_MAX_SECS: u64 = 1800;
 /// First and maximum cooldown after a network failure, in seconds.
 pub(crate) const NETWORK_FIRST_SECS: u64 = 60;
 pub(crate) const NETWORK_MAX_SECS: u64 = 600;
@@ -34,6 +33,15 @@ impl AuthBlock {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Entry {
     pub snapshot: Option<QuotaSnapshot>,
+    pub used_this_launch: bool,
+    pub account_number: Option<u64>,
+    pub inventory_reason: Option<String>,
+    pub last_attempt_ms: Option<u64>,
+    pub reason_code: Option<String>,
+    pub message: Option<String>,
+    // Identity is retained only while this owner's credential fingerprint is unchanged.
+    pub identity: Option<(String, Fingerprint, u64)>,
+    pub published: Option<super::QuotaView>,
     /// No active read before this wall-clock instant (ms since the epoch).
     pub backoff_until_ms: Option<u64>,
     pub network_failures: u32,
@@ -104,11 +112,46 @@ pub(crate) fn accept(entry: &mut Entry, mut snapshot: QuotaSnapshot) -> bool {
         }
     }
     entry.snapshot = Some(snapshot);
+    clear_non_backoff_diagnostic(entry);
     entry.transient_failures = 0;
     entry.auth = AuthBlock::Clear;
     entry.contract_error = None;
     entry.unavailable = None;
     true
+}
+
+/// Recovery does not end an active-read cooldown or erase its cause.
+pub(crate) fn clear_non_backoff_diagnostic(entry: &mut Entry) {
+    if entry.backoff_until_ms.is_none() {
+        entry.reason_code = None;
+        entry.message = None;
+    }
+}
+
+/// Passive readings may reuse a proven identity, never one from changed credentials.
+pub(crate) fn observe_owner(
+    entry: &mut Entry,
+    observed: Option<QuotaSnapshot>,
+    fingerprint: Option<Fingerprint>,
+) -> bool {
+    if entry
+        .identity
+        .as_ref()
+        .is_some_and(|(_, saved, _)| Some(saved) != fingerprint.as_ref())
+    {
+        entry.identity = None;
+        entry.snapshot = None;
+    }
+    let Some(mut snapshot) = observed else {
+        return false;
+    };
+    if snapshot.account.is_none()
+        && let Some((account, _, verified_at)) = &entry.identity
+        && snapshot.observed_at_ms >= *verified_at
+    {
+        snapshot.account = Some(account.clone());
+    }
+    accept(entry, snapshot)
 }
 
 /// Record the outcome of one active read.
@@ -119,6 +162,28 @@ pub(crate) fn apply(
     cadence_ms: u64,
     fingerprint: Option<Fingerprint>,
 ) {
+    entry.last_attempt_ms = Some(now_ms);
+    entry.backoff_until_ms = entry.backoff_until_ms.filter(|until| *until > now_ms);
+    let diagnostic = match &result {
+        Ok(_) => None,
+        Err(QuotaError::CredentialExpired) => Some((
+            "credential_expired",
+            "Saved access has expired; waiting for the owning agent to renew it".to_owned(),
+        )),
+        Err(QuotaError::Auth(message)) => Some(("auth_invalid", message.clone())),
+        Err(QuotaError::Network(message)) => Some(("network", message.clone())),
+        Err(QuotaError::Contract(message)) => Some(("contract_error", message.clone())),
+        Err(QuotaError::Unavailable(message)) => Some(("no_quota_source", message.clone())),
+        Err(QuotaError::SourceUnavailable { reason, message }) => {
+            Some((reason.as_str(), message.clone()))
+        }
+        Err(QuotaError::RateLimited { .. }) => Some((
+            "rate_limited",
+            "Provider rate limit; waiting for retry time".to_owned(),
+        )),
+    };
+    entry.reason_code = diagnostic.as_ref().map(|(code, _)| (*code).into());
+    entry.message = diagnostic.map(|(_, message)| message);
     match result {
         Ok(snapshot) => {
             entry.backoff_until_ms = None;
@@ -133,8 +198,8 @@ pub(crate) fn apply(
             entry.transient_failures = entry.transient_failures.saturating_add(1);
             let secs = retry_after_secs
                 .unwrap_or(RATE_LIMIT_MIN_SECS)
-                .clamp(RATE_LIMIT_MIN_SECS, RATE_LIMIT_MAX_SECS);
-            entry.backoff_until_ms = Some(now_ms + secs * 1000);
+                .max(RATE_LIMIT_MIN_SECS);
+            entry.backoff_until_ms = Some(now_ms.saturating_add(secs.saturating_mul(1000)));
         }
         Err(QuotaError::Auth(_)) => {
             entry.transient_failures = 0;
@@ -151,7 +216,7 @@ pub(crate) fn apply(
             entry.network_failures = entry.network_failures.saturating_add(1);
             let shift = (entry.network_failures - 1).min(4);
             let secs = (NETWORK_FIRST_SECS << shift).min(NETWORK_MAX_SECS);
-            entry.backoff_until_ms = Some(now_ms + secs * 1000);
+            entry.backoff_until_ms = Some(now_ms.saturating_add(secs.saturating_mul(1000)));
         }
         Err(QuotaError::Contract(message)) => {
             entry.transient_failures = 0;
@@ -160,7 +225,10 @@ pub(crate) fn apply(
             entry.contract_error = Some(message);
             entry.backoff_until_ms = Some(now_ms + cadence_ms);
         }
-        Err(QuotaError::Unavailable(reason)) => {
+        Err(QuotaError::Unavailable(reason))
+        | Err(QuotaError::SourceUnavailable {
+            message: reason, ..
+        }) => {
             entry.transient_failures = 0;
             entry.snapshot = None;
             entry.auth = AuthBlock::Clear;
@@ -182,6 +250,14 @@ pub(crate) fn state(entry: &Entry, now_ms: u64, cadence_ms: u64) -> QuotaState {
     }
     if is_fresh(entry, now_ms, cadence_ms) {
         return QuotaState::Fresh;
+    }
+    // A later observation recovers the reading, not permission to read actively.
+    if entry.snapshot.as_ref().is_some_and(|snapshot| {
+        entry
+            .last_attempt_ms
+            .is_none_or(|attempt| snapshot.observed_at_ms > attempt)
+    }) {
+        return QuotaState::Stale;
     }
     if let Some(until_ms) = entry.backoff_until_ms.filter(|until| now_ms < *until)
         && entry.unavailable.is_none()

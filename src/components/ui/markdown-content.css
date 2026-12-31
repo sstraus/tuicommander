@@ -16,6 +16,16 @@
   word-break: break-word;
 }
 
+/* Embedded in a panel, a card or a dialog: the container owns the padding. */
+[data-markdown-density="compact"] #markdown-content {
+  padding: 0;
+}
+
+/* The container around an embedded text owns the space after it. */
+[data-markdown-density="compact"] #markdown-content > :last-child {
+  margin-bottom: 0;
+}
+
 /* Compact rendered task controls follow the surrounding panel text. */
 [data-markdown-density="compact"] #markdown-content input[type="checkbox"] {
   /* Form controls default to the UA control font (13.33px); 1em must be the text size. */
@@ -99,6 +109,13 @@
 
 #markdown-content li + li {
   margin-top: 0.25em;
+}
+
+/* A task item shows its check box in the place of the bullet. A loose list wraps the box in a <p>. */
+#markdown-content li:has(> input[type="checkbox"]),
+#markdown-content li:has(> p > input[type="checkbox"]) {
+  list-style: none;
+  margin-left: -1.2em;
 }
 
 #markdown-content code {
@@ -262,9 +279,13 @@
 }
 
 /* AI Chat opts in; document, editor and terminal renderers keep their own tables. */
-#markdown-content .chat-table { max-width: 100%; margin: 8px 0 12px; }
-#markdown-content .chat-table-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
-#markdown-content .chat-table-actions button { font: inherit; font-size: 11px; padding: 2px 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-secondary); color: var(--fg-secondary); cursor: pointer; }
+#markdown-content .chat-table { position: relative; max-width: 100%; margin: 8px 0 12px; }
+/* The actions lie in the gap above the table and appear with the pointer or the focus, so they take no space. */
+#markdown-content .chat-table-actions { position: absolute; bottom: 100%; right: 0; z-index: 2; padding-bottom: 2px; display: flex; gap: 2px; opacity: 0; transition: opacity 0.15s; }
+#markdown-content .chat-table:is(:hover, :focus-within) .chat-table-actions { opacity: 1; }
+#markdown-content .chat-table-actions button { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-secondary); color: var(--fg-secondary); cursor: pointer; }
+/* A touch screen has no pointer: there the actions keep their own row. */
+@media (hover: none) { #markdown-content .chat-table-actions { position: static; padding-bottom: 4px; opacity: 1; } #markdown-content .chat-table-actions button { width: 32px; height: 32px; } }
 #markdown-content .chat-table-actions button:hover { background: var(--bg-highlight); color: var(--fg-primary); }
 #markdown-content .chat-table-actions button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
 #markdown-content .chat-table-scroll { overflow-x: auto; max-width: 100%; }
@@ -282,3 +303,18 @@
 #markdown-content .chat-table [hidden] { display: none; }
 
 #markdown-content .chat-table table.chat-table-wide { min-width: 520px; }
+
+/* Text-first `chart` fenced blocks (3602-4c4b): series colours are theme tokens. */
+#markdown-content .md-chart-block { margin: 8px 0 16px; overflow-x: auto; }
+#markdown-content .md-chart { display: block; max-width: 100%; height: auto; font-family: var(--font-ui); font-size: 12px; fill: var(--fg-secondary); }
+#markdown-content .md-chart .md-chart-title { font-weight: 600; fill: var(--fg-primary); }
+#markdown-content .md-chart .md-chart-axis { stroke: var(--border); }
+#markdown-content .md-chart .md-chart-line { fill: none; stroke-width: 2; }
+#markdown-content .md-chart .md-chart-s0 { fill: var(--accent); stroke: var(--accent); }
+#markdown-content .md-chart .md-chart-s1 { fill: var(--attention); stroke: var(--attention); }
+#markdown-content .md-chart .md-chart-s2 { fill: var(--success); stroke: var(--success); }
+#markdown-content .md-chart .md-chart-s3 { fill: var(--merged); stroke: var(--merged); }
+#markdown-content .md-chart .md-chart-line.md-chart-s0,
+#markdown-content .md-chart .md-chart-line.md-chart-s1,
+#markdown-content .md-chart .md-chart-line.md-chart-s2,
+#markdown-content .md-chart .md-chart-line.md-chart-s3 { fill: none; }

@@ -425,6 +425,118 @@ mod tests {
         assert!(mode.lock().binding().is_none());
     }
 
+    // Catches: a short, quiet sentence that the segmenter accepts frame by frame
+    // is dropped because the RMS floor is applied again to its padded mean.
+    #[test]
+    fn a_quiet_italian_phone_sentence_reaches_the_session() {
+        use super::super::{continuous, echo};
+
+        /// Hears the fixture's sentence whenever the floor lets the audio in.
+        struct FlooredTranscriber;
+        impl transcribe::Transcriber for FlooredTranscriber {
+            fn transcribe(
+                &self,
+                audio: &[f32],
+                _language: Option<&str>,
+                gates: transcribe::VoiceGates,
+            ) -> Result<transcribe::TranscribeResult, String> {
+                let skip_reason = gates.below_floor(audio);
+                Ok(transcribe::TranscribeResult {
+                    text: if skip_reason.is_none() {
+                        "Computer, sì.".to_string()
+                    } else {
+                        String::new()
+                    },
+                    skip_reason,
+                    language: None,
+                })
+            }
+        }
+
+        struct Session(Mutex<Vec<String>>);
+        impl continuous::TargetProbe for Session {
+            fn accepts(&self, _session_id: &str) -> bool {
+                true
+            }
+        }
+        impl continuous::VoiceSink for Session {
+            fn write(
+                &self,
+                _session_id: &str,
+                text: &str,
+            ) -> Result<continuous::VoiceWrite, String> {
+                self.0.lock().push(text.to_string());
+                Ok(continuous::VoiceWrite::Written)
+            }
+        }
+
+        // The floor and the loudest-frame level of hold 11 in the 3820 capture.
+        const FLOOR: f32 = 0.002205;
+        const LOUDEST_FRAME: f32 = 0.0035;
+        let wav = include_bytes!("../../crates/tuic-dictation/fixtures/phone-3820/computer-si.wav");
+        let data = wav
+            .windows(4)
+            .position(|tag| tag == b"data")
+            .expect("a data chunk")
+            + 8;
+        let speech: Vec<f32> = wav[data..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32_768.0)
+            .collect();
+        let loudest = speech
+            .chunks(continuous::FRAME_SAMPLES)
+            .map(|frame| (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt())
+            .fold(0.0, f32::max);
+        let mut heard = vec![0.0; 16_000];
+        heard.extend(speech.iter().map(|s| s * LOUDEST_FRAME / loudest));
+        heard.extend(vec![0.0; 16_000 * 10]);
+
+        let link = Arc::new(BrowserLink::new());
+        let mut endpoint = BrowserVoiceEndpoint::new(
+            link.clone(),
+            Arc::new(FlooredTranscriber),
+            Some("it".to_string()),
+            transcribe::VoiceGates {
+                rms_threshold: FLOOR,
+                ..transcribe::VoiceGates::default()
+            },
+        );
+        let mut hands_free = continuous::HandsFree::new(1_500);
+        hands_free.set_activation("Computer", continuous::ACTIVATION_WINDOW_MS);
+        hands_free.arm("target", "browser-42", true).expect("arm");
+        let mode = Mutex::new(hands_free);
+        let mut capture = continuous::Capture::new(
+            continuous::SegmenterConfig {
+                activity_rms: FLOOR,
+                ..continuous::SegmenterConfig::default()
+            },
+            continuous::DEVICE_SILENCE_TIMEOUT_MS,
+            0,
+            Arc::new(Mutex::new(echo::EchoGuard::new(Box::new(
+                echo::PassThrough,
+            )))),
+            None,
+        );
+        let session = Session(Mutex::new(Vec::new()));
+
+        // The browser sends 1024 samples, 64 ms, in each frame.
+        for (index, frame) in heard.chunks(1_024).enumerate() {
+            link.push_capture(frame);
+            continuous::tick(
+                &mut capture,
+                &mode,
+                &mut endpoint,
+                &session,
+                &session,
+                (index as u64 + 1) * 64,
+            );
+        }
+
+        assert_eq!(*session.0.lock(), ["sì."]);
+    }
+
     /// Recognises nothing. The recogniser is not what any test here is about —
     /// what matters is that a browser endpoint reaches one at all.
     struct SilentTranscriber;

@@ -120,12 +120,6 @@
   justify-content: flex-end;
 }
 
-.commentHint {
-  color: var(--fg-muted);
-  font-size: var(--font-xs);
-  margin-right: auto;
-}
-
 .commentErrorMsg {
   color: var(--error);
   font-size: var(--font-xs);

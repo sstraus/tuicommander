@@ -66,6 +66,31 @@ pub(crate) fn representations(value: &str) -> Vec<Zeroizing<String>> {
             }
         }
     }
+    // How shells and Python print a value with special characters.
+    for (special, quote) in [
+        (" !\"#$&'()*,;<>?[\\]^`{|}~", "\\"), // printf %q in zsh
+        (" !\"$&'()*,;<>?[\\]^`{|}", "\\"),   // printf %q in bash: an inner # or ~ stays bare
+        ("'", "'\\'"),                        // set -x
+        ("$`\"\\", "\\"),                     // declare -p
+        ("'\\", "\\"),                        // repr
+    ] {
+        let mut escaped = Zeroizing::new(String::with_capacity(value.len() * 4));
+        for c in value.chars() {
+            if special.contains(c) {
+                escaped.push_str(quote);
+            }
+            escaped.push(c);
+        }
+        result.push(escaped);
+    }
+    // A tool can indent, number or cut the lines of a key file.
+    if value.contains('\n') {
+        for line in value.lines().map(str::trim) {
+            if line.len() >= 16 && !line.starts_with("-----") {
+                result.push(Zeroizing::new(line.to_owned()));
+            }
+        }
+    }
     let mut hex = Zeroizing::new(String::with_capacity(value.len() * 2));
     for b in value.bytes() {
         let _ = write!(hex, "{b:02x}");

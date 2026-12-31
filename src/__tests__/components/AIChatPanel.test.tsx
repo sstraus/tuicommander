@@ -381,3 +381,24 @@ describe("AIChatPanel: parallel tabs", () => {
 		expect(container.textContent).not.toContain("Check the artifact");
 	});
 });
+
+describe("AIChatPanel: Stop", () => {
+	const TURN = "01932d5e-0000-7000-8000-0000000000a1";
+	const stop = (container: HTMLElement) => container.querySelector('button[aria-label="Stop"]');
+
+	// Catches: a Stop button that stays visible with no turn to stop.
+	it.each<AcpClientEvent>([
+		{ kind: "turnSettled", stopReason: "end_turn", usage: null },
+		{ kind: "turnSettled", stopReason: "cancelled", usage: null },
+		{ kind: "turnFailed", message: "overflow", state: "idle" },
+	])("shows Stop only while a turn runs, then $kind", async (end) => {
+		const { container } = renderIdlePanel();
+		await settle();
+		expect(container.querySelector('button[aria-label="Send"]')).not.toBeNull();
+		expect(stop(container)).toBeNull();
+		feed({ kind: "turnStarted" }, SESSION, TURN);
+		expect(stop(container)).not.toBeNull();
+		feed(end, SESSION, TURN);
+		expect(stop(container)).toBeNull();
+	});
+});

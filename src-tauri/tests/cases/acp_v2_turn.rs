@@ -13,7 +13,7 @@ use tuicommander_lib::acp::{
 
 use crate::acp_support;
 
-use acp_support::{Fixture, authority, text, until_settled};
+use acp_support::{Fixture, authority, text, until, until_settled};
 
 const SESSION: &str = "9e0e4e06-dc50-5751-993a-b34e402c8919";
 
@@ -115,6 +115,48 @@ async fn idle_settles_the_turn_when_it_arrives_before_the_prompt_response() {
             .count(),
         1,
         "the late response must not settle the turn a second time"
+    );
+}
+
+// Catches: an idle of earlier work that stays held after the agent reports
+// that it works, so the prompt answer ends a turn that still runs.
+#[tokio::test]
+async fn an_early_idle_followed_by_running_does_not_settle_the_turn_at_the_response() {
+    let fixture = Fixture::with("prompt-idle-then-running");
+    let connection = fixture.connect().await;
+    let session = fixture
+        .manager
+        .new_session(connection.connection_id, authority(fixture.root()))
+        .await
+        .expect("session/new");
+    let mut stream = fixture
+        .manager
+        .subscribe(connection.connection_id, 0)
+        .expect("subscribe");
+    fixture
+        .manager
+        .prompt(
+            connection.connection_id,
+            session.session_id.clone(),
+            vec![text("hi")],
+        )
+        .await
+        .expect("session/prompt");
+    until(&mut stream, |event| {
+        matches!(event, AcpClientEvent::PromptAccepted { .. })
+    })
+    .await;
+    // The agent sends the idle of this turn only after the cancel.
+    fixture
+        .manager
+        .cancel(connection.connection_id, session.session_id)
+        .await
+        .expect("session/cancel");
+    let seen = until_settled(&mut stream).await;
+
+    assert!(
+        seen.iter().any(|event| is_idle_update(&event.event)),
+        "the prompt answer ended the turn: {seen:?}"
     );
 }
 

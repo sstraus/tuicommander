@@ -9,10 +9,12 @@
 use super::files;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
+#[cfg(not(feature = "desktop"))]
 use std::sync::OnceLock;
 
 const LOCK_FILE: &str = "instance.lock";
 
+#[cfg(not(feature = "desktop"))]
 static INSTANCE_LOCK: OnceLock<File> = OnceLock::new();
 
 fn open_lock(dir: &Path) -> std::io::Result<File> {
@@ -24,9 +26,22 @@ fn open_lock(dir: &Path) -> std::io::Result<File> {
         .open(dir.join(LOCK_FILE))
 }
 
+/// Claim a folder before boot writes. The returned file owns its liveness lock.
+pub(crate) fn claim_instance_lock(dir: &Path) -> std::io::Result<File> {
+    let claim = || -> std::io::Result<File> {
+        std::fs::create_dir_all(dir)?;
+        let file = open_lock(dir)?;
+        file.try_lock()?;
+        Ok(file)
+    };
+    claim()
+        .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", dir.display())))
+}
+
 /// Mark this process as the live owner of `dir` until it exits.
+#[cfg(not(feature = "desktop"))]
 pub(super) fn hold_instance_lock(dir: &Path) {
-    let held = open_lock(dir).and_then(|file| file.try_lock().map(|()| file).map_err(Into::into));
+    let held = claim_instance_lock(dir);
     match held {
         Ok(file) => {
             let _ = INSTANCE_LOCK.set(file);

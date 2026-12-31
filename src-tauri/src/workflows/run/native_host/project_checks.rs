@@ -75,7 +75,7 @@ mod tests {
 
     fn project_with(file: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let project = dir.path().canonical_path().unwrap();
+        let project = dir.path().canonicalize_verbatim().unwrap();
         if let Some(text) = file {
             std::fs::create_dir(project.join(".tuic")).unwrap();
             std::fs::write(project.join(CHECKS_FILE), text).unwrap();

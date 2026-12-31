@@ -7,6 +7,7 @@ import { BotsGroup } from "../components/BotsGroup";
 import { HeroMetrics } from "../components/HeroMetrics";
 import { NewSessionSheet } from "../components/NewSessionSheet";
 import { SessionCard } from "../components/SessionCard";
+import { SkeletonRow } from "../components/SkeletonRow";
 import type { SessionStatus } from "../components/StatusBadge";
 import type { SessionInfo } from "../useSessions";
 import {
@@ -28,6 +29,7 @@ interface SessionsScreenProps {
 	error: string | null;
 	onRefresh: () => void;
 	onSelectSession: (sessionId: string) => void;
+	repoTextColor?: (path: string | null) => string | undefined;
 }
 
 const PULL_THRESHOLD = 60;
@@ -95,6 +97,7 @@ export function SessionsScreen(props: SessionsScreenProps) {
 	});
 	// Nest after filtering: a child whose parent was filtered out stays a visible top-level row.
 	const rows = createMemo(() => nestUnderParents(visibleSessions()));
+	const rowsById = createMemo(() => new Map(rows().map((row) => [row.session.session_id, row])));
 	let startY = 0;
 	let listEl: HTMLDivElement | undefined;
 
@@ -292,17 +295,7 @@ export function SessionsScreen(props: SessionsScreenProps) {
 
 			<BotsGroup />
 			<Show when={props.loading && props.sessions.length === 0}>
-				<Index each={[0, 1, 2]}>
-					{() => (
-						<div class={styles.skeleton}>
-							<div class={styles.skeletonIcon} />
-							<div class={styles.skeletonBody}>
-								<div class={styles.skeletonLine} style={{ width: "40%" }} />
-								<div class={styles.skeletonLine} style={{ width: "60%" }} />
-							</div>
-						</div>
-					)}
-				</Index>
+				<Index each={[0, 1, 2]}>{() => <SkeletonRow />}</Index>
 			</Show>
 
 			<Show when={!props.loading && props.sessions.length === 0 && !props.error}>
@@ -331,18 +324,22 @@ export function SessionsScreen(props: SessionsScreenProps) {
 				</div>
 			</Show>
 
-			<For each={rows()}>
-				{(row) => (
-					<SessionCard
-						session={row.session}
-						status={statusById().get(row.session.session_id)}
-						depth={row.depth}
-						lastInGroup={row.last}
-						spawnedBy={row.session.parent_session ? parentLabel(rows(), row.session) : undefined}
-						onSelect={props.onSelectSession}
-						onKill={handleKill}
-					/>
-				)}
+			<For each={[...rowsById().keys()]}>
+				{(sessionId) => {
+					const row = () => rowsById().get(sessionId)!;
+					return (
+						<SessionCard
+							session={row().session}
+							status={statusById().get(sessionId)}
+							depth={row().depth}
+							lastInGroup={row().last}
+							spawnedBy={row().session.parent_session ? parentLabel(rows(), row().session) : undefined}
+							repoTextColor={props.repoTextColor}
+							onSelect={props.onSelectSession}
+							onKill={handleKill}
+						/>
+					);
+				}}
 			</For>
 
 			<div class={styles.fab}>

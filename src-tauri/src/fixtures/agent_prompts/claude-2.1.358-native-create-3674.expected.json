@@ -1,0 +1,21 @@
+{
+  "title": "Do you want to create dialog-permission.txt?",
+  "options": [
+    [
+      "1",
+      "Yes"
+    ],
+    [
+      "2",
+      "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session"
+    ],
+    [
+      "3",
+      "No"
+    ]
+  ],
+  "selection_mode": null,
+  "dismiss_key": "cancel",
+  "amend_key": "amend",
+  "screen_observation": "Written from create.screen.txt before invoking the readout."
+}

@@ -57,9 +57,12 @@ export function pushNotice(
 	draft.nextId += 1;
 }
 
+const COMPACTED = "Conversation compacted";
+const COMPACTION_ID = "compaction:";
+
 /** What a compaction card says for each status; an unknown status is still running. */
 function compactionText(status: unknown, error: unknown): string {
-	if (status === "completed") return "Conversation compacted";
+	if (status === "completed") return COMPACTED;
 	if (status === "cancelled") return "Compaction cancelled";
 	if (status === "failed")
 		return typeof error === "string" && error ? `Compaction failed: ${error}` : "Compaction failed";
@@ -72,7 +75,7 @@ function compactionText(status: unknown, error: unknown): string {
  */
 function foldCompaction(draft: EntryIds, entries: AcpTranscriptEntry[], record: Record<string, unknown>): void {
 	if (typeof record.compactionId !== "string" || !record.compactionId) return;
-	const noticeId = `compaction:${record.compactionId}`;
+	const noticeId = `${COMPACTION_ID}${record.compactionId}`;
 	const held = entries.find((entry) => entry.kind === "notice" && entry.noticeId === noticeId);
 	// Omitted leaves the status as it is; `null` resets it to in progress.
 	if (held?.kind === "notice" && record.status === undefined) return;
@@ -84,6 +87,22 @@ function foldCompaction(draft: EntryIds, entries: AcpTranscriptEntry[], record: 
 		return;
 	}
 	pushNotice(draft, entries, text, undefined, undefined, { noticeId, severity });
+}
+
+/**
+ * Whether the last turn was a `/compact` that succeeded: its card is the answer. A compaction that
+ * the agent makes on its own during another prompt does not answer that prompt.
+ */
+export function answeredByCompaction(entries: AcpTranscriptEntry[]): boolean {
+	const asked = entries.findLastIndex((entry) => entry.kind === "user");
+	const prompt = entries[asked];
+	return (
+		prompt?.kind === "user" &&
+		/^\s*\/compact(\s|$)/.test(prompt.text) &&
+		entries
+			.slice(asked + 1)
+			.some((entry) => entry.kind === "notice" && entry.noticeId?.startsWith(COMPACTION_ID) && entry.text === COMPACTED)
+	);
 }
 
 /** Replace the whole plan with this id, or add it. */

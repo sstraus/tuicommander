@@ -97,15 +97,18 @@ fn prepare_inner(
     } else {
         descriptor(runtime)?
     };
+    let expected =
+        crate::workflows::native_catalog::pinned_builtin(expected, &invocation.descriptor)?;
     if expected != invocation.descriptor || invocation.instance.descriptor != expected.id {
         return Err("model descriptor differs from configured runtime".into());
     }
     let config = expected
         .config
         .resolve(&invocation.instance.config, "model config")?;
-    if config.get("runtime") != expected.config.fields["runtime"].default.as_ref() {
-        return Err("model instance cannot override configured runtime".into());
-    }
+    let selected: super::native_runtime::WorkflowRuntime =
+        serde_json::from_value(config["runtime"].clone())
+            .map_err(|error| format!("invalid workflow runtime: {error}"))?;
+    selected.configured_model(runtime)?;
     let mut resolved = invocation.clone();
     resolved.instance.config = config.clone();
     let request = super::native_agent::request(&resolved)?;

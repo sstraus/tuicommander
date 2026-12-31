@@ -5,6 +5,7 @@ import { pluginRegistry } from "../../plugins/pluginRegistry";
 import { uploadAttachment } from "../../services/uploadAttachment";
 import { appLogger } from "../../stores/appLogger";
 import { designModeBrowsers } from "../../stores/designMode";
+import { deferFocusBehindModal } from "../../stores/modalStack";
 import { settingsStore } from "../../stores/settings";
 import { reclaimParkedTerminal } from "../../stores/terminalOwnership";
 import { terminalsStore } from "../../stores/terminals";
@@ -32,6 +33,8 @@ import { canvasToGrid as canvasToViewport, sgrMouseSequence } from "./canvasTerm
 import {
 	createCanvasLinkController,
 	createLinkPressTracker,
+	type HardWrappedFileCandidate,
+	hardWrappedFileCandidates,
 	isOverSpan,
 	linkClaimsPress,
 	linkCovers,
@@ -77,13 +80,13 @@ import {
 	type CellMetrics,
 	type CursorShape,
 	cellText,
+	createFrameDecoder,
 	createHiddenAckThrottle,
 	createLeadingThrottle,
 	type DecodedFrame,
 	type DecodedRow,
 	decideFrameGrid,
 	decideSizeReclaim,
-	decodeBinaryFrame,
 	decodeStyledRange,
 	GUTTER_PX,
 	gridDimsForBox,
@@ -91,11 +94,12 @@ import {
 	installFrameRows,
 	reconcileDelay,
 	rowText,
+	rowTextLayout,
 	type StyledRange,
 	shouldFireReconcile,
 	snapLineHeight,
+	textLayoutSpanToCellRange,
 	textSpanToCellRanges,
-	utf16SpanToCellRange,
 } from "./canvasTerminalUtils";
 import {
 	createWheelNotchState,
@@ -104,6 +108,7 @@ import {
 	WHEEL_GESTURE_END_MS,
 	wheelDeltaToPixels,
 } from "./canvasTerminalWheel";
+import { CHART_LOOKAROUND, paintChartBars, planChartBars } from "./chartOverlay";
 import { installFrameTimingDebugHook, isFrameTimingEnabled, recordFrameTiming, resetFrameTiming } from "./frameTiming";
 import {
 	dumpFrameWorkload,
@@ -188,6 +193,8 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 	let scrollbarRef!: HTMLDivElement;
 	let scrollThumbRef!: HTMLDivElement;
 	let overlayRef!: HTMLDivElement;
+	let chartOverlayRef!: HTMLDivElement;
+	let lastChartOverlayKey = "";
 	let containerRef!: HTMLDivElement;
 	// Smooth-scroll stage: wraps base + overlay canvases and gets a transient
 	// translateY during a scroll gesture (snaps back to 0 on a line boundary).
@@ -304,9 +311,11 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 	const wrappedLinkSpans = linkController.wrappedSpans;
 	type WrappedLinkSource = { startRow: number; index: number; text: string; before: string; after: string };
 	let wrappedLinkSources: WrappedLinkSource[] = [];
+	let hardWrappedFileLinks: (HardWrappedFileCandidate & { cwd: string; path: string })[] = [];
 	function clearDetectedLinks() {
 		linkController.clearDetected();
 		wrappedLinkSources = [];
+		hardWrappedFileLinks = [];
 	}
 
 	// Link context menu: right-clicking a detected link offers Open / Copy link.
@@ -381,6 +390,17 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 	// Tracks cumulative gesture distance (px) to ramp the scroll acceleration factor.
 	// Row index → row data lookup (persistent, updated incrementally)
 	const rowMap = new Map<number, DecodedFrame["rows"][0]>();
+	const selectionReads = new Set<ReadonlyMap<number, DecodedRow>>();
+	// Every reader of reusable decoded cells participates here. Text/link/marker
+	// snapshots own strings and immutable text layouts, not these cell arrays.
+	const decodeFrame = createFrameDecoder(function* () {
+		yield* rowMap.values();
+		yield* rowCache.values();
+		if (currentFrame) yield* currentFrame.rows;
+		if (gridRenderer) yield* gridRenderer.heldRows();
+		if (overscanRenderer) yield* overscanRenderer.heldRows();
+		for (const rows of selectionReads) yield* rows.values();
+	});
 	let viewportProjection = new ViewportProjection(rowMap);
 	let projectedDisplayOffset = 0;
 	function canvasToGrid(...args: Parameters<typeof canvasToViewport>) {
@@ -771,6 +791,12 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 
 		updateScrollbar(frame);
 		updateSuggestOverlay(m, markers);
+		const base = frame.historyBase + frame.historySize - frame.displayOffset;
+		updateChartOverlay(
+			m,
+			frame.screenRows || lastResizeRows || 24,
+			(index) => (index >= 0 && index < frame.screenRows ? rowMap.get(index) : rowCache.get(base + index)) ?? null,
+		);
 		// answersOnly() too: a first refresh that found no frame left the view null, and only a paint can retry it.
 		if (answersOnly()) scheduleAnswersRefresh();
 	}
@@ -1135,7 +1161,12 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 	const markerPromptReads = new Set<number>();
 	let markerPromptGeneration = -1;
 	const cachedPlanCanvasMarkers = createCanvasMarkerPlanner();
-	const markerSnapshot = cachedMarkerSnapshot(rowText, (row, end) => utf16SpanToCellRange(row, 0, end)[1]);
+	const emptyMarkerRow = { text: "", isWrapped: false };
+	const snapshotMarkerLayout = cachedMarkerSnapshot(
+		(layout: ReturnType<typeof rowTextLayout>) => layout.text,
+		(layout, end) => textLayoutSpanToCellRange(layout, 0, end)[1],
+	);
+	const markerSnapshot = (row: DecodedRow, wrapped: boolean) => snapshotMarkerLayout(rowTextLayout(row), wrapped);
 	const NO_MARKERS: MarkerPlan = { hidden: new Set(), answerMarkers: new Set(), key: "", blocks: [] };
 	let lastMarkerPlan: MarkerPlan = NO_MARKERS;
 	/** The hidden set the main canvas was last painted with. */
@@ -1248,12 +1279,29 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		markerPlanStale = false;
 		lastMarkerPlan = planMarkers(frame.screenRows || lastResizeRows || 24, base, (i) => {
 			const row = i >= 0 ? rowMap.get(i) : rowCache.get(base + i);
-			return row ? markerSnapshot(row, wrappedAbove(i)) : null;
+			// An omitted live slot is authoritatively blank; an absent lookback
+			// cache slot is unknown.
+			return row ? markerSnapshot(row, wrappedAbove(i)) : i >= 0 && i < frame.screenRows ? emptyMarkerRow : null;
 		});
 		return lastMarkerPlan;
 	}
 
 	const rowToText = rowText;
+
+	function updateChartOverlay(m: CellMetrics, rows: number, getRow: (index: number) => DecodedRow | null) {
+		if (!chartOverlayRef) return;
+		const bars = planChartBars(
+			-CHART_LOOKAROUND,
+			rows + CHART_LOOKAROUND,
+			getRow,
+			viewportProjection,
+			cachedBgDefault,
+		).filter((bar) => bar.row >= -1 && bar.row <= rows);
+		const key = JSON.stringify([bars, m.cellWidth, m.cellHeight]);
+		if (key === lastChartOverlayKey) return;
+		lastChartOverlayKey = key;
+		paintChartBars(chartOverlayRef, bars, m.cellWidth, m.cellHeight);
+	}
 
 	function updateSuggestOverlay(m: CellMetrics, plan: MarkerPlan) {
 		if (!overlayRef) return;
@@ -1479,6 +1527,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		}
 		ensureCacheBand(intOffset, rows, hist);
 		if (currentFrame) updateSuggestOverlay(m, markers);
+		updateChartOverlay(m, rows, (index) => cacheRow(hist - intOffset + index));
 	}
 
 	function renderSmooth() {
@@ -1697,21 +1746,17 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		}
 	}
 
-	// Seed the cache with the current viewport's rows so the first frame of a gesture
-	// has content to paint immediately (the band prefetch fills the rest).
-	function seedCacheFromCurrentFrame() {
-		if (!currentFrame) return;
-		const base = currentFrame.historyBase + currentFrame.historySize - currentFrame.displayOffset;
-		scroll.cacheRows(Array.from(rowMap, ([r, row]) => ({ abs: base + r, row })));
-	}
-
 	function applySmoothScroll(deltaLines: number) {
-		if (scroll.position == null) {
-			// Entering a gesture: rebuild the cache from the current era (drops rows
-			// staled by scrollback eviction). The overlay is NOT hidden — renderSmooth
-			// repaints it from the cache so the selection highlight survives the scroll.
-			scroll.clearCache();
-			seedCacheFromCurrentFrame();
+		if (scroll.position == null && currentFrame) {
+			const liveTop = currentFrame.historyBase + currentFrame.historySize;
+			const base = liveTop - currentFrame.displayOffset;
+			// Retain immutable history/prompt context, but refresh live rows that
+			// may have been rewritten while this viewport was scrolled back.
+			scroll.beginGesture(
+				Array.from(rowMap, ([r, row]) => ({ abs: base + r, row })),
+				liveTop,
+				currentFrame.screenRows || lastResizeRows || 24,
+			);
 		}
 		clearSettlePending();
 		const hist = currentFrame?.historySize ?? 0;
@@ -1796,7 +1841,7 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		// rowMap is the merge base for partial rows (see ROW_PARTIAL_FLAG): they
 		// carry only their damaged columns and take the rest of the line from what
 		// is already on screen.
-		const frame = decodeBinaryFrame(buffer, rowMap);
+		const frame = decodeFrame(buffer, rowMap);
 		if (frame && terminalsStore.get(props.terminalId)?.historyBase !== frame.historyBase) {
 			terminalsStore.update(props.terminalId, { historyBase: frame.historyBase });
 		}
@@ -2090,6 +2135,16 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 
 	function refreshWrappedLinkSpans() {
 		wrappedLinkSpans.clear();
+		hardWrappedFileLinks = hardWrappedFileLinks.filter((link) =>
+			link.parts.every((part) => underlinedText(rowMap, part.row, part) === part.text),
+		);
+		for (const link of hardWrappedFileLinks) {
+			for (const part of link.parts) {
+				const existing = wrappedLinkSpans.get(part.row) ?? [];
+				existing.push({ colStart: part.colStart, colEnd: part.colEnd });
+				wrappedLinkSpans.set(part.row, existing);
+			}
+		}
 		wrappedLinkSources = wrappedLinkSources.filter((source) => {
 			const rows = logicalRows(rowMap, source.startRow);
 			const text = rows
@@ -2206,6 +2261,16 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		const termData = termId ? terminalsStore.get(termId) : undefined;
 		const cwd = termData?.cwd || "";
 		let anyFound = false;
+		const knownHardWrapped = new Map(
+			hardWrappedFileLinks.filter((link) => link.cwd === cwd).map((link) => [link.candidate, link.path]),
+		);
+		const nextHardWrapped: typeof hardWrappedFileLinks = [];
+		const toCheckHardWrapped = hardWrappedFileCandidates(rowMap).filter((link) => {
+			const path = knownHardWrapped.get(link.candidate);
+			if (!path) return true;
+			nextHardWrapped.push({ ...link, cwd, path });
+			return false;
+		});
 
 		// Single-row verification
 		// One call for the whole screen. This used to be one IPC per candidate,
@@ -2213,11 +2278,14 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		// serial round trips — each one a filesystem-resolving hop for a single
 		// string. The backend answers positionally, so the flat result is sliced
 		// back onto the rows it came from.
-		if (toCheck.length > 0) {
+		if (toCheck.length > 0 || toCheckHardWrapped.length > 0) {
 			const flat = toCheck.flatMap((item) => item.candidates.map((c) => c.raw));
-			let resolved: (unknown | null)[];
+			flat.push(...toCheckHardWrapped.map((link) => link.candidate));
+			let resolved: ({ absolute_path: string } | null)[];
 			try {
-				resolved = (await ref("resolve_terminal_paths", { cwd, candidates: flat })) as (unknown | null)[];
+				resolved = (await ref("resolve_terminal_paths", { cwd, candidates: flat })) as ({
+					absolute_path: string;
+				} | null)[];
 			} catch (e) {
 				appLogger.debug("terminal", "resolve_terminal_paths failed", { count: flat.length, error: e });
 				resolved = [];
@@ -2237,6 +2305,10 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				}
 				fileLinkCache.set(item.key, { spans: verified.length > 0 ? verified : null, ts: Date.now() });
 				if (verified.length > 0) anyFound = true;
+			}
+			for (const link of toCheckHardWrapped) {
+				const target = resolved[at++];
+				if (target) nextHardWrapped.push({ ...link, cwd, path: target.absolute_path });
 			}
 		}
 
@@ -2349,8 +2421,10 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 		}
 
 		if (generation !== screenGeneration) return;
-		const hadWrapped = wrappedLinkSources.length > 0;
+		const hadWrapped = wrappedLinkSources.length > 0 || hardWrappedFileLinks.length > 0;
 		wrappedLinkSources = nextWrappedSources;
+		hardWrappedFileLinks = nextHardWrapped;
+		anyFound ||= hardWrappedFileLinks.length > 0;
 		refreshWrappedLinkSpans();
 		if (anyFound || hadWrapped) {
 			for (let i = 0; i < maxRow; i++) scanRowForLinks(i);
@@ -2416,6 +2490,25 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 			/* ignore — command may not exist on older backend */
 		}
 		if (!alive || isStale()) return STALE;
+
+		const hardWrapped = hardWrappedFileLinks.find(
+			(link) =>
+				link.parts.some((part) => part.row === row && col >= part.colStart && col < part.colEnd) &&
+				link.parts.every((part) => underlinedText(rowMap, part.row, part) === part.text),
+		);
+		if (hardWrapped) {
+			const first = hardWrapped.parts[0];
+			const position = hardWrapped.candidate.match(/:(\d+)(?::(\d+))?$/);
+			return {
+				row: first.row,
+				colStart: first.colStart,
+				colEnd: first.colEnd,
+				spans: hardWrapped.parts,
+				path: hardWrapped.path,
+				line: position ? Number(position[1]) : undefined,
+				col: position?.[2] ? Number(position[2]) : undefined,
+			};
+		}
 
 		let rowText: string;
 		try {
@@ -3771,7 +3864,9 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 
 		props.onRef?.({
 			wheel: handleWheel,
-			focus: () => keyInputRef.focus({ preventScroll: true }),
+			focus: () => {
+				if (!deferFocusBehindModal(keyInputRef)) keyInputRef.focus({ preventScroll: true });
+			},
 			getSelectionText: () => stripAnswerMarkers(selection.cachedText),
 			refresh: () => {
 				rowMap.clear();
@@ -3919,40 +4014,42 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 						const last = Math.max(start.row, end.row);
 						const viewportTop =
 							historyBase + currentFrame!.historySize - (overlayScrollOffset ?? projectedDisplayOffset);
-						let copyRows = new Map<number, DecodedRow>();
-						for (let index = viewportTop - MARKER_LOOKBACK_ROWS; index < viewportTop; index++) {
-							const row = rowCache.get(index);
-							if (row) copyRows.set(index, row);
-						}
-						for (const [index, row] of rowMap) copyRows.set(viewportTop + index, row);
-						if (first < viewportTop || last >= viewportTop + currentFrame!.screenRows) {
-							const from = Math.max(historyBase, first - MARKER_LOOKBACK_ROWS);
-							const range = await fetchStyledRange(from, last - from + 1 + MARKER_LOOKBACK_ROWS);
-							if (
-								!range ||
-								!range.rows.some(({ abs }) => abs === first) ||
-								!range.rows.some(({ abs }) => abs === last)
-							) {
-								throw new Error("selection rows are no longer retained");
+						const copyRows = new Map<number, DecodedRow>();
+						selectionReads.add(copyRows);
+						try {
+							for (let index = viewportTop - MARKER_LOOKBACK_ROWS; index < viewportTop; index++) {
+								const row = rowCache.get(index);
+								if (row) copyRows.set(index, row);
 							}
-							copyRows = new Map(range.rows.map(({ abs, row }) => [abs, row]));
+							for (const [index, row] of rowMap) copyRows.set(viewportTop + index, row);
+							if (first < viewportTop || last >= viewportTop + currentFrame!.screenRows) {
+								const from = Math.max(historyBase, first - MARKER_LOOKBACK_ROWS);
+								const range = await fetchStyledRange(from, last - from + 1 + MARKER_LOOKBACK_ROWS);
+								if (!range?.rows.some(({ abs }) => abs === first) || !range.rows.some(({ abs }) => abs === last)) {
+									throw new Error("selection rows are no longer retained");
+								}
+								copyRows.clear();
+								for (const { abs, row } of range.rows) copyRows.set(abs, row);
+							}
+							const text = await readProjectedSelectionText(
+								start,
+								end,
+								copyRows,
+								async (start, end) =>
+									(await invokeRef!("terminal_get_selection_text", {
+										sessionId: props.sessionId,
+										startRow: start.row - historyBase,
+										startCol: start.col,
+										endRow: end.row - historyBase,
+										endCol: end.col,
+										historyBase,
+									})) as string,
+							);
+							// An all-hidden range is intentionally empty; never restore raw rows.
+							return text;
+						} finally {
+							selectionReads.delete(copyRows);
 						}
-						const text = await readProjectedSelectionText(
-							start,
-							end,
-							copyRows,
-							async (start, end) =>
-								(await invokeRef!("terminal_get_selection_text", {
-									sessionId: props.sessionId,
-									startRow: start.row - historyBase,
-									startCol: start.col,
-									endRow: end.row - historyBase,
-									endCol: end.col,
-									historyBase,
-								})) as string,
-						);
-						// An all-hidden range is intentionally empty; never restore raw rows.
-						return text;
 					}
 					return selection.cachedText || getLocalSelectionText(selection, selectionAbsRowToViewport, rowMap);
 				},
@@ -4093,6 +4190,8 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 				    Sits behind the (opaque) base canvas; never hit-tested. */}
 					<canvas
 						ref={overscanCanvasRef!}
+						width={1}
+						height={1}
 						style={{
 							position: "absolute",
 							left: "0",
@@ -4101,6 +4200,8 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 					/>
 					<canvas
 						ref={canvasRef!}
+						width={1}
+						height={1}
 						style={{
 							position: "relative",
 							display: "block",
@@ -4109,9 +4210,23 @@ const CanvasTerminal: Component<CanvasTerminalProps> = (props) => {
 						}}
 						tabIndex={0}
 					/>
+					{/* Paint-only chart bars; keep selection and search above this layer. */}
+					<div
+						ref={chartOverlayRef!}
+						style={{
+							position: "absolute",
+							top: "0",
+							left: `${GUTTER_PX}px`,
+							right: "0",
+							bottom: "0",
+							"pointer-events": "none",
+						}}
+					/>
 					{/* Overlay canvas: cursor, selection, search highlights — redrawn every frame without touching base canvas */}
 					<canvas
 						ref={overlayCanvasRef!}
+						width={1}
+						height={1}
 						style={{
 							position: "absolute",
 							top: "0",

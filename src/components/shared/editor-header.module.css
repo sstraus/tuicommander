@@ -1,4 +1,4 @@
-/* Shared Editor Header (CodeEditorTab, MarkdownTab) */
+/* Shared file header */
 .header {
   composes: toolbar from "../ui/FormControls.module.css";
   display: flex;
@@ -18,6 +18,8 @@
   white-space: nowrap;
   flex-shrink: 1;
   min-width: 0;
+  direction: rtl;
+  text-align: left;
 }
 
 

@@ -59,6 +59,12 @@ const MessageBody: Component<{
 			<span class={s.tickerSep}>{" \u00B7 "}</span>
 		</Show>
 		<span class={s.tickerText}>{props.msg.text}</span>
+		<Show when={props.msg.attention}>
+			<span class={s.tickerCount}>
+				{" \u00B7 "}
+				<span class={s.tickerAttention}>{props.msg.attention}</span>
+			</span>
+		</Show>
 		{props.children}
 	</span>
 );
@@ -109,7 +115,8 @@ export const TickerArea: Component = () => {
 	const measure = () => {
 		if (!areaRef || !probeRef) return;
 		setAreaWidth(areaRef.offsetWidth);
-		setProbeWidths(Array.from(probeRef.children, (el) => (el as HTMLElement).offsetWidth));
+		// Rounded up: a slot narrower than its text by a fraction of a pixel ends in an ellipsis.
+		setProbeWidths(Array.from(probeRef.children, (el) => Math.ceil(el.getBoundingClientRect().width)));
 		setGap(Number.parseFloat(getComputedStyle(areaRef).columnGap) || 0);
 	};
 
@@ -204,7 +211,13 @@ export const TickerArea: Component = () => {
 									<Show when={msg.label}>
 										<span class={s.tickerPopoverLabel}>{msg.label}</span>
 									</Show>
-									<span class={s.tickerPopoverText}>{msg.text}</span>
+									<span class={s.tickerPopoverText}>
+										{msg.text}
+										<Show when={msg.attention}>
+											{" \u00B7 "}
+											<span class={s.tickerAttention}>{msg.attention}</span>
+										</Show>
+									</span>
 									<Show when={msg.priority >= URGENT_PRIORITY}>
 										<span class={s.tickerPopoverUrgentBadge}>URGENT</span>
 									</Show>

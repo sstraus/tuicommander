@@ -106,7 +106,7 @@ the system `iconutil` command.
 
 ### Isolated agent desktop checks (macOS)
 
-Each named instance and checkout has its own WebView profile identifier. Local storage, including AI Chat tabs and first-reply setup state, does not carry over from another test instance. Use a new `AGENT_TEST_INSTANCE=agent-test-<name>` for a fresh-profile check; do not clear a shared WebView store.
+Each named instance and checkout has its own WebView profile identifier. Detached panels inherit the main window's configured profile, so local storage and read marks remain shared within an instance. Local storage, including AI Chat tabs and first-reply setup state, does not carry over from another test instance. Use a new `AGENT_TEST_INSTANCE=agent-test-<name>` for a fresh-profile check; do not clear a shared WebView store.
 
 
 Use a linked worktree, not the daily checkout. Inspect the complete plan first:
@@ -117,6 +117,25 @@ make agent-test
 # In another shell, stop only this supervised instance:
 make agent-test-stop
 ```
+
+All starts build **before taking the machine-wide running-instance slot**.
+After the build, starts wait for that slot before reserving the port and socket
+or launching, including starts from different worktrees, instance names, ports
+and runtime roots.
+While waiting, the launcher prints the holder's instance name, PID and start time.
+The fixed lock is
+`~/Library/Application Support/com.tuic.commander/agent-test/supervisor.lock`,
+with holder details in the adjacent `supervisor.json`. Do not delete the lock file:
+waiters must keep using the same inode. The kernel releases the lock after the
+supervisor and desktop process exit, including crashes or kills. The desktop
+retains the lock if the supervisor dies, but does not pass it to terminal children.
+There is no wait timeout; stop only your own instance to release the slot.
+Dry runs and stop requests do not acquire the slot.
+
+The supervisor links its stop FIFO as `agent-test-stop.fifo` in the instance
+config directory, so `agent-test-stop` finds it even when the stop shell has a
+different `TMPDIR` or `TUIC_AGENT_TEST_ROOT`. The supervisor keeps the FIFO open
+for its whole life and handles every `stop` request, not only the first.
 
 The dry run does not build, create runtime files, read application configuration,
 or start a desktop process. The launch runs in the foreground. It builds the
@@ -132,7 +151,19 @@ setup. Without mbx, it uses Cargo from `PATH`. The dry run shows the shim
 bundle, signing operation or installed executable is involved. Embedded frontend
 assets use `tauri/custom-protocol` even though this is a debug build.
 
-Defaults are `AGENT_TEST_INSTANCE=agent-test` and `AGENT_TEST_PORT=19876`.
+The default instance is `AGENT_TEST_INSTANCE=agent-test`. With no `AGENT_TEST_PORT`,
+the launcher selects and reserves a free loopback TCP port under the slot, after
+the build. The instance socket is also checked for occupancy under the slot.
+Before building, the launch JSON prints `status: building` and the planned instance
+`socket`; its `listener` is still `auto` unless a port was specified. After the
+build and slot wait, another plan prints `status: starting` with the selected
+`listener` and the same `socket`. A dry run shows `auto`; it does not reserve a
+port. Use distinct instance names for separate checks; a second supervisor for
+the same name waits for the slot rather than being refused.
+An explicit occupied port is refused after the build and slot wait, with the listener PID,
+instance ID and socket path when available. There is no next-port fallback.
+The launcher prints `status: ready` only after `/health` answers through its own
+Unix socket and reports that socket path. A listening TCP port alone is not readiness.
 The isolated window starts at 1400 × 900 logical pixels so Tasks and other
 virtualized panels have a usable viewport. Its minimum size is 390 × 420, so
 native checks can use a phone-width viewport.
@@ -175,34 +206,29 @@ reuse requires the existing regular artifact tuicommander-agent-test` (a
 in `~/Library/Application Support/com.tuic.commander/instances/agent-test/`.
 It never seeds from the daily config. Never copy daily tokens or config there.
 
-The test window starts at 1400×900 logical pixels, with a 390×420 minimum,
-at the bottom-right of the primary screen work area (16 logical pixels inset).
-It is always on top so ordinary application windows do not cover it. A higher
-or another floating window (a second agent-test instance in the same corner, a
-system authentication prompt) can still cover it fully; WebKit would then mark
-the page hidden and stop `requestAnimationFrame`. The agent-test WebView
-therefore disables WebKit window-occlusion detection, so the document stays
-visible while the window is ordered in. It cannot become key or take keyboard
-focus. Background throttling is disabled (supported on macOS 14+). The
-agent-test application uses the `Prohibited` activation policy, set between
+The test window is never shown (story 3606): no window appears on Boss's
+screen, the application has no Dock icon or menu bar, and it never becomes
+active or takes focus. Agents drive the instance through its Unix socket and
+capture the frontend it serves on its port with `agent-browser`. The window is
+created hidden (1400×900 logical pixels, 390×420 minimum, not focusable, not
+always on top) and stays hidden: no code path presents it. Its WebView still
+loads the frontend; background throttling is disabled (supported on macOS 14+).
+Native detached panels can remain blank in this never-activated `Prohibited` test process even when their DOM is populated; an authorized temporary Accessory-policy launch activated through its main window rendered both Inbox and Git panels, including after the main window was hidden or minimized, so use browser-mode checks by default and request presentation authorization for native comparisons.
+
+The agent-test application uses the `Prohibited` activation policy, set between
 Tauri build and run: Tao 0.37.1 still calls `activateIgnoringOtherApps(false)`
 at launch, and macOS grants it when the launching application (usually the
-daily TUIC) is frontmost. As a result the test instance has no Dock icon or
-menu bar and never becomes the active application. A process-lifetime activity
-prevents App Nap during live latency checks but still permits idle system sleep.
-These changes apply only to the dedicated agent-test runtime; the daily app keeps
-its existing activation, occlusion and power-management behavior.
-It starts hidden: Tao 0.37.1 `app_state.rs::window_activation_hack` otherwise
-orders every visible window key even when `focus=false`. At Tauri Ready, after
-that sweep, the agent-test path calls native `NSWindow.orderFront` without
-becoming key. Saved-window restoration is disabled for this profile because
-the window-state plugin calls `show` and `set_focus` during restoration.
-Do not call `window.show()` or `setFocus()` to present it: the pinned Tao backend
-uses `makeKeyAndOrderFront` for those APIs. The agent-test capability override
-denies `show` and `set-focus` and grants `core:window:allow-set-size` only
-to its `main` window. The grant is inline in the agent-test build overlay, not
-in an auto-loaded capability file. The daily capability files are unchanged.
-Stop the instance when the check ends to remove the floating window. The daily window configuration remains unchanged.
+daily TUIC) is frontmost. A process-lifetime activity prevents App Nap during
+live latency checks but still permits idle system sleep. These changes apply
+only to the dedicated agent-test runtime; the daily app keeps its existing
+window, activation and power-management behavior.
+Saved-window restoration is disabled for this profile because the window-state
+plugin calls `show` and `set_focus` during restoration. The agent-test
+capability override denies `show` and `set-focus` and grants
+`core:window:allow-set-size` only to its `main` window. The grant is inline in
+the agent-test build overlay, not in an auto-loaded capability file. The daily
+capability files are unchanged.
+Stop the instance when the check ends.
 
 #### Resize the native test window
 
@@ -247,18 +273,21 @@ These targets always select `agent-test-ghlive` on port `19887`, including when
 for another story. They reuse the instance used for the authenticated Tasks
 checks. The generic `agent-test` defaults and all isolation guards are unchanged.
 Coordinate ownership before starting or stopping this shared verification
-instance. Its existing supervisor lock rejects a second owner; do not stop
+instance. A second start waits for the machine-wide slot; do not stop
 another agent's run. Stop preserves persistent state.
 
-The agent-test executable is a **debug build**. Its credential adapter uses
-`~/.tuicommander-dev/instances/agent-test-ghlive/credentials.json`, not macOS
-Keychain. App configuration and account metadata remain under
+The agent-test executable is a **debug build**. Its encrypted credential adapter uses
+`~/.tuicommander-dev/instances/agent-test-ghlive/credentials.enc`, not macOS
+Keychain. Existing plaintext credentials convert on first access, without a prompt.
+The [development credential format](../backend/config.md#development-credential-file)
+and [reset procedure](../user-guide/secrets.md#vault) apply to this instance too.
+App configuration and account metadata remain under
 `~/Library/Application Support/com.tuic.commander/instances/agent-test-ghlive/`.
 The vault service is `tuicommander-instance-agent-test-ghlive`, user `vault`,
 with the GitHub OAuth token in the `account/github.com` slot. A different instance
 selects a different file and vault namespace; it does not reuse this login.
 Rebuilding or changing the worktree does not change either persistent path.
-`agent-test-stop` removes the PID and FIFO only, not credentials or configuration.
+`agent-test-stop` removes the PID file, the FIFO and its link only, not credentials or configuration.
 Do not read, copy, reset or delete credential files to move a login between
 instances. Never copy the daily instance's credentials.
 
@@ -270,46 +299,11 @@ An expired/revoked token or a newly required OAuth scope can still require conse
 for example, adding Projects write access requires `project`, not the older
 `read:project` scope. Reusing a namespace does not add permissions to an old token.
 
-#### Native visibility regression (authorized macOS runs only)
+#### Native visibility observer (obsolete)
 
-The unattended `scripts/agent-test-tests.py` checks launcher/configuration and
-source-wiring contracts. It does **not** observe a rendered window. The separate
-native regression launches this worktree's `make agent-test`, observes the real
-WebView through its Unix socket, and stops the supervised instance in cleanup:
-
-```bash
-python3 -B scripts/agent-test-visible.py --instance at-2090 --port 19883 \
-  --evidence-dir "${TMPDIR%/}/results/agent-test-visible-$(date +%s)"
-```
-
-Add `--duration 300` to observe presentation for five minutes. Add `--cover` as
-well to put an opaque, non-activating panel from another process (accessory
-policy; it absorbs clicks without activating anything) over the window for the whole observation; this is the
-story 2095 regression for a covered test window. The observer records
-visibility changes, animation-frame progress and gaps, native window-server layers,
-application-hidden state, foreground identity, and compact-window geometry in
-`presentation.json`. It fails if presentation or animation frames stop, the test instance becomes
-frontmost or takes focus, or window geometry changes. Foreground changes between
-other applications are recorded, not failures: the check must pass while Boss works.
-The window-server query is read-only and does not activate or move other windows.
-These observations do not read `NSWindow.occlusionState` directly or prove App Nap activity.
-
-This needs explicit desktop-execution authorization, macOS, a linked worktree
-with build inputs, an unused named instance/port, and an unrelated foreground
-application at launch. Do not use an existing instance with sessions. The evidence directory
-must be new and under the host temp dir (`$TMPDIR`).
-
-`agent_test_window_renders_visible_without_focus` checks document/native
-visibility, positive terminal canvas area, actual `fillText` paint, no native or
-document focus, and that the test instance is not frontmost at readiness or
-after painting. It also verifies the compact viewport and corner geometry.
-It retains JSON receipts, the native build log and canvas-only PNGs, deletes
-only sessions created by the check, calls `make agent-test-stop`, and checks
-`ps` for this worktree's executable. It never captures the desktop or drives
-the daily instance. A failure exits nonzero after cleanup. Commenting out the
-native `orderFront` presentation must make this observer fail; source contracts
-alone are not behavioral RED evidence. This native check is intentionally not
-part of the unattended shell/Rust/JS suites.
+`scripts/agent-test-visible.py` observed the presented test window (stories
+2090 and 2095). Since story 3606 the window is never presented, so this observer
+fails by design. Do not run it. Its removal waits for Boss's decision.
 
 For AI Chat checks, pass `AGENT_TEST_EGO_EXECUTABLE="$(command -v ego)"` to
 `make agent-test` (the underlying script option is `--ego-executable <path>`).
@@ -327,9 +321,10 @@ run validates and reports the path without writing it.
 | HTTP and MCP | Explicit loopback-only `127.0.0.1:19876`; never port 9876 or automatic next-port fallback. Unix MCP socket uses the selected instance hash and the launch's short `TMPDIR`, `<host temp>/tuic-at/<first 8 hex digits of the hash>/`: the host temp dir is `TUIC_TEST_HOST_TMPDIR` (recorded by `scripts/with-test-tmp.sh`), else `TMPDIR`; `TUIC_AGENT_TEST_ROOT` replaces `<host temp>/tuic-at` when the socket path would exceed the macOS 104-byte limit. Child CLI/bridge processes inherit the same namespace. |
 | Global window shortcut and Fn/Globe monitor | Input ownership refused and shortcut registration rejected at runtime, including later Settings changes. The verification window is non-focusable; drive its own HTTP/socket API. |
 | Microphone and dictation | Not compiled by default. With explicit authorization, `AGENT_TEST_SPEECH_OUTPUT=1` and an `agent-test-<name>` instance enable runtime speech output only: effective listening is forced off, microphone permission/capture is refused, and global input ownership stays disabled. Speech output is audible; do not use this option without authorization. |
-| Telegram bot | Supervisor never starts, tool availability is false, and setup changes are rejected. A copied or previously saved bot configuration cannot start polling. |
+| Telegram bot | Supervisor never starts, tool availability is false, and setup changes are rejected. Settings read `telegram/` in the instance profile, never the daily setup. A copied or previously saved bot configuration cannot start polling. |
 | Global CLI | Startup auto-update is skipped. Explicit installation, update and removal are rejected before sidecar resolution or filesystem changes, including elevated helper paths. |
 | Global agent hooks | Hook enable and disable requests are rejected over IPC and HTTP before saving the instance flag or changing shared Claude, Antigravity, Grok, Codex or OpenCode files. Read-only hook status remains available. |
+| mdkb daemon | The daemon of the real user profile is used as it is: a named instance never stops or restarts it, whatever its version. It starts one only when none is running. |
 | Global agent MCP configuration | Startup installation cannot claim ownership, even with an inherited owner override; explicit install/remove writes are rejected. |
 | Updater | No native updater plugin, no channel checks and automatic updates default off. The test cannot replace the daily bundle. |
 | Deep links, release single-instance lock and login items | Deep-link plugin is not installed. This debug-only binary never takes the release single-instance lock. Desktop startup has no login-item registration; remote service installation is an explicit operation, not part of this target. |
@@ -588,6 +583,17 @@ wrong executable to `proc_pidpath`/`/proc/<pid>/exe`. The probe needs no
 open, like `cat`); `--print <words…>` prints them; installed as `ps` (or run with
 `--ps`) it answers `-p <pid> -o comm=` natively, standing in for `ps` where
 `/bin/ps` cannot run.
+Always execute the returned path: installed probes now live in
+`src-tauri/target/identity-probes/<content fingerprint>/<layout fingerprint>/<name>`, not in `dir`.
+The named layout and bytes are reused across test processes and later runs;
+fixture teardown does not remove or replace an executed probe. A changed build
+gets a separate fingerprint directory. Keep these files while tests may run.
+The caller's temporary directory holds only scratch data.
+`copy_identity_probe(dir, name)` remains available for explicit core and PTY
+executable-deletion tests and installation fixtures that require a fresh,
+caller-chosen path. Those disposable copies do not have the persistent lifetime
+guarantee. The PTY fixture selects a disposable executable explicitly; normal
+foreground-identity fixtures keep the persistent path.
 Covered by `crates/tuic-test-support/tests/identity_probe.rs`.
 
 ### Live peer-mail wake canary

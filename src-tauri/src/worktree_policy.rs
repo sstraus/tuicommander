@@ -62,30 +62,93 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE worktree_cleanup_keeps (
 );";
 const KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 const REINSPECT_MS: i64 = 10 * 60 * 1000;
+/// An attempt starts about 100 git processes, so an unchanged refusal doubles
+/// its wait up to this limit.
+const MAX_REINSPECT_MS: i64 = 160 * 60 * 1000;
 
-/// Retry backoff and its display reason belong to this scheduler, not the Keep table.
+/// Why the archive clock leaves a merged checkout alone. It belongs to this
+/// scheduler, not to the Keep table.
+#[derive(Clone, PartialEq)]
+struct ArchiveHold {
+    tip: String,
+    /// `None`: the checkout is not eligible, which its lifecycle already tells.
+    detail: Option<String>,
+    /// Monitoring count when the checkout was proven clean; the reason is shown
+    /// only while the count stays the same.
+    clean_status: Option<usize>,
+    /// Waits for its creator session, not for a retry time.
+    creator: bool,
+    retry_at_ms: i64,
+    wait_ms: i64,
+}
+
+impl ArchiveHold {
+    fn new(checkout: &Path, tip: &str, detail: Option<String>, creator: bool) -> Self {
+        let clean_status = detail.as_ref().and_then(|_| {
+            let count = crate::monitoring_status::CACHE.read(checkout).1.ok()?;
+            // Monitoring counts unchanged copied files; the removal proof does not.
+            (count == 0 || !creator || tuic_git::worktree::dirty_files_at(checkout) == Ok(0))
+                .then_some(count)
+        });
+        Self {
+            tip: tip.to_owned(),
+            detail,
+            clean_status,
+            creator,
+            retry_at_ms: 0,
+            wait_ms: REINSPECT_MS,
+        }
+    }
+}
+
+/// No expiry: a repeated refusal must be comparable with the previous one, so
+/// that it neither announces a change nor retries at the same pace forever.
 #[derive(Clone)]
-pub(crate) struct ArchiveRefusals(moka::sync::Cache<(PathBuf, String), (String, String)>);
+pub(crate) struct ArchiveRefusals(moka::sync::Cache<(PathBuf, String), ArchiveHold>);
 
 impl ArchiveRefusals {
     pub(crate) fn new() -> Self {
-        Self(
-            moka::sync::Cache::builder()
-                .time_to_live(Duration::from_millis(REINSPECT_MS as u64))
-                .max_capacity(1024)
-                .build(),
-        )
+        Self(moka::sync::Cache::new(1024))
     }
 
+    fn get(&self, repo: &str, id: &str) -> Option<ArchiveHold> {
+        self.0.get(&(PathBuf::from(repo), id.to_owned()))
+    }
+
+    /// Returns whether a client sees something else now.
+    fn remember(&self, repo: &str, id: &str, mut hold: ArchiveHold) -> bool {
+        let previous = self.get(repo, id);
+        if let Some(previous) = &previous
+            && (&previous.tip, &previous.detail) == (&hold.tip, &hold.detail)
+        {
+            hold.wait_ms = (previous.wait_ms * 2).min(MAX_REINSPECT_MS);
+        }
+        hold.retry_at_ms = now_ms() + hold.wait_ms;
+        let shown = |hold: &ArchiveHold| {
+            let detail = hold.clean_status.and(hold.detail.clone())?;
+            Some((hold.tip.clone(), detail))
+        };
+        let changed = previous.as_ref().and_then(shown) != shown(&hold);
+        self.0.insert((PathBuf::from(repo), id.to_owned()), hold);
+        changed
+    }
+
+    /// Returns whether a client saw the removed reason.
+    fn forget(&self, repo: &str, id: &str) -> bool {
+        self.0
+            .remove(&(PathBuf::from(repo), id.to_owned()))
+            .is_some_and(|hold| hold.detail.is_some())
+    }
+
+    /// Runs for each row at each sidebar refresh, so it starts no command: the
+    /// tip is read in process and the status comes from the monitoring cache.
     pub(crate) fn for_checkout(&self, repo: &Path, id: &str, checkout: &Path) -> Option<String> {
-        let (expected, detail) = self.0.get(&(repo.to_path_buf(), id.to_owned()))?;
-        let (current, _) = worktree::dirty_fingerprint_at(checkout).ok()?;
-        (current == expected).then_some(detail)
-    }
-
-    fn detail(&self, repo: &Path, id: &str, fingerprint: Option<&str>) -> Option<String> {
-        let (expected, detail) = self.0.get(&(repo.to_path_buf(), id.to_owned()))?;
-        (fingerprint == Some(expected.as_str())).then_some(detail)
+        let hold = self.0.get(&(repo.to_path_buf(), id.to_owned()))?;
+        let detail = hold.detail?;
+        (tuic_git::worktree::checkout_tip(checkout).as_ref() == Ok(&hold.tip)
+            && hold.clean_status.is_some()
+            && crate::monitoring_status::CACHE.read(checkout).1.ok() == hold.clean_status)
+            .then_some(detail)
     }
 
     pub(crate) fn project(
@@ -95,8 +158,9 @@ impl ArchiveRefusals {
         preview: &mut worktree::WorktreeRemovalPreview,
     ) {
         if preview.cleanup_decision.eligible
-            && let Some(detail) =
-                self.detail(repo, id, preview.lifecycle.dirty_fingerprint.as_deref())
+            && let Some(hold) = self.0.get(&(repo.to_path_buf(), id.to_owned()))
+            && preview.lifecycle.tip.as_ref() == Some(&hold.tip)
+            && let Some(detail) = hold.detail
         {
             preview.cleanup_decision = CleanupDecision {
                 eligible: false,
@@ -107,19 +171,9 @@ impl ArchiveRefusals {
     }
 }
 
-fn remember_archive_refusal(
-    state: &AppState,
-    repo: &str,
-    id: &str,
-    fingerprint: &str,
-    detail: String,
-) {
+fn announce_archive_refusals(state: &AppState, repo: &str) {
     use crate::{repo_watcher::RepoChangeKind, state::AppEvent};
     let repo_path = repo.to_owned();
-    state.archive_refusals.0.insert(
-        (PathBuf::from(repo), id.to_owned()),
-        (fingerprint.to_owned(), detail),
-    );
     // Lifecycle readers subscribe to the general (not history-only) repo revision.
     state.invalidate_repo_caches_from_watch(repo);
     let _ = state.event_bus.send(AppEvent::RepoChanged {
@@ -478,8 +532,7 @@ pub(crate) fn cleanup_decision(
     }
 }
 
-/// Called by the backend clock, never by a client refresh. Each candidate gets
-/// at most two attempts and each attempt obtains a fresh proof and fingerprint.
+/// Called by the backend clock, never by a client refresh.
 pub(crate) fn archive_tick(state: &Arc<AppState>, repo: &str) -> Result<(), String> {
     let settings = crate::config::load_repo_settings();
     let local = crate::config::load_repo_local_config_from_path(Path::new(repo));
@@ -492,65 +545,138 @@ pub(crate) fn archive_tick(state: &Arc<AppState>, repo: &str) -> Result<(), Stri
     if !enabled {
         return Ok(());
     }
-    for (id, workspace) in worktree::get_worktree_paths(repo.to_owned())? {
-        if workspace.path == repo || is_kept(repo, &workspace.path)? {
+    let worktrees = worktree::get_worktree_paths(repo.to_owned())?;
+    let branches: Vec<_> = worktrees.values().map(|w| w.branch.clone()).collect();
+    let ref_keys = tuic_git::worktree::monitoring_ref_keys(Path::new(repo), &branches)?;
+    let mut changed = false;
+    // This clock runs every minute for every worktree. Until the full proof below,
+    // a step may read files, refs and caches, but it starts no git in a checkout.
+    for (id, workspace) in worktrees {
+        if workspace.path == repo {
             continue;
         }
-        let mut proven_tip = None;
-        for attempt in 0..2 {
-            let preview = worktree::inspect_worktree_removal(state, Path::new(repo), &id);
-            let status = &preview.lifecycle;
-            if !preview.cleanup_decision.eligible
-                || proven_tip
-                    .as_ref()
-                    .is_some_and(|tip| Some(tip) != status.tip.as_ref())
-            {
-                break;
+        let checkout = Path::new(&workspace.path);
+        // Only a merged checkout can be eligible, and the sidebar's cached verdict
+        // knows that; the removal preflight asks GitHub fresh for every unmerged branch.
+        let verdict = tuic_git::worktree::inspect_workspace_monitoring_with_status(
+            Path::new(repo),
+            &workspace,
+            ref_keys
+                .get(&workspace.branch)
+                .map(String::as_str)
+                .ok_or("missing monitoring ref key"),
+            Ok(0),
+            |repo, branch, tip| {
+                worktree::merged_github_pr_proves_tip_monitoring(state, repo, branch, tip)
+            },
+        );
+        let Some(tip) = verdict
+            .tip
+            .filter(|_| verdict.commit_status == worktree::WorkspaceCommitStatus::Merged)
+        else {
+            continue;
+        };
+        // A lease of a changed checkout still counts here. The next sidebar
+        // refresh, which compares fingerprints, or its expiry releases it.
+        if !matching_keeps(&connection()?, repo, &workspace.path)?.is_empty() {
+            continue;
+        }
+        if !worktree::live_sessions_in(state, checkout).is_empty() {
+            changed |= state.archive_refusals.forget(repo, &id);
+            continue;
+        }
+        let hold = state
+            .archive_refusals
+            .get(repo, &id)
+            .filter(|hold| hold.tip == tip);
+        let waits = |hold: &ArchiveHold| now_ms() < hold.retry_at_ms;
+        if let Some(refusal) = worktree::live_creator_refusal(state, checkout) {
+            if !hold.is_some_and(|hold| {
+                hold.detail.as_ref() == Some(&refusal)
+                    && (hold.clean_status.is_some() || waits(&hold))
+            }) {
+                let hold = ArchiveHold::new(checkout, &tip, Some(refusal), true);
+                changed |= state.archive_refusals.remember(repo, &id, hold);
             }
-            let Some(fingerprint) = status.dirty_fingerprint.as_deref() else {
-                break;
-            };
-            if state
-                .archive_refusals
-                .detail(Path::new(repo), &id, Some(fingerprint))
-                .is_some()
-            {
-                break;
-            }
-            proven_tip = status.tip.clone();
-            // A Keep from another client during inspection wins over this tick.
-            if is_kept(repo, &workspace.path)? {
-                break;
-            }
-            match worktree::finalize_merged_worktree_impl_with_confirmation(
-                state,
-                repo.to_owned(),
-                id.clone(),
-                worktree::ARCHIVE_AND_DROP_BRANCH.to_owned(),
-                false,
-                Some(fingerprint),
-            ) {
-                Ok(result) if result.action != "needs_confirmation" => break,
-                Ok(_) => {
-                    remember_archive_refusal(
-                        state,
-                        repo,
-                        &id,
-                        fingerprint,
-                        "Worktree needs confirmation before archiving".into(),
-                    );
-                    break;
-                }
-                Err(error) if error == worktree::CHECKOUT_OCCUPIED => break,
-                Err(error) if attempt == 1 => {
-                    tracing::warn!(repo, workspace = id, %error, "Automatic archive kept worktree");
-                    remember_archive_refusal(state, repo, &id, fingerprint, error);
-                }
-                Err(_) => {}
+            continue;
+        }
+        if hold.is_some_and(|hold| !hold.creator && waits(&hold)) {
+            continue;
+        }
+        match archive_attempt(state, repo, &id, &workspace.path)? {
+            Attempt::Done => changed |= state.archive_refusals.forget(repo, &id),
+            Attempt::Refused(detail) => {
+                let hold = ArchiveHold::new(checkout, &tip, detail, false);
+                changed |= state.archive_refusals.remember(repo, &id, hold);
             }
         }
     }
+    if changed {
+        announce_archive_refusals(state, repo);
+    }
     Ok(())
+}
+
+enum Attempt {
+    /// Archived, or changed under the attempt: the next tick decides again.
+    Done,
+    /// `None`: not eligible, without an error to show.
+    Refused(Option<String>),
+}
+
+/// At most two tries, each with a fresh proof and fingerprint.
+fn archive_attempt(
+    state: &Arc<AppState>,
+    repo: &str,
+    id: &str,
+    checkout: &str,
+) -> Result<Attempt, String> {
+    let mut proven_tip = None;
+    for attempt in 0..2 {
+        let preview = worktree::inspect_worktree_removal(state, Path::new(repo), id);
+        let status = &preview.lifecycle;
+        if proven_tip
+            .as_ref()
+            .is_some_and(|tip| Some(tip) != status.tip.as_ref())
+        {
+            return Ok(Attempt::Done);
+        }
+        let (true, Some(fingerprint)) = (
+            preview.cleanup_decision.eligible,
+            status.dirty_fingerprint.as_deref(),
+        ) else {
+            return Ok(Attempt::Refused(None));
+        };
+        proven_tip = status.tip.clone();
+        // A Keep from another client during inspection wins over this tick.
+        if is_kept(repo, checkout)? {
+            return Ok(Attempt::Done);
+        }
+        match worktree::finalize_merged_worktree_impl_with_confirmation(
+            state,
+            repo.to_owned(),
+            id.to_owned(),
+            worktree::ARCHIVE_AND_DROP_BRANCH.to_owned(),
+            false,
+            Some(fingerprint),
+        ) {
+            Ok(result) if result.action != "needs_confirmation" => return Ok(Attempt::Done),
+            Ok(_) => {
+                return Ok(Attempt::Refused(Some(
+                    "Worktree needs confirmation before archiving".into(),
+                )));
+            }
+            Err(error) if error == worktree::CHECKOUT_OCCUPIED => {
+                return Ok(Attempt::Refused(None));
+            }
+            Err(error) if attempt == 1 => {
+                tracing::warn!(repo, workspace = id, %error, "Automatic archive kept worktree");
+                return Ok(Attempt::Refused(Some(error)));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(Attempt::Done)
 }
 
 pub(crate) fn spawn_cleanup_scheduler(state: Arc<AppState>) {

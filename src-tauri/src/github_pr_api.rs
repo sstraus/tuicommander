@@ -26,6 +26,14 @@ pub(crate) trait PrApi: Sync {
     ) -> impl std::future::Future<Output = Result<Value, String>> + Send {
         self.rest("GET", endpoint, Value::Null)
     }
+    /// The configured account that sends the requests; empty for an in-memory fake.
+    #[expect(
+        clippy::unnecessary_literal_bound,
+        reason = "an implementation returns its own field"
+    )]
+    fn account_id(&self) -> &str {
+        ""
+    }
     fn rest_text(
         &self,
         _endpoint: &str,
@@ -178,6 +186,9 @@ impl<'a> RepoApi<'a> {
 }
 
 impl PrApi for RepoApi<'_> {
+    fn account_id(&self) -> &str {
+        &self.account.id
+    }
     async fn rest_text(&self, endpoint: &str, max_bytes: usize) -> Result<String, String> {
         download_text_tail(
             self.state,

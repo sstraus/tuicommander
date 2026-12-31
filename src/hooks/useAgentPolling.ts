@@ -1,5 +1,5 @@
 import { createEffect, createMemo, onCleanup, untrack } from "solid-js";
-import { AGENT_TYPES, AGENTS, type AgentType } from "../agents";
+import { AGENT_TYPES, type AgentType } from "../agents";
 import { invoke } from "../invoke";
 import type { ChoicePrompt } from "../mobile/useSessions";
 import { pluginRegistry } from "../plugins/pluginRegistry";
@@ -294,8 +294,10 @@ function applyAgentIdentity(termId: string, agentType: AgentType | null): void {
 
 		terminalsStore.update(termId, { agentType, exactAgentSessionId: null });
 
-		// Reset agent-specific state carried over from the previous agent.
-		if (prevAgentType !== null) {
+		// Reset agent-specific state carried over from the previous agent. While a resume is
+		// pending, the agent comes from the saved tab and did not run in this shell yet: its
+		// session id is the one to resume, and discovery cannot find an old idle session.
+		if (prevAgentType !== null && !current.resumePending) {
 			terminalsStore.update(termId, { agentSessionId: null });
 		}
 
@@ -328,6 +330,10 @@ export async function detectAgentForTerminal(termId: string, source: DetectionSo
 	}
 	if (!current.sessionId) return;
 
+	// Until the resume command is typed, the backend can name the agent that the PTY was
+	// created for while a shell startup program runs. Read before the request: the command
+	// can be typed while the answer is on its way.
+	const agentCanRun = !current.pendingInitCommand;
 	let agentType: AgentType | null;
 	try {
 		const result = await invoke<string | null>("get_session_foreground_process", {
@@ -351,71 +357,77 @@ export async function detectAgentForTerminal(termId: string, source: DetectionSo
 	}
 
 	applyAgentIdentity(termId, agentType);
+	if (agentType !== null && agentCanRun && current.resumePending) {
+		terminalsStore.update(termId, {
+			resumePending: false,
+			// Another client accepted the offer in its own window.
+			...(current.isExternallyCreated ? { pendingResumeCommand: null } : {}),
+		});
+	}
 
 	// Attempt session discovery when an agent is running.
-	// Agents with sessionDiscovery: always re-discover (session ID changes after /clear, /new, etc.).
-	// Agents without sessionDiscovery: nothing to discover.
+	// Always again: the session ID changes after /clear, /new, etc. Agents without a session
+	// store still answer with the command that TUIC launched them with.
 	if (agentType !== null) {
-		const disc = AGENTS[agentType].sessionDiscovery;
-		if (disc) {
-			const cwd = current.cwd ?? null;
+		const cwd = current.cwd ?? null;
 
-			// Collect UUIDs already claimed by other terminals (exclude self)
-			const claimedIds: string[] = [];
-			for (const id of terminalsStore.getIds()) {
-				if (id === termId) continue;
-				const sid = terminalsStore.get(id)?.agentSessionId;
-				if (sid) claimedIds.push(sid);
-			}
+		// Collect UUIDs already claimed by other terminals (exclude self)
+		const claimedIds: string[] = [];
+		for (const id of terminalsStore.getIds()) {
+			if (id === termId) continue;
+			const sid = terminalsStore.get(id)?.agentSessionId;
+			if (sid) claimedIds.push(sid);
+		}
 
-			// Read the agent's leaf PID so the backend can extract env vars
-			// (CLAUDE_CONFIG_DIR, CODEX_HOME, HOME) directly from
-			// the process's initial environment — the ground-truth source.
-			let agentPid: number | null = null;
-			if (current.sessionId) {
-				try {
-					agentPid = await invoke<number | null>("get_session_leaf_pid", {
-						sessionId: current.sessionId,
-					});
-				} catch {
-					// Process may have exited — fall through to run-config fallback
-				}
-			}
-
+		// Read the agent's leaf PID so the backend can extract env vars
+		// (CLAUDE_CONFIG_DIR, CODEX_HOME, HOME) directly from
+		// the process's initial environment — the ground-truth source.
+		let agentPid: number | null = null;
+		if (current.sessionId) {
 			try {
-				const found = await invoke<{ sessionId: string; launchCommand: string | null; provider: string | null } | null>(
-					"discover_agent_session",
-					{
-						agentType,
-						cwd,
-						claimedIds,
-						agentPid,
-						envOverrides: {},
-					},
-				);
-				const exactId = agentType === "codex" ? terminalsStore.get(termId)?.exactAgentSessionId : null;
-				const sessionId = exactId ?? found?.sessionId;
-				if (sessionId && sessionId !== terminalsStore.get(termId)?.agentSessionId) {
-					appLogger.debug(
-						"app",
-						`[AgentDetect] ${termId} discovered agentSessionId "${sessionId}" (was "${current.agentSessionId}")`,
-					);
-					terminalsStore.update(termId, { agentSessionId: sessionId });
-				}
-				// The rebuilt command is ground truth read from the live process: it names
-				// the real binary and the env (CLAUDE_CONFIG_DIR) that decides which store
-				// holds the session. The run config cannot — a shell alias is expanded
-				// before exec, so TUIC only ever sees "c2".
-				if (found?.launchCommand && found.launchCommand !== current.agentLaunchCommand) {
-					terminalsStore.update(termId, { agentLaunchCommand: found.launchCommand });
-				}
-				const provider = found?.provider ?? null;
-				if (found && provider !== (current.agentProvider ?? null)) {
-					terminalsStore.update(termId, { agentProvider: provider });
-				}
-			} catch (err) {
-				appLogger.debug("app", `[AgentDetect] ${termId} discover_agent_session failed`, err);
+				agentPid = await invoke<number | null>("get_session_leaf_pid", {
+					sessionId: current.sessionId,
+				});
+			} catch {
+				// Process may have exited — fall through to run-config fallback
 			}
+		}
+
+		try {
+			const found = await invoke<{
+				sessionId: string | null;
+				launchCommand: string | null;
+				provider: string | null;
+			} | null>("discover_agent_session", {
+				sessionId: current.sessionId,
+				agentType,
+				cwd,
+				claimedIds,
+				agentPid,
+				envOverrides: {},
+			});
+			const exactId = agentType === "codex" ? terminalsStore.get(termId)?.exactAgentSessionId : null;
+			const sessionId = exactId ?? found?.sessionId;
+			if (sessionId && sessionId !== terminalsStore.get(termId)?.agentSessionId) {
+				appLogger.debug(
+					"app",
+					`[AgentDetect] ${termId} discovered agentSessionId "${sessionId}" (was "${current.agentSessionId}")`,
+				);
+				terminalsStore.update(termId, { agentSessionId: sessionId });
+			}
+			// The rebuilt command is ground truth read from the live process: it names
+			// the real binary and the env (CLAUDE_CONFIG_DIR) that decides which store
+			// holds the session. The run config cannot — a shell alias is expanded
+			// before exec, so TUIC only ever sees "c2".
+			if (found?.launchCommand && found.launchCommand !== current.agentLaunchCommand) {
+				terminalsStore.update(termId, { agentLaunchCommand: found.launchCommand });
+			}
+			const provider = found?.provider ?? null;
+			if (found?.sessionId && provider !== (current.agentProvider ?? null)) {
+				terminalsStore.update(termId, { agentProvider: provider });
+			}
+		} catch (err) {
+			appLogger.debug("app", `[AgentDetect] ${termId} discover_agent_session failed`, err);
 		}
 	}
 }

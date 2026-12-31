@@ -1009,10 +1009,13 @@ pub(super) async fn list_audio_output_devices_http() -> impl IntoResponse {
 }
 
 pub(super) async fn discover_agent_session_http(
+    State(state): State<Arc<AppState>>,
     Json(body): Json<DiscoverAgentSessionRequest>,
 ) -> impl IntoResponse {
     Json(
-        crate::agent_session::discover_agent_session(
+        crate::agent_session::discover_agent_session_impl(
+            state,
+            body.session_id,
             body.agent_type,
             body.cwd,
             body.claimed_ids,

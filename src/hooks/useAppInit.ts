@@ -5,6 +5,7 @@ import { listenForWorkItemMcpRequests } from "../plugins/workItemMcpBridge";
 import { presentAutomationNotice, startAutomationProfileNotices } from "../services/automationNotifications";
 import { persistBackgroundSnapshot } from "../services/backgroundSnapshot";
 import { listenForNativeNoticeClicks } from "../services/nativeNotificationNavigation";
+import { showNativeNotice } from "../services/nativeNotifications";
 import { startRemoteRepositorySync } from "../services/remoteRepositorySync";
 import { activityStore } from "../stores/activityStore";
 import { startAgentSettingsSync } from "../stores/agentConfigs";
@@ -25,21 +26,30 @@ import { repoSettingsStore } from "../stores/repoSettings";
 import { placementWorkspaceFor, repositoriesStore, resolveRepoOwner, resolveRepoPathFor } from "../stores/repositories";
 import { settingsStore } from "../stores/settings";
 import { restoreNonTerminalTabsAfterReload, saveNonTerminalTabsForReload } from "../stores/tabReload";
-import { reconcileTerminalOwnership } from "../stores/terminalOwnership";
+import { reclaimParkedTerminal, reconcileTerminalOwnership } from "../stores/terminalOwnership";
 import { terminalsStore } from "../stores/terminals";
 import { toastsStore } from "../stores/toasts";
 import { tunnelsStore } from "../stores/tunnels";
 import { uiStore } from "../stores/ui";
+import { questionNoticeGroup } from "../stores/waitingItems";
 import { applyAppTheme, listenForThemeChanges, loadThemes } from "../themes";
 import { isTauri, rpc, subscribeEvents } from "../transport";
-import { getRemoteBaseUrl, getSessionConnection, onRemoteConnectionChange } from "../transportRuntime";
-import type { RepoChangeKind, SavedTerminal } from "../types";
+import {
+	getRemoteBaseUrl,
+	getRepoConnection,
+	getSessionConnection,
+	onRemoteConnectionChange,
+} from "../transportRuntime";
+import type { RepoChangeKind } from "../types";
+import { createRetry } from "../utils/createRetry";
+import { keepDraft, takeDraft } from "../utils/endedTabDrafts";
 import { classifyFile, isImageFile } from "../utils/filePreview";
-import { navigateToTerminal } from "../utils/navigateToTerminal";
+import { navigateToTerminal, setNavigationTabRestore } from "../utils/navigateToTerminal";
 import { assignTabToActiveGroup } from "../utils/paneTabAssign";
 import { isAbsolutePath, pathStripPrefix } from "../utils/pathUtils";
 import { sameDir, unregisteredRepoRootFor } from "../utils/repoOwnership";
-import { adoptSuspendedSession, type SuspendedSession } from "../utils/suspendedSessions";
+import { collectTerminalSnapshots, forgetSavedTerminal, savedRecord } from "../utils/savedTabs";
+import { adoptSuspendedSession, bindSessionTab, type SuspendedSession } from "../utils/suspendedSessions";
 import { isSuspendingOrSuspended } from "../utils/suspendTerminal";
 import { toSessionActivity } from "../utils/terminalVisualState";
 import { parseTuicFilePath } from "../utils/tuicFilePath";
@@ -72,6 +82,8 @@ interface McpToastPayload {
 	urgency?: string;
 	origin_repo_path?: string;
 	origin_session_id?: string;
+	/** Set on a "Needs you" notice; absent from daemons older than the field. */
+	question_id?: string | null;
 	__tuic_origin?: { connection: string; name?: string };
 }
 
@@ -148,6 +160,7 @@ export interface AppInitDeps {
 	};
 	setStatusInfo: (msg: string) => void;
 	handleBranchSelect: (repoPath: string, branchName: string) => Promise<void>;
+	restoreTabsBesideLive: (repoPath: string, workspaceId: string) => Promise<void>;
 	refreshAllBranchStats: (scopeRepoPath?: string, options?: { immediate?: boolean }) => Promise<void> | void;
 	getDefaultFontSize: () => number;
 	stores: {
@@ -168,71 +181,6 @@ export interface AppInitDeps {
 	 *  from a click. addRepoByPath calls setActive(), and stealing the focused repo
 	 *  from a background event is exactly what b7e6c360 exists to stop. */
 	registerRepo: (path: string) => Promise<void>;
-}
-
-/** Collect terminal metadata from all repos/branches for persistence */
-/** A prompt is persisted only to remind the user what the tab was doing; the whole
- *  text would bloat repositories.json, which is rewritten every 30s. */
-const SAVED_PROMPT_MAX_CHARS = 300;
-
-function collectTerminalSnapshots(): Map<string, Map<string, SavedTerminal[]>> {
-	const snapshots = new Map<string, Map<string, SavedTerminal[]>>();
-
-	for (const repoPath of repositoriesStore.getPaths()) {
-		const repo = repositoriesStore.get(repoPath);
-		if (!repo) continue;
-
-		for (const [branchName, branch] of Object.entries(repo.workspaces)) {
-			if (branch.terminals.length === 0) continue;
-
-			const saved: SavedTerminal[] = [];
-			for (const termId of branch.terminals) {
-				const t = terminalsStore.get(termId);
-				if (!t) continue;
-				if (t.sessionId && !t.suspended)
-					void rpc("suspended_session_action", {
-						sessionId: t.sessionId,
-						repoPath: t.repoPath,
-						cwd: t.cwd,
-						request: {
-							action: "sync",
-							sessionId: t.sessionId,
-							metadata: {
-								name: t.name,
-								agentSessionId: t.agentSessionId,
-								agentLaunchCommand: t.agentLaunchCommand,
-								paneSlot: paneLayoutStore.getGroupForTab(termId),
-							},
-						},
-					}).catch((error) => appLogger.warn("terminal", "Failed to sync suspend metadata", { error: String(error) }));
-				saved.push({
-					frontendId: t.id,
-					sessionId: t.sessionId,
-					name: t.name,
-					cwd: t.cwd,
-					fontSize: t.fontSize,
-					agentType: t.agentType,
-					agentSessionId: t.agentSessionId ?? null,
-					tuicSession: t.tuicSession ?? null,
-					agentLaunchCommand: t.agentLaunchCommand ?? null,
-					alias: t.alias ?? null,
-					agentIntent: t.agentIntent ?? null,
-					lastPrompt: t.lastPrompt ? t.lastPrompt.slice(0, SAVED_PROMPT_MAX_CHARS) : null,
-					suspended: t.suspended,
-				});
-			}
-
-			if (saved.length > 0) {
-				if (!snapshots.has(repoPath)) {
-					snapshots.set(repoPath, new Map());
-				}
-				const branchMap = snapshots.get(repoPath);
-				if (branchMap) branchMap.set(branchName, saved);
-			}
-		}
-	}
-
-	return snapshots;
 }
 
 /** Attach a backend PTY session to the best matching repo/branch.
@@ -354,6 +302,7 @@ export async function initApp(deps: AppInitDeps) {
 		if (settingsGeneration === settingsSyncGeneration) settingsSyncStops.add(start());
 	}
 	listenForWorkItemMcpRequests();
+	setNavigationTabRestore(deps.restoreTabsBesideLive);
 	const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
 	appLogger.info(
 		"app",
@@ -395,7 +344,7 @@ export async function initApp(deps: AppInitDeps) {
 		}
 	}, SNAPSHOT_INTERVAL_MS);
 
-	// Snapshot terminal metadata, flush pending saves, and close PTY sessions on app exit
+	// Snapshot terminal metadata and flush pending saves before the page leaves
 	window.addEventListener("beforeunload", () => {
 		clearInterval(snapshotTimer);
 		// Every debounced persist has to land here: the timer dies with the
@@ -412,17 +361,8 @@ export async function initApp(deps: AppInitDeps) {
 			repositoriesStore.snapshotTerminals(snapshots);
 		}
 
-		// 2. Close PTY sessions — but NOT in Tauri mode during webview reloads
-		// (Vite HMR, manual reload). The Rust backend survives the reload and
-		// list_active_sessions will re-adopt the surviving sessions on re-init.
-		// In Tauri, real quit is handled by the Rust close policy which
-		// calls app.exit() — beforeunload during quit is a no-op for PTY cleanup.
-		if (!isTauri()) {
-			// Browser only closes sessions it created — leave Tauri-created ones alive
-			for (const sid of browserCreatedSessions) {
-				deps.pty.close(sid).catch(() => {});
-			}
-		}
+		// Page close/reload detaches the client, not its sessions. Startup re-adopts
+		// surviving PTYs; explicit tab close and the desktop quit policy still end them.
 	});
 
 	// Hydrate all stores from Rust backend
@@ -469,6 +409,9 @@ export async function initApp(deps: AppInitDeps) {
 		repoSettingsStore.loadLocalConfig(repoPath).catch(() => {});
 	}
 
+	// Set once startup has read the sessions itself.
+	let reloadLocalSessions: (() => Promise<void>) | undefined;
+
 	// Only the live event presents a toast, so a reconnect can never replay
 	// historical notifications. Inbox history does not present toasts.
 	await subscribeEvents(
@@ -478,6 +421,7 @@ export async function initApp(deps: AppInitDeps) {
 		},
 		{
 			onResync: () => {
+				void reloadLocalSessions?.();
 				const project = progressStore.requestedProject();
 				if (progressStore.dialogVisible() && project) void progressStore.refreshProject(project);
 			},
@@ -648,12 +592,16 @@ export async function initApp(deps: AppInitDeps) {
 			urgency,
 			origin_repo_path,
 			origin_session_id,
+			question_id,
 			__tuic_origin: origin,
 		} = event.payload;
 		if (origin && (typeof title !== "string" || (message !== null && typeof message !== "string"))) {
 			appLogger.debug("app", "Discarding malformed mirrored MCP toast");
 			return;
 		}
+		const questionNotice = title === "Needs you" && sound === "question";
+		// The local sweep covers mirrored terminals only; the remote host owns its other questions.
+		if (questionNotice && origin && origin_session_id) return;
 		const safeLevel = level === "warn" || level === "error" ? level : "info";
 		// Backend notifications stay in the bell. Urgent notices always add a card;
 		// automatic cards surface normal notices only on their active origin terminal.
@@ -668,6 +616,7 @@ export async function initApp(deps: AppInitDeps) {
 					(!origin || getSessionConnection(terminal.sessionId) === origin.connection),
 			);
 		const terminalId = originatingTerminal()?.id;
+		if (questionNotice && document.hasFocus() && terminalId === terminalsStore.state.activeId && terminalId) return;
 		const repoPath = origin
 			? ((terminalId ? repositoriesStore.getRepoPathForTerminal(terminalId) : undefined) ?? undefined)
 			: (resolveRepoForCwd(origin_repo_path) ?? undefined);
@@ -705,9 +654,19 @@ export async function initApp(deps: AppInitDeps) {
 				repoPath,
 				origin_session_id,
 				false,
+				// Another host owns the questions behind its notices, so the local list cannot end them.
+				question_id && !origin ? { dismissGroup: questionNoticeGroup(question_id) } : undefined,
 			);
+		if (questionNotice && notificationsStore.isSoundEnabled("question"))
+			void showNativeNotice({
+				title,
+				body: visibleMessage,
+				key: `question:${visibleMessage}`,
+				target: { kind: "inbox" },
+				ignoreFocus: true,
+			});
 		if (noticeId !== -1 && isNotificationSound(sound))
-			void notificationsStore.play(sound, { originSessionId: origin_session_id });
+			void notificationsStore.play(sound, questionNotice ? undefined : { originSessionId: origin_session_id });
 	});
 
 	const savedTabs = repositoriesStore
@@ -738,15 +697,18 @@ export async function initApp(deps: AppInitDeps) {
 		if (event.payload.__tuic_origin !== undefined) return;
 		// Skip if this session was created by the local browser client or is already tracked
 		if (browserCreatedSessions.has(session_id)) return;
-		const existing = terminalsStore.getIds().find((id) => terminalsStore.get(id)?.sessionId === session_id);
-		if (existing) return;
-		const suspended = terminalsStore.getIds().find((id) => {
-			const tab = terminalsStore.get(id);
-			return tab?.suspended && !!tuic_session && tab.tuicSession === tuic_session;
-		});
-		if (suspended) {
-			terminalsStore.setSessionId(suspended, session_id);
-			terminalsStore.update(suspended, { suspended: false });
+		const tracked = terminalsStore.getTerminalForSession(session_id);
+		const known = tracked ?? bindSessionTab(session_id, tuic_session);
+		if (known && cwd && terminalsStore.get(known)?.repoPath == null) {
+			// A tab saved with a linked folder has no project; the backend announces
+			// the folder under the registered name.
+			terminalsStore.update(known, { cwd });
+			reclaimParkedTerminal(known);
+		}
+		if (tracked) return;
+		if (known) {
+			terminalsStore.update(known, { parentSession: parent_session ?? null });
+			if (terminalsStore.get(known)?.isExternallyCreated) remoteSessionTabs.set(session_id, known);
 			return;
 		}
 
@@ -757,6 +719,8 @@ export async function initApp(deps: AppInitDeps) {
 		// would pull the user off the panel they opened and onto a worker tab.
 		const hadNoTerminals = terminalsStore.getCount() === 0;
 		const saved = savedBySession.get(session_id);
+		// Another client can open a saved tab before this one opens its branch.
+		const named = savedRecord({ id: "", tuicSession: tuic_session ?? null });
 		const id = terminalsStore.add(
 			{
 				sessionId: session_id,
@@ -764,13 +728,14 @@ export async function initApp(deps: AppInitDeps) {
 				fontSize: saved?.fontSize ?? deps.getDefaultFontSize(),
 				name:
 					display_name ||
+					named?.name ||
 					(parsedAgentType
 						? `Session ${terminalsStore.getCount() + 1}`
 						: `PTY: Session ${terminalsStore.getCount() + 1}`),
 				// A spawn-assigned display name is pinned like a manual rename: neither
 				// an intent title nor the agent's OSC title may replace it.
-				nameIsCustom: Boolean(display_name),
-				nameFromSpawn: Boolean(display_name),
+				nameIsCustom: Boolean(display_name) || named?.nameIsCustom === true,
+				nameFromSpawn: Boolean(display_name) || named?.nameFromSpawn === true,
 				cwd: cwd ?? null,
 				awaitingInput: null,
 				isRemote: false,
@@ -822,18 +787,19 @@ export async function initApp(deps: AppInitDeps) {
 		if (termId) terminalsStore.setPtyDescription(termId, event.payload.description ?? null);
 	}).catch((err) => appLogger.error("app", "Failed to register pty-description listener", err));
 
-	// An MCP rename starts in the backend; the IPC echo that update() sends
-	// back does not emit, so this cannot loop.
+	// The backend never announces the echo of an announced name, so this cannot loop.
 	listen<{ session_id: string; name: string; is_custom: boolean }>("session-renamed", (event) => {
 		const termId = terminalsStore.getTerminalForSession(event.payload.session_id);
-		if (termId) terminalsStore.update(termId, { name: event.payload.name, nameIsCustom: event.payload.is_custom });
+		if (termId) terminalsStore.applyAnnouncedName(termId, event.payload.name, event.payload.is_custom);
 	}).catch((err) => appLogger.error("app", "Failed to register session-renamed listener", err));
 
-	listen<{ record: SuspendedSession; __tuic_origin?: unknown }>("session-suspended", (event) => {
-		if (event.payload.__tuic_origin !== undefined) return;
-		const record = event.payload.record;
+	const adoptSuspendedRecord = (record: SuspendedSession) => {
 		const id = adoptSuspendedSession(record, deps.getDefaultFontSize());
 		assignSessionToRepoBranch(record.session_id, id, record.cwd, deps.registerRepo, deps.refreshAllBranchStats);
+	};
+	listen<{ record: SuspendedSession; __tuic_origin?: unknown }>("session-suspended", (event) => {
+		if (event.payload.__tuic_origin !== undefined) return;
+		adoptSuspendedRecord(event.payload.record);
 	}).catch((err) => appLogger.error("app", "Failed to register session-suspended listener", err));
 
 	listen<{ session_id: string; alias: string; __tuic_origin?: unknown }>("term-alias-assigned", (event) => {
@@ -997,10 +963,55 @@ export async function initApp(deps: AppInitDeps) {
 		}
 	});
 
-	listen<{ session_id: string; agent_type?: string; __tuic_origin?: { connection: string } }>(
+	// A restored tab has no `connectionId`: its repository names the owning daemon.
+	const tabConnection = (id: string) => {
+		const tab = terminalsStore.get(id);
+		return tab?.connectionId ?? getRepoConnection(tab?.repoPath);
+	};
+
+	/** Suspended records of one daemon. A suspended tab whose record that daemon no
+	 *  longer has was closed while this client could not hear it, so the tab goes too.
+	 *  A failed read throws and removes nothing. */
+	const readSuspendedSessions = async (connectionId?: string): Promise<SuspendedSession[]> => {
+		const isSuspendedHere = (id: string) =>
+			terminalsStore.get(id)?.suspended === true && tabConnection(id) === connectionId;
+		// A tab suspended during the read can be missing from the answer.
+		const candidates = terminalsStore.getIds().filter(isSuspendedHere);
+		const records = await rpc<Record<string, SuspendedSession> | undefined>(
+			"suspended_session_action",
+			{ request: { action: "list" } },
+			connectionId,
+		);
+		if (!records) return [];
+		for (const id of candidates.filter(isSuspendedHere)) {
+			const identity = terminalsStore.get(id)?.tuicSession;
+			if (!identity || identity in records) continue;
+			forgetSavedTerminal(id);
+			terminalsStore.remove(id);
+		}
+		return Object.values(records);
+	};
+	const reconcileRemoteSuspendedTabs = (connectionId: string) =>
+		readSuspendedSessions(connectionId).catch((err) =>
+			appLogger.warn("app", "Failed to read suspended sessions of a remote", { connectionId, err }),
+		);
+
+	listen<{ session_id: string; reason?: string; agent_type?: string; __tuic_origin?: { connection: string } }>(
 		"session-closed",
 		(event) => {
-			const { session_id, agent_type, __tuic_origin: origin } = event.payload;
+			const { session_id, reason, agent_type, __tuic_origin: origin } = event.payload;
+			// The backend deleted the record of a suspended session, so its tab cannot
+			// resume. `session_id` is the stable identity here: there is no PTY.
+			if (reason === "suspended_closed") {
+				for (const id of terminalsStore.getIds()) {
+					const tab = terminalsStore.get(id);
+					if (tab?.suspended && tab.tuicSession === session_id && tabConnection(id) === origin?.connection) {
+						forgetSavedTerminal(id);
+						terminalsStore.remove(id);
+					}
+				}
+				return;
+			}
 			if (origin !== undefined) {
 				for (const id of terminalsStore.getIds()) {
 					const tab = terminalsStore.get(id);
@@ -1015,8 +1026,7 @@ export async function initApp(deps: AppInitDeps) {
 				}
 				return;
 			}
-			// An alias retained for a session no tab ever bound (a desktop-created PTY
-			// seen from a browser) is dead once the session is.
+			// An alias retained for a session no tab ever bound is dead once the session is.
 			terminalsStore.forgetPendingAlias(session_id);
 			// Prefer the persistent remoteSessionTabs map: the store's reverse map may
 			// have been cleared already by Terminal.tsx resetting sessionId on pty-exit.
@@ -1063,6 +1073,7 @@ export async function initApp(deps: AppInitDeps) {
 				// session (user may have closed it manually or re-used the slot).
 				if (t?.isExternallyCreated) {
 					appLogger.info("app", `Auto-removing remote tab ${termId} for closed session ${session_id}`);
+					forgetSavedTerminal(termId);
 					terminalsStore.remove(termId);
 				}
 			}, autoCloseMs);
@@ -1124,7 +1135,7 @@ export async function initApp(deps: AppInitDeps) {
 	// Re-adopt surviving PTY sessions or start fresh. `is_remote` records launch
 	// provenance; only `connection_id` identifies execution on another machine.
 	const adoptSurvivingSession = (session: (typeof survivingSessions)[number]) => {
-		const existingId = terminalsStore.getTerminalForSession(session.session_id);
+		const existingId = bindSessionTab(session.session_id, session.tuic_session);
 		const saved = savedBySession.get(session.session_id) ?? savedByTuic.get(session.tuic_session);
 		const id =
 			existingId ??
@@ -1153,6 +1164,7 @@ export async function initApp(deps: AppInitDeps) {
 		const currentRevision = terminalsStore.getShellStateRevision(id);
 		const canApplySnapshotShell =
 			!existingId ||
+			terminalsStore.get(id)?.shellState == null ||
 			(baseline
 				? baseline.terminalId === existingId && baseline.shellStateRevision === currentRevision
 				: currentRevision === 0);
@@ -1241,6 +1253,7 @@ export async function initApp(deps: AppInitDeps) {
 		if (connectedRemotes.has(connectionId)) return;
 		connectedRemotes.add(connectionId);
 		if (!remoteReads.has(connectionId)) void refreshRemoteSessions(connectionId, false);
+		void reconcileRemoteSuspendedTabs(connectionId);
 	});
 	await listen<{ __tuic_origin?: { connection: string } }>("remote-session-list-changed", ({ payload }) => {
 		const connectionId = payload.__tuic_origin?.connection;
@@ -1268,24 +1281,68 @@ export async function initApp(deps: AppInitDeps) {
 			terminalsStore.setRepoPath(id, repoPath);
 			repositoriesStore.addTerminalToWorkspace(repoPath, workspaceId, id);
 		}
-		// Consume this snapshot so a later lazy branch restore cannot duplicate it.
-		const workspace = repositoriesStore.get(repoPath)?.workspaces[workspaceId];
-		repositoriesStore.setWorkspace(repoPath, workspaceId, {
-			savedTerminals: workspace?.savedTerminals?.filter((saved) => saved !== tab),
-		});
 	}
 
+	const savedOwners = new Set(savedTabs.flatMap(({ repoPath }) => getRepoConnection(repoPath) ?? []));
+	for (const connectionId of savedOwners) {
+		if (getRemoteBaseUrl(connectionId)) void reconcileRemoteSuspendedTabs(connectionId);
+	}
 	try {
-		const records = await rpc<Record<string, SuspendedSession>>("suspended_session_action", {
-			request: { action: "list" },
-		});
-		for (const record of Object.values(records ?? {})) {
-			const id = adoptSuspendedSession(record, deps.getDefaultFontSize());
-			assignSessionToRepoBranch(record.session_id, id, record.cwd, deps.registerRepo, deps.refreshAllBranchStats);
-		}
+		for (const record of await readSuspendedSessions()) adoptSuspendedRecord(record);
 	} catch (error) {
 		appLogger.error("app", "Failed to restore suspended sessions", error);
 	}
+
+	// A client that outlives the app process missed every session event of the restart.
+	const sessionsRetry = createRetry(() => void reloadLocalSessions?.());
+	let sessionsRead = 0;
+	reloadLocalSessions = async () => {
+		const read = ++sessionsRead;
+		// Captured before the reads: a tab opened during them can be missing from the answer.
+		const bound = terminalsStore.getIds().flatMap((id) => {
+			const sessionId = terminalsStore.get(id)?.sessionId;
+			return sessionId && !tabConnection(id) ? [{ id, sessionId }] : [];
+		});
+		try {
+			const [sessions, records] = await Promise.all([deps.pty.listActiveSessions(), readSuspendedSessions()]);
+			if (read !== sessionsRead) return;
+			sessionsRetry.stop();
+			const local = sessions.filter((session) => !session.connection_id);
+			const live = new Set(local.map((session) => session.session_id));
+			const ended = bound.filter(({ sessionId }) => !live.has(sessionId));
+			// Unbind first: a restored session takes the tab that has its identity.
+			for (const { id, sessionId } of ended) {
+				keepDraft(id);
+				if (terminalsStore.get(id)?.sessionId === sessionId)
+					terminalsStore.update(id, { shellState: "exited", sessionId: null });
+			}
+			for (const session of local) {
+				if (browserCreatedSessions.has(session.session_id)) continue;
+				if (!terminalsStore.getTerminalForSession(session.session_id)) adoptSurvivingSession(session);
+			}
+			// The two reads are not one snapshot: a session resumed between them is in both.
+			const running = new Set(local.map((session) => session.tuic_session));
+			for (const record of records) if (!running.has(record.tuic_session)) adoptSuspendedRecord(record);
+			const shown = terminalsStore.getActive();
+			for (const { id } of ended) {
+				const tab = terminalsStore.get(id);
+				if (tab && !tab.sessionId && !isSuspendingOrSuspended(id)) terminalsStore.remove(id);
+				// A tab that stays still holds its own draft.
+				else if (tab?.tuicSession) takeDraft(tab.tuicSession);
+			}
+			if (shown && !terminalsStore.get(shown.id)) {
+				const next = terminalsStore.getIds().find((id) => {
+					const tab = terminalsStore.get(id);
+					return tab?.sessionId && tab.repoPath === shown.repoPath;
+				});
+				if (next) terminalsStore.setActive(next);
+			}
+		} catch (err) {
+			if (read !== sessionsRead) return;
+			appLogger.warn("app", "Failed to reload sessions after a reconnect", err);
+			sessionsRetry.failed();
+		}
+	};
 
 	// Ensure non-git repos have a shell branch (migration for repos persisted
 	// before the shell-branch feature existed, or added via external paths).
@@ -1351,6 +1408,8 @@ export async function initApp(deps: AppInitDeps) {
 							`initApp RESTORE activeTerminal=${target} (remembered=${remembered}, valid=${JSON.stringify(validTerminals)})`,
 						);
 						terminalsStore.setActive(target);
+						// A live tab does not stand for the other saved tabs of its branch.
+						await deps.restoreTabsBesideLive(firstPath, firstRepo.activeWorkspaceId);
 					} else {
 						await deps.handleBranchSelect(firstPath, firstRepo.activeWorkspaceId);
 					}

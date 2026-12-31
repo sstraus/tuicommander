@@ -462,10 +462,15 @@ controls have a 44px minimum height and 16px text to prevent iOS zoom.
 `type="submit"` for form submission). Variants are `primary`, `secondary` (default),
 `ghost`, `hint` and `danger`; sizes are `default` (36px) and `compact` (22px), both with a
 44px touch minimum. It shares FormControls height and padding tokens with fields.
+Controls in a detail panel inside a dialog, such as the story detail in Plans and
+Stories, have one height: action buttons use `size="compact"`, primary actions and a Save
+next to a field included, and `Input` and `Select` use `compact`.
 Use `variant="hint"` for discreet actions such as the collapsed Compose handle:
 transparent chrome and muted text at rest, then a highlighted surface, border and
 primary text on enabled hover or keyboard focus. The primitive owns these styles;
 feature CSS owns placement only.
+Use `CopyText` for a name that a click copies, such as a branch or a saved key: it looks
+like text, and "Copied!" takes its place for 1.5 seconds without moving its neighbours.
 For status-only toggles whose icon already indicates the active state, use
 `pressedIndicator="none"` to omit the pressed border. The default remains
 `"border"`; keyboard `:focus-visible` styling stays intact.
@@ -501,7 +506,8 @@ also rejects feature-owned checkbox/range/colour widths and shared primitive siz
 
 Rendered Markdown task checkboxes use the shared `ui/markdown-content.css` styles.
 A compact panel opts in with `data-markdown-density="compact"` on its content
-wrapper; the shared stylesheet sizes checkboxes to the panel text. Keep control
+wrapper; the shared stylesheet removes the document padding and sizes checkboxes
+to the panel text. A task item shows its checkbox in the place of the bullet in every viewer. Keep control
 geometry out of feature CSS. Viewers without this marker keep native checkbox sizing.
 
 ### Settings Panel
@@ -578,7 +584,8 @@ Text symbols and Unicode are still correct where the glyph *is* the content rath
 | `⋯` | Context menu | Repo header |
 | `✎` | Edit/rename | Branch double-click |
 | `▶` | Send/execute | Notes panel send button |
-| `ChevronIcon` | Chevron (expand/collapse), SVG not text | Sidebar groups, repos, GitHub sections, search bar |
+| `CloseIcon` | Close and dismiss mark, SVG in three sizes | Inbox and phone Needs you headers, dismissible Needs you rows |
+| `ChevronIcon` | Chevron (expand/collapse), SVG not text | Sidebar groups, repos, GitHub sections, search bar; every `details` block through `ui/Disclosure` |
 | `●` | Tab status dot | Tab bar (grey=running, green=idle, purple=unseen, blue-pulse=activity, orange-pulse=awaiting, red-pulse=error) |
 | `⎇` | Git branch symbol | Status bar |
 | `💡` | Ideas panel | Status bar, panel header |
@@ -630,6 +637,18 @@ the shadow. Ghost, hint and circular buttons, switches, sliders and swatches ret
 offset keyboard focus rings.
 
 Excluded on toggle buttons and mic button.
+
+**Dialog focus.** Every modal dialog registers with `registerModal(close, () => root)`
+(`src/stores/modalStack.ts`). It focuses the dialog root without a ring, keeps Tab
+inside, and returns the focus on close, so typed text never reaches the terminal
+behind it. A dialog the user opens may then focus its first field. A dialog that
+opens by itself passes `ignoreEnter` (`defaultButton="none"` on `ConfirmDialog`):
+a key typed at that moment must not answer it. Close the dialog before an action
+that navigates, or the returned focus activates the old terminal again. Code that
+focuses a terminal or a composer without a click calls `deferFocusBehindModal(element)`
+first: while a dialog is open the element waits and gets the focus on close. A dialog
+that covers only its own tab, such as a page alert in a browser tab, handles its own
+keys and does not register.
 
 ### Disabled
 - `opacity: 0.3` (strong) or `0.5` (mild)
@@ -779,3 +798,13 @@ surface is circular. `size="compact"` alone does not shrink a standalone icon ta
 cannot combine with stretch geometry. Supply one icon or glyph and a nonempty,
 descriptive `aria-label` (required by the TypeScript API); a tooltip alone is not
 an accessible name. Do not add feature-level sizing or rounding rules.
+
+### Quota pace tracks
+
+Quota rows share a 4px remaining-quota track on desktop and phone. Use `--success`
+for pace at or below 1.0, `--warning` above 1.0 through 1.25, and `--error` above
+1.25 or at zero quota. During the first 10% of a window, or without usable timing,
+retain the percent-left color rule. A 1px vertical tick in `--fg-primary`, 10px
+high with a `--bg-secondary` halo, marks ideal remaining quota. Hide the tick for
+unknown timing and expired readings. The percentage tooltip carries the pace
+forecast; do not add another numeric pace label to the row.

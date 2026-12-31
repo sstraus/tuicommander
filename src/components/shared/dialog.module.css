@@ -37,6 +37,8 @@
 .popover.workflowApproval {
   width: min(640px, calc(100vw - 32px));
 }
+.workflowApproval label { display: grid; gap: 4px; margin-top: 12px; }
+.workflowApproval textarea { width: 100%; }
 
 .header {
   composes: toolbar from "../ui/FormControls.module.css";
@@ -67,6 +69,9 @@
   color: var(--fg-primary);
 }
 
+/* Title and close button sit at the two ends of the header. */
+.headerClose { margin-left: auto; }
+
 .subtitle {
   margin: 2px 0 0;
   font-size: 11px;
@@ -85,6 +90,10 @@
   max-height: 60vh;
   overflow-y: auto;
 }
+
+/* Form body: one field per row. */
+.fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.fields p { margin: 0; }
 
 .error {
   margin: 8px 0 0;
@@ -108,10 +117,13 @@
   width: min(560px, calc(100vw - 32px));
 }
 
-.archiveActions { flex-wrap: wrap; align-items: center; }
+.archiveActions { flex-wrap: wrap; align-items: center; justify-content: flex-end; }
 .archiveActions button { flex: 0 0 auto; }
+.leadingAction { margin-right: auto; }
 .archiveHint { margin-right: auto; font-size: var(--font-xs); color: var(--fg-muted); }
 @media (max-width: 480px) {
   .archiveHint { flex-basis: 100%; }
   .archiveActions button { flex: 1; }
+  /* A long action name must not run out of its button. */
+  .workflowApproval .archiveActions button { flex: 1 0 auto; }
 }

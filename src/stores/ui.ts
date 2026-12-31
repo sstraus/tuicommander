@@ -10,6 +10,16 @@ import { appLogger } from "./appLogger";
 
 const LEGACY_SIDEBAR_VISIBLE_KEY = "tui-commander-sidebar-visible";
 const LEGACY_SIDEBAR_WIDTH_KEY = "tui-commander-sidebar-width";
+const MARKDOWN_LIGHT_KEY = "tui-commander-markdown-light";
+
+function loadMarkdownLight(): boolean {
+	try {
+		return localStorage.getItem(MARKDOWN_LIGHT_KEY) === "true";
+	} catch {
+		return false;
+	}
+}
+
 const EDITOR_WRAP_KEY = "tui-commander-editor-wrap";
 
 function agentLaunchCounts(repoPath: string, branchName?: string): Record<string, number> {
@@ -126,6 +136,7 @@ interface UIStoreState {
 
 	// File browser view mode (persisted)
 	fileBrowserViewMode: "flat" | "tree";
+	markdownLight: boolean;
 	editorWrapText: boolean;
 	editorWrapCode: boolean;
 
@@ -183,6 +194,7 @@ function createUIStore() {
 		settingsExpertMode: false,
 		diffViewMode: "split" as DiffViewMode,
 		fileBrowserViewMode: "tree" as "flat" | "tree",
+		markdownLight: loadMarkdownLight(),
 		editorWrapText: editorWrapPrefs.text,
 		editorWrapCode: editorWrapPrefs.code,
 		fileBrowserExternalRoot: null,
@@ -407,6 +419,15 @@ function createUIStore() {
 		setFileBrowserViewMode(mode: "flat" | "tree"): void {
 			setState("fileBrowserViewMode", mode);
 			saveUIPrefs();
+		},
+
+		setMarkdownLight(enabled: boolean): void {
+			setState("markdownLight", enabled);
+			try {
+				localStorage.setItem(MARKDOWN_LIGHT_KEY, String(enabled));
+			} catch (err) {
+				appLogger.warn("store", "Failed to persist Markdown appearance", err);
+			}
 		},
 
 		setEditorWrap(kind: "text" | "code", enabled: boolean): void {

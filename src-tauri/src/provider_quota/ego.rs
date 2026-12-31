@@ -15,6 +15,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) struct Ego {
     /// Resolved once; resolution probes the binary and is not cheap.
     program: parking_lot::Mutex<Option<PathBuf>>,
+    /// The configured ego executable wins over detection, so quota reads the
+    /// same ego that Settings, AI Chat and Renew run.
+    app: Option<std::sync::Weak<crate::AppState>>,
 }
 
 impl Ego {
@@ -23,10 +26,29 @@ impl Ego {
     pub(super) fn with_program(program: PathBuf) -> Self {
         Self {
             program: parking_lot::Mutex::new(Some(program)),
+            app: None,
         }
     }
 
+    pub(super) fn for_app(state: &Arc<crate::AppState>) -> Self {
+        Self {
+            program: parking_lot::Mutex::default(),
+            app: Some(Arc::downgrade(state)),
+        }
+    }
+
+    /// Read on every call: Settings can change the executable at any time.
+    /// Same resolver as Settings and Renew; detection only when it has none.
+    fn configured_program(&self) -> Option<PathBuf> {
+        let state = self.app.as_ref()?.upgrade()?;
+        let context = crate::ego_cli::ConfigContext::configured(&state).ok()?;
+        context.program.is_file().then_some(context.program)
+    }
+
     async fn program(&self) -> Result<PathBuf, QuotaError> {
+        if let Some(path) = self.configured_program() {
+            return Ok(path);
+        }
         if let Some(path) = self.program.lock().clone().filter(|p| p.is_file()) {
             return Ok(path);
         }
@@ -54,6 +76,12 @@ impl QuotaOwner for Ego {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?;
         Some(format!("{}:{}", meta.len(), modified.as_nanos()))
+    }
+
+    /// Every ego reading names its account and ego has no passive reader, so no
+    /// identity is retained; the shared store's mtime must not wipe readings.
+    fn identity_fingerprint(&self, _key: &SubscriptionKey) -> Option<Fingerprint> {
+        None
     }
 
     fn read<'a>(
@@ -90,7 +118,7 @@ async fn auth_usage(program: &Path, key: &SubscriptionKey) -> Result<Value, Quot
 /// The presence contract exposes configured account IDs, never credentials.
 /// Accounts without a quota API can still be listed as unavailable.
 impl Ego {
-    pub(super) async fn host_keys(&self) -> Vec<SubscriptionKey> {
+    pub(super) async fn host_keys(&self, registry: &QuotaRegistry) -> Vec<SubscriptionKey> {
         let Some(home) = std::env::var_os("EGO_HOME")
             .map(PathBuf::from)
             .or_else(|| dirs::home_dir().map(|home| home.join(".ego")))
@@ -114,7 +142,6 @@ impl Ego {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|row| row["present"].as_bool() == Some(true))
             .filter_map(|row| {
                 let provider = row["provider"].as_str().filter(|value| !value.is_empty())?;
                 let account = row["connection"]
@@ -122,6 +149,12 @@ impl Ego {
                     .filter(|value| !value.is_empty())?;
                 let mut key = SubscriptionKey::new("ego", provider, home.as_ref());
                 key.connection = Some(account.to_owned());
+                registry.account_metadata(
+                    &key,
+                    row["account"].as_u64(),
+                    row["quota_reason"].as_str(),
+                    row["present"].as_bool() == Some(true),
+                );
                 Some(key)
             })
             .collect()
@@ -199,12 +232,22 @@ fn parse_auth_usage(
             .to_owned();
         let retry_at = issue["retry_at"].as_u64();
         return Err(match issue["state"].as_str() {
+            Some("auth_invalid") if issue["reason"] == "credential_expired" => {
+                QuotaError::CredentialExpired
+            }
+            Some("credential_expired") => QuotaError::CredentialExpired,
             Some("auth_invalid") => QuotaError::Auth(message),
             Some("backoff_until") => QuotaError::RateLimited {
                 retry_after_secs: retry_at.map(|at| at.saturating_sub(now_ms) / 1000),
             },
             // A retry time means a transient failure; none means no source at all.
             Some("unavailable") if retry_at.is_some() => QuotaError::Network(message),
+            Some("unavailable") if issue["reason"].as_str().is_some() => {
+                QuotaError::SourceUnavailable {
+                    reason: issue["reason"].as_str().unwrap().to_owned(),
+                    message,
+                }
+            }
             Some("unavailable") => QuotaError::Unavailable(message),
             _ => QuotaError::Contract("Unknown ego quota issue".into()),
         });
@@ -693,6 +736,36 @@ exec /bin/cat "$EGO_HOME/auth-usage.json""#,
         assert_eq!(snapshot.windows.len(), 1);
         assert_eq!(snapshot.windows[0].used_percent, 82.0);
         assert_eq!(snapshot.windows[0].kind, WindowKind::Weekly);
+    }
+
+    // Catches: quota resolving ego by detection while Settings and Renew run the
+    // configured executable, so quota reads another install than Renew writes.
+    #[cfg(unix)]
+    #[test]
+    fn quota_runs_the_configured_ego_not_the_detected_one() {
+        let script = crate::test_support::fake_ssh_script(
+            "3605-configured-ego",
+            r#"[ "$1 $2 $3 $4" = "auth usage anthropic --json" ] || exit 2
+exec /bin/cat "$EGO_HOME/auth-usage.json""#,
+            "exit /b 2",
+        );
+        let home = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
+        let output = serde_json::json!({"rate_limits": contract()["rate_limits"], "errors": []});
+        std::fs::write(home.path().join("auth-usage.json"), output.to_string()).unwrap();
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        {
+            let mut config = state.config.write();
+            config.ego_executable = script.to_string_lossy().into_owned();
+            config.ai_chat_workspace = home.path().to_string_lossy().into_owned();
+        }
+        let key = SubscriptionKey::new("ego", "anthropic", home.path().to_string_lossy());
+        let registry = QuotaRegistry::default();
+        registry.register_owner(Arc::new(Ego::for_app(&state)));
+        let view = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(registry.ensure(&key));
+        let snapshot = view.snapshot.expect("quota from the configured ego");
+        assert_eq!(snapshot.windows[0].used_percent, 82.0);
     }
 
     // Catches: an issue mapped to the wrong registry class, e.g. an expired

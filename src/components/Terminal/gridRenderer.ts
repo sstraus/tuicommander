@@ -68,6 +68,8 @@ export interface PaintGridOptions {
 }
 
 export interface GridRenderer {
+	/** Rows whose cells are still read by the next paint comparison. */
+	heldRows(): Iterable<DecodedRow>;
 	setTheme(bgDefault: string, fgDefault: string, neutralSurface?: string): void;
 	/** Drop memoized color/font strings (call on theme/font/weight change). */
 	invalidateCaches(): void;
@@ -1525,5 +1527,14 @@ export function createGridRenderer(ctx: GridContext2D, deps: GridRendererDeps): 
 		fontStyleCache.clear();
 	}
 
-	return { setTheme, invalidateCaches, paintGrid, paintRow, resolveFg, resolveBg, buildFontStyle };
+	return {
+		heldRows: () => paintedRows.values(),
+		setTheme,
+		invalidateCaches,
+		paintGrid,
+		paintRow,
+		resolveFg,
+		resolveBg,
+		buildFontStyle,
+	};
 }

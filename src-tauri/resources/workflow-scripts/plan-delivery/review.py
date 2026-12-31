@@ -52,7 +52,10 @@ try:
         if candidate_tree(paths,base,os.path.join(tmp,'index'))!=tree:
             raise RuntimeError('candidate changed after verification')
     diff=checked_git('diff','--no-ext-diff','--no-textconv','--binary','--full-index',base,tree,'--')
-    p=('Review the verified candidate against the story. Reply APPROVE on the first line only when it satisfies every criterion; otherwise reply FIX on the first line, then the findings.\n\n'+story()
+    p=('Review the verified candidate against the story. This review runs before the delivery step, which alone publishes the prepared local commit. '
+       'Assess implementation and verification criteria now; do not require a commit, push, or completed delivery at this stage. '
+       'Do not edit files or commit. Reply APPROVE on the first line only when the candidate satisfies the implementation criteria; '
+       'otherwise reply FIX on the first line, then the findings.\n\n'+story()
        +'\n\nVerification passed: True\n'+v['report']+'\n\nCandidate diff:\n'+diff)
     if len(p.encode('utf-8'))>262144:
         raise RuntimeError('complete review input exceeds 262144 bytes; narrow the candidate')

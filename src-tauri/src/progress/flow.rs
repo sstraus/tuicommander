@@ -142,6 +142,8 @@ pub struct FlowEvent {
 #[serde(rename_all = "camelCase")]
 pub struct ProgressFlow {
     pub project: String,
+    /// Transcript lanes omitted for individual terminals, without losing the journal.
+    pub warnings: Vec<String>,
     /// Parents before their children, in the order they first appear.
     pub participants: Vec<FlowParticipant>,
     /// Oldest first.
@@ -390,6 +392,7 @@ pub(crate) fn build_flow(
 
     ProgressFlow {
         project: project.to_string(),
+        warnings: Vec::new(),
         participants: parents_first(participants),
         events,
         truncated,
@@ -499,6 +502,7 @@ pub fn progress_flow(
 
     let mut live: HashMap<String, LiveTerminal> = HashMap::new();
     let mut subagents: HashMap<String, Vec<SubagentFlow>> = HashMap::new();
+    let mut unbound: Vec<&String> = Vec::new();
     for id in &ids {
         if !state.session_maps.sessions.contains_key(id) {
             continue;
@@ -530,7 +534,11 @@ pub fn progress_flow(
         // DEFERRED (2026-09-23) — subagents are read only for open terminals:
         // resolving a Claude transcript needs the agent's pid. Keeping them
         // after close needs the session uuid journaled at discovery time.
-        if let Some(source) = crate::subagent_map::transcript_source(state, id) {
+        if agent_type.as_deref() == Some("claude") {
+            let Some(source) = crate::subagent_map::transcript_source(state, id) else {
+                unbound.push(id);
+                continue;
+            };
             let lanes = crate::subagent_map::subagent_flows(
                 &mut state.subagent_map_cache.lock(),
                 &source.subagents_dir,
@@ -546,14 +554,32 @@ pub fn progress_flow(
         state.subagent_map_cache.lock().evict_idle_before(cutoff);
     }
 
-    Ok(build_flow(
+    let mut flow = build_flow(
         &project,
         &entries,
         &live,
         &subagents,
         input.pty_id.as_deref(),
         truncated,
-    ))
+    );
+    unbound.sort();
+    for id in unbound {
+        let column = flow.participants.iter().find(|p| p.id == *id);
+        // A flow scoped to one terminal says nothing about the terminals it hides.
+        if column.is_none() && input.pty_id.is_some() {
+            continue;
+        }
+        // The name the diagram gives this terminal, not its id.
+        let title = column
+            .map(|p| p.title.clone())
+            .or_else(|| live.get(id)?.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("Terminal {}", short_id(id)));
+        flow.warnings.push(format!(
+            "{title}: exact Claude transcript not found, its subagents are not shown"
+        ));
+    }
+    Ok(flow)
 }
 
 /// The newest `LIST_LIMIT` journal entries, newest first, and whether older
@@ -599,8 +625,12 @@ pub fn progress_flow_detail(
     state: &crate::state::AppState,
     input: ProgressFlowDetailInput,
 ) -> Result<ProgressFlowDetail, String> {
-    let source = crate::subagent_map::transcript_source(state, &input.pty_id)
-        .ok_or_else(|| "not_found: no open Claude terminal with that id".to_string())?;
+    if !state.session_maps.sessions.contains_key(&input.pty_id) {
+        return Err("not_found: no open Claude terminal with that id".to_string());
+    }
+    let source = crate::subagent_map::transcript_source(state, &input.pty_id).ok_or_else(|| {
+        "not_bound: no exact Claude transcript binding for this terminal".to_string()
+    })?;
     crate::subagent_map::subagent_text(
         &mut state.subagent_map_cache.lock(),
         &source.subagents_dir,
@@ -1149,3 +1179,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "flow_binding_tests.rs"]
+mod binding_tests;

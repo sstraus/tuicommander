@@ -22,19 +22,9 @@ pub(super) struct Ledger {
     adapter_id: String,
     store: StoryStore,
     executions: HashMap<String, ExternalExecution>,
-    /// Origin and file scope of proposal stories: the protocol has no field for them.
-    shapes: HashMap<String, (StoryOrigin, Vec<String>)>,
 }
 
 impl Ledger {
-    pub(super) fn store(&self) -> &StoryStore {
-        &self.store
-    }
-
-    pub(super) fn adapter_id(&self) -> &str {
-        &self.adapter_id
-    }
-
     fn execution(&self, id: &str) -> ExternalExecution {
         self.executions.get(id).cloned().unwrap_or_default()
     }
@@ -64,11 +54,6 @@ impl Ledger {
         let claim_session = matches!(status, StoryStatus::InProgress | StoryStatus::Review)
             .then(|| execution.claim_session.clone())
             .flatten();
-        let (origin, file_scope) = self
-            .shapes
-            .get(&raw.id)
-            .cloned()
-            .unwrap_or((StoryOrigin::Native, Vec::new()));
         Ok(Story {
             archived: false,
             status,
@@ -81,9 +66,10 @@ impl Ledger {
             dependencies: raw.dependencies,
             priority: raw.priority.unwrap_or(2),
             story_type: None,
-            origin,
-            file_scope,
+            origin: StoryOrigin::Native,
+            file_scope: Vec::new(),
             claim_session,
+            workers: Vec::new(),
             problem: (!raw.problem.is_empty()).then_some(raw.problem),
             risk: None,
         })
@@ -122,12 +108,10 @@ impl ExternalStories {
         let adapter_id = self.backend.info().map_err(text)?.adapter.id;
         let store = crate::stories::execution_ledger()?;
         let executions = store.external_executions(&adapter_id)?;
-        let shapes = store.external_proposal_shapes(&adapter_id)?;
         Ok(Ledger {
             adapter_id,
             store,
             executions,
-            shapes,
         })
     }
 

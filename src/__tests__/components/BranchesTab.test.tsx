@@ -8,7 +8,6 @@ vi.mock("../../stores/toasts", () => ({ toastsStore: { add: vi.fn() } }));
 vi.mock("../../stores/appLogger", () => ({
 	appLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock("../../components/SmartButtonStrip/SmartButtonStrip", () => ({ SmartButtonStrip: () => null }));
 
 import { BranchesTab } from "../../components/GitPanel/BranchesTab";
 
@@ -45,6 +44,13 @@ const BRANCHES = [
 		ahead: 2,
 	}),
 	branch({ name: "new-work" }),
+	branch({ name: "local-work", push_remote: ".", fetch_remote: ".", fetch_ref: "refs/heads/main" }),
+	branch({
+		name: "url-work",
+		push_remote: "https://example.test/fork.git",
+		fetch_remote: "https://example.test/fork.git",
+		fetch_ref: "refs/heads/fix",
+	}),
 	branch({ name: "team/fork/mirror/bar", is_remote: true, fetch_remote: "team/fork" }),
 ];
 
@@ -71,6 +77,16 @@ describe("BranchesTab push and fetch", () => {
 	it("pushes the clicked branch to its configured remote, not the checked-out one", async () => {
 		await runFromMenu("feature/foo", "Push");
 		await waitFor(() => gitRun(["push", "team/fork", "refs/heads/feature/foo"]));
+	});
+
+	it("keeps a local tracking branch in this repository instead of falling back to origin", async () => {
+		await runFromMenu("local-work", "Push");
+		await waitFor(() => gitRun(["push", ".", "refs/heads/local-work"]));
+	});
+
+	it("keeps a URL remote upstream when no tracking ref resolves", async () => {
+		await runFromMenu("url-work", "Push");
+		await waitFor(() => gitRun(["push", "https://example.test/fork.git", "refs/heads/url-work"]));
 	});
 
 	it("sets the upstream when the branch has none", async () => {

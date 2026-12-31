@@ -1,4 +1,5 @@
 use crate::AppState;
+use crate::mdkb_client::has_mdkb_store;
 use crate::mdkb_daemon::with_client;
 use serde::Serialize;
 use std::sync::Arc;
@@ -38,6 +39,8 @@ pub struct MdkbStatus {
     pub connected: bool,
     pub binary_path: Option<String>,
     pub version: Option<String>,
+    /// Whether the asked project has an mdkb store; absent when no project was given.
+    pub has_store: Option<bool>,
 }
 
 /// mdkb reports symbol ranges 0-based; every TUIC surface that consumes them
@@ -71,6 +74,9 @@ pub async fn mdkb_outline(
     repo_path: String,
     file_path: String,
 ) -> Result<Vec<OutlineSymbol>, String> {
+    if !has_mdkb_store(&repo_path) {
+        return Ok(Vec::new());
+    }
     let symbols = with_client(
         &state.mdkb_daemon,
         "mdkb_outline",
@@ -96,6 +102,9 @@ pub async fn mdkb_goto_definition(
     line: u32,
     col: Option<u32>,
 ) -> Result<Option<DefinitionLocation>, String> {
+    if !has_mdkb_store(&repo_path) {
+        return Ok(None);
+    }
     let symbol = with_client(
         &state.mdkb_daemon,
         "mdkb_goto_definition",
@@ -134,6 +143,9 @@ pub async fn mdkb_references(
     repo_path: String,
     symbol_name: String,
 ) -> Result<Vec<ReferenceLocation>, String> {
+    if !has_mdkb_store(&repo_path) {
+        return Ok(Vec::new());
+    }
     let symbols = with_client(
         &state.mdkb_daemon,
         "mdkb_references",
@@ -168,6 +180,13 @@ pub async fn mdkb_code_find(
     name: String,
     kind: Option<String>,
 ) -> Result<CodeFindResult, String> {
+    if !has_mdkb_store(&repo_path) {
+        return Ok(CodeFindResult {
+            symbols: Vec::new(),
+            total: None,
+            capped: None,
+        });
+    }
     let found = with_client(
         &state.mdkb_daemon,
         "mdkb_code_find",
@@ -188,8 +207,13 @@ pub async fn mdkb_code_find(
 }
 
 #[tauri::command]
-pub async fn mdkb_status(state: State<'_, Arc<AppState>>) -> Result<MdkbStatus, String> {
-    let daemon = state.mdkb_daemon.lock().await;
+pub async fn mdkb_status(
+    state: State<'_, Arc<AppState>>,
+    repo_path: Option<String>,
+) -> Result<MdkbStatus, String> {
+    let has_store = repo_path.as_deref().map(has_mdkb_store);
+    let mut daemon = state.mdkb_daemon.lock().await;
+    daemon.refresh_missing_binary().await;
     let available = daemon.is_available();
     let connected = daemon.is_connected();
     let binary_path = daemon.binary_path().map(|p| p.display().to_string());
@@ -199,6 +223,7 @@ pub async fn mdkb_status(state: State<'_, Arc<AppState>>) -> Result<MdkbStatus, 
         connected,
         binary_path,
         version,
+        has_store,
     })
 }
 
@@ -240,7 +265,8 @@ pub async fn install_mdkb(state: State<'_, Arc<AppState>>) -> Result<String, Str
 
 #[tauri::command]
 pub async fn uninstall_mdkb(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let daemon = state.mdkb_daemon.lock().await;
+    let mut daemon = state.mdkb_daemon.lock().await;
+    daemon.refresh_missing_binary().await;
     let actual_path = daemon
         .binary_path()
         .map(|p| p.to_path_buf())
@@ -346,11 +372,13 @@ mod tests {
             connected: false,
             binary_path: Some("/usr/local/bin/mdkb".into()),
             version: Some("3.1.0".into()),
+            has_store: Some(false),
         };
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["available"], true);
         assert_eq!(json["connected"], false);
         assert_eq!(json["binaryPath"], "/usr/local/bin/mdkb");
         assert_eq!(json["version"], "3.1.0");
+        assert_eq!(json["hasStore"], false);
     }
 }

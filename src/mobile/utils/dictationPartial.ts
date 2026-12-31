@@ -9,6 +9,7 @@ export const COMPOSER_DRAFT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 interface StoredDraft {
 	text: string;
 	savedAt: number;
+	submission?: { text: string; key: string };
 }
 
 /** A plain string is an entry written before drafts carried a timestamp. */
@@ -17,7 +18,13 @@ function parse(raw: string): StoredDraft | null {
 	try {
 		const value = JSON.parse(raw) as Partial<StoredDraft>;
 		return typeof value.text === "string" && typeof value.savedAt === "number"
-			? { text: value.text, savedAt: value.savedAt }
+			? {
+					text: value.text,
+					savedAt: value.savedAt,
+					...(typeof value.submission?.text === "string" && typeof value.submission?.key === "string"
+						? { submission: value.submission }
+						: {}),
+				}
 			: null;
 	} catch {
 		return null;
@@ -42,15 +49,39 @@ export function loadDictationPartial(sessionId: string): string {
 	return draft && !expired(draft, now) ? draft.text : "";
 }
 
-/** Saving an empty text removes the entry. */
+/** Only local text and retry identity are durable; native state belongs to the host. */
 export function saveDictationPartial(sessionId: string, text: string): void {
+	const previous = parse(localStorage.getItem(keyFor(sessionId)) ?? "");
 	if (!text) {
 		clearDictationPartial(sessionId);
 		return;
 	}
-	localStorage.setItem(keyFor(sessionId), JSON.stringify({ text, savedAt: Date.now() } satisfies StoredDraft));
+	localStorage.setItem(
+		keyFor(sessionId),
+		JSON.stringify({
+			text,
+			savedAt: Date.now(),
+			...(previous?.submission?.text === text.trim() ? { submission: previous.submission } : {}),
+		} satisfies StoredDraft),
+	);
 }
 
 export function clearDictationPartial(sessionId: string): void {
 	localStorage.removeItem(keyFor(sessionId));
+}
+
+/** A reconnect or reload retries the same accepted command, even if its receipt was lost. */
+export function composerSubmissionKey(sessionId: string, text: string, newKey: () => string): string {
+	const stored = parse(localStorage.getItem(keyFor(sessionId)) ?? "");
+	if (stored && !expired(stored, Date.now()) && stored.submission?.text === text) return stored.submission.key;
+	const key = newKey();
+	localStorage.setItem(
+		keyFor(sessionId),
+		JSON.stringify({
+			text: stored?.text.trim() === text ? stored.text : text,
+			savedAt: Date.now(),
+			submission: { text, key },
+		} satisfies StoredDraft),
+	);
+	return key;
 }

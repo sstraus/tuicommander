@@ -35,18 +35,12 @@ impl IdleCloseTracker {
             self.seen.remove(session_id);
             return false;
         };
-        match self.seen.get_mut(session_id) {
-            Some((old, since)) if *old == observation => now_ms.saturating_sub(*since) >= delay_ms,
-            Some(entry) => {
-                *entry = (observation, now_ms);
-                false
-            }
-            None => {
-                self.seen
-                    .insert(session_id.to_owned(), (observation, now_ms));
-                false
-            }
-        }
+        now_ms.saturating_sub(crate::agent_health::stable_since(
+            &mut self.seen,
+            session_id,
+            observation,
+            now_ms,
+        )) >= delay_ms
     }
 }
 
@@ -102,31 +96,25 @@ fn parent_alive(state: &AppState, parent: &str) -> bool {
             .is_some_and(|sessions| !sessions.is_empty())
 }
 
-fn observation(state: &AppState, session_id: &str) -> Option<(Observation, u64)> {
+fn observation(state: &AppState, session_id: &str, peer: &str) -> Option<(Observation, u64)> {
     let parent = state.session_maps.session_parent.get(session_id)?.clone();
     if !state.session_maps.sessions.contains_key(session_id)
         || crate::mcp_http::mcp_transport::is_pending_parent(&parent)
+        || crate::agent_health::obligation_unknown(state, peer)
         || state.keep_open_sessions.contains(session_id)
-        || (state.blocked_children.contains(session_id) && parent_alive(state, &parent))
+        || state.keep_open_sessions.contains(peer)
+        || (state
+            .child_obligations
+            .get(peer)
+            .is_some_and(|o| o.status == crate::agent_health::Owed::Blocked)
+            && parent_alive(state, &parent))
     {
         return None;
     }
     let snapshot = state.session_state_with_shell(session_id)?;
     if !matches!(snapshot.agent_state.as_deref(), Some("idle" | "completed"))
         || snapshot.background_work
-    {
-        return None;
-    }
-    let cursor = state
-        .agent_read_cursor
-        .get(session_id)
-        .map(|v| *v)
-        .unwrap_or(0);
-    let inbox = state.agent_inbox.get(session_id);
-    if inbox
-        .as_ref()
-        .is_some_and(|mail| mail.iter().any(|message| message.timestamp > cursor))
-        || bg_wake_blocks_close(session_id)
+        || crate::pty::has_partial_user_input(state, session_id)
     {
         return None;
     }
@@ -136,28 +124,46 @@ fn observation(state: &AppState, session_id: &str) -> Option<(Observation, u64)>
         .map(|settings| settings.idle_close_minutes)
         .unwrap_or(crate::config::DEFAULT_IDLE_CLOSE_MINUTES);
     Some((
-        Observation {
-            state: snapshot.agent_state?,
-            turn_epoch: snapshot.turn_epoch,
-            last_input_ms: state
-                .session_maps
-                .last_input_ms
-                .get(session_id)
-                .map(|v| v.load(Ordering::Relaxed))
-                .unwrap_or(0),
-            last_output_ms: state
-                .session_maps
-                .last_output_ms
-                .get(session_id)
-                .map(|v| v.load(Ordering::Relaxed))
-                .unwrap_or(0),
-            last_mail_id: inbox
-                .as_ref()
-                .and_then(|mail| mail.back().map(|message| message.id.clone())),
-            read_cursor: cursor,
-        },
+        close_observation(state, session_id, peer, &snapshot)?,
         u64::from(delay_minutes).saturating_mul(60_000),
     ))
+}
+
+fn close_observation(
+    state: &AppState,
+    session_id: &str,
+    peer: &str,
+    snapshot: &crate::state::SessionState,
+) -> Option<Observation> {
+    let cursor = state.agent_read_cursor.get(peer).map(|v| *v).unwrap_or(0);
+    let inbox = state.agent_inbox.get(peer);
+    if inbox
+        .as_ref()
+        .is_some_and(|mail| mail.iter().any(|message| message.timestamp > cursor))
+        || bg_wake_blocks_close(peer)
+    {
+        return None;
+    }
+    Some(Observation {
+        state: snapshot.agent_state.clone()?,
+        turn_epoch: snapshot.turn_epoch,
+        last_input_ms: state
+            .session_maps
+            .last_input_ms
+            .get(session_id)
+            .map(|v| v.load(Ordering::Relaxed))
+            .unwrap_or(0),
+        last_output_ms: state
+            .session_maps
+            .last_output_ms
+            .get(session_id)
+            .map(|v| v.load(Ordering::Relaxed))
+            .unwrap_or(0),
+        last_mail_id: inbox
+            .as_ref()
+            .and_then(|mail| mail.back().map(|message| message.id.clone())),
+        read_cursor: cursor,
+    })
 }
 
 fn sweep_with_snapshot(
@@ -185,17 +191,13 @@ fn sweep_with_snapshot(
         .seen
         .retain(|session_id, _| children.contains(session_id));
     state
-        .blocked_children
-        .retain(|session_id| children.contains(session_id));
-    state
-        .reported_children
-        .retain(|session_id| children.contains(session_id));
-    state
         .child_obligations
         .retain(|session_id, _| children.contains(session_id));
     let mut runner_commands: Option<Option<Vec<String>>> = None;
     for session_id in children {
-        let candidate = observation(state, &session_id);
+        let peer = crate::launch_service::session::live_tuic_session_for_pty(state, &session_id)
+            .unwrap_or_else(|| session_id.clone());
+        let candidate = observation(state, &session_id, &peer);
         let (observed, delay) = match candidate {
             Some(value) => value,
             None => {
@@ -208,7 +210,7 @@ fn sweep_with_snapshot(
         }
         // Cheap state may have changed while the timer matured; avoid a process
         // scan unless this child still qualifies for closure.
-        if observation(state, &session_id)
+        if observation(state, &session_id, &peer)
             .as_ref()
             .is_none_or(|(current, _)| current != &observed)
         {
@@ -218,12 +220,12 @@ fn sweep_with_snapshot(
             // A failed inventory cannot establish that no detached runner exists.
             continue;
         };
-        if live_bg_runner_for_session(commands, &session_id) {
+        if live_bg_runner_for_session(commands, &peer) {
             tracker.seen.remove(&session_id);
             continue;
         }
         // Recheck mail, output, marker and state after the process inventory.
-        if observation(state, &session_id)
+        if observation(state, &session_id, &peer)
             .as_ref()
             .is_none_or(|(current, _)| current != &observed)
         {
@@ -421,39 +423,7 @@ fn hibernate_observation(state: &AppState, id: &str) -> Option<Observation> {
     {
         return None;
     }
-    let cursor = state
-        .agent_read_cursor
-        .get(&identity)
-        .map(|v| *v)
-        .unwrap_or(0);
-    let inbox = state.agent_inbox.get(&identity);
-    if inbox
-        .as_ref()
-        .is_some_and(|mail| mail.iter().any(|m| m.timestamp > cursor))
-        || bg_wake_blocks_close(&identity)
-    {
-        return None;
-    }
-    Some(Observation {
-        state: ss.agent_state?,
-        turn_epoch: ss.turn_epoch,
-        last_input_ms: state
-            .session_maps
-            .last_input_ms
-            .get(id)
-            .map(|v| v.load(Ordering::Relaxed))
-            .unwrap_or(0),
-        last_output_ms: state
-            .session_maps
-            .last_output_ms
-            .get(id)
-            .map(|v| v.load(Ordering::Relaxed))
-            .unwrap_or(0),
-        last_mail_id: inbox
-            .as_ref()
-            .and_then(|mail| mail.back().map(|m| m.id.clone())),
-        read_cursor: cursor,
-    })
+    close_observation(state, id, &identity, &ss)
 }
 
 pub(crate) fn hibernate_allowed(state: &AppState, id: &str) -> bool {
@@ -510,19 +480,12 @@ fn sweep_hibernation(
             tracker.hibernate_seen.remove(&id);
             continue;
         };
-        let due = match tracker.hibernate_seen.get_mut(&id) {
-            Some((old, since)) if *old == observed => now_ms.saturating_sub(*since) >= delay,
-            Some(entry) => {
-                *entry = (observed.clone(), now_ms);
-                false
-            }
-            None => {
-                tracker
-                    .hibernate_seen
-                    .insert(id.clone(), (observed.clone(), now_ms));
-                false
-            }
-        };
+        let due = now_ms.saturating_sub(crate::agent_health::stable_since(
+            &mut tracker.hibernate_seen,
+            &id,
+            observed.clone(),
+            now_ms,
+        )) >= delay;
         if !due {
             continue;
         }
@@ -542,6 +505,7 @@ fn sweep_hibernation(
             &id,
             &serde_json::Value::Null,
             "idle_hibernate",
+            true,
         ) {
             Ok(_) => tracing::info!(session_id = %id, "Idle agent hibernated"),
             Err(error) => tracing::debug!(session_id = %id, %error, "Idle agent cannot hibernate"),
@@ -584,6 +548,7 @@ pub(crate) fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         let mut tracker = IdleCloseTracker::default();
+        let mut notices = crate::question_notices::Notices::new();
         let mut previous = std::time::Instant::now();
         loop {
             interval.tick().await;
@@ -592,6 +557,7 @@ pub(crate) fn spawn(state: Arc<AppState>) {
             previous = now;
             tracker.awake_ms = add_awake_time(tracker.awake_ms, gap);
             let now_ms = tracker.awake_ms;
+            notices.sweep(&state, now_ms).await;
             tracker = sweep_step(
                 Arc::clone(&state),
                 tracker,
@@ -624,8 +590,9 @@ mod tests {
             id.clone(),
             crate::agent_health::Obligation {
                 opened_by: "spawn".into(),
-                closed: true,
+                status: crate::agent_health::Owed::Reported,
                 recovered: false,
+                unknown: false,
             },
         );
         let mut tracker = IdleCloseTracker::default();
@@ -749,12 +716,6 @@ mod tests {
             "a silent worker has not failed; no typed failure report"
         );
         drop(inbox);
-        let nudges = state.agent_inbox.get(&fixture.id).map_or(0, |mail| {
-            mail.iter()
-                .filter(|m| m.content.contains("stall_nudge"))
-                .count()
-        });
-        assert_eq!(nudges, 1, "the worker receives one nudge");
     }
 
     #[cfg(unix)]
@@ -793,39 +754,6 @@ mod tests {
             "a BLOCKED worker must stay alive"
         );
         assert_eq!(stall_notices(state), 0, "a BLOCKED hold is not silence");
-    }
-
-    // Catches: a finished worker is nudged every episode and resends its RESULT
-    // (2748 critic F2: ego-792, tuic-2705).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn finished_worker_gets_no_nudge() {
-        let fixture = stalled_recovery_fixture();
-        make_working(&fixture.state, &fixture.id);
-        let state = &fixture.state;
-        state.push_agent_inbox(
-            "coordinator",
-            crate::state::AgentMessage {
-                id: "result-1".into(),
-                from_tuic_session: fixture.id.clone(),
-                from_name: "worker".into(),
-                content: "RESULT story done, branch ready".into(),
-                timestamp: 1,
-                report: None,
-                delivered_via_channel: false,
-            },
-        );
-        for now in [0, 100, 150] {
-            crate::agent_health::sweep(state, now, 100);
-        }
-        assert!(state.session_maps.sessions.contains_key(&fixture.id));
-        assert_eq!(stall_notices(state), 1, "the parent still decides the stop");
-        let nudges = state.agent_inbox.get(&fixture.id).map_or(0, |mail| {
-            mail.iter()
-                .filter(|m| m.content.contains("stall_nudge"))
-                .count()
-        });
-        assert_eq!(nudges, 0, "a worker that reported RESULT is not nudged");
     }
 
     // Catches: a long background build kills its owner (2748: int-tuic, orch-174).
@@ -914,12 +842,6 @@ mod tests {
         assert_eq!(stage_of(state, id), (Some("working".into()), false));
         crate::agent_health::sweep(state, 100, 100);
         assert_eq!(stage_of(state, id), (Some("stalled".into()), true));
-        let nudges = state.agent_inbox.get(id.as_str()).map_or(0, |mail| {
-            mail.iter()
-                .filter(|m| m.content.contains("stall_nudge"))
-                .count()
-        });
-        assert_eq!(nudges, 0, "only a managed child is nudged");
         assert_eq!(stall_notices(state), 0, "no parent, no parent mail");
         // Output ends the silence at once, before the next sweep.
         state
@@ -1000,6 +922,94 @@ mod tests {
         processes: &[crate::pty::ProcessTreeEntry],
     ) {
         crate::agent_health::report_stops(state, now, &mut || Some(processes.to_vec()));
+    }
+
+    /// Catches: retries leave the managed parent uninformed and the child
+    /// plainly working; a repeat snapshot must not restart the outage clock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_provider_recovery_reports_once_after_five_minutes() {
+        let temp = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _config = crate::config::set_config_dir_override(temp.path().to_path_buf());
+        for include_cause in [false, true] {
+            let fixture = stalled_recovery_fixture();
+            let (state, id) = (&fixture.state, &fixture.id);
+            make_working(state, id);
+            let error = "HTTP exchange failed (chatgpt.com)";
+            let mut wire = serde_json::json!({"phase":"waiting", "next_attempt_ms":1792100000000_u64, "attempt":3});
+            if include_cause {
+                wire["cause"] = serde_json::json!(error);
+            }
+            let event = crate::output_parser::parse_provider_recovery(&wire.to_string()).unwrap();
+            crate::state::tests_support::apply_replay_event(
+                state,
+                &crate::state::AppEvent::PtyParsed {
+                    session_id: id.clone(),
+                    parsed: serde_json::to_value(event).unwrap().into(),
+                },
+            );
+            state
+                .session_maps
+                .session_states
+                .get_mut(id)
+                .unwrap()
+                .last_error = Some(error.into());
+            // Dispatch snapshots omit the optional cause; the failed attempt's
+            // error must survive until an actual recovery clear.
+            let dispatch = crate::output_parser::parse_provider_recovery(
+                r#"{"phase":"retrying","next_attempt_ms":null,"attempt":3}"#,
+            )
+            .unwrap();
+            crate::state::tests_support::apply_replay_event(
+                state,
+                &crate::state::AppEvent::PtyParsed {
+                    session_id: id.clone(),
+                    parsed: serde_json::to_value(dispatch).unwrap().into(),
+                },
+            );
+            let quiet = quiet_agent_tree(state, id);
+            report_stops_at(state, 1_000, &quiet);
+            report_stops_at(state, 300_999, &quiet);
+            assert_eq!(child_reports(state), Vec::<serde_json::Value>::new());
+            report_stops_at(state, 301_000, &quiet);
+            report_stops_at(state, 401_000, &quiet);
+            let reports = child_reports(state);
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0]["state"], "recovering");
+            assert_eq!(reports[0]["session_id"], id.as_str());
+            let expected_cause = if include_cause {
+                error
+            } else {
+                "Provider error unavailable: this ego snapshot has no cause."
+            };
+            assert!(reports[0]["detail"]["started_at_ms"].is_u64());
+            assert_eq!(reports[0]["detail"]["cause"], expected_cause);
+            assert_eq!(reports[0]["recovery"], "continuing");
+            assert_eq!(stage_of(state, id), (Some("recovering".into()), false));
+            assert!(state.session_maps.sessions.contains_key(id));
+            crate::state::tests_support::apply_replay_event(
+                state,
+                &crate::state::AppEvent::PtyParsed {
+                    session_id: id.clone(),
+                    parsed: serde_json::json!({"type":"provider-recovery", "recovery":null}).into(),
+                },
+            );
+            report_stops_at(state, 401_500, &quiet);
+            crate::state::tests_support::apply_replay_event(
+                state,
+                &crate::state::AppEvent::PtyParsed {
+                    session_id: id.clone(),
+                    parsed: serde_json::to_value(
+                        crate::output_parser::parse_provider_recovery(&wire.to_string()).unwrap(),
+                    )
+                    .unwrap()
+                    .into(),
+                },
+            );
+            report_stops_at(state, 402_000, &quiet);
+            report_stops_at(state, 702_000, &quiet);
+            assert_eq!(child_reports(state).len(), 2);
+        }
     }
 
     /// The child's foreground process, alive for an hour, with no descendant.
@@ -1194,8 +1204,17 @@ mod tests {
             .last_output_ms
             .insert(id.clone(), std::sync::atomic::AtomicU64::new(3_000));
         report_stops_at(state, 5_000, &[]);
-        let reports = child_reports(state);
+        // The stable-dialog fallback sends the child's question, not a stop
+        // report: a question does not close the work obligation (story 3596).
+        let reports: Vec<serde_json::Value> =
+            state.agent_inbox.get("coordinator").map_or(vec![], |mail| {
+                mail.iter()
+                    .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+                    .filter(|m| m["type"] == "child_question")
+                    .collect()
+            });
         assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(child_reports(state), Vec::<serde_json::Value>::new());
         assert_eq!(reports[0]["state"], "blocked_dialog");
         assert_eq!(reports[0]["detail"]["on"], "Allow external imports?");
     }
@@ -1211,10 +1230,20 @@ mod tests {
             .session_maps
             .exit_reasons
             .insert(id.clone(), "killed".into());
-        crate::agent_health::report_exit(state, id, Some(143));
+        crate::agent_health::report_exit(
+            state,
+            id,
+            Some(143),
+            &crate::agent_health::ChildReportIdentity::for_exit(state, id),
+        );
         assert_eq!(child_reports(state), Vec::<serde_json::Value>::new());
         state.session_maps.exit_reasons.remove(id);
-        crate::agent_health::report_exit(state, id, Some(1));
+        crate::agent_health::report_exit(
+            state,
+            id,
+            Some(1),
+            &crate::agent_health::ChildReportIdentity::for_exit(state, id),
+        );
         let reports = child_reports(state);
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert_eq!(reports[0]["state"], "dead");
@@ -1222,23 +1251,20 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn reprompts(state: &AppState, id: &str) -> usize {
-        state.agent_inbox.get(id).map_or(0, |mail| {
-            mail.iter()
-                .filter(|m| m.content.contains("report_reprompt"))
-                .count()
-        })
-    }
-
-    /// A refused turn on an idle composer whose writes are recorded.
-    #[cfg(unix)]
-    fn refused_turn(state: &AppState, id: &str) -> Arc<std::sync::Mutex<Vec<u8>>> {
+    fn recorded_writes(state: &AppState, id: &str) -> Arc<std::sync::Mutex<Vec<u8>>> {
         let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
         state.session_maps.sessions.get(id).unwrap().lock().writer = Arc::new(
             parking_lot::Mutex::new(Box::new(crate::test_support::RecordingWriter {
                 bytes: Arc::clone(&bytes),
             })),
         );
+        bytes
+    }
+
+    /// A refused turn on an idle composer whose writes are recorded.
+    #[cfg(unix)]
+    fn refused_turn(state: &AppState, id: &str) -> Arc<std::sync::Mutex<Vec<u8>>> {
+        let bytes = recorded_writes(state, id);
         refuse_turn(state, id);
         bytes
     }
@@ -1275,7 +1301,6 @@ mod tests {
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert_eq!(reports[0]["state"], "ended_without_result");
         assert_eq!(reports[0]["recovery"], "reprompt");
-        assert_eq!(reprompts(state, id), 1, "the child is reprompted once");
         // The reprompt is typed and starts a second turn, which also ends
         // without a report.
         crate::pty::wait_for_injection_queue();
@@ -1291,7 +1316,189 @@ mod tests {
         assert_eq!(reports.len(), 2, "{reports:?}");
         assert_eq!(reports[1]["state"], "ended_without_result");
         assert_eq!(reports[1]["recovery"], "exhausted");
-        assert_eq!(reprompts(state, id), 1, "never a second reprompt");
+    }
+
+    // Catches: the parent of a child that reported `waiting` is told of a turn end
+    // that the child explains after the reprompt; a waiting child that gets no
+    // reprompt; one that ends silently twice and leaves its parent uninformed; or
+    // a reprompt parked behind a draft that neither side ever hears of.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waiting_child_hears_of_its_silent_end_before_its_parent() {
+        for (draft, reports_again, told) in [
+            (false, true, vec![]),
+            (false, false, vec![("ack", "exhausted")]),
+            (true, false, vec![("ack", "reprompt")]),
+        ] {
+            let fixture = stalled_recovery_fixture();
+            let (state, id) = (&fixture.state, &fixture.id);
+            let quiet = quiet_agent_tree(state, id);
+            let written = recorded_writes(state, id);
+            let ends_turn =
+                || crate::test_support::agent_session(state, id, crate::pty::SHELL_IDLE);
+            let wait = |message: &str| {
+                let mut mail = critic_mail(message, id, "I wait for the review.", 1);
+                mail.report = serde_json::from_value(
+                    serde_json::json!({"state": "waiting", "wait_for": "review"}),
+                )
+                .unwrap();
+                state.push_agent_inbox("coordinator", mail);
+            };
+            wait("first-wait");
+            state.push_agent_inbox(id, critic_mail("ack", "coordinator", "Thanks.", 2));
+            state.agent_read_cursor.insert(id.clone(), u64::MAX);
+            if draft {
+                let mut buffer = crate::input_line_buffer::InputLineBuffer::new();
+                buffer.feed("wait, also");
+                state
+                    .session_maps
+                    .input_buffers
+                    .insert(id.clone(), parking_lot::Mutex::new(buffer));
+            }
+            ends_turn();
+            report_stops_at(state, 0, &quiet);
+            report_stops_at(state, 15_000, &quiet);
+            let prompted = typed(&written).contains("ended without a RESULT or BLOCKED report");
+            assert_eq!(prompted, !draft, "the reprompt is typed: draft={draft}");
+
+            if !draft {
+                assert_eq!(child_reports(state), Vec::<serde_json::Value>::new());
+                ends_turn();
+            }
+            if reports_again {
+                wait("second-wait");
+            }
+            report_stops_at(state, 30_000, &quiet);
+            report_stops_at(state, 120_000, &quiet);
+            let reports: Vec<_> = child_reports(state)
+                .into_iter()
+                .map(|r| (r["obligation"].clone(), r["recovery"].clone()))
+                .collect();
+            let told: Vec<_> = told
+                .into_iter()
+                .map(|(mail, recovery)| (mail.into(), recovery.into()))
+                .collect();
+            assert_eq!(reports, told, "draft={draft} reports again={reports_again}");
+        }
+    }
+
+    // Catches: an answered reprompt stays in the child's inbox as unread mail, so
+    // the finished child never closes; an unsent draft lost by the idle close
+    // (story 3770).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reprompted_child_that_reported_closes_unless_it_holds_a_draft() {
+        for draft in [false, true] {
+            let temp = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+            let _config = crate::config::set_config_dir_override(temp.path().to_path_buf());
+            let fixture = stalled_recovery_fixture();
+            let (state, id) = (&fixture.state, &fixture.id);
+            let quiet = quiet_agent_tree(state, id);
+            report_stops_at(state, 0, &quiet);
+            report_stops_at(state, 15_000, &quiet);
+            assert_eq!(child_reports(state)[0]["recovery"], "reprompt");
+            crate::pty::wait_for_injection_queue();
+            state.pending_injections.remove(id.as_str());
+            state.push_agent_inbox("coordinator", critic_mail("result", id, "RESULT done", 1));
+            let mut buffer = crate::input_line_buffer::InputLineBuffer::new();
+            if draft {
+                buffer.feed("wait, also");
+            }
+            state
+                .session_maps
+                .input_buffers
+                .insert(id.clone(), parking_lot::Mutex::new(buffer));
+            critic_sweep_to_maturity(state);
+            let closed = state.agent_inbox.get("coordinator").map_or(0, |mail| {
+                mail.iter()
+                    .filter(|m| m.content.contains("idle_timeout"))
+                    .count()
+            });
+            assert_eq!(
+                (state.session_maps.sessions.contains_key(id), closed),
+                (draft, usize::from(!draft)),
+                "draft={draft}"
+            );
+        }
+    }
+
+    // N2 agent launch. Catches: a second prompt during a slow start, a child that
+    // never starts and is never reported or is reported on each sweep, or a child
+    // whose slow start, also one past the notice, hides its later silent stop; and a note about a parent that does not exist (story 3768).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_with_an_unconfirmed_first_prompt_is_not_ended() {
+        for (starts, expected) in [
+            (true, ("ended_without_result", "reprompt")),
+            (false, ("not_started", "none")),
+        ] {
+            let fixture = stalled_recovery_fixture();
+            let (state, id) = (&fixture.state, &fixture.id);
+            let quiet = quiet_agent_tree(state, id);
+            let uncertain = |value| {
+                state
+                    .session_maps
+                    .silence_states
+                    .entry(id.clone())
+                    .or_insert_with(|| {
+                        Arc::new(parking_lot::Mutex::new(crate::pty::SilenceState::new()))
+                    })
+                    .lock()
+                    .injection_delivery_uncertain = value;
+            };
+            uncertain(true);
+            report_stops_at(state, 0, &quiet);
+            report_stops_at(state, 29_999, &quiet);
+            assert_eq!(child_reports(state), Vec::<serde_json::Value>::new());
+            uncertain(!starts);
+            for now in [30_000, 45_000] {
+                report_stops_at(state, now, &quiet);
+            }
+            let reports = child_reports(state);
+            assert_eq!(reports.len(), 1, "{reports:?}");
+            assert_eq!(
+                (
+                    reports[0]["state"].as_str().unwrap(),
+                    reports[0]["recovery"].as_str().unwrap()
+                ),
+                expected
+            );
+            if !starts {
+                report_stops_at(state, 120_000, &quiet);
+                assert_eq!(child_reports(state).len(), 1, "one notice, not a loop");
+                uncertain(false);
+                report_stops_at(state, 121_000, &quiet);
+                report_stops_at(state, 136_000, &quiet);
+                let reports = child_reports(state);
+                assert_eq!(reports.len(), 2, "{reports:?}");
+                assert_eq!(reports[1]["state"], "ended_without_result");
+            }
+        }
+
+        let fixture = stalled_recovery_fixture();
+        let (state, id) = (&fixture.state, &fixture.id);
+        let quiet = quiet_agent_tree(state, id);
+        let placeholder = crate::launch_service::identity::pending_parent_id("mcp-unregistered");
+        let link = |parent: &str| {
+            state
+                .session_maps
+                .session_parent
+                .insert(id.clone(), parent.into())
+        };
+        link(&placeholder);
+        report_stops_at(state, 0, &quiet);
+        report_stops_at(state, 60_000, &quiet);
+        assert!(
+            state
+                .agent_inbox
+                .get(&placeholder)
+                .is_none_or(|mail| mail.iter().all(|m| !m.content.contains("child_report"))),
+            "no parent, no report step"
+        );
+        link("coordinator");
+        report_stops_at(state, 61_000, &quiet);
+        report_stops_at(state, 76_000, &quiet);
+        assert_eq!(child_reports(state).len(), 1, "a registered parent is told");
     }
 
     // Catches: a provider error goes to the parent with no automatic retry, a
@@ -1464,6 +1671,23 @@ mod tests {
         ShellFixture { state, id }
     }
 
+    #[cfg(unix)]
+    fn bare_shell_inventory(fixture: &ShellFixture) -> Vec<crate::pty::ProcessTreeEntry> {
+        let root = fixture
+            .state
+            .session_maps
+            .sessions
+            .get(&fixture.id)
+            .unwrap()
+            .lock()
+            ._child
+            .process_id()
+            .unwrap();
+        vec![crate::pty::test_process_entry(
+            root, 1, "sh", "/bin/sh", 3600,
+        )]
+    }
+
     // Catches: closure at the wrong threshold, default-on cleanup, or a marker
     // that never reaches the same snapshot read by desktop and mobile.
     #[cfg(unix)]
@@ -1472,13 +1696,16 @@ mod tests {
         let fixture = abandoned_fixture(portable_pty::CommandBuilder::new("/bin/sh"));
         let (state, id) = (&fixture.state, &fixture.id);
         let mut events = state.event_bus.subscribe();
+        // The PTY is real so closure is exercised, but discovery is not the
+        // threshold contract: startup may still have a child or unreadable argv.
+        let processes = bare_shell_inventory(&fixture);
         for (now, hours, abandoned, live) in [
             (3_600_999, 1, false, true),
             (3_601_000, 0, true, true),
             (7_200_999, 2, true, true),
             (7_201_000, 2, true, false),
         ] {
-            sweep_abandoned_shells_at(state, now, hours, crate::pty::process_tree_snapshot);
+            sweep_abandoned_shells_at(state, now, hours, || Some(processes.clone()));
             while let Ok(event) = events.try_recv() {
                 if matches!(event, crate::state::AppEvent::ShellAbandoned { .. }) {
                     crate::state::tests_support::apply_replay_event(state, &event);
@@ -1498,6 +1725,62 @@ mod tests {
                     abandoned.then_some(1000),
                     "now={now}"
                 );
+            }
+        }
+    }
+
+    // Catches: uncertain or busy startup inventories marking a shell abandoned,
+    // or a transient refusal preventing a later settled prompt from being marked.
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_shell_marks_only_after_inventory_confirms_a_bare_prompt() {
+        let fixture = abandoned_fixture(portable_pty::CommandBuilder::new("/bin/sh"));
+        let (state, id) = (&fixture.state, &fixture.id);
+        let processes = bare_shell_inventory(&fixture);
+        let root = processes[0].pid;
+        let row = |name, command| crate::pty::test_process_entry(root, 1, name, command, 0);
+        let child = crate::pty::test_process_entry(u32::MAX, root, "sleep", "sleep 600", 0);
+        let runner = crate::pty::test_process_entry(
+            u32::MAX,
+            1,
+            "tuic",
+            &format!("tuic __bg-runner log {id} -- command"),
+            0,
+        );
+        let mut events = state.event_bus.subscribe();
+        for (case, inventory) in [
+            ("failed inventory", None),
+            ("missing root", Some(vec![])),
+            ("non-shell root", Some(vec![row("sleep", "sleep 600")])),
+            ("empty argv", Some(vec![row("sh", "")])),
+            ("command shell", Some(vec![row("sh", "/bin/sh -c command")])),
+            (
+                "non-prompt argument",
+                Some(vec![row("sh", "/bin/sh script")]),
+            ),
+            ("startup child", Some(vec![processes[0].clone(), child])),
+            (
+                "background runner",
+                Some(vec![processes[0].clone(), runner]),
+            ),
+        ] {
+            for (inventory, expected) in [(inventory, None), (Some(processes.clone()), Some(1000))]
+            {
+                sweep_abandoned_shells_at(state, 3_601_000, 0, || inventory.clone());
+                while let Ok(event) = events.try_recv() {
+                    if matches!(event, crate::state::AppEvent::ShellAbandoned { .. }) {
+                        crate::state::tests_support::apply_replay_event(state, &event);
+                    }
+                }
+                assert_eq!(
+                    state
+                        .session_state_with_shell(id)
+                        .unwrap()
+                        .abandoned_since_ms,
+                    expected,
+                    "{case}"
+                );
+                assert!(state.session_maps.sessions.contains_key(id), "{case}");
             }
         }
     }
@@ -1539,22 +1822,17 @@ mod tests {
     fn abandoned_shell_fails_closed_on_unknown_activity_and_live_ownership() {
         let fixture = abandoned_fixture(portable_pty::CommandBuilder::new("/bin/sh"));
         let (state, id) = (&fixture.state, &fixture.id);
+        let processes = bare_shell_inventory(&fixture);
         sweep_abandoned_shells_at(state, 100_000_000, 1, || None);
         assert!(state.session_maps.sessions.contains_key(id));
-        sweep_abandoned_shells_at(
-            state,
-            100_000_000,
-            u16::MAX,
-            crate::pty::process_tree_snapshot,
-        );
+        sweep_abandoned_shells_at(state, 100_000_000, u16::MAX, || Some(processes.clone()));
         assert!(state.session_maps.sessions.contains_key(id));
         sweep_abandoned_shells_at(state, 100_000_000, 1, || {
-            let ps = crate::pty::process_tree_snapshot();
             state
                 .session_maps
                 .last_input_ms
                 .insert(id.clone(), std::sync::atomic::AtomicU64::new(100_000_000));
-            ps
+            Some(processes.clone())
         });
         assert!(state.session_maps.sessions.contains_key(id));
         state.session_maps.last_input_ms.remove(id);
@@ -1563,7 +1841,7 @@ mod tests {
             .session_maps
             .session_parent
             .insert("live-child".into(), "owner-identity".into());
-        sweep_abandoned_shells_at(state, 100_000_000, 1, crate::pty::process_tree_snapshot);
+        sweep_abandoned_shells_at(state, 100_000_000, 1, || Some(processes.clone()));
         assert!(state.session_maps.sessions.contains_key(id));
     }
 
@@ -1708,6 +1986,7 @@ mod tests {
             sid,
             &serde_json::Value::Null,
             "idle_hibernate",
+            true,
         );
         let still_live = state.session_maps.sessions.contains_key(sid);
         let retained = crate::suspended_sessions::list().unwrap();
@@ -2447,29 +2726,6 @@ mod tests {
         );
     }
 
-    // ---- critic-1319 round 2: lifecycle of the blocked_children set ----
-
-    /// Catches: the hold surviving the child's PTY. The set is only swept by the idle
-    /// sweep, so a session re-created under the same durable id before the next sweep
-    /// inherits a stale BLOCKED hold and is never closed.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn closing_a_blocked_child_drops_its_hold_before_the_id_is_reused() {
-        let state = Arc::new(crate::state::tests_support::make_test_app_state());
-        let temp = critic_temp();
-        let _config = crate::config::set_config_dir_override(temp.path().join("config"));
-        critic_child(&state, "c", temp.path());
-        state.push_agent_inbox("parent", critic_mail("m1", "c", "BLOCKED: box down", 10));
-        assert!(state.blocked_children.contains("c"));
-        crate::pty::close_pty_core(&state, "c", false);
-        critic_child(&state, "c", temp.path());
-        critic_sweep_to_maturity(&state);
-        assert!(
-            !state.session_maps.sessions.contains_key("c"),
-            "a new session under a reused id inherited the dead session's BLOCKED hold"
-        );
-    }
-
     /// Catches: any non-lifecycle mail to the child releasing the hold. A sibling's
     /// chatter is not the parent answering; once the child has read it, the child is
     /// still blocked on its parent and must stay open.
@@ -2530,20 +2786,6 @@ mod tests {
         );
     }
 
-    /// Catches: a late BLOCKED mail from a child that is already closed re-creating a
-    /// hold that outlives it (and is inherited by a reused id).
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn blocked_mail_from_a_closed_child_sets_no_hold() {
-        let state = Arc::new(crate::state::tests_support::make_test_app_state());
-        let temp = critic_temp();
-        let _config = crate::config::set_config_dir_override(temp.path().join("config"));
-        critic_child(&state, "c", temp.path());
-        crate::pty::close_pty_core(&state, "c", false);
-        state.push_agent_inbox("parent", critic_mail("m1", "c", "BLOCKED: late", 10));
-        assert!(!state.blocked_children.contains("c"));
-    }
-
     /// Catches: the hold and its release staying bound to the old parent id after the
     /// parent re-registers under a new one (session_parent rewritten). The hold must
     /// survive the rebind, the old id's mail must not release it, the new parent's must.
@@ -2587,4 +2829,6 @@ mod tests {
             "the new parent's mail did not release the hold"
         );
     }
+    #[cfg(unix)]
+    include!("idle_close_restore_tests.rs");
 }

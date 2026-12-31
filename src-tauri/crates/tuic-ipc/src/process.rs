@@ -46,3 +46,17 @@ pub fn console_command(program: impl AsRef<OsStr>) -> Command {
 fn plain(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
 }
+
+/// Resolve a Windows system executable independently of the shell PATH.
+pub fn system32_exe(exe: &str) -> String {
+    if cfg!(windows) {
+        // No quoting: `SystemRoot` holds no spaces, and a quoted first token
+        // makes `cmd /C` apply its own quote-stripping rule to the whole line.
+        format!(
+            "{}\\System32\\{exe}",
+            std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string())
+        )
+    } else {
+        exe.to_string()
+    }
+}

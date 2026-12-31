@@ -1,11 +1,28 @@
 # Tauri Commands Reference
 
+## Bot contract editor
+
+Async `bot_contract(request)` shares read, validate and single-form-save semantics with
+`POST /bots/contract`. See [Bot contract editor](http-api.md#bot-contract-editor) for the
+request variants, document response, baseline refusal and shared typed errors. It uses
+the existing role override files and leaves running engagement snapshots unchanged.
+
 ## Bot records (2.1.6 foundation)
 
 Async `create_bot(input: BotInput)`, `get_bot(id: String)`,
 `list_bots(includeDeleted?: bool)`, `update_bot(id: String, input: BotInput)`,
 and `delete_bot(id: String)` share the HTTP command functions. All return a Bot
 except list (Bot[]); failures serialize the same typed BotError object on both transports.
+New-bot input may omit or leave `workingFolder` empty to create a distinct folder;
+the returned Bot contains its saved absolute path. Updates keep existing folders
+and refuse an empty value. Deletion does not delete working files. See the
+[shared folder contract](http-api.md#bot-records-216-foundation).
+
+The shared `bot_workspace` projection includes nullable `contextPercent` and the
+bot sidebar `status`, alongside the exact `context` token label. See
+[Bot workspace projection](http-api.md#bot-workspace-projection) for the full shape.
+`update_bot` accepts a Harness change on a started bot. After the response the bot rotates
+into a new session of the saved program, or goes back when that program cannot start.
 See [the shared bot contract](http-api.md#bot-records-216-foundation) for fields,
 HTTP routes, duplicate-type errors, binding history and 30-day deleted-history retention.
 
@@ -17,6 +34,16 @@ Planner Ideas use the same `StoryAction` envelope as plans and stories: `add_ide
 
 Native plans have a stored `revision`. `update_plan` takes `plan_id`, `expected_revision`, and `patch` with optional `title` and `source`. At least one field is required. The shared service validates both fields and commits them with one revision increment in one transaction; stale revisions leave the plan unchanged. Existing records start at revision 1. A metadata change changes the workflow planning and verification fingerprints, including plans with no stories. Source prose stays in the external document; the update does not move or rewrite that file. Source-changing edits are refused with a user error while a plan coordinator/planner attempt is running, including an unbound attempt or a paused run. Finish the coordinator or cancel its run first. Title-only and unchanged-source edits remain allowed. The same action is available through MCP, HTTP, desktop IPC, and `tuic story`.
 
+## ACP adapter conversations
+
+`acp_chat_open(request)` and `POST /acp/chat/open` use the same Rust request and
+response. New conversations accept optional `agent` (`ego`, `codex`, `claude`),
+`executable`, `args`, `env`, `workspace` and ego-only `profile`. Reopen accepts
+only `sessionId`, preserving the saved launch. Adapter executables can be
+detected on PATH; no new login or MCP grant authority is introduced. Connection
+capabilities expose `authentication` and `mcpMissingSessionId` setup diagnostics.
+See [HTTP launch contract](http-api.md).
+
 ## Scoped plugin settings
 
 `plugin_settings_action(plugin_id: String, action: PluginAction)` returns catalogue descriptors, a redacted snapshot, or a commit reply. Actions: describe, get with paths, set/reset with path and expectedRevision, patch with operations and expectedRevision. The backend binds the plugin owner and config file; unloaded or schema-less plugins are unavailable. HTTP twin: `POST /api/plugins/{id}/settings`.
@@ -24,7 +51,7 @@ Native plans have a stored `revision`. `update_plan` takes `plan_id`, `expected_
 ## Native stories
 
 `story_action_command` accepts `backend_status` and the explicit human `approve_connector {installation,expected_identity}` action. The status descriptor includes backend identity, automatic/explicit provenance, reason, availability, installation, version and error even if initialization fails. HTTP and headless use the same service; see the story backend protocol.
-`set_backend {backend:"native"|"automatic"|"wiz-stories"}` is also an authenticated-human-only shared action. Project markers select the connector even when unfinished native plans remain; explicit native selection exposes the retained records. Do not change backends during a workflow run: the neutral engine does not pin story backend identity. Approval compares the displayed `generation` (entry/version), not a full installation-tree digest.
+`set_backend {backend:"native"|"automatic"|"wiz-stories"}` is also an authenticated-human-only shared action. Automatic detection follows the [native continuity rule](../backend/story-backend-protocol.md#automatic-selection-and-explicit-bindings). Explicit native selection exposes retained records. Do not change backends during a workflow run: the neutral engine does not pin story backend identity. Approval compares the displayed `generation` (entry/version), not a full installation-tree digest.
 
 Native stories expose `qa` for work that waits on manual checks. A criterion starts with `[MANUAL]`, or is marked through `set_criterion_manual {index,manual}`. Active work automatically enters QA when all unchecked criteria are manual; `submit_qa` explicitly requests that state. `reject_qa` returns QA to In progress; `approve` requires every criterion checked. QA keeps plans Active and dependencies blocked. All transitions retain expected-revision checks. See the [native stories guide](../user-guide/native-stories.md#manual-qa).
 
@@ -47,7 +74,7 @@ Both archive and restore refuse claimed stories and plans that contain a claimed
 
 `list_stories` shares optional top-level `state`, `priority`, `story_type`, `limit` (1–100), and `cursor` across all transports. Without a limit it returns every matching story; limited responses retain the `value` array and add `next_cursor` only when more matches remain. Cursors require a limit and the same plan/filters. See the HTTP API for bounds and live-read semantics.
 
-`project_story_view` takes `archived_plans` (default false) and a camel-case `filter` with the same fields and defaults as `filtered_plan_view`. It returns `{type:"project_story_view",value:{stories,visibleStoryIds,columns}}` across every plan in the envelope project and selected plan archive scope. `archived_plans:true` selects archived plans only; `filter.archived:true` independently selects archived stories. Full records remain available for detail and dependency reads; only display ids and columns are filtered. The reply has no combined plan state. The shared StoryAction service exposes this action through IPC, HTTP, MCP and CLI.
+`project_story_view` takes `archived_plans` (default false) and a camel-case `filter` with the same fields and defaults as `filtered_plan_view`. It returns `{type:"project_story_view",value:{stories,visibleStoryIds,columns}}` across every plan in the envelope project and selected plan archive scope. `archived_plans:true` selects archived plans only; `filter.archived:true` independently selects archived stories. Full records remain available for detail and dependency reads; only display ids and columns are filtered. The reply has no combined plan state. For a bot caller over MCP, the value also has `openQuestions` (`{id,bot,question,options,project?,createdMs}`, oldest first): the unanswered questions of every bot, without delivery permission requests of other projects. An ordinary question records no project, so it has no `project` field. The shared StoryAction service exposes this action through IPC, HTTP, MCP and CLI.
 
 `filtered_plan_view` uses the same service on IPC, HTTP, MCP, and CLI. It takes `plan_id` and `filter` (camel-case `visibility`, `storyType`, `untypedOnly`), and returns the full plan with filtered list ids and per-status board ids. Optional `storyType` on create input and persisted stories is feature, fix, refactor, chore, or task; omitted types stay untyped. See the HTTP API for defaults and combined-filter rules.
 
@@ -60,7 +87,7 @@ Both archive and restore refuse claimed stories and plans that contain a claimed
 | `progress_list` | `project, input.progressOnly?, input.blockedOnly?, input.ptyId?, input.limit?, input.cursor?` | `ProgressList` | A newest-first page (default 8, maximum 100), matching total, next cursor, available PTY IDs, and stored last-visit mark. |
 | `progress_projects` | none | `string[]` | Journal projects ordered by their most recent entry, for clients without an active desktop repository. |
 | `progress_delete` | `project, input.ids` | `{deleted}` | Deletes entries by id, scoped to the project — one project cannot delete another's. |
-| `progress_flow` | `project, input.ptyId?` | `ProgressFlow` | The journal as a delegation sequence: participants (including interrupted subagents) and ordered hand-off events (see `docs/api/http-api.md` → Project Progress). |
+| `progress_flow` | `project, input.ptyId?` | `ProgressFlow` | The journal as a delegation sequence: participants (including interrupted subagents), ordered hand-off events and per-terminal missing-binding warnings (see `docs/api/http-api.md` → Project Progress). |
 | `progress_flow_detail` | `input.ptyId, input.agentId, input.part` | `{text}` | Full redacted prompt or report of one subagent arrow, fetched on demand. |
 | `progress_mark_viewed` | `project, ptyId?` | `{lastViewedMs}` | Moves the selected PTY's or repository aggregate's last-visit mark to now. Deliberately not an MCP action: it is the reader's, not the agent's. |
 
@@ -84,8 +111,8 @@ grid-cell coordinates. Both match the stored sequence without normalization.
 |---------|------|---------|-------------|
 | `create_pty` | `config: PtyConfig` | `String` (session ID) | Create PTY session |
 | `create_pty_with_worktree` | `pty_config, worktree_config` | `WorktreeResult` | Create worktree + PTY |
-| `write_pty` | `session_id, data` | `()` | Write to PTY |
-| `write_pty_parts` | `session_id, parts: Vec<String>` | `()` | Write several inputs under one writer lock. The parts stay separate on purpose: post-write bookkeeping runs once per part, and it is not a function of the joined bytes (a lone `/` opens slash mode, an exact option key answers a choice prompt) |
+| `write_pty` | `session_id, data, expected_choice_signature?: String` | `()` | Write to PTY; an optional displayed-choice signature refuses changed questions with `choice_changed` before any bytes (same contract as HTTP `/write`) |
+| `write_pty_parts` | `session_id, parts: Vec<String>, expected_choice_signature?: String` | `()` | Write several inputs under one writer lock. An optional choice signature is checked once before the first part; a mismatch writes nothing. With a signature, a single part that is an option key becomes the keys that choose that option on the live screen (same contract as HTTP `/write-parts`). The parts stay separate on purpose: post-write bookkeeping runs once per part, and it is not a function of the joined bytes (a lone `/` opens slash mode, an exact option key answers a choice prompt) |
 | `enqueue_agent_command` | `session_id, text, idempotency_key?, expected_draft?` | `{ accepted, typed, queued }` | Queue for the next idle window; optional `expectedDraft` validates and clears the live composer first (errors after clearing are uncertain; do not retry automatically); optional key (1–128 UTF-8 bytes, wire name `idempotencyKey`) recognizes the last 128 accepted keys per live PTY without resubmitting; acceptance is not a model-turn receipt |
 | `clear_queued_agent_commands` | `session_id` | `usize` | Drop every queued command; returns how many |
 | `list_queued_agent_commands` | `session_id` | `[{ id, text, kind, send_now? }]` | Every parked entry in delivery order, including notices and initial prompts. `send_now` is `interrupt`, or absent when the harness has no Send now |
@@ -108,7 +135,7 @@ grid-cell coordinates. Both match the stored sequence without normalization.
 | `get_pty_capture` | -- | `JSON` | Raw PTY capture tap state: enabled, session filter, directory, bytes per session. Browser parity: `GET /diagnostics/capture`. |
 | `set_terminal_literal_reads` | `session_id: String, enabled: bool` | `{session_id, enabled}` | Owner grant for literal terminal reads of one PTY session; memory only, cleared on session close and restart. `session action=output literal=true` then skips secret-shaped pattern masking for that session on screen, delta, absolute and raw reads; registered and scoped secrets stay masked. Surfaced as **Allow Literal Terminal Reads** in the tab context menu. Desktop-only (`INTENTIONALLY_UNMAPPED`): models reach loopback HTTP and MCP, so no HTTP route can grant it. |
 | `set_pty_capture` | `enabled: bool, session_id: Option<String>` | `JSON` | Start/stop recording raw PTY bytes to `<config dir>/captures/<id>.tcap` or the absolute `TUIC_CAPTURE_DIR` override; a relative override returns an error and leaves recording disabled. Starting begins a fresh file. Surfaced as **Capture Session** in the tab context menu under `isPerfDebug()`. Browser parity: `POST /diagnostics/capture`. |
-| `set_session_name` | `session_id, name, is_custom?` | `()` | Set a session display name and whether it represents an explicit user rename |
+| `set_session_name` | `session_id, name, is_custom?, from_spawn?, is_echo?` | `()` | Set a session display name and whether it represents an explicit user rename; `from_spawn` marks the spawn name of a restored tab; `is_echo` records a name heard in `session-renamed` without a new event |
 | `get_input_buffer_content` | `session_id` | `String` | Get the current content of the input line buffer (what the user is typing). Used by plugins with `pty:read` capability. |
 | `terminal_get_selection_text` | `session_id, start_row, start_col, end_row, end_col, history_base?` | `Result<String, String>` | Read a scrollback-aware selection, join soft-wrapped rows, and remove coherent Claude visual gutter runs. Optional frame `history_base` rebases grid-relative rows atomically against history eviction; evicted endpoints are rejected. Browser parity: `GET /sessions/:id/terminal/selection-text` (`historyBase` query parameter). |
 | `get_process_stats` | -- | `Vec<ProcessStat>` | CPU% and RSS memory for TUIC and all child process trees |
@@ -385,20 +412,19 @@ remote daemon.
 
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
-| `detect_agent_binary` | `binary` | `AgentBinaryDetection` | Check binary name in PATH or an exact absolute path, version, and cached `supports_no_alt_screen` help probe |
+| `detect_agent_binary` | `binary` | `AgentBinaryDetection` | Find a regular file by binary name in PATH or an exact absolute path; empty names return no path. Includes version and cached `supports_no_alt_screen` help probe |
 | `prepare_agent_launch_args` | `agent_type, binary_path, args` | `Vec<String>` | Add a supported native-scrollback flag according to the agent setting; probes in a blocking worker with a deadline. HTTP parity: `POST /agents/launch-args` |
 | `detect_all_agent_binaries` | `binaries` | `HashMap<String, AgentBinaryDetection>` | Detect the named binaries in parallel, path only (no version or screen-capability lookup) |
 | `detect_claude_binary` | -- | `String` | Detect Claude binary |
 | `detect_installed_ides` | -- | `Vec<String>` | Detect installed IDEs |
 | `open_default_app` | `target: String, kind: "url" \| "path" \| "handler"` | `()` | Host-only default application open; `url` allows http/https/mailto/tel URLs, `handler` (owner-confirmed links only) allows a UNC path or a custom-scheme URL and refuses `javascript`/`vbscript`/`data`/`blob`/`about`/`file` and one-letter schemes (UNC becomes `smb://` outside Windows), checks path metadata, returns after spawn and reaps the launcher through `tuic_core::child_reaping` |
 | `open_in_app` | `path, app, line?, col?` | `()` | Open path in application; `line`/`col` are used only by editors that support them |
-| `spawn_agent` | `pty_config, agent_config` | `String` (session ID) | Spawn agent in PTY |
 
 ## Agent Session Discovery (`agent_session.rs`)
 
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
-| `discover_agent_session` | `agent_type, cwd, claimed_ids, agent_pid, env_overrides` | `Option<{ sessionId, launchCommand, provider }>` | Discover the agent's session UUID for session-aware resume. IPC and HTTP run filesystem and process reads on the blocking pool. Ego bindings are cached by sessions root and pid, with one-lease pid and writer-lock validation; a miss scans for the latest matching heartbeat. Claude and grok resolve it exactly from their pid→session registry when `agent_pid` is known; every other agent (and any Claude/grok too old to publish one) falls back to the newest unclaimed session file, which cannot tell two tabs in one folder apart. `launchCommand` is the command the live process really runs, rebuilt from its argv and env (`CLAUDE_CONFIG_DIR=… claude --dangerously-skip-permissions`) — a shell alias is expanded before `exec`, so it is the only record of which config dir holds the session. `null` for agents with no verified session-flag list, and on Windows, where argv is unreadable. `provider` is the model provider the session runs on, for ego only: the first segment of `model` in the pid-leased `<EGO_HOME>/sessions/<id>/manifest.json`; the sidebar shows it as tooltip text (`null` when unreadable). The session always uses the ego icon, regardless of provider |
+| `discover_agent_session` | `session_id?, agent_type, cwd, claimed_ids, agent_pid, env_overrides` | `Option<{ sessionId?, launchCommand?, provider? }>` | Discover the agent's session UUID for session-aware resume. IPC and HTTP run filesystem and process reads on the blocking pool. Ego bindings are cached by sessions root and pid, with one-lease pid and writer-lock validation; a miss scans for the latest matching heartbeat. Claude and grok resolve it exactly from their pid→session registry when `agent_pid` is known; Codex uses the conversation that its hook reported for `session_id`, and gives no `sessionId` when that report is not confirmed; every other agent (and any Claude/grok too old to publish one) falls back to the newest unclaimed session file, which cannot tell two tabs in one folder apart. `launchCommand` is the command the live process really runs, rebuilt from its argv and env (`CLAUDE_CONFIG_DIR=… claude --dangerously-skip-permissions`) — a shell alias is expanded before `exec`, so it is the only record of which config dir holds the session. It leaves out the prompt that started the agent: the argument TUIC spawned it with, found through `session_id`, and everything after `--`. For a child that TUIC spawned it is the command saved at launch, for every agent, led by `TUIC_RUN_CONFIG=<name>`, which only `resolve_resume` interprets. Otherwise `null` for agents with no verified session-flag list, and when argv is unreadable. `sessionId` is `null` when only the launch command is known; the result is `null` when neither is. `provider` is the model provider the session runs on, for ego only: the first segment of `model` in the pid-leased `<EGO_HOME>/sessions/<id>/manifest.json`; the sidebar shows it as tooltip text (`null` when unreadable). The session always uses the ego icon, regardless of provider |
 | `verify_agent_session` | `agent_type, session_id, cwd, agent_pid, env_overrides` | `bool` | Verify that the session file exists in the agent's selected profile. A live PID can supply process environment; saved launch environment selects the profile after restart. HTTP parity: `POST /agents/verify-session` |
 
 ## Panel Windows (`panel_window.rs`)
@@ -664,7 +690,7 @@ JavaScript `String.slice` semantics for ASCII, accented text, and non-BMP emoji.
 
 | Command | Args | Returns | Description |
 |---------|------|---------|-------------|
-| `mdkb_status` | — | `MdkbStatus` | Check if mdkb binary is available and daemon connected |
+| `mdkb_status` | `repo_path?` | `MdkbStatus` | Check if mdkb binary is available and daemon connected. With `repo_path`, `hasStore` says whether the project has an mdkb store; without it, `hasStore` is null |
 | `mdkb_outline` | `repo_path, file_path` | `Vec<OutlineSymbol>` | Get symbol outline (functions, types) for a file |
 | `mdkb_goto_definition` | `repo_path, file_path, line, col?` | `DefinitionLocation?` | Find definition of symbol at position |
 | `mdkb_references` | `repo_path, symbol_name` | `Vec<ReferenceLocation>` | Find all callers of a symbol via code_graph |
@@ -672,6 +698,12 @@ JavaScript `String.slice` semantics for ASCII, accented text, and non-BMP emoji.
 | `install_mdkb` | — | `String` | Download and install mdkb binary |
 | `uninstall_mdkb` | — | `()` | Remove mdkb binary (errors for homebrew/cargo installs) |
 | `install_ego` | — | `String` | Download the latest ego release binary (`ego-<os>-<arch>`, `ego_install.rs`), install it through the same routine as `install_mdkb` (`release_install.rs`), and save its path as `ego_executable`. Host-only, like `install_mdkb` |
+
+**Projects without a store.** `mdkb_outline`, `mdkb_goto_definition`, `mdkb_references`
+and `mdkb_code_find` return an empty result, without a daemon request, when the main
+checkout of `repo_path` has no `.mdkb` folder. The daemon creates a missing store on
+any request that carries a project root. Check `mdkb_client::has_mdkb_store` before
+you add such a request.
 
 **Line numbers are 1-based on this boundary.** mdkb stores symbol ranges 0-based
 but takes a 1-based `line` as *input* to `symbol_at_position`. `mdkb_commands::editor_line`
@@ -811,8 +843,8 @@ can choose what the host runs.
 | `acp_session_set_config_option` | `connectionId, sessionId, configId, value` | `Vec<SessionConfigOption>` | Set one option; the agent returns the whole resulting set |
 | `acp_turn_pause` | `connectionId, sessionId, requestId` | `EgoHoldResponse` | `_it.straus.ego/pause`. `state` may be `pending` — the hold has not landed yet |
 | `acp_turn_retry_provider` | `connectionId, sessionId` | `EgoRetryResponse` | Wake the current provider wait without a new prompt. |
-| `acp_turn_resume` | `connectionId, sessionId, requestId` | `EgoHoldResponse` | `_it.straus.ego/resume` |
-| `acp_session_compact` | `connectionId, sessionId, requestId` | `EgoCompactResponse` | `_it.straus.ego/compact`. A `durability_uncertain` publication is never retry-safe |
+| `acp_turn_resume` | `connectionId, sessionId, requestId` | `EgoHoldResponse` | `_it.straus.ego/resume`. While the pause is still pending the answer is `pending`: the backend sends the resume once when the pause lands, and reports a failure as `turnResumeFailed {error}` on the event stream |
+| `acp_session_compact` | `connectionId, sessionId, requestId` | `AcpCompactReceipt` | `{route:"extension", …}` after `_it.straus.ego/compact`, or `{route:"command", sessionId, turnId}` when the agent runs the `/compact` that it announces as a turn; its `compaction_update` then reports the result. Refused while a turn runs on the command route, and with `capability_unavailable` when the agent has neither. A `durability_uncertain` publication is never retry-safe |
 | `acp_pending_interactions` | `connectionId` | `Vec<AcpPendingInteraction>` | Questions the agent is waiting on, for a client that was not listening when they were asked |
 | `acp_respond_permission` | `connectionId, requestId, outcome, source?` | `AcpInteractionSettlement` | Answer a `session/request_permission` |
 | `acp_respond_elicitation` | `connectionId, requestId, action, source?` | `AcpInteractionSettlement` | Answer a `session/create_elicitation` |
@@ -895,6 +927,13 @@ HTTP client must already possess the privately delivered capability.
 `secret_form_submit {submission}` checks the same native identity and uses the
 same schema and consumption logic as `POST /secrets/forms/submit`.
 
+`vault_overview` returns `{readable, keys: [{name, created_ms, last_use_ms}]}`.
+`vault_open {add}` shows the
+private vault window, on the new-key form when `add` is true, and returns when it closes.
+`vault_change {nonce, change}` applies one `read`, `add`, `replace` or `delete`
+action and returns the window state without values. It accepts only the private
+vault window and its nonce, and is intentionally unmapped.
+
 Workflow definition and human-decision IPC commands use host Human authority. HTTP equivalents require verified credentials for that authority; local address admission grants LocalApi only. Native story plan_state and plan_view use current integration receipts for workflow-owned plans.
 
 ### Stored terminal marker coordinates
@@ -935,6 +974,17 @@ machine; HTTP clients cannot read or write the host pasteboard.
 
 ### Automations
 
+The shared `list` response is health-sorted (attention, overdue, healthy, paused).
+Each row adds `health` and `recent_statuses` (at most seven, newest first).
+`last_run`, `run` and `list_runs` add `presentation` with a plain `cause`, nullable
+`fix` (`run_config`, `repository`, `duration`, `precheck`, `schedule`, `output`, `session`), and
+`definition_available`. Deleted definitions return no Fix action. `cause_code`
+on the saved run is nullable for older records; new failures persist `run_config`,
+`repository`, `schedule`, `precheck`, `duration` or `execution` at the failing boundary.
+The presentation follows that code, never the free-text reason. The same saved
+record and response projection serve IPC and HTTP.
+
+
 The shared `webhook` action accepts `id` and optional `enabled`: omit it to inspect,
 set true to enable/rotate and receive a generated secret, or false to disable.
 The external HTTPS delivery endpoint is not a separate IPC command; it reaches
@@ -944,10 +994,9 @@ See [the webhook protocol](http-api.md#automations).
 The `profiles` action lists saved profile names on the addressed machine. The
 `list_runs` action accepts `group_failures: true` to page grouped identical
 failures, with `failure_count` on the newest representative snapshot. Without
-that flag, individual history remains unchanged. `activity_alerts` returns compact
-`{id,name,status,at_ms}` records for failed or timed-out runs finished in the last
-24 hours. The addressed backend owns the time window and outcome selection; the
-projection includes all matching runs, independent of history pagination.
+that flag, individual history remains unchanged. The Activity Dashboard renders
+automation notices from the same `boss_attention` result as Needs you. Dismissed,
+replaced and deleted-definition failures leave both views; run history is retained.
 
 `automation_action(input: serde_json::Value) -> Result<serde_json::Value, String>`
 is an async command that shares parsing, definition edits, history, schedule
@@ -1054,7 +1103,9 @@ step; the replacement settings transport is a separate cutover.
 | Command | Arguments | Result | HTTP twin |
 | --- | --- | --- | --- |
 | `sync_open_markdown_tabs` | `tabs: {id,repoPath,filePath,fsRoot?}[]` | `void` | `PUT /config/open-markdown-tabs` (loopback only) |
-| `list_open_markdown_tabs` | `cwd: string` | `{id,title,relative_path,absolute_path,fs_root}[]` | `GET /repo/open-markdown-tabs?cwd=...` |
+| `list_open_markdown_tabs` | `cwd: string` | `{id,title,relative_path,folder,absolute_path,fs_root}[]` | `GET /repo/open-markdown-tabs?cwd=...` |
+| `close_open_markdown_tab` | `cwd: string, id: string` | `void`, or desktop refusal reason | `DELETE /repo/open-markdown-tabs` |
+| `resolve_open_markdown_tab_close` | `requestId: string, reason: string \| null` | `void` | `POST /config/open-markdown-tabs/close-result` (loopback only) |
 
 The read command runs configuration I/O on the blocking pool. Publication stores
 only metadata in memory and invalidates consumers with `open-markdown-tabs-changed`.
@@ -1246,13 +1297,17 @@ See [trigger admission](../backend/workflow-trigger-admission.md#scheduled-neutr
 
 | Command | Parameters | Result | Description |
 |---|---|---|---|
-| `get_provider_quotas` | none | `QuotaView[]` | Return current views, including host-default CLI accounts and named ego accounts observed by the scheduler, without a network read. |
+| `get_provider_quotas` | none | `QuotaAccount[]` | Return the canonical complete cached account inventory, with real source aliases and used-this-launch membership; no quota read. |
 | `get_session_quota_binding` | `sessionId` | `SubscriptionKey \| null` | Return the key bound to the session. |
 | `refresh_provider_quota` | `key` | `Result<QuotaView, string>` | Request a refresh, limited to once per minute per key and subject to registry backoff and authentication policy. |
 
+The quota card offers **Check now** only when a read can serve the account, not for API-key accounts, unsupported quota sources, or missing credentials. A forced check can retry an expired login through its owner; it still respects cooldown and authentication policy. The card reports each check result or error. A successful read clears the prior inventory block.
+
+Active-read cooldowns retain `reason_code` and `message`, including after a passive update. A restored cooldown uses `restored_backoff` when storage does not retain the original failure. A reading newer than the last failed attempt is `fresh` or `stale` according to its age, not `backoff`; `retry_at_ms` still prevents an early active read. The quota card shows the retained message without treating it as evidence that the reading is old.
+
 Quota views include `retry_warning` (boolean), a display-only signal set from the third consecutive transient quota-read failure, even if a retained snapshot is still fresh. Skipped reads and client events do not count. Success or a newer passive quota resets it. Authentication and contract errors remain immediate; cooldowns are unchanged.
 
-`provider-quota-changed` delivers the changed `QuotaView` on both Tauri and `/events`. A `SubscriptionKey` can include an optional `profile`. An unsupported named profile is unavailable; it does not use the default profile.
+`provider-quota-changed` delivers the complete canonical `QuotaAccount[]` replacement on both Tauri and `/events`. A `SubscriptionKey` can include an optional `profile`. An unsupported named profile is unavailable; it does not use the default profile.
 
 Claude and Codex usage endpoints read the same registry owner as session quota
 consumers. The existing response fields stay unchanged. Active provider detail
@@ -1276,6 +1331,16 @@ HTTP returns the same receipt. See [check diagnostics and retention](../backend/
 
 `workflow_neutral_action` also accepts `save_script` to capture an immutable script activity from text or a repository file; see the [shared action contract](../backend/workflows.md#register-a-script-source).
 
+`workflow_neutral_action` accepts `delivery_limit {allow?, expected_revision?, verify_command?, target_branch?}` on the
+same route as HTTP. Only Owner can set or withdraw a project/revision pin; an omitted
+`allow` reads the current pin and commands. See [story delivery](../backend/workflows.md#plan-and-story-delivery-workflow). Installation updates return
+`updated_scripts` and the new publication without moving the old bot permission;
+the Owner must allow the new revision separately. Owner delivery-start inspection
+results also report replaced script names in `updated_scripts`.
+
+`workflow_neutral_action` accepts the Owner action `delivery_publication {publish?, review_binding?, review_revision?}`
+on the same route as HTTP. See [publication of a bot to GitHub](../backend/workflows.md#publication-of-a-bot-to-github).
+
 `workflow_neutral_action` accepts `list_runs {}` for project run discovery and
 returns `runs`; `inspect` also returns a `progress` projection with the retained
 graph, node states and pending approvals. The HTTP equivalent remains
@@ -1296,13 +1361,17 @@ functions serve both transports; IDs in paths must be URL encoded.
 
 | Tauri command | HTTP | Body / arguments beyond `id` |
 |---|---|---|
-| `bot_session` | `POST /bots/{id}/session` | none |
-| `bot_submit` | `POST /bots/{id}/work` | `{text}` |
-| `bot_rotate` | `POST /bots/{id}/rotate` | none; waits for an idle turn |
+| `bot_session` | `POST /bots/{id}/session` | none; starts the process when none runs, but never a saved change of the program or the working folder: it is refused while that change has not started |
+| `bot_submit` | `POST /bots/{id}/work` | `{text, steerTurnId?, idempotencyKey?}`; Steer targets the running turn after bot admission |
+| `bot_fork` | `POST /bots/{id}/fork` | none; forks the main conversation in the process of the bot, or returns the fork that is open. Returns `ForkView {connectionId, sessionId, createdMs, frames, next}`. Refused for a paused bot. Prompts and Stop use the ACP session routes with these ids |
+| `bot_fork_history` | `GET /bots/{id}/fork?from=N` | `from`: the last `next`, or 0 for all retained events of the fork; `null` when no fork is open |
+| `bot_fork_close` | `DELETE /bots/{id}/fork` | none; closes the ACP session of the fork, or does nothing without one |
+| `bot_rotate` | `POST /bots/{id}/rotate` | none; waits for an idle turn. Without a process it starts one with a new session and resumes nothing. A saved program change that is due is the rotation; it is refused while running work delays that change |
 | `bot_pause` | `POST /bots/{id}/pause` | `{paused}` |
 | `bot_stop_children` | `POST /bots/{id}/stop-children` | none |
-| `bot_history` | `GET /bots/{id}/history` | none |
+| `bot_history` | `GET /bots/{id}/history[?from=N]` | optional `from`: first sequence of the page; absent returns the latest page. `problem {text, missing}` is what stops the bot now, and `sections` leaves its notice out; `missing {agent, executable, installCommand}` is set when the program is not installed |
 | `bot_mark_read` | `POST /bots/{id}/read` | `{through}`: greatest displayed retained sequence |
+| `bot_check_setup` | `POST /bots/{id}/check-setup` | none; looks for the program of the bot again and updates its notice. Starts nothing and keeps a pause |
 | `delete_bot` | `DELETE /bots/{id}` | `{confirmed:true}`; false or absent does not delete |
 
 Session/work/rotation/pause/stop routes use the existing ACP owner policy (local
@@ -1327,13 +1396,19 @@ backend command as `POST /bots/requests`. The returned work reference is only
 
 The cross-platform CLI command `tuic request R-n` sends the same read command over the local HTTP/IPC transport and reports non-success responses as errors.
 
+## Model settings of a bot
+
+`bot_model_settings({ input })` mirrors `POST /bots/model-settings`: the actions `get`,
+`setModel`, `setEffort`, `setDefault` and `setAuto`, and the answer
+`{ autoOffered, auto, isDefault, pick }`. See [HTTP API](http-api.md#model-settings-of-a-bot).
+
 ## Optional bot questions and Automation targets (2.1.6)
 
 `bot_question({ input })` mirrors `POST /bots/questions`. The input is
 `{ action: "get", id }` or `{ action: "answer", id, answer }`. Both return the
-same camelCase ticket: `id`, `botId`, `sessionId`, `question`, nullable `answer`,
-`createdMs`, nullable `answeredMs`, and `delivered`. The native MCP `agent`
-`question` action creates tickets from the bound bot identity.
+same camelCase ticket: `id`, `botId`, `sessionId`, `question`, `options` (answer labels), nullable `answer`,
+`createdMs`, nullable `answeredMs`, `delivered`, and `delivery` on a delivery permission request. The native MCP `agent`
+`question` action creates tickets from the bound bot identity. Creation accepts optional `options` (at most eight nonempty labels of at most 64 UTF-16 units, without control characters); Telegram renders those labels as answer buttons. With `id` and `answer` instead of `question`, that action settles only the caller's own ticket; `{ ticket, settled: false }` preserves a prior answer. It sends no reply mail.
 
 The existing `automation` envelope accepts `action: "targets"` and an optional
 `bot_id` on `list`. Definitions add `target`: `{ type: "agent" }` (the default),
@@ -1341,7 +1416,6 @@ The existing `automation` envelope accepts `action: "targets"` and an optional
 A publication is `{ project, id, revision }`. Run history adds nullable
 `target_binding` with the exact native Bot turn or Workflow run identity.
 
-`spawn_agent` accepts `agent_config.work_item` and `agent_config.engagement_note`; see [Reference handoffs](http-api.md#reference-handoffs-216) for the shared launch contract.
 
 ### Bot workspace
 
@@ -1352,11 +1426,24 @@ context, attributed workflow runs and native verification receipts. See the
 also persist optional `boundary` text (empty by default), applied to engagement
 instructions on the next launch.
 
-`bot_cutover({id,repositories})` matches `POST /bots/{id}/cutover`; an empty set releases ownership. See [Orchestrator cutover](http-api.md#orchestrator-repository-set-cutover-216).
-
-- `bot_hand(input)` — same tagged operation and action-specific result (targets with `disabledReason`, a request or branch receipts)
+- `bot_hand(input)` — same tagged operation and action-specific result (`targets`, `hand`, `receipts`, `trail`, `record_answer`; target readiness or the existing request shape)
   as `POST /bots/hand`; see [Hand requests](http-api.md#hand-requests-216).
 
 ### Archive review fields
 
 Archive review fields in `archive_checklist` (shared by `get_workspace_lifecycle` and `GET /worktrees/lifecycle`): `checkout_path`, `repo_path`, `repo_name`, `workspace_id`; optional `dirty_entries: [{path,status,additions,deletions}]`, `outside_commits: [{hash,subject,author_date,pushed}]`, and `sessions: [{session_id,name}]`; and `files_more`/`commits_more` remainder text. Omitted arrays indicate unavailable review data. `pushed: null` means remote reachability could not be inspected. Checks use `files`, `commits`, `sessions`, or `submodule` kinds. Inline file and commit review reuses the existing file-diff and changed-files routes, including remote connection routing.
+
+### Terminal and Progress attention (#3741-b1cf)
+
+The shared `boss_attention` / `GET /agents/attention` projection includes `terminal_question` and `progress_question` kinds. A terminal target is `{type:"terminal", sessionId, entryId, sinceMs, parented}`; `entryId` is null for a native terminal dialog. An ACP-authored Progress target is `{type:"progress", entryId, sinceMs}`. Progress entry ids open the existing journal and reply path. A zero `sinceMs` means the client shows its first observation time. No answer or permission API changes.
+
+`GET /api/push/vapid-key` also returns `enabled: boolean` beside `publicKey`. Phone restoration registers an existing subscription only when this server preference is enabled; it does not turn a disabled preference on.
+
+### Delivery request publication intent
+
+The shared workflow action accepts `start_delivery` with optional `publish: false`
+to suppress GitHub publication for one run. Omission keeps the current behavior;
+true is refused. `delivery_runs` with optional `include_policy: true` returns the
+calling Orchestrator's existing project grant and effective default, with explicit
+project identity and the run list. Omission preserves the array response. No new
+IPC command or route is added; [HTTP action shapes](http-api.md) also apply to IPC.

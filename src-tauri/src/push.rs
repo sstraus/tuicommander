@@ -307,6 +307,12 @@ pub(crate) async fn send_push_batch(
 ) -> PushBatchResult {
     let mut result = PushBatchResult::default();
 
+    if push.enabled && subs.is_empty() {
+        tracing::warn!(
+            source = "push",
+            "Push is enabled but no device is registered"
+        );
+    }
     if !push.enabled || push.vapid_private_key.is_empty() || subs.is_empty() {
         return result;
     }

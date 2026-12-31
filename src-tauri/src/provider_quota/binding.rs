@@ -24,10 +24,47 @@ pub(super) fn host_keys() -> Vec<SubscriptionKey> {
             .zip(values.iter())
             .filter_map(|(name, value)| value.as_deref().map(|value| (name, value))),
     );
-    ["claude", "codex", "grok"]
+    let mut keys: Vec<_> = ["claude", "codex", "grok"]
         .into_iter()
         .filter_map(|agent| resolve(agent, &env, None, None))
-        .collect()
+        .collect();
+    // Saved run profiles are inventory, not live bindings or permission to poll.
+    let config = crate::config::read_agents_config();
+    for (agent, run) in config.saved_run_configs() {
+        if !matches!(agent, "claude" | "codex" | "grok") {
+            continue;
+        }
+        let mut merged: std::collections::HashMap<&str, &str> = env.iter().copied().collect();
+        for (name, value) in &run.env {
+            merged.insert(name, value);
+        }
+        let pairs: Vec<_> = merged.into_iter().collect();
+        let strings: Vec<_> = pairs
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        let mut argv = vec![run.command.clone()];
+        argv.extend(run.args.clone());
+        let codex = if agent == "codex" {
+            match crate::session_usage::codex_profile(&strings, &argv) {
+                Ok(profile) => Some(profile),
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
+        if let Some(key) = resolve(
+            agent,
+            &pairs,
+            None,
+            codex.as_ref().and_then(|profile| profile.2.as_deref()),
+        ) {
+            keys.push(key);
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 pub(super) fn resolve(

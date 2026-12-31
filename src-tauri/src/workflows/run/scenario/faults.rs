@@ -54,6 +54,7 @@ fn events(rig: &Rig, id: &str) -> Vec<Value> {
 }
 
 fn freeze_after(rig: &Rig, k: usize) {
+    *rig.calls.frozen_after.lock() = Some(k as i64);
     rig.owner
         .store
         .connect()
@@ -66,6 +67,7 @@ fn freeze_after(rig: &Rig, k: usize) {
 }
 
 fn thaw(rig: &Rig) {
+    *rig.calls.frozen_after.lock() = None;
     rig.owner
         .store
         .connect()
@@ -114,6 +116,9 @@ pub(super) async fn execute(
     let mut unbound = false;
     let mut second_wake = false;
     let mut run = rig.settle(&id, PATIENCE).await;
+    if fault == Fault::None {
+        (scenario.expect)(&rig, &run);
+    }
     let reached =
         freeze.is_none_or(|k| events(&rig, &id).len() == k && run.status == NeutralStatus::Running);
     if reached {

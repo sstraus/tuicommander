@@ -8,7 +8,7 @@ const mockInvoke = vi.fn().mockResolvedValue(undefined);
 const resolveResume = (_type: string, _cwd: string | null, _tab: unknown, sessionId?: string | null) => {
 	const verified = !!sessionId?.startsWith("ok");
 	return Promise.resolve({
-		cmd: sessionId ? `claude --resume ${sessionId}` : "claude --continue",
+		cmd: sessionId ? `claude --resume ${sessionId}` : "claude --resume",
 		verified,
 	});
 };
@@ -105,7 +105,9 @@ describe("resuming agent tabs after an update restart", () => {
 			expect(tabsOf("main").map((t) => t?.pendingInitCommand)).toEqual(["claude --resume ok-main"]);
 			expect(tabsOf("feat").map((t) => t?.pendingInitCommand)).toEqual(["claude --resume ok-feat"]);
 			expect(tabsOf("feat")[0]?.pendingResumeCommand).toBeNull();
-			expect(repositoriesStore.get("/Gits/alpha")?.workspaces.feat.savedTerminals).toEqual([]);
+			expect(repositoriesStore.get("/Gits/alpha")?.workspaces.feat.savedTerminals).toMatchObject([
+				{ name: "feat-agent", agentSessionId: "ok-feat" },
+			]);
 		});
 	});
 

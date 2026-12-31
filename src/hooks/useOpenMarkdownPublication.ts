@@ -3,10 +3,12 @@ import { createEffect, onCleanup } from "solid-js";
 import { appLogger } from "../stores/appLogger";
 import { mdTabsStore } from "../stores/mdTabs";
 import { isTauri, rpc } from "../transport";
+import { useMarkdownTabCloseRequests } from "./useMarkdownTabCloseRequests";
 
 /** The main desktop document owns the snapshot; mobile and browser viewers never publish. */
-export function useOpenMarkdownPublication(): void {
+export function useOpenMarkdownPublication(closeTab?: (id: string) => Promise<void>): void {
 	if (!isTauri() || getCurrentWindow().label !== "main") return;
+	if (closeTab) useMarkdownTabCloseRequests(closeTab);
 	type Tab = { id: string; repoPath: string; filePath: string; fsRoot?: string; openerTuicSession?: string };
 	let pending: Tab[] | undefined;
 	let sending = false;

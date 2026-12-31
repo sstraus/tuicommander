@@ -41,10 +41,19 @@ describe("useDetachedPanelBridge", () => {
 	let restoreDetachedPanels: (() => void) | undefined;
 	const unlisteners: Array<ReturnType<typeof vi.fn>> = [];
 
-	const startBridge = async (onConfigureEgo?: () => void, onConfigureDictation?: () => void) => {
+	const startBridge = async (
+		onConfigureEgo?: () => void,
+		onConfigureDictation?: () => void,
+		onOpenSettings?: (tab: string) => void,
+	) => {
 		createRoot((rootDispose) => {
 			dispose = rootDispose;
-			({ restoreDetachedPanels } = useDetachedPanelBridge(onConfigureEgo, onConfigureDictation));
+			({ restoreDetachedPanels } = useDetachedPanelBridge(
+				onConfigureEgo,
+				onConfigureDictation,
+				undefined,
+				onOpenSettings,
+			));
 		});
 		await Promise.resolve();
 	};
@@ -207,12 +216,13 @@ describe("useDetachedPanelBridge", () => {
 
 	it("routes non-lifecycle actions to the adapter", async () => {
 		const handleAction = vi.fn();
+		const onOpenSettings = vi.fn();
 		registerPanel(makeAdapter({ handleAction }));
-		await startBridge();
+		await startBridge(undefined, undefined, onOpenSettings);
 
 		handlers.get("panel-action")?.({ payload: { panelId: "test-panel", action: "refresh", data: { force: true } } });
 
-		expect(handleAction).toHaveBeenCalledWith("refresh", { force: true });
+		expect(handleAction).toHaveBeenCalledWith("refresh", { force: true }, { openSettings: onOpenSettings });
 	});
 
 	it("starts and stops a projection provider with detached state", async () => {

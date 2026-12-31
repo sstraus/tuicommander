@@ -19,6 +19,8 @@ mod app_instance;
 mod app_instance_cli;
 #[path = "cases/asset_scope_glob.rs"]
 mod asset_scope_glob;
+#[path = "cases/desktop_instance_cli.rs"]
+mod desktop_instance_cli;
 #[path = "cases/story092_connection_supervision.rs"]
 mod story092_connection_supervision;
 #[path = "cases/story092_control.rs"]

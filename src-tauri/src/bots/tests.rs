@@ -14,10 +14,12 @@ pub(super) fn input(bot_type: BotType) -> BotInput {
             BotType::Architect => RepositoryScope::AllRegisteredRead,
         },
         boundary: "Stay within the agreed task".into(),
+        working_folder: default_working_folder(),
         notes_folder: "/notes/architect".into(),
         triggers_paused: true,
         contract_version: "1".into(),
         current_session_binding: Some("session-1".into()),
+        permission_mode: None,
     }
 }
 
@@ -115,7 +117,6 @@ fn bot_crud_preserves_identity_uniqueness_and_thirty_day_history() {
 fn bot_rotation_preserves_history_unread_provenance_and_refusal() {
     use super::{history::*, runtime::*};
     use crate::acp::{AcpClientEvent, AcpConnectionId, AcpEventEnvelope};
-    // ACP v2 commits replies as agent_message content arrays, not legacy chunk events.
     // A real resumed session kept a settled activeTurn receipt and rotation was wrongly refused.
     let mut turn = crate::acp::AcpTurnSnapshot {
         turn_id: crate::acp::AcpTurnId::new(),
@@ -129,18 +130,71 @@ fn bot_rotation_preserves_history_unread_provenance_and_refusal() {
     assert!(!turn_is_idle(Some(&turn)));
     turn.state = crate::acp::AcpTurnState::Cancelling;
     assert!(!turn_is_idle(Some(&turn)));
-    let reply: crate::acp::schema::SessionUpdate = serde_json::from_value(serde_json::json!({
-        "sessionUpdate":"agent_message", "messageId":"reply-1",
-        "content":[{"type":"text","text":"Retained reply"}]
-    }))
-    .unwrap();
+    // Three consecutive updates from the recorded bot history. Only the private text
+    // was replaced; the message id, content block and update shape are unchanged.
+    let updates: Vec<crate::acp::schema::SessionUpdate> =
+        serde_json::from_str(include_str!("fixtures/rotation-reply-chunks.json")).unwrap();
+    let mut conversation = vec![AcpClientEvent::PromptSent {
+        text: "Keep the answer".into(),
+    }];
+    conversation.extend(
+        updates
+            .into_iter()
+            .map(|update| AcpClientEvent::SessionUpdate {
+                update: Box::new(update),
+            }),
+    );
     assert_eq!(
-        carried_text(&AcpClientEvent::SessionUpdate {
-            update: Box::new(reply)
-        })
-        .unwrap()
-        .as_deref(),
-        Some("Bot: Retained reply")
+        carried_text(conversation.iter()).unwrap(),
+        ["User: Keep the answer", "Bot: Retained bot reply."]
+    );
+    // A second reply must not merge with the first, even when the text matches.
+    let mut second = serde_json::to_value(&conversation[1]).unwrap();
+    second["update"]["messageId"] = "reply-2".into();
+    conversation.push(serde_json::from_value(second).unwrap());
+    assert_eq!(
+        carried_text(conversation.iter()).unwrap(),
+        [
+            "User: Keep the answer",
+            "Bot: Retained bot reply.",
+            "Bot: Retained "
+        ]
+    );
+    // A complete message for the same id replaces, rather than duplicates, its chunks.
+    let mut complete = serde_json::to_value(&conversation[1]).unwrap();
+    complete["update"]["sessionUpdate"] = "agent_message".into();
+    complete["update"]["content"] = serde_json::json!([
+        {"type": "text", "text": "Retained bot reply."}
+    ]);
+    conversation.push(serde_json::from_value(complete).unwrap());
+    assert_eq!(
+        carried_text(conversation.iter()).unwrap(),
+        [
+            "User: Keep the answer",
+            "Bot: Retained bot reply.",
+            "Bot: Retained "
+        ]
+    );
+    // Count UTF-8 bytes, not characters, and keep whole messages at the boundary.
+    let boundary = [AcpClientEvent::PromptSent {
+        text: "é".repeat(11_997),
+    }];
+    assert_eq!(
+        carried_text(boundary.iter()).unwrap(),
+        [format!("User: {}", "é".repeat(11_997))]
+    );
+    let over = [AcpClientEvent::PromptSent {
+        text: "é".repeat(11_998),
+    }];
+    assert_eq!(carried_text(over.iter()).unwrap(), Vec::<String>::new());
+    conversation.splice(0..0, boundary);
+    assert_eq!(
+        carried_text(conversation.iter()).unwrap(),
+        [
+            "User: Keep the answer",
+            "Bot: Retained bot reply.",
+            "Bot: Retained "
+        ]
     );
     let dir = tempfile::Builder::new()
         .tempdir_in(crate::test_support::test_temp_root())
@@ -186,7 +240,10 @@ fn bot_rotation_preserves_history_unread_provenance_and_refusal() {
         &bot.id,
         "session-1",
         "session-2",
-        "Only the latest question was carried",
+        &Carried {
+            text: "Only the latest question was carried".into(),
+            ..Default::default()
+        },
         3,
     )
     .unwrap();
@@ -206,7 +263,7 @@ fn bot_rotation_preserves_history_unread_provenance_and_refusal() {
         5,
     )
     .unwrap();
-    let history = history_at(&path, &bot.id).unwrap();
+    let history = history_at(&path, &bot.id, Some(1)).unwrap();
     assert_eq!(history.entries.len(), 3);
     assert_eq!(history.first_unread, Some(2));
     assert_eq!(
@@ -218,7 +275,7 @@ fn bot_rotation_preserves_history_unread_provenance_and_refusal() {
         ["session-1", "session-2", "session-2"]
     );
     assert!(
-        matches!(&history.entries[1].content,HistoryContent::Rotation {previous_session,carried} if previous_session=="session-1" && carried=="Only the latest question was carried")
+        matches!(&history.entries[1].content,HistoryContent::Rotation {previous_session,carried,..} if previous_session=="session-1" && carried=="Only the latest question was carried")
     );
     assert_eq!(history.sections.len(), 2);
     assert!(matches!(
@@ -228,7 +285,10 @@ fn bot_rotation_preserves_history_unread_provenance_and_refusal() {
     let bytes = serde_json::to_string(&history.entries[0]).unwrap();
     mark_read_at(&path, &bot.id, 2).unwrap();
     mark_read_at(&path, &bot.id, 1).unwrap();
-    assert_eq!(history_at(&path, &bot.id).unwrap().first_unread, Some(3));
+    assert_eq!(
+        history_at(&path, &bot.id, Some(1)).unwrap().first_unread,
+        Some(3)
+    );
     assert!(mark_read_at(&path, &bot.id, 20).is_err());
     let mut changed = get_at(&path, &bot.id).unwrap().definition;
     changed.triggers_paused = true;
@@ -241,7 +301,7 @@ fn bot_rotation_preserves_history_unread_provenance_and_refusal() {
     assert_eq!(refusals_at(&path).unwrap().len(), 0);
     delete_at(&path, &bot.id, 10).unwrap();
     assert_eq!(
-        serde_json::to_string(&history_at(&path, &bot.id).unwrap().entries[0]).unwrap(),
+        serde_json::to_string(&history_at(&path, &bot.id, Some(1)).unwrap().entries[0]).unwrap(),
         bytes
     );
     assert_eq!(refusals_at(&path).unwrap().len(), 0);
@@ -266,10 +326,12 @@ fn bot_admission_ignores_removed_budget_and_preserves_pause() {
     let mut definition = input(BotType::Orchestrator);
     definition.triggers_paused = false;
     let bot = Bot {
+        delivery_limits: Default::default(),
+        permission_kept: false,
         id: "legacy-budget-bot".into(),
         definition,
+        model_settings: Default::default(),
         previous_bindings: Vec::new(),
-        coordination_repositories: Vec::new(),
         created_ms: 1,
         updated_ms: 1,
         deleted_ms: None,
@@ -521,7 +583,7 @@ async fn bot_resume_acknowledges_history_fault_without_deleting_history() {
         .await
         .unwrap();
     assert_eq!(runtime::admit_at(&path, &bot.id, 3).unwrap().id, bot.id);
-    let history = history::history_at(&path, &bot.id).unwrap();
+    let history = history::history_at(&path, &bot.id, Some(1)).unwrap();
     assert_eq!(history.entries.len(), 1);
     assert!(
         matches!(&history.entries[0].content, history::HistoryContent::NeedsYou { reason } if reason == "recorder failed")

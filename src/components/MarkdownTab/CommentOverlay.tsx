@@ -27,6 +27,8 @@ export interface MarkdownChatReference {
 }
 
 export interface CommentOverlayProps {
+	visible?: () => boolean;
+	onRetainChange?: (retain: boolean) => void;
 	/** Present only when a chat can receive this document selection. */
 	chatReference?: MarkdownChatReference;
 	/** Mobile owns block comments; this overlay supplies selection actions only. */
@@ -134,6 +136,9 @@ export const CommentOverlay: Component<CommentOverlayProps> = (props) => {
 	const [popover, setPopover] = createSignal<PopoverState | null>(null);
 	const [tooltip, setTooltip] = createSignal<TooltipState | null>(null);
 	const [draft, setDraft] = createSignal("");
+	const hasDraft = () => Boolean(popover() && draft() !== (popover()?.existingComment ?? ""));
+	createEffect(() => props.onRetainChange?.(hasDraft()));
+	onCleanup(() => props.onRetainChange?.(false));
 	const [selectionReference, setSelectionReference] = createSignal<string | null>(null);
 
 	// The selected text captured at "add comment" button time.
@@ -173,7 +178,7 @@ export const CommentOverlay: Component<CommentOverlayProps> = (props) => {
 	// removed when the Markdown review unmounts.
 
 	const checkSelectionAndUpdateButton = () => {
-		if (popover()) return;
+		if (props.visible?.() === false || popover()) return;
 
 		const sel = window.getSelection();
 		if (!sel || sel.isCollapsed || !sel.toString().trim()) {
@@ -485,7 +490,7 @@ export const CommentOverlay: Component<CommentOverlayProps> = (props) => {
 	// Outside-click listener is attached ONLY while the popover is open,
 	// so we don't tax every click in the app with an extra handler.
 	createEffect(() => {
-		if (!popover()) return;
+		if (!popover() || props.visible?.() === false || hasDraft()) return;
 		const handleOutsideClick = (e: MouseEvent) => {
 			const target = e.target as HTMLElement;
 			if (!target.closest("[data-tweak-popover]")) closePopover();
@@ -497,7 +502,7 @@ export const CommentOverlay: Component<CommentOverlayProps> = (props) => {
 	return (
 		<Portal>
 			{/* Hover tooltip showing the comment text on existing highlights */}
-			<Show when={!popover() && tooltip()} keyed>
+			<Show when={props.visible?.() !== false && !popover() && tooltip()} keyed>
 				{(t) => (
 					<div class={s.tooltip} style={{ left: `${t.x}px`, top: `${t.y}px` }}>
 						{t.text}
@@ -506,7 +511,7 @@ export const CommentOverlay: Component<CommentOverlayProps> = (props) => {
 			</Show>
 
 			{/* Floating "Comment" button near selection */}
-			<Show when={btnPos() && !popover()}>
+			<Show when={props.visible?.() !== false && btnPos() && !popover()}>
 				<div
 					class={s.selectionActions}
 					style={{
@@ -546,7 +551,7 @@ export const CommentOverlay: Component<CommentOverlayProps> = (props) => {
 				</div>
 			</Show>
 
-			<Show when={blockBtn() && !btnPos() && !popover()}>
+			<Show when={props.visible?.() !== false && blockBtn() && !btnPos() && !popover()}>
 				<Button
 					shape="icon"
 					class={s.commentBtn}
@@ -570,7 +575,7 @@ export const CommentOverlay: Component<CommentOverlayProps> = (props) => {
 			</Show>
 
 			{/* Popover (new comment or view/edit) */}
-			<Show when={popover()}>
+			<Show when={props.visible?.() !== false && popover()}>
 				{(state) => {
 					// Clamp to viewport so the popover never overflows the right/bottom edge.
 					// Width/height match the CSS in MarkdownTab.module.css (440 × ~240 expected).

@@ -19,8 +19,8 @@ import type { AcpAnsweredRequest } from "../../stores/acp";
 import type {
 	AcpCreateElicitationRequest,
 	AcpHostRequestId,
+	AcpMcpCall,
 	AcpPendingInteraction,
-	AcpPermissionOption,
 	AcpRequestPermissionRequest,
 } from "../../types/acp";
 import { cx } from "../../utils";
@@ -81,13 +81,6 @@ export function elicitationFields(schema: unknown): ElicitationField[] {
 	});
 }
 
-const PERMISSION_CLASS: Record<AcpPermissionOption["kind"], string> = {
-	allow_once: s.approveBtn,
-	allow_always: s.alwaysAllowBtn,
-	reject_once: s.denyBtn,
-	reject_always: s.denyBtn,
-};
-
 /**
  * The prompt's own words.
  *
@@ -122,6 +115,48 @@ function permissionSubject(request: AcpRequestPermissionRequest): PermissionSubj
 	return null;
 }
 
+/** The MCP call that the backend read from the request, whichever program sent it. */
+const mcpCall = (request: AcpRequestPermissionRequest) =>
+	request._meta?.["it.straus.tuicommander/mcpCall"] as AcpMcpCall | undefined;
+
+/** Whether the title or the description already holds `name` as a whole word. */
+function saysName(request: AcpRequestPermissionRequest, name: string): boolean {
+	const text = ` ${request.title} ${request.description ?? ""} `;
+	return text.split(name).some((before, index, parts) => {
+		const after = parts[index + 1];
+		return after !== undefined && !/[\w-]$/.test(before) && !/^[\w-]/.test(after);
+	});
+}
+
+/**
+ * The names of the call that the card text leaves out. A server called like its
+ * tool is always shown: the text may mean the tool.
+ */
+function unsaidNames(request: AcpRequestPermissionRequest): { tool?: string; server?: string } | null {
+	const call = mcpCall(request);
+	if (!call) return null;
+	const tool = saysName(request, call.tool) ? undefined : call.tool;
+	const server = call.server && call.server !== call.tool && saysName(request, call.server) ? undefined : call.server;
+	return tool || server ? { tool, server } : null;
+}
+
+/**
+ * The arguments of an MCP tool call, one `name: value` line each.
+ *
+ * A text with a line break stays JSON, so it cannot look like another argument.
+ */
+function permissionArguments(request: AcpRequestPermissionRequest): string[] {
+	return Object.entries(mcpCall(request)?.arguments ?? {}).map(([name, value]) =>
+		typeof value === "string" && !/[\r\n]/.test(value) ? `${name}: ${value}` : `${name}: ${spacedJson(value)}`,
+	);
+}
+
+/** JSON on one line with a space after each comma and colon, so a long value can wrap. */
+const spacedJson = (value: unknown) =>
+	JSON.stringify(value, null, 1)
+		.replace(/,\n\s*/g, ", ")
+		.replace(/\n\s*/g, "");
+
 const PermissionCard: Component<{
 	requestId: AcpHostRequestId;
 	request: AcpRequestPermissionRequest;
@@ -132,7 +167,7 @@ const PermissionCard: Component<{
 		<div class={s.approvalText}>{permissionTitle(props.request)}</div>
 		<Show when={props.request.description}>
 			{(description) => (
-				<div class={s.approvalDescription}>
+				<div class={s.approvalDescription} data-markdown-density="compact">
 					<ContentRenderer content={description()} untrustedContent />
 				</div>
 			)}
@@ -152,13 +187,28 @@ const PermissionCard: Component<{
 				</div>
 			)}
 		</Show>
+		<Show when={unsaidNames(props.request)}>
+			{(names) => (
+				<div class={s.approvalSubject}>
+					<Show when={names().tool}>{(tool) => <code>{tool()}</code>}</Show>
+					<Show when={names().server}>
+						{(server) => <span class={s.approvalSubjectCwd}>MCP server: {server()}</span>}
+					</Show>
+				</div>
+			)}
+		</Show>
+		<Show when={permissionArguments(props.request).length > 0}>
+			<div class={s.approvalArguments}>
+				<For each={permissionArguments(props.request)}>{(line) => <div>{line}</div>}</For>
+			</div>
+		</Show>
 		<div class={s.approvalActions}>
 			{/* The agent's own options, in the agent's own order. */}
 			<For each={props.request.options}>
 				{(option) => (
 					<Button
 						type="button"
-						class={cx(s.approvalBtn, PERMISSION_CLASS[option.kind])}
+						class={cx(option.kind === "allow_always" && s.alwaysAllowBtn)}
 						onClick={() => props.onAnswer(props.requestId, option.optionId)}
 					>
 						<span class={s.approvalOptionLabel} title={option.name}>
@@ -167,7 +217,7 @@ const PermissionCard: Component<{
 					</Button>
 				)}
 			</For>
-			<Button type="button" class={s.approvalBtn} onClick={() => props.onDismiss(props.requestId)}>
+			<Button type="button" onClick={() => props.onDismiss(props.requestId)}>
 				Dismiss
 			</Button>
 		</div>
@@ -243,28 +293,20 @@ const ElicitationCard: Component<{
 			<div class={s.approvalActions}>
 				<For each={quickChoice()?.choices ?? []}>
 					{(choice) => (
-						<Button
-							type="button"
-							class={s.approvalBtn}
-							onClick={() => props.onAccept(props.requestId, { [quickChoice()!.name]: choice })}
-						>
+						<Button type="button" onClick={() => props.onAccept(props.requestId, { [quickChoice()!.name]: choice })}>
 							{choice === "trusted" ? "Trust" : choice === "untrusted" ? "Don't trust" : choice}
 						</Button>
 					)}
 				</For>
 				<Show when={!quickChoice()}>
-					<Button
-						type="button"
-						class={cx(s.approvalBtn, s.approveBtn)}
-						onClick={() => props.onAccept(props.requestId, values())}
-					>
+					<Button type="button" onClick={() => props.onAccept(props.requestId, values())}>
 						Submit
 					</Button>
-					<Button type="button" class={cx(s.approvalBtn, s.denyBtn)} onClick={() => props.onDecline(props.requestId)}>
+					<Button type="button" onClick={() => props.onDecline(props.requestId)}>
 						Decline
 					</Button>
 				</Show>
-				<Button type="button" class={s.approvalBtn} onClick={() => props.onCancel(props.requestId)}>
+				<Button type="button" onClick={() => props.onCancel(props.requestId)}>
 					Cancel
 				</Button>
 			</div>

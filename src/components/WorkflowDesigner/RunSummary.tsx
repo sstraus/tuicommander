@@ -1,25 +1,38 @@
 import { For, Show } from "solid-js";
+import { type BadgeVariant, StatusBadge } from "../ui/StatusBadge";
 import type { JsonValue } from "./catalogTypes";
 import type { NeutralDefinition } from "./neutralClient";
 import { nodeTitle } from "./neutralGraph";
 import type { Inspection } from "./neutralInspectionTypes";
+import { type runTone, stateWord } from "./RunList";
 import s from "./WorkflowDesigner.module.css";
 
 const compact = (value: JsonValue | undefined) => (value === undefined ? "—" : JSON.stringify(value));
 const record = (value: JsonValue | undefined): Record<string, JsonValue> =>
 	value && typeof value === "object" && !Array.isArray(value) ? value : {};
 
+const TONE_VARIANT: Record<ReturnType<typeof runTone>, BadgeVariant> = {
+	live: "info",
+	attention: "warning",
+	done: "success",
+	failed: "error",
+	ended: "ci",
+};
+
 /** A readable view of a retained run; the exact snapshot stays one disclosure away. */
 export function RunSummary(props: {
 	inspection: Inspection;
 	definition: NeutralDefinition;
 	labels: Record<string, string>;
+	tone: ReturnType<typeof runTone>;
 }) {
 	const snapshot = () => props.inspection.snapshot;
 	const status = () => record(snapshot().status);
 	const statusDetail = () => {
 		const { type: _type, ...rest } = status();
-		return Object.keys(rest).length ? compact(rest) : "";
+		return Object.values(rest)
+			.map((value) => (typeof value === "string" ? value : compact(value)))
+			.join(" · ");
 	};
 	const node = () => {
 		const id = snapshot().node;
@@ -45,7 +58,14 @@ export function RunSummary(props: {
 		<dl class={s.runSummary} aria-label="Run summary">
 			<dt>Status</dt>
 			<dd>
-				{props.inspection.progress?.waiting_on_approval ? "Waiting for approval" : String(status().type ?? "unknown")}
+				<StatusBadge
+					label={
+						props.inspection.progress?.waiting_on_approval
+							? "waiting for approval"
+							: stateWord(String(status().type ?? "unknown"))
+					}
+					variant={TONE_VARIANT[props.tone]}
+				/>
 				<Show when={statusDetail()}> · {statusDetail()}</Show>
 			</dd>
 			<dt>Current node</dt>

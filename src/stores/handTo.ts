@@ -25,7 +25,24 @@ export interface HandReceipt {
 	botId: string;
 	text: string;
 	state: string;
-	sourceObject: { branch?: string; target: string; error?: string };
+	sourceObject: { branch?: string; target: string; error?: string; attempt?: HandAttempt };
+}
+export interface HandAttempt {
+	id: string;
+	workerSession: string;
+	questions: {
+		id: string;
+		asker: string;
+		text: string;
+		askedMs: number;
+		sourceRef: string;
+		answer: { answerer: string; text: string; answeredMs: number; routedToUser: boolean } | null;
+	}[];
+}
+export interface HandTrail {
+	receipts: HandReceipt[];
+	pendingQuestions: number;
+	firstPendingQuestion: string | null;
 }
 const [state, setState] = createStore<{
 	targets: Record<string, HandTarget[]>;

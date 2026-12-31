@@ -296,6 +296,8 @@ export async function connectBrowserVoice(
 	return {
 		stop() {
 			socket.onmessage = null;
+			// An error event after a close this tab asked for is not a failure.
+			socket.onerror = null;
 			releaseScreen();
 			stopPlayback();
 			if (capture) {

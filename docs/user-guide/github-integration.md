@@ -137,9 +137,13 @@ Click a PR badge or CI ring to open the **PR** tab of the git panel. It follows 
 - **Commit count**
 - **Comments and review threads** — Opens this exact PR in Tasks, selects its provider account and scrolls to Comments. The unresolved-threads count is also a button for this route. Normal comments, review summaries and review threads stay in the existing Tasks detail. The first review-thread page loads automatically; use **Load more comments** for later pages.
 
+When you change PRs, the previous conversation and its thread actions are hidden until the selected PR loads. The comment box cannot send until that PR resolves.
+
 If GitHub Work is not loaded, **Comments on GitHub** opens the PR conversation in your browser instead. The thread-count button uses the same fallback. In a Tasks PR detail, **Open branch _name_** returns to its existing sidebar branch/worktree. This action is absent if no matching workspace exists.
 
 **Review with workflow** (open PRs, sidebar popover and Tasks PR detail) starts the project's published PR review workflow for that PR now. The workflow is the one bound to a GitHub `pull_request` trigger for the repository in the Workflow Designer; the binding need not be enabled. TUICommander reads the current head and base from GitHub at the click, so a push since the page loaded is reviewed. Asking again for the same head shows the run that already reviews it. With several bound workflows, choose one first. Without one the button is disabled and says why. **Open run** opens that run in Workflows → Preview & runs.
+
+**Follow a PR until it can merge.** In the Workflow Designer, start from the **GitHub PR merge readiness** template. It reads one exact PR head twelve times, five minutes apart, and ends when GitHub accepts the merge, when checks fail, when the approval is missing or when the head changes. It asks you before it reruns failed jobs (once) or updates an old branch, and asks you to release a held check on GitHub. It never merges. Bind it to a `pull_request` trigger, or save it as a subflow and use it after your review. Set the run duration limit to several hours, for example 480 minutes (`"max_duration_ms": 28800000` in a trigger). The waits alone take 55 minutes and the time until you answer a question counts too; with the default limit (10 minutes for **Start run**, 60 for a trigger) the run can expire without a result.
 
 ## PR Notifications (Toolbar Bell)
 

@@ -27,7 +27,7 @@ ports are doubles (ACP model fixture, scripted operator).
    `parity_support` helpers (`graph`, `script`, `save`, `publish`) or the wire JSON, then
    `Rig::attach(owner, state, db, project, host, Arc::new(Calls::default()), start, keep)`.
    `start` must be idempotent (it runs again after a restart) and return the run id.
-2. Add `fn x() -> Scenario { name, build, expect, canon, known_stalls: &[] }`.
+2. Add `fn x() -> Scenario { name, build, expect, canon }`.
    `expect` is the oracle for the fault-free run; `canon` removes run-specific values.
 3. In `tests.rs` add `#[tokio::test] async fn sweep_x() { assert!(sweep(x()).await > 10) }`.
 4. Run: `scripts/with-test-tmp.sh cargo nextest run --manifest-path src-tauri/Cargo.toml --lib -E 'test(scenario::tests)'`.

@@ -6,6 +6,22 @@ crate: both pin `agent-client-protocol` and agree on the wire, not on types.
 The client asks for protocol v2 with `info` and refuses an agent that answers a
 lower version with `unsupported_protocol` before anything else is sent.
 
+AI Chat also offers the Codex and Claude ACP v2 adapters through a shared
+`AcpAgentDefinition` (executable, literal argv, environment). Only the ego
+argument template adds `acp -C`, profile and system-instruction arguments.
+Conversation launches persist the selected template; old saves default to ego.
+The same connection manager, v2 negotiation and host MCP grant serve both paths.
+Adapter auth uses advertised read-only `auth/status`, retaining only the state,
+not account identities. Missing or unknown status is rendered as unknown, never
+inferred from successful session creation. See [adapter setup and validation
+limits](../user-guide/ai-chat.md#acp-v2-adapters).
+
+Workflow runtime selection also accepts the adapter definition shape, but adapter
+model and worker starts remain refused until their existing tool, permission and
+sandbox limits can be enforced. Worker ownership records use the shared launch
+journal, binding peer identity to one connection generation and attachment. Missing
+ACP inventory is not stop proof. See [workflow workers](workflows.md).
+
 AI Chat uses this backend through `acp_*` Tauri commands and, identically,
 through `/acp` HTTP routes.
 
@@ -47,7 +63,8 @@ settings invalidation, reconnect, and action receipts.
 
 ## MCP for an attended session
 
-Every attended session is given one MCP server named `tuicommander`: over
+Every attended session is given one MCP server: `tuicommander`, or
+`tuicommander_bot` for a Codex bot. The transport is
 MCP-over-ACP (`mcp/message` on the ACP connection) when the agent advertises
 `capabilities.session.mcp.acp`, otherwise (ego before 0.4.25) over stdio
 through the installed `tuic-bridge`. There is no http listener and no bearer
@@ -73,6 +90,19 @@ there would freeze the connection for as long as a person takes to decide — so
 the responder is carried out of the callback and parked. What the tests pin is
 that it is always answered exactly once: by the person, by the cancel that took
 the question away, or immediately when there was no seat to offer.
+
+**A permission carries the input of its call.** Codex names the tool call of a
+permission by id only. `ConnectionActor::add_call_input` puts the `rawInput` of an
+earlier `tool_call_update` with that id on the request before it is published, so
+`permissionRequested` and `acp_pending_interactions` give every host the same data.
+The input of a call is kept only while the call is open in its turn.
+
+**A permission states its MCP call in one shape.** Each program spells the server, the
+tool and the arguments in its own way. `acp/mcp_call.rs` reads them once and puts
+`{server?, tool, arguments}` on the request as
+`_meta["it.straus.tuicommander/mcpCall"]`; no host reads `rawInput` for this. A value
+that the agent put under the key is removed. When the request does not separate the
+server from the tool, as in the joined name `mcp_<server>_<tool>`, the key is absent.
 
 **The agent can take a question back.** A seated request is watched for
 `$/cancel_request` (`Interaction::cancellation`). When the agent sends it, the
@@ -170,7 +200,8 @@ does not order it against the updates. Its optional `duringTurn: true` means a n
 has shown it is the agent's — the agent reported it was working, or it inserted
 the prompt that opened the turn. An earlier `idle` (a repeated snapshot from
 before the prompt) is held until the insertion arrives, and settles the turn
-only if it names a stop reason.
+only if it names a stop reason. A `running`, `requires_action` or `unknown` that
+arrives first drops the held `idle`: the turn waits for a later one.
 
 - `requires_action` shows the chat as waiting on a person; `running`, `unknown`
   and any state a later protocol adds count as busy, never as idle.
@@ -196,6 +227,11 @@ only if it names a stop reason.
   submission; a caller retrying one submission passes the key it used
   (`idempotencyKey` on `acp_session_prompt` and `POST .../prompt`), and ego
   answers the same `messageId` without inserting the prompt twice.
+  A retry of a submission that this connection already accepted opens no turn:
+  it answers the turn of the original submission. A resumed bot session also knows
+  the submissions that earlier processes accepted, from the `promptAccepted` events
+  in the bot history. An acceptance that never reached TUIC is not in the history: its
+  retry opens a turn, and the idle state that ego sends after its answer ends it.
 - A refused prompt that opened the turn ends it with `turnFailed`; one that
   joined a running turn is reported as `promptRefused` and the turn goes on.
 - `idle` with `stopReason: error` is `turnFailed` with the agent's `code` and
@@ -211,7 +247,20 @@ stop reason and the attachment becomes `paused`. If the client handles the
 boundary first, a late `pending` reply still reaches its caller but does not
 publish `pause_pending` or change the `paused` attachment. The stream reports
 `paused` after `turnSettled`, so the AI Chat control bar keeps Resume available
-until `_it.straus.ego/resume` reports `running`. A prompt ego refuses with its
+until `_it.straus.ego/resume` reports `running`.
+
+ego refuses a resume until the pause reaches its boundary. The connection actor
+therefore keeps a resume asked for while the attachment is `pause_pending`: the
+caller gets `state: "pending"` at once, and the actor sends the resume once when
+the attachment becomes `paused`. IPC, HTTP and every view behave the same,
+because the actor alone decides. The kept resume is dropped, with no late
+effect, by a later pause, by a stop, by a close or delete of the session, by a
+turn that ends without the pause, and with the connection. It lives in memory
+only, so it does not survive a restart of the app. If the late resume fails, the
+attachment stays `paused` and the stream reports `turnResumeFailed` with the same
+error that the request would have returned.
+
+A prompt ego refuses with its
 `1011` (`data.kind: "session_held"`) code also leaves the attachment `paused`;
 other errors leave it `idle`, whatever their message says.
 Each failure emits `turnFailed` with the agent's diagnostic, the resulting
@@ -233,6 +282,13 @@ decides from them:
 - `turnFailed.data.kind: "context_overflow"` (an `idle` with `stopReason: error`)
   compacts and replays the prompt once, under a new idempotency key; the text is
   never matched.
+
+Compaction has one entry, `AcpManager::compact`, for AI Chat and bots. It uses
+`_it.straus.ego/compact` when the agent advertised it. Otherwise the connection
+actor sends `/compact` as a turn of its own, only when the session announces that
+command and is idle: these agents take a prompt during a turn as a part of it.
+The automatic compaction after a `context_overflow` stays with ego, which reports
+that kind.
 
 The client opts in to `it.straus.ego/sessionFork` in `clientCapabilities._meta`;
 ego serves `session/fork` only to clients that send it. ego's `$/cancel_request`
@@ -267,6 +323,25 @@ deliberately does not have:
   is no `starting` or `initializing` state — nothing that is still coming up can
   be named, listed, subscribed to, or asked about. Launch and negotiation are
   phases of the `connect` operation, not states of a connection.
+- **The app quit disconnects, it does not kill.** ego runs each command in a
+  process group of its own, so only ego can stop it: a killed ego leaves the
+  command alive. `shutdown_all` closes stdin of every agent at once; the SDK
+  sends `SIGTERM` after 1 s and `SIGKILL` 2 s later. One limit of 5 s covers all
+  connections together, then their supervisors are aborted. The supervisor reads
+  no update after the quit starts, so a turn that the quit stops has no terminal
+  event and the next start reports it as interrupted.
+- **A command that the agent leaves running ends with the connection.** The SDK
+  kills the process group of the agent as soon as the agent exits. An adapter
+  that exits without waiting for its CLI therefore gets that CLI killed before
+  the CLI can stop its background shells, and those have process groups of their
+  own. `disconnect` and `kill` (`acp/leftover.rs`) collect the descendants of the
+  agent before its end, with their start times. After its end they send `SIGTERM`,
+  then `SIGKILL` after 500 ms, to those that still run with the same PID and
+  start time. The agent is the child of TUICommander whose environment has this
+  connection's id in `TUIC_ACP_CONNECTION`. Not covered: an agent that dies by
+  itself, a command that had already left the process tree of the agent, an agent
+  whose environment the system does not let us read, and Windows, which reports
+  no start time.
 - **A failed attempt is never registered and never settles.** It is answered
   with `initialization_failed` as an *error code*; there is no settlement reason
   by that name, because there is nothing there to settle.
@@ -413,8 +488,12 @@ internal settings adapter preserves this distinction; launch defaults stay in th
 
 ### Session command offers
 
-`AcpAttachmentSnapshot.availableCommands` holds the latest complete
-`available_commands_update` offer, serialized identically over IPC and HTTP.
+`AcpAttachmentSnapshot.availableCommands` holds the latest complete offer,
+serialized identically over IPC and HTTP. The first offer is `availableCommands`
+of the `session/new`, `session/resume` or `session/fork` answer: Codex names its
+commands only there. An `available_commands_update` that already arrived wins over
+the answer. A fork is resumed for its history; it keeps the commands of the fork
+answer when the resume answer names none.
 Every offer replaces the prior list, including an empty list. The ordered stream
 continues to carry the original update; the frontend projects it into its owning
 attachment, and a snapshot restores the list for a late subscriber.
@@ -451,3 +530,19 @@ ACP v2 prompt submissions go directly to the agent, even during work. The agent
 owns their boundary handling. The host exposes no queued-prompt routes, commands,
 snapshot list or change event. Turn cancellation and tool-call cancellation stay
 separate. Parked composer drafts are local edits, not admitted prompts.
+
+## Bot native-tool permission decisions
+
+Bot connections keep the established fixed server names. Only ego currently proves that
+its supplied session entry cannot be replaced by a same-named user or project entry;
+other programs retain their normal permission path. At the permission boundary, the host uses the normalized structured
+MCP call and the current saved bot mode. Only Auto (reviewed) can use the native-tool rule.
+Wrappers are classified by their effective calls; upstream, unknown and permission-changing
+calls retain the user question. Rule decisions are logged without arguments and are not
+recorded as human answers. Malformed native inputs reach the server's validation error
+before dispatch rather than asking a human to approve an input error. Execution-time
+refusals and confirmations stay unchanged.
+Missing retained MCP input does not establish an empty argument object. Only an
+explicit object can establish the normalized call used for automatic permission;
+otherwise the request keeps its existing user approval path.
+See [Bot tool permission contract](bot-tool-permissions.md).

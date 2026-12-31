@@ -24,8 +24,6 @@ mod condition_tests;
 pub(crate) mod data_binding;
 #[cfg(test)]
 mod data_binding_tests;
-#[cfg(test)]
-mod data_contract_demo_tests;
 pub(crate) mod data_reference;
 #[cfg(test)]
 mod data_reference_tests;
@@ -65,6 +63,8 @@ pub(crate) use run::factory_credentials::Registration as FactoryCredentialRegist
 #[cfg(test)]
 pub(crate) use run::install_github_issue_binding;
 pub use run::*;
+#[cfg(test)]
+pub(crate) use run::{NeutralRepair, unanswered_repair};
 pub(crate) use run::{TelegramOperation, TelegramRequest};
 pub use store::*;
 

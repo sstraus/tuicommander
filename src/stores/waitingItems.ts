@@ -1,14 +1,17 @@
 import { createEffect, createRoot, createSignal, on } from "solid-js";
 import { invoke } from "../invoke";
 import { subscribeEvents } from "../transport";
+import { createRetry } from "../utils/createRetry";
 import { handleOpenUrl } from "../utils/openUrl";
 import { reconcileById, sameData } from "../utils/reconcileById";
 import { appLogger } from "./appLogger";
 import { repositoriesStore } from "./repositories";
+import { toastsStore } from "./toasts";
 
 /** A manual check, or a Fabbrica help request, approval or outside request;
  *  see `boss_attention.rs` and `fabbrica_attention.rs`. */
 export interface QuestionTicket {
+	options?: string[];
 	id: string;
 	botId: string;
 	sessionId: string;
@@ -17,6 +20,8 @@ export interface QuestionTicket {
 	delivered: boolean;
 	createdMs: number;
 	answeredMs: number | null;
+	/** Set when the ticket waits for the Owner's delivery permission, not for an answer. */
+	delivery?: { project: string; revision: number };
 }
 export interface WaitingItem {
 	id: string;
@@ -30,8 +35,13 @@ export interface WaitingItem {
 		| "acp_question"
 		| "workflow"
 		| "trigger_error"
+		| "run_failed"
+		| "run_timed_out"
 		| "lost_worker"
-		| "question_ticket";
+		| "delivery_blocked"
+		| "question_ticket"
+		| "terminal_question"
+		| "progress_question";
 	title: string;
 	detail: string;
 	options: { id: string; label: string }[];
@@ -40,11 +50,25 @@ export interface WaitingItem {
 	planId: string | null;
 	story: { id: string; title: string; status: string } | null;
 	bot?: { id: string; name: string };
+	/** When the source saved the notice, for an item whose target has no time. */
+	sinceMs?: number;
+	/** The program of this bot is not installed. */
+	notInstalled?: boolean;
 	target?:
+		| { type: "progress"; entryId: number; sinceMs: number }
+		| { type: "terminal"; sessionId: string; entryId: number | null; sinceMs: number; parented: boolean }
 		| { type: "question"; ticket: QuestionTicket }
 		| { type: "acp"; connectionId: string; sessionId: string; requestId: string }
 		| { type: "workflow"; runId: string }
-		| { type: "automation"; automationId: string; runId: string; lastSuccessMs: number | null };
+		| {
+				type: "automation";
+				automationId: string;
+				runId: string;
+				startedMs: number | null;
+				/** When the run failed, timed out or began to wait. */
+				sinceMs: number;
+				lastSuccessMs: number | null;
+		  };
 }
 export interface AgentHealth {
 	sessionId: string;
@@ -103,6 +127,35 @@ export function fabbricaComplete(snapshot: WaitingSnapshot): boolean {
 	return state === "ready" || state === "absent";
 }
 
+/** Warnings about a source that could not be read. The missing push device says nothing about the items. */
+export function unreadSources(snapshot: WaitingSnapshot | undefined): string[] {
+	return (snapshot?.warnings ?? []).filter(
+		(warning) => !warning.startsWith("Push is enabled but no phone is registered."),
+	);
+}
+
+/** The dismiss group of the "Needs you" cards of one question. */
+export function questionNoticeGroup(questionId: string): string {
+	return `question:${questionId}`;
+}
+
+/** Questions that a read has listed and no complete read has dropped since. */
+const listedQuestions = new Set<string>();
+
+/** End the visible and queued cards of each question that left the list. A question that was
+ *  never listed keeps its card: its absence does not prove that it ended. */
+function endQuestionNotices(next: WaitingSnapshot): void {
+	const current = new Set(next.items.map((item) => item.id));
+	if (unreadSources(next).length === 0 && fabbricaComplete(next)) {
+		for (const id of listedQuestions) {
+			if (current.has(id)) continue;
+			listedQuestions.delete(id);
+			toastsStore.removeGroup(questionNoticeGroup(id));
+		}
+	}
+	for (const id of current) listedQuestions.add(id);
+}
+
 /** Fabbrica items are answered in the Fabbrica console. */
 export function openFabbricaConsole(): void {
 	const url = snapshot()?.fabbrica?.console;
@@ -127,6 +180,7 @@ let ready = false;
 let running = false;
 let dirty = false;
 let stop: (() => void) | undefined;
+const retry = createRetry(() => void refresh());
 
 /** Keep every unchanged row object, and the whole snapshot when nothing changed. */
 function reconcile(prev: WaitingSnapshot | undefined, next: WaitingSnapshot): WaitingSnapshot {
@@ -176,13 +230,16 @@ async function refresh(): Promise<void> {
 				const next = await invoke<WaitingSnapshot>("boss_attention");
 				if (current === generation && !dirty) {
 					setSnapshot((prev) => reconcile(prev, next));
+					endQuestionNotices(next);
 					setFailed(false);
+					retry.stop();
 				}
 			} catch (error) {
 				if (current === generation && !dirty) {
 					setSnapshot(undefined);
+					if (!failed()) appLogger.warn("panel", "Could not refresh waiting items", error);
 					setFailed(true);
-					appLogger.warn("panel", "Could not refresh waiting items", error);
+					retry.failed();
 				}
 			}
 		}
@@ -252,11 +309,13 @@ function reset(): void {
 	stop = undefined;
 	if (timer !== undefined) clearTimeout(timer);
 	timer = undefined;
+	retry.stop();
 	holders = 0;
 	healthHolders = 0;
 	ready = false;
 	running = false;
 	dirty = false;
+	listedQuestions.clear();
 	setSnapshot(undefined);
 	setFailed(false);
 	setLiveFailed(false);
@@ -270,6 +329,8 @@ export const waitingItemsStore = {
 	liveFailed,
 	loading,
 	refresh,
+	/** Read again soon; a burst of calls makes one read. */
+	refreshSoon: schedule,
 	/** Keep the projection live while the caller needs it. Returns the release. */
 	retain(options: { health?: boolean } = {}): () => void {
 		holders++;

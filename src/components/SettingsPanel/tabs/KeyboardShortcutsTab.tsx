@@ -212,7 +212,7 @@ export function getShortcutSections(): ShortcutSection[] {
 				{
 					action: "activity-dashboard",
 					keys: keyFor("activity-dashboard"),
-					description: t("helpPanel.activityDashboard", "Activity dashboard"),
+					description: t("helpPanel.agentsTab", "Agents"),
 				},
 				{ action: "prompt-library", keys: keyFor("prompt-library"), description: "Prompt library" },
 				{
@@ -312,7 +312,7 @@ export function getShortcutSections(): ShortcutSection[] {
 				{
 					action: "detach-activity-dashboard",
 					keys: keyFor("detach-activity-dashboard"),
-					description: "Open Activity Dashboard in separate window",
+					description: "Open Agents in separate window",
 				},
 				{
 					action: "toggle-sidebar",

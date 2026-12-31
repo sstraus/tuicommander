@@ -1,4 +1,4 @@
-import { type Component, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { type Component, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { type CodexRateWindow, type CodexUsageApiResponse, windowLabel } from "../../features/codexUsage";
 import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
@@ -102,7 +102,10 @@ export function barHeightPercent(tokens: number, peak: number): number {
 // Component
 // ---------------------------------------------------------------------------
 
-export const CodexUsageDashboard: Component<{ sessionId?: string | (() => string | undefined) }> = (props) => {
+export const CodexUsageDashboard: Component<{
+	sessionId?: string | (() => string | undefined);
+	visible?: () => boolean;
+}> = (props) => {
 	const selectedSessionId = () => (typeof props.sessionId === "function" ? props.sessionId() : props.sessionId);
 	const quota = () =>
 		selectedSessionId()
@@ -137,13 +140,14 @@ export const CodexUsageDashboard: Component<{ sessionId?: string | (() => string
 		void providerQuotaStore
 			.start()
 			.catch((error) => appLogger.warn("network", "Quota store unavailable", String(error)));
-		void refresh().finally(() => setLoading(false));
 	});
 
-	// Auto-refresh every 5 minutes, same cadence as the Claude dashboard and the
-	// Rust-side cache behind both endpoints.
-	const timer = setInterval(() => void refresh(), 5 * 60 * 1000);
-	onCleanup(() => clearInterval(timer));
+	createEffect(() => {
+		if (props.visible?.() === false) return;
+		void refresh().finally(() => setLoading(false));
+		const timer = setInterval(() => void refresh(), 5 * 60 * 1000);
+		onCleanup(() => clearInterval(timer));
+	});
 
 	const windows = () =>
 		(quota()?.snapshot?.windows ?? []).map((window, index) => ({

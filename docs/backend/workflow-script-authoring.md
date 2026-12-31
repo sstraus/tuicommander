@@ -117,8 +117,9 @@ in a disposable project (and an isolated app instance for manual trials):
 
    Use the authenticated owner path or the normal managed MCP session with
    current Operator authority. `start` returns an `inspection`, not proof of
-   completion. Read `value.snapshot.run.id`, then use
-   `{"action":"inspect","run_id":"<id>","after_sequence":0,"limit":50}`.
+   completion. Read `value.run_id` over MCP or `value.snapshot.run.id` over HTTP,
+   then use
+   `{"action":"inspect","run_id":"<id>","full":true,"after_sequence":0,"limit":50}`.
    Check `value.snapshot.status.type` and, on completion,
    `value.snapshot.outputs.values` (`answer` is `6` above). A failed result
    carries `value.snapshot.status.diagnostic`; protocol errors and nonzero

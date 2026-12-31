@@ -2,6 +2,8 @@ import { type Component, createSignal, For, Show } from "solid-js";
 import { invoke } from "../../invoke";
 import { toastsStore } from "../../stores/toasts";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { Switch } from "../ui/Switch";
+import s from "./SafeWorktreesDialog.module.css";
 
 interface WorktreeRow {
 	workspace_id: string;
@@ -33,6 +35,14 @@ export async function removeSelectedWorktrees(repoPath: string, selected: SafeWo
 	}
 }
 
+const WorktreeText: Component<{ row: WorktreeRow }> = (props) => (
+	<span class={s.text}>
+		<strong>{props.row.branch}</strong>
+		<span class={s.path}>{props.row.path}</span>
+		<span class={s.reason}>{props.row.reason}</span>
+	</span>
+);
+
 export const SafeWorktreesDialog: Component<{
 	preview: SafeWorktreesReport;
 	onClose: () => void;
@@ -43,6 +53,7 @@ export const SafeWorktreesDialog: Component<{
 	return (
 		<ConfirmDialog
 			visible
+			class={s.dialog}
 			title="Remove merged worktrees"
 			message="Only selected worktrees will be removed. Each checkout is checked again before removal."
 			defaultButton="cancel"
@@ -53,13 +64,14 @@ export const SafeWorktreesDialog: Component<{
 				props.onRemove(selected().map(({ workspace_id, fingerprint }) => ({ workspace_id, fingerprint })))
 			}
 		>
-			<ul>
+			<h5 class={s.section}>Remove</h5>
+			<ul class={s.list}>
 				<For each={props.preview.candidates}>
 					{(row) => (
 						<li>
-							<label>
-								<input
-									type="checkbox"
+							<label class={s.row}>
+								<WorktreeText row={row} />
+								<Switch
 									checked={!excluded().has(row.workspace_id)}
 									onChange={(event) => {
 										const next = new Set(excluded());
@@ -67,24 +79,19 @@ export const SafeWorktreesDialog: Component<{
 										else next.add(row.workspace_id);
 										setExcluded(next);
 									}}
-								/>{" "}
-								<strong>{row.branch}</strong>
+								/>
 							</label>
-							<div>{row.path}</div>
-							<div>{row.reason}</div>
 						</li>
 					)}
 				</For>
 			</ul>
 			<Show when={props.preview.kept.length > 0}>
-				<strong>Kept</strong>
-				<ul>
+				<h5 class={s.section}>Kept</h5>
+				<ul class={s.list}>
 					<For each={props.preview.kept}>
 						{(row) => (
-							<li>
-								<strong>{row.branch}</strong>
-								<div>{row.path}</div>
-								<div>{row.reason}</div>
+							<li class={s.row}>
+								<WorktreeText row={row} />
 							</li>
 						)}
 					</For>

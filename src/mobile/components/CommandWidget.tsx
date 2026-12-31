@@ -3,43 +3,37 @@ import { Button } from "../../components/ui";
 import { appLogger } from "../../stores/appLogger";
 import { toastsStore } from "../../stores/toasts";
 import { rpc } from "../../transport";
-import { sendCommand } from "../../utils/sendCommand";
 import type { AgentCommand } from "../config/agentCommands";
 import { getAgentCommands } from "../config/agentCommands";
 import { retryWrite } from "../utils/retryWrite";
+import { sendSessionText } from "../utils/submitAgentReply";
 import styles from "./CommandWidget.module.css";
 
 interface CommandWidgetProps {
 	sessionId: string;
 	agentType: string | null | undefined;
+	awaitingInput?: boolean;
 	onDismiss: () => void;
 }
 
 export function CommandWidget(props: CommandWidgetProps) {
 	const commandSet = () => getAgentCommands(props.agentType);
 
+	let sending = false;
+
 	async function send(text: string) {
-		try {
-			// Route through the canonical sendCommand helper: it handles the
-			// agent-specific Ctrl-U prefix, the split Enter (Ink raw mode), and
-			// bracketed-paste for multi-line input — and skips Ctrl-U on native
-			// Windows shells where it would echo literally.
-			await sendCommand(
-				(data) => retryWrite(() => rpc("write_pty", { sessionId: props.sessionId, data })),
-				text,
-				props.agentType,
-				undefined,
-				true,
-				props.sessionId,
-			);
-			// Dismiss only once the command reached the PTY; on failure keep the
-			// sheet open so the user can retry.
-			props.onDismiss();
-		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err);
-			appLogger.error("network", `Command send failed after retries: ${msg}`);
-			toastsStore.add("Send failed", `Could not send command: ${msg}`, "error", true);
-		}
+		if (sending) return;
+		sending = true;
+		const sent = await sendSessionText({
+			sessionId: props.sessionId,
+			text,
+			agentType: props.agentType,
+			awaitingInput: () => props.awaitingInput,
+		});
+		sending = false;
+		// Dismiss only once the text was sent; otherwise keep the sheet open so
+		// the user can retry.
+		if (sent) props.onDismiss();
 	}
 
 	async function sendModel(model: string) {

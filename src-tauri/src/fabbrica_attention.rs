@@ -195,6 +195,8 @@ fn item(task_id: &str, task_name: &str, question: &Value) -> AttentionItem {
         story: None,
         target: None,
         bot: None,
+        since_ms: None,
+        not_installed: false,
     }
 }
 
@@ -217,6 +219,8 @@ fn outside_item(request: &Value) -> AttentionItem {
         story: None,
         target: None,
         bot: None,
+        since_ms: None,
+        not_installed: false,
     }
 }
 

@@ -112,8 +112,8 @@ impl<T: Transport> Gateway<T> {
             Admission::ServeCache => return Err(GatewayError::Transport("cache miss".into())),
         }
         let host = req.url.host_str().unwrap_or_default();
-        if core.failures.host_wait(host).is_some() {
-            return Err(GatewayError::Transport("host is backing off".into()));
+        if let Some(err) = core.host_backoff_error(host) {
+            return Err(err);
         }
         let reservation = core.reserve(req, route).await?;
         let wire = WireRequest {

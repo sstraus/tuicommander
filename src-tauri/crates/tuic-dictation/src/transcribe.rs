@@ -148,6 +148,16 @@ impl Default for VoiceGates {
     }
 }
 
+impl VoiceGates {
+    /// Why the RMS floor refuses this audio, or `None` when it passes.
+    /// The mean covers the whole buffer, its pauses included.
+    pub fn below_floor(&self, audio: &[f32]) -> Option<String> {
+        let rms = (audio.iter().map(|s| s * s).sum::<f32>() / audio.len() as f32).sqrt();
+        let floor = self.rms_threshold;
+        (rms < floor).then(|| format!("no speech detected (RMS {rms:.6} < {floor:.6})"))
+    }
+}
+
 pub use tuic_core::voice_defaults::{DEFAULT_NO_SPEECH_THRESHOLD, DEFAULT_RMS_THRESHOLD};
 
 /// One whisper encoder window, in samples at 16 kHz (`WHISPER_CHUNK_SIZE` is
@@ -327,12 +337,8 @@ impl Transcriber for WhisperTranscriber {
 
         // Reject silent/near-silent audio to prevent hallucinations.
         // Whisper hallucinates phrases like "Thank you" on silence.
-        let rms = (audio.iter().map(|s| s * s).sum::<f32>() / audio.len() as f32).sqrt();
-        if rms < gates.rms_threshold {
-            let floor = gates.rms_threshold;
-            return Ok(TranscribeResult::skipped(format!(
-                "no speech detected (RMS {rms:.6} < {floor:.6})"
-            )));
+        if let Some(reason) = gates.below_floor(audio) {
+            return Ok(TranscribeResult::skipped(reason));
         }
 
         let mut state = self.state.lock();

@@ -1,4 +1,5 @@
-import { type Component, Show } from "solid-js";
+import { type Component, createEffect, Show } from "solid-js";
+import { registerModal } from "../../stores/modalStack";
 import { updaterStore } from "../../stores/updater";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
@@ -13,11 +14,15 @@ export const UpdateProgressDialog: Component = () => {
 	const pct = () => updaterStore.state.progress;
 	const version = () => updaterStore.state.version ?? "";
 	const error = () => updaterStore.state.error;
+	let modalRoot: HTMLDivElement | undefined;
+	createEffect(() => {
+		if (updaterStore.state.downloading || error()) registerModal(undefined, () => modalRoot, { ignoreEnter: true });
+	});
 
 	return (
 		<Show when={updaterStore.state.downloading || error()}>
 			<div class={d.overlay}>
-				<div class={d.popover} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={d.popover} onClick={(e) => e.stopPropagation()}>
 					<div class={d.header}>
 						<span class={d.headerIcon}>
 							<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor">

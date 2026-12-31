@@ -94,17 +94,12 @@ fn normalize_flat_conditions(snapshot: &mut Value) {
         }
         json!(rules)
     }
-    const SUMMARY: &str = " Action-specific requirements (checked by the server before dispatch): ";
     for tool in ["session", "agent", "repo", "ui", "browser"] {
         if !cfg!(feature = "desktop") && tool == "browser" {
             continue;
         }
         let private = &mut snapshot["validating"][tool]["allOf"];
         *private = per_action(private);
-        let description = &mut snapshot["advertised"][tool]["description"];
-        let (prefix, conditions) = description.as_str().unwrap().split_once(SUMMARY).unwrap();
-        let conditions = serde_json::from_str(conditions).unwrap();
-        *description = json!(format!("{prefix}{SUMMARY}{}", per_action(&conditions)));
     }
 }
 
@@ -131,6 +126,44 @@ fn native_tool_input_schemas_match_the_recorded_snapshot() {
         recorded == current,
         "tool schemas changed; regenerate with TUIC_UPDATE_TOOL_SCHEMAS=<path> and review the diff"
     );
+}
+
+// Catches: flattening hides an action's required fields from model-visible discovery,
+// including alternative field sets; the literal outlines are reviewed with schema changes.
+#[test]
+fn native_discovery_names_required_fields_for_every_action() {
+    let mut expected: Value =
+        serde_json::from_str(include_str!("fixtures/native-tool-required-fields.json")).unwrap();
+    let tools = native_tool_definitions();
+    if !cfg!(feature = "desktop") {
+        expected.as_object_mut().unwrap().remove("browser");
+    }
+    assert_eq!(
+        tools.as_array().unwrap().len(),
+        expected.as_object().unwrap().len()
+    );
+    for tool in tools.as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let fields = expected[name].as_str().unwrap();
+        if !fields.is_empty() {
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("\n{fields}")),
+                "{name}: expected action requirements:\n{fields}\ngot: {}",
+                tool["description"]
+            );
+        }
+        if name == "story" {
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("source=repo-relative plan file")
+            );
+        }
+    }
 }
 
 // Catches: a generated schema growing past the budget the discovery search can return.

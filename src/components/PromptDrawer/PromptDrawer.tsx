@@ -8,9 +8,11 @@ import { usePty } from "../../hooks/usePty";
 import { shouldSubmitInjectPrompt } from "../../hooks/useSmartPrompts";
 import { t } from "../../i18n";
 import { appLogger } from "../../stores/appLogger";
+import { registerModal } from "../../stores/modalStack";
 import { type PromptCategory, promptLibraryStore, type SavedPrompt } from "../../stores/promptLibrary";
 import { terminalsStore } from "../../stores/terminals";
 import { cx } from "../../utils";
+import { isOnActivatableControl } from "../../utils/enterKey";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { SmartPromptEditor } from "../shared/SmartPromptEditor";
 import { Button } from "../ui/Button";
@@ -53,6 +55,9 @@ export const PromptDrawer: Component<PromptDrawerProps> = (props) => {
 		}
 	};
 	onCleanup(clearPendingPromptClick);
+	let drawerRoot: HTMLDivElement | undefined;
+	let variablesRoot: HTMLDivElement | undefined;
+	let searchRef: HTMLInputElement | undefined;
 
 	// Reset selection when prompts change
 	createEffect(() => {
@@ -64,48 +69,56 @@ export const PromptDrawer: Component<PromptDrawerProps> = (props) => {
 		if (!isOpen()) clearPendingPromptClick();
 	});
 
+	createEffect(() => {
+		if (!isOpen()) return;
+		registerModal(
+			() => {
+				promptLibraryStore.closeDrawer();
+				props.onClose?.();
+			},
+			() => drawerRoot,
+		);
+		// The search field filters while the user types.
+		onMount(() => searchRef?.focus());
+	});
+	createEffect(() => {
+		if (!showVariableDialog() || !pendingPrompt()) return;
+		registerModal(
+			() => {
+				setShowVariableDialog(false);
+				setPendingPrompt(null);
+			},
+			() => variablesRoot,
+		);
+	});
+
 	// Keyboard navigation
 	createEffect(() => {
 		if (!isOpen()) return;
 
 		const handleKeydown = (e: KeyboardEvent) => {
-			if (showVariableDialog()) {
-				if (e.key === "Escape") {
-					setShowVariableDialog(false);
-					setPendingPrompt(null);
-				}
-				return;
-			}
-
-			if (showEditor()) {
-				if (e.key === "Escape") {
-					setShowEditor(false);
-					setEditingPrompt(null);
-				}
-				return;
-			}
+			if (showVariableDialog() || showEditor() || dialogs.dialogState()) return;
 
 			const prompts = filteredPrompts();
 
 			switch (e.key) {
 				case "ArrowDown":
 					e.preventDefault();
+					// Enter must insert the selected prompt, not repeat a focused button.
+					searchRef?.focus();
 					setSelectedIndex((i) => Math.min(i + 1, prompts.length - 1));
 					break;
 				case "ArrowUp":
 					e.preventDefault();
+					searchRef?.focus();
 					setSelectedIndex((i) => Math.max(i - 1, 0));
 					break;
 				case "Enter":
+					if (isOnActivatableControl(e)) return;
 					e.preventDefault();
 					if (prompts[selectedIndex()]) {
 						injectPrompt(prompts[selectedIndex()]);
 					}
-					break;
-				case "Escape":
-					e.preventDefault();
-					promptLibraryStore.closeDrawer();
-					props.onClose?.();
 					break;
 				case "n":
 					if (e.ctrlKey || e.metaKey) {
@@ -238,7 +251,7 @@ export const PromptDrawer: Component<PromptDrawerProps> = (props) => {
 		<>
 			<Show when={isOpen()}>
 				<div class={s.overlay} onClick={() => promptLibraryStore.closeDrawer()}>
-					<div class={s.drawer} onClick={(e) => e.stopPropagation()}>
+					<div ref={drawerRoot} class={s.drawer} onClick={(e) => e.stopPropagation()}>
 						{/* Header */}
 						<div class={s.header}>
 							<h3>{t("promptDrawer.title", "Smart Prompts Library")}</h3>
@@ -257,7 +270,7 @@ export const PromptDrawer: Component<PromptDrawerProps> = (props) => {
 								autocomplete="off"
 								autocorrect="off"
 								spellcheck={false}
-								autofocus
+								ref={searchRef}
 							/>
 						</div>
 
@@ -415,7 +428,7 @@ export const PromptDrawer: Component<PromptDrawerProps> = (props) => {
 				{/* Variable Dialog */}
 				<Show when={showVariableDialog() && pendingPrompt()}>
 					<div class={s.variableOverlay} onClick={() => setShowVariableDialog(false)}>
-						<div class={s.variableDialog} onClick={(e) => e.stopPropagation()}>
+						<div ref={variablesRoot} class={s.variableDialog} onClick={(e) => e.stopPropagation()}>
 							<h4>{pendingPrompt()?.name ?? "Fill in variables"}</h4>
 							<For each={Object.keys(variableValues())}>
 								{(varName) => (
@@ -506,6 +519,8 @@ interface PromptEditorProps {
 }
 
 const PromptEditor: Component<PromptEditorProps> = (props) => {
+	let editorRoot: HTMLDivElement | undefined;
+	registerModal(props.onCancel, () => editorRoot);
 	const [draft, setDraft] = createStore<SavedPrompt>(
 		props.prompt
 			? JSON.parse(JSON.stringify(props.prompt))
@@ -575,6 +590,7 @@ const PromptEditor: Component<PromptEditorProps> = (props) => {
 	return (
 		<div class={s.editorOverlay} onClick={props.onCancel}>
 			<div
+				ref={editorRoot}
 				class={s.editor}
 				role="dialog"
 				aria-label={props.prompt ? "Edit Prompt" : "New Prompt"}

@@ -163,6 +163,15 @@ export function TasksShell(props: { visible?: () => boolean }) {
 										<Match when={activeView() === "board"}>
 											<TasksBoardView
 												provider={current()}
+												onConfigure={
+													setup()
+														? () => {
+																setConfiguring(true);
+																setCreating(false);
+																setReference(null);
+															}
+														: undefined
+												}
 												onOpen={open}
 												visible={props.visible?.()}
 												repoPath={repoPath()}

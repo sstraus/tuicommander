@@ -18,9 +18,14 @@ pub(crate) fn suspend_refusal(ss: &crate::state::SessionState) -> Option<&'stati
         return Some("queued commands pending");
     }
     if ss.agent_type.is_some() {
-        let working = matches!(ss.agent_state.as_deref(), Some("working" | "starting"));
-        if ss.has_pending_background_probe() || ss.background_work || working {
+        // The snapshot reports a finished turn with a live job as `working` too.
+        let working = matches!(ss.agent_state.as_deref(), Some("working" | "starting"))
+            && crate::state::SessionActivity::of(ss) != crate::state::SessionActivity::Background;
+        if ss.has_pending_background_probe() || working {
             return Some("agent working");
+        }
+        if ss.background_work {
+            return Some("background job running");
         }
     } else if ss.shell_state.as_deref() == Some("busy") {
         return Some("command running");
@@ -28,30 +33,49 @@ pub(crate) fn suspend_refusal(ss: &crate::state::SessionState) -> Option<&'stati
     None
 }
 
+/// The close reason of a suspended session. It has no PTY, so `session_id` is its
+/// stable identity. Clients remove the suspended tab only on this reason: every
+/// other close can be the end of the PTY that the suspend itself stopped.
+pub(crate) const SUSPENDED_CLOSED: &str = "suspended_closed";
+
+/// There is no bus-to-window forwarder, so a close is published on both.
+pub(crate) fn emit_session_closed(
+    state: &AppState,
+    session_id: &str,
+    reason: &str,
+    agent_type: Option<&str>,
+) {
+    #[cfg(feature = "desktop")]
+    let agent_type = agent_type.map(str::to_owned).or_else(|| {
+        state
+            .session_maps
+            .session_states
+            .get(session_id)
+            .and_then(|session| session.agent_type.as_deref().map(str::to_owned))
+    });
+    #[cfg(not(feature = "desktop"))]
+    let _ = agent_type;
+    state.emit_pty_event(crate::state::AppEvent::SessionClosed {
+        session_id: session_id.to_string(),
+        reason: reason.to_string(),
+    });
+    #[cfg(feature = "desktop")]
+    if let Some(app) = state.app_handle.read().as_ref() {
+        let _ = app.emit(
+            "session-closed",
+            serde_json::json!({ "session_id": session_id, "reason": reason, "agent_type": agent_type }),
+        );
+    }
+}
+
 /// Close is idempotent and preserves the post-mortem tombstone.
 pub(crate) fn close(state: &Arc<AppState>, session_id: &str, reason: &str) {
-    let existed = crate::pty::close_pty_core_with_reason(state, session_id, false, reason)
-        .is_some()
-        || state.grid.vt_log_buffers.contains_key(session_id);
-    if existed {
-        // Notify frontend and SSE consumers so the tab is removed from
-        // the UI. Without this the reader thread's EOF-driven
-        // session-closed event may never fire (the cloned reader fd
-        // keeps the pty master alive after close_pty_core drops it).
-        state.emit_pty_event(crate::state::AppEvent::SessionClosed {
-            session_id: session_id.to_string(),
-            reason: "closed".to_string(),
-        });
-        #[cfg(feature = "desktop")]
-        if let Some(app) = state.app_handle.read().as_ref() {
-            let _ = app.emit(
-                "session-closed",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "reason": "closed",
-                }),
-            );
-        }
+    let already_exited = !state.session_maps.sessions.contains_key(session_id)
+        && state.grid.vt_log_buffers.contains_key(session_id);
+    let _ = crate::pty::close_pty_core_with_reason(state, session_id, false, reason);
+    // Closing a post-mortem tab is distinct from ending its former live process.
+    if already_exited {
+        emit_session_closed(state, session_id, "closed", None);
     }
     // SIMP-1: drain HTML tabs registered by this session and emit close.
     emit_close_html_tabs(state.as_ref(), session_id);
@@ -59,20 +83,6 @@ pub(crate) fn close(state: &Arc<AppState>, session_id: &str, reason: &str) {
 
 pub(crate) fn stop(state: &Arc<AppState>, session_id: &str) -> Result<(), String> {
     if crate::pty::kill_pty_core(state, session_id) {
-        state.emit_pty_event(crate::state::AppEvent::SessionClosed {
-            session_id: session_id.to_string(),
-            reason: "killed".to_string(),
-        });
-        #[cfg(feature = "desktop")]
-        if let Some(app) = state.app_handle.read().as_ref() {
-            let _ = app.emit(
-                "session-closed",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "reason": "killed",
-                }),
-            );
-        }
         // SIMP-1: drain HTML tabs registered by this session and emit close.
         emit_close_html_tabs(state, session_id);
         Ok(())
@@ -165,6 +175,9 @@ pub(crate) fn emit_native_agent_session_created(
 /// A caller that pre-seeds `session_states` or queues injections must do so
 /// **before** calling: this emits `SessionCreated`, and the reader thread the
 /// caller starts afterwards is what consumes them.
+///
+/// Returns the folder of the session under the registered name of its project; a
+/// caller announces that one, not the folder it was asked for.
 #[expect(
     clippy::too_many_arguments,
     reason = "PTY registration boundary preserves explicit session metadata"
@@ -172,13 +185,19 @@ pub(crate) fn emit_native_agent_session_created(
 pub(crate) fn register_pty_session(
     state: &AppState,
     session_id: &str,
-    session: PtySession,
+    mut session: PtySession,
     rows: u16,
     cols: u16,
     agent_type: Option<String>,
     requested_alias: Option<&str>,
     parent_session: Option<String>,
-) {
+) -> Option<String> {
+    for folder in [&mut session.cwd, &mut session.initial_cwd]
+        .into_iter()
+        .flatten()
+    {
+        *folder = crate::progress::ownership::registered_folder_name(folder);
+    }
     let cwd = session.cwd.clone();
     let display_name = session.display_name.clone();
 
@@ -215,7 +234,7 @@ pub(crate) fn register_pty_session(
     state.emit_pty_event(crate::state::AppEvent::SessionCreated {
         session_id: session_id.to_string(),
         tuic_session: live_tuic_session_for_pty(state, session_id),
-        cwd,
+        cwd: cwd.clone(),
         agent_type,
         display_name,
         parent_session,
@@ -226,4 +245,5 @@ pub(crate) fn register_pty_session(
     // `session-created`, and the UI relies on `terminalsStore.applyAlias`
     // retaining an alias for a session it has not bound yet.
     state.assign_term_alias(session_id, requested_alias);
+    cwd
 }

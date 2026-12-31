@@ -75,7 +75,7 @@ expect "make dev" "" "$(instance_for dev)"
 expect "make test" "tuic-test" "$(instance_for test)"
 # The agent target uses dedicated arguments, not the daily driver's env variable.
 agent_plan=$(env -u CARGO_TARGET_DIR MAKEFLAGS= make --no-print-directory agent-test AGENT_TEST_DRY_RUN=1)
-if ! printf '%s' "$agent_plan" | python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["environment"]["TUIC_APP_INSTANCE"] == "agent-test"; assert p["environment"]["TUIC_PORT"] == "19876"'; then
+if ! printf '%s' "$agent_plan" | python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["environment"]["TUIC_APP_INSTANCE"] == "agent-test"; assert p["environment"]["TUIC_PORT"] == "auto"'; then
 	echo "  ✗ make agent-test lost its isolated defaults"
 	fail=1
 fi

@@ -15,11 +15,13 @@
  * argument construction) is not suppressed by this flag.
  */
 
+import { clientPlatform } from "../transport/clientPlatform";
+
 const STORAGE_KEY = "tuic.perfDebug";
 
 function initialValue(): boolean {
 	try {
-		const stored = localStorage.getItem(STORAGE_KEY);
+		const stored = clientPlatform().storage.getItem(STORAGE_KEY);
 		if (stored === "true") return true;
 		if (stored === "false") return false;
 	} catch {
@@ -39,7 +41,7 @@ export function isPerfDebug(): boolean {
 export function setPerfDebug(on: boolean): void {
 	enabled = on;
 	try {
-		localStorage.setItem(STORAGE_KEY, on ? "true" : "false");
+		clientPlatform().storage.setItem(STORAGE_KEY, on ? "true" : "false");
 	} catch {
 		// Persistence is best-effort; the in-memory flag still applies this session.
 	}

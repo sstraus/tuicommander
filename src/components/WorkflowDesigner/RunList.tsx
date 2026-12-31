@@ -2,7 +2,7 @@ import { For, Show } from "solid-js";
 import type { RunView } from "./neutralInspectionTypes";
 import s from "./WorkflowDesigner.module.css";
 
-/** Colour family of a run's status dot; the label next to it stays the ledger's own word. */
+/** Colour family of a run's status dot. */
 export function runTone(run: RunView | undefined): "live" | "attention" | "done" | "failed" | "ended" {
 	if (!run) return "ended";
 	if (run.waiting_on_approval || run.resource_waits?.length) return "attention";
@@ -19,6 +19,16 @@ export function runTone(run: RunView | undefined): "live" | "attention" | "done"
 			return "live";
 	}
 }
+
+/** Ledger states whose own word is not readable; the others are shown as they are. */
+const STATE_WORDS: Record<string, string> = {
+	expired: "timed out",
+	limited: "limit reached",
+	resource_wait: "waiting for a resource",
+	timer_wait: "waiting for a timer",
+	unvisited: "not reached",
+};
+export const stateWord = (state: string) => STATE_WORDS[state] ?? state.replaceAll("_", " ");
 
 /** Today shows the time, anything older the date; the full timestamp stays in the tooltip. */
 function shortTime(ms: number): string {
@@ -53,7 +63,7 @@ export function RunList(props: { runs: RunView[]; selected: string; empty: strin
 									? "Waiting for approval"
 									: run.resource_waits?.length
 										? `Waiting on resource ${run.resource_waits[0].resource}, held by run ${run.resource_waits[0].owner_run}`
-										: run.status.type}{" "}
+										: stateWord(run.status.type)}{" "}
 								· {run.current_node}
 							</span>
 						</button>

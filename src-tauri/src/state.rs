@@ -52,6 +52,8 @@ pub(crate) enum PendingInjection {
         automatic_origin: Option<String>,
         /// Sticky even when another agent takes over this PTY.
         held_for_codex: bool,
+        declared_question: Option<DeclaredQuestion>,
+        hold_for_question: bool,
     },
 }
 
@@ -63,6 +65,8 @@ pub(crate) struct NoticeChild {
     pub(crate) session: String,
     /// The notice reports the child's end (`closed` or `exited`).
     pub(crate) ends: bool,
+    /// Native request id, only for a question wake that expires on answer.
+    pub(crate) question: Option<String>,
 }
 
 /// Ids are unique per process, not per session — a Compose delete carries both.
@@ -111,6 +115,44 @@ impl PendingInjection {
             overdue_reported: false,
             automatic_origin: None,
             held_for_codex: false,
+            declared_question: None,
+            hold_for_question: false,
+        }
+    }
+
+    pub(crate) fn bind_declared_question(
+        &mut self,
+        question: Option<DeclaredQuestion>,
+        hold: bool,
+    ) {
+        if let Self::UserCommand {
+            declared_question,
+            hold_for_question,
+            ..
+        } = self
+        {
+            *declared_question = question;
+            *hold_for_question = hold;
+        }
+    }
+
+    pub(crate) fn held_question(&self) -> Option<&DeclaredQuestion> {
+        match self {
+            Self::UserCommand {
+                declared_question,
+                hold_for_question: true,
+                ..
+            } => declared_question.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn declared_question(&self) -> Option<&DeclaredQuestion> {
+        match self {
+            Self::UserCommand {
+                declared_question, ..
+            } => declared_question.as_ref(),
+            _ => None,
         }
     }
 
@@ -202,14 +244,48 @@ impl PendingInjection {
     }
 }
 
-/// First-run dialogs of one managed child: which TUIC may answer, and which it
-/// already answered, so a repaint of an answered dialog gets no second answer.
+/// First-run dialogs of one managed child: which TUIC may answer, and how far
+/// it is with each answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ManagedFirstRun {
+    /// An interactive launch with a first prompt, not a one-shot run.
+    pub(crate) expects_first_turn: bool,
     /// Claude workspace trust (`skip_trust_dialog`, default on).
     pub(crate) answer_trust: bool,
-    pub(crate) trust_answered: bool,
-    pub(crate) imports_answered: bool,
+    pub(crate) trust: FirstRunAnswer,
+    pub(crate) imports: FirstRunAnswer,
+    /// When the program itself reported that it waits for the user before its first
+    /// turn. The report has no usable text; the screen has it (#3881-1f6c).
+    pub(crate) asked_at: Option<std::time::Instant>,
+}
+
+/// TUIC's own answer to one first-run dialog. `retried` marks the second and
+/// last attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FirstRunAnswer {
+    #[default]
+    Unseen,
+    /// The dialog is on screen with its default answer selected.
+    Painted,
+    /// It was still open at a timer tick.
+    Settled,
+    /// Trust only: Down was typed, Enter waits until the screen selects "Yes".
+    /// `moved`: the screen has shown "Yes" since then, so Claude has read the key.
+    Selecting {
+        retried: bool,
+        moved: bool,
+        ticks: u8,
+    },
+    /// Enter was typed.
+    Entered { retried: bool, ticks: u8 },
+    /// TUIC types nothing more: the dialog closed, or it is a question now.
+    Done,
+}
+
+impl FirstRunAnswer {
+    pub(crate) fn in_progress(self) -> bool {
+        !matches!(self, Self::Unseen | Self::Done)
+    }
 }
 
 /// A spawned child's initial prompt that has not reached its composer yet.
@@ -221,6 +297,16 @@ pub(crate) struct ManagedFirstRun {
 pub(crate) struct PendingInitialPrompt {
     pub(crate) prompt: String,
     pub(crate) notified: bool,
+    pub(crate) dialog: StartupDialogHold,
+}
+
+/// Whether a startup dialog held the prompt, and since when a composer is back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StartupDialogHold {
+    #[default]
+    None,
+    Open,
+    ClosedAt(std::time::Instant),
 }
 
 impl PendingInitialPrompt {
@@ -228,6 +314,7 @@ impl PendingInitialPrompt {
         Self {
             prompt: prompt.into(),
             notified: false,
+            dialog: StartupDialogHold::None,
         }
     }
 }
@@ -378,8 +465,8 @@ pub enum AppEvent {
         session_id: String,
         lines: Arc<[crate::output_watchers::WatcherLine]>,
     },
-    /// A tab's display name changed from the backend (MCP `session action=rename`).
-    /// IPC/HTTP renames start in the frontend and do not emit it.
+    /// The backend renamed a tab (MCP `session action=rename`), or one client sent a
+    /// new chosen name. Automatic titles do not emit it.
     #[serde(rename = "session-renamed")]
     SessionRenamed {
         session_id: String,
@@ -439,6 +526,9 @@ pub enum AppEvent {
         /// one. A repo holds many tabs, so the path alone cannot navigate:
         /// clicking the toast uses this to land on the terminal that spoke.
         origin_session_id: Option<String>,
+        /// The id of the open question in `boss_attention`, for a "Needs you"
+        /// notice only. A client removes the card when that id leaves the list.
+        question_id: Option<String>,
     },
     /// An MCP agent is blocked on a yes/no answer from the human.
     ///
@@ -543,6 +633,8 @@ pub enum AppEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         opener_tuic_session: Option<String>,
     },
+    #[serde(rename = "open-markdown-tab-close-requested")]
+    OpenMarkdownTabCloseRequested(crate::open_markdown_tabs::close::CloseRequest),
     /// GitHub PR statuses updated for a repo (from Rust poller)
     #[serde(rename = "github-pr-update")]
     GitHubPrUpdate {
@@ -593,12 +685,9 @@ pub enum AppEvent {
         repo_path: String,
         payload: serde_json::Value,
     },
-    /// An external story backend reported changed stories (`{rescan, ids, error?}`).
+    /// A watched path of an external story backend changed.
     #[serde(rename = "stories-changed")]
-    StoriesChanged {
-        repo_path: String,
-        payload: serde_json::Value,
-    },
+    StoriesChanged { repo_path: String },
     /// An ego PR review started or finished.
     ///
     /// Two events per review and not one per file: the review is a single
@@ -700,7 +789,7 @@ pub enum AppEvent {
 /// codebase builds from separate code in separate files are exactly the ones
 /// that drift.
 pub(crate) fn session_state_payload(session_id: &str, state: &SessionState) -> serde_json::Value {
-    serde_json::json!({ "session_id": session_id, "state": state })
+    serde_json::json!(crate::phone_wire::SessionStateChangedEvent { session_id, state })
 }
 
 /// Publish a user notification to both transports from its one serialized shape.
@@ -754,7 +843,7 @@ fn is_zero(v: &u32) -> bool {
 
 /// A live-session capability invalidated by a native user stop. A fresh
 /// accumulator starts a fresh identity, so retries cannot cross host restarts.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub(crate) struct BackgroundWakeOrigin(pub(crate) String);
 
@@ -767,7 +856,9 @@ impl Default for BackgroundWakeOrigin {
 /// What a session is doing, as every client shows it (#3281-3a0d). The one
 /// activity value per session: the desktop sidebar, tabs, status bar, Activity
 /// Dashboard and mobile render it and never recombine the raw atoms.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SessionActivity {
     Error,
@@ -804,11 +895,16 @@ impl SessionActivity {
             return match agent_state {
                 "working" | "starting" if shell_idle && state.background_work => Self::Background,
                 "working" | "starting" => Self::Busy,
-                // A finished turn whose agent still owns background work (ego's
-                // subagents and background execs keep `background_work` with an idle,
-                // ready composer) is not delivered yet: it shows as background work
-                // and publishes no completion receipt until that work ends.
-                "completed" | "idle" if state.background_work => Self::Background,
+                // A finished ego turn that still owns subagents or background execs
+                // is not delivered yet: it shows as background work and publishes no
+                // completion receipt until that work ends. Any other agent's flag is
+                // only a live process, which can be a server that never ends: its
+                // finished turn stays Idle and is announced (#3783-f7a5).
+                "completed" | "idle"
+                    if state.background_work && state.agent_type.as_deref() == Some("ego") =>
+                {
+                    Self::Background
+                }
                 "completed" => Self::Completed,
                 "idle" => Self::Idle,
                 _ => Self::Unknown,
@@ -825,7 +921,7 @@ impl SessionActivity {
 }
 
 /// A completed work cycle, published once regardless of which client is watching.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct SessionCompletion {
     pub sequence: u64,
     pub duration_ms: u64,
@@ -920,10 +1016,22 @@ impl CompletionCycle {
 
 /// Typed ownership carried from native startup controls, never inferred from
 /// arbitrary question prose. The text guards clears after another request wins.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct StartupDialog {
+    /// Already sent as `question_text`.
+    #[serde(skip)]
     pub text: String,
     pub kind: String,
+}
+
+/// The free text of an open `progress blocked` report, and the turn that filed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclaredQuestion {
+    pub(crate) id: String,
+    pub(crate) progress_id: Option<i64>,
+    pub(crate) text: String,
+    pub(crate) question: Option<crate::progress::ProgressQuestion>,
+    pub(crate) turn_epoch: u64,
 }
 
 /// Per-session state accumulated from broadcast events.
@@ -934,7 +1042,7 @@ pub(crate) struct StartupDialog {
 /// state back to the machine that mirrors it (#791-055e). `serde(default)` is
 /// load-bearing there: most fields are `skip_serializing_if`, so the wire form
 /// omits everything the remote had nothing to say about.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub(crate) struct SessionState {
     /// Immutable launch-time engagement version, shared by IPC and HTTP status.
@@ -972,12 +1080,25 @@ pub(crate) struct SessionState {
     /// The question text, if awaiting input
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_text: Option<String>,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) startup_dialog: Option<StartupDialog>,
+    /// True only when the read-time snapshot publishes the declared question.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub question_is_declared: bool,
     /// True when the question was detected with high confidence (Ink menu footer).
     /// False for silence-based `?` heuristic detections.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub question_confident: bool,
+    /// The open question that the agent declared with `progress blocked`. It is not
+    /// the wait of a dialog: it owns no native keys, a dialog does not replace it, and
+    /// only a real answer, a later report or the end of the agent clears it. The
+    /// snapshot publishes it as the wait while no dialog is open.
+    #[serde(skip)]
+    pub(crate) declared_question: Option<DeclaredQuestion>,
+    /// The user submitted a line that TUIC could not read (recalled from the history
+    /// or accepted from a suggestion). The native prompt that follows confirms it.
+    #[serde(skip)]
+    pub(crate) unread_submit_at: Option<std::time::Instant>,
     /// True when a rate-limit parsed event is active
     pub rate_limited: bool,
     /// Retry-after in ms from the rate-limit event
@@ -1078,6 +1199,20 @@ pub(crate) struct SessionState {
     /// starts the queue flush itself (#3011-1784).
     #[serde(skip)]
     pub(crate) agent_error: bool,
+    /// The program named a server or connection failure as the cause of
+    /// `agent_error`. Meaningless without it.
+    #[serde(skip)]
+    pub(crate) agent_error_transient: bool,
+    /// The error kind of a turn that the native agent ended as failed (Claude and
+    /// Grok `StopFailure`), for example `authentication_failed`. Set and cleared
+    /// with the turn, like `agent_error`, but it blocks no input. It stays after
+    /// the PTY exit, so that a run that ends there keeps its cause.
+    #[serde(skip)]
+    pub(crate) turn_failure: Option<String>,
+    /// The agent ended its turn while its own background subagent still works
+    /// (`background_tasks` in the Claude Stop receipt). The next prompt clears it.
+    #[serde(skip)]
+    pub(crate) subagent_running: bool,
     /// Current agent intent text (from `intent: ...` tokens)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_intent: Option<String>,
@@ -1125,6 +1260,15 @@ pub(crate) struct SessionState {
     /// Cleared when the dialog disappears (e.g. on input, scroll, ptyexit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choice_prompt: Option<crate::output_parser::ChoicePromptPayload>,
+    #[serde(skip)]
+    pub(crate) choice_prompt_epoch: u64,
+    /// Phone-only fallback; never participates in native wait ownership.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone_choice_prompt: Option<crate::output_parser::ChoicePromptPayload>,
+    /// The open dialog of ego takes a text and has no options, so a Yes or No key does not
+    /// answer it. Set only in a published snapshot (#3898-5ac5).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub question_takes_text: bool,
     /// Current terminal mode — Shell or FullscreenTui with app hint + nesting depth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_mode: Option<crate::ai_agent::tui_detect::TerminalMode>,
@@ -1145,6 +1289,24 @@ pub(crate) enum SpawnRootRole {
 impl SessionState {
     pub(crate) fn has_pending_background_probe(&self) -> bool {
         self.background_probe_turn_epoch == Some(self.turn_epoch)
+    }
+
+    /// Name the open choice dialog for the clients that answer it. A dialog that directly
+    /// replaces another one keeps the epoch, so the command is part of the name: two
+    /// approvals can have the same title and options (#3895-84f0).
+    pub(crate) fn name_choice_dialog(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let epoch = self.choice_prompt_epoch;
+        if let Some(prompt) = &mut self.choice_prompt {
+            prompt.dialog_id = Some(match &prompt.command {
+                Some(command) => {
+                    let mut hasher = std::hash::DefaultHasher::new();
+                    command.hash(&mut hasher);
+                    format!("{epoch}-{:016x}", hasher.finish())
+                }
+                None => epoch.to_string(),
+            });
+        }
     }
 }
 
@@ -1217,16 +1379,44 @@ impl SessionStateEventQueue {
     }
 }
 
-pub(crate) fn resolve_choice_prompt_input(state: &AppState, session_id: &str, data: &str) -> bool {
-    {
-        let Some(mut session) = state.session_maps.session_states.get_mut(session_id) else {
-            return false;
+/// Whether a digit only selects an option of this dialog, and Enter confirms it. Codex asks
+/// this way before it submits a form with an open question (#3894-7e7d).
+fn digit_only_selects(
+    session: &SessionState,
+    prompt: &crate::output_parser::ChoicePromptPayload,
+) -> bool {
+    session.agent_type.as_deref() == Some("codex")
+        && prompt.selection_mode.is_none()
+        && prompt.dismiss_key.is_none()
+}
+
+fn resolve_choice_prompt_input_data<'a>(
+    state: &AppState,
+    session_id: &str,
+    data: &'a str,
+) -> Option<&'a str> {
+    let line_input = {
+        let mut session = state.session_maps.session_states.get_mut(session_id)?;
+        let prompt = session.choice_prompt.as_ref()?;
+        let digit_answers = match session.agent_type.as_deref() {
+            Some("claude" | "ego" | "codex") => true,
+            // Only the approvals of agy, which can be amended, are recorded to take a digit.
+            Some("agy") => prompt.amend_key.is_some(),
+            _ => false,
         };
-        let Some(prompt) = session.choice_prompt.as_ref() else {
-            return false;
-        };
-        let resolves = (prompt.selection_mode.is_none()
-            && prompt.options.iter().any(|option| option.key == data))
+        let immediate_answer = digit_answers
+            && prompt.selection_mode
+                == Some(crate::output_parser::ChoiceSelectionMode::NavigateEnter)
+            && prompt.options.iter().any(|option| {
+                option.key == data
+                    && (session.agent_type.as_deref() != Some("claude")
+                        || option.label != "Chat about this")
+            });
+        let direct_answer = prompt.selection_mode.is_none()
+            && !digit_only_selects(&session, prompt)
+            && prompt.options.iter().any(|option| option.key == data);
+        let resolves = immediate_answer
+            || direct_answer
             || matches!(data, "\r" | "\n")
             || match prompt.dismiss_key.as_deref() {
                 Some("cancel") => data == "\x1b",
@@ -1239,14 +1429,21 @@ pub(crate) fn resolve_choice_prompt_input(state: &AppState, session_id: &str, da
                 _ => false,
             };
         if !resolves {
-            return false;
+            return None;
         }
         session.choice_prompt = None;
         session.awaiting_input = false;
         session.question_text = None;
         session.startup_dialog = None;
         session.question_confident = false;
-    }
+        if immediate_answer {
+            "\r"
+        } else if direct_answer {
+            ""
+        } else {
+            data
+        }
+    };
     // #744-138c: clear the shared awaiting evidence too, outside the
     // session_states lock just dropped above (SilenceState → SessionState
     // lock order — see apply_event_to_session_state's PtyParsed arm).
@@ -1260,11 +1457,73 @@ pub(crate) fn resolve_choice_prompt_input(state: &AppState, session_id: &str, da
         session_id: session_id.to_string(),
         parsed: serde_json::json!({ "type": "choice-cleared" }).into(),
     });
-    true
+    Some(line_input)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_choice_prompt_input(state: &AppState, session_id: &str, data: &str) -> bool {
+    resolve_choice_prompt_input_data(state, session_id, data).is_some()
+}
+
+/// What the tracked composer sees of one input part. An answer is never a draft:
+/// immediate navigate-enter answers are submissions, and other answers are
+/// consumed without one, because a permission denial must not open a turn.
+/// Checkbox toggles and digits that only select are consumed too, although they leave the
+/// dialog open.
+/// `native_choice` marks a write whose choice signature matched the open dialog;
+/// its printable keys belong to that dialog even when they do not resolve it.
+pub(crate) fn choice_input_for_line_buffer<'a>(
+    state: &AppState,
+    session_id: &str,
+    data: &'a str,
+    native_choice: bool,
+) -> &'a str {
+    if crate::pty::dialog_answer::key_opens_text_row(state, session_id, data) {
+        return "";
+    }
+    if let Some(line_input) = resolve_choice_prompt_input_data(state, session_id, data) {
+        return line_input;
+    }
+    let stays_open = state
+        .session_maps
+        .session_states
+        .get(session_id)
+        .is_some_and(|session| {
+            session.choice_prompt.as_ref().is_some_and(|prompt| {
+                let toggles = prompt.selection_mode
+                    == Some(crate::output_parser::ChoiceSelectionMode::ToggleEnter);
+                toggles && data == " "
+                    || (toggles || digit_only_selects(&session, prompt))
+                        && prompt.options.iter().any(|option| option.key == data)
+            })
+        });
+    if stays_open || (native_choice && !data.chars().any(char::is_control)) {
+        ""
+    } else {
+        data
+    }
 }
 
 /// PartialEq excludes last_activity_ms (telemetry, not logical state).
 impl SessionState {
+    /// The last turn failed on the network or the server, so the same input can
+    /// succeed later. The error kind of the hook decides; the text of the report counts
+    /// only without a known kind, because a new version can bring a new text.
+    pub(crate) fn failed_in_outage(&self) -> bool {
+        self.agent_error
+            && match self.turn_failure.as_deref() {
+                Some("server_error" | "overloaded") => true,
+                None | Some("unknown") => self.agent_error_transient,
+                Some(_) => false,
+            }
+    }
+
+    /// The last turn failed and the same input would fail again. A lost
+    /// connection is not such a failure: a retry or an explicit submit may run.
+    pub(crate) fn failure_repeats(&self) -> bool {
+        self.agent_error && !self.failed_in_outage()
+    }
+
     /// Seed configured identity synchronously, before readers/events can use it.
     pub(crate) fn seed_configured_agent(&mut self, agent_type: Option<String>) {
         self.agent_type_from_run_config = agent_type.is_some();
@@ -1274,7 +1533,49 @@ impl SessionState {
         self.wait_card = None;
         self.current_tool = None;
         self.agent_error = false;
+        self.agent_error_transient = false;
+        self.turn_failure = None;
+        self.subagent_running = false;
+        self.declared_question = None;
         self.agent_type = agent_type.map(Arc::from);
+    }
+
+    /// A dialog or a question on the screen waits, also in a published snapshot.
+    pub(crate) fn dialog_waits(&self) -> bool {
+        self.awaiting_input
+            && (self.choice_prompt.is_some()
+                || self.declared_question.as_ref().is_none_or(|declared| {
+                    self.question_text.as_deref() != Some(declared.text.as_str())
+                }))
+    }
+
+    /// Whether the dialog on the screen takes a text. A question that the agent declared is
+    /// not a dialog, and a yes can answer it.
+    fn dialog_takes_text(&self) -> bool {
+        self.agent_type.as_deref() == Some("ego")
+            && self.awaiting_input
+            && self.question_confident
+            && self.choice_prompt.is_none()
+            && self.phone_choice_prompt.is_none()
+            && self.question_text.as_deref().is_some_and(|text| {
+                !text.trim().is_empty() && !tuic_terminal::ego_question::asks_yes_or_no(text)
+            })
+    }
+
+    /// Publish the declared question without replacing a native dialog.
+    fn publish_declared_question(&mut self) {
+        self.question_is_declared = false;
+        if self.awaiting_input && (self.question_confident || self.choice_prompt.is_some()) {
+            return;
+        }
+        if let Some(declared) = &self.declared_question {
+            self.question_is_declared = true;
+            self.awaiting_input = true;
+            self.question_takes_text =
+                declared.question != Some(crate::progress::ProgressQuestion::YesNo);
+            self.question_text = Some(declared.text.clone());
+            self.question_confident = true;
+        }
     }
 }
 
@@ -1291,12 +1592,14 @@ impl PartialEq for SessionState {
 impl SessionState {
     fn eq_except_shell_and_queue(&self, other: &Self) -> bool {
         self.engagement_contract == other.engagement_contract
+            && self.startup_dialog == other.startup_dialog
             && self.background_wake_origin == other.background_wake_origin
             && self.provider_recovery == other.provider_recovery
             && self.native_children == other.native_children
             && self.native_turn_outcome == other.native_turn_outcome
             && self.awaiting_input == other.awaiting_input
             && self.question_text == other.question_text
+            && self.question_is_declared == other.question_is_declared
             && self.question_confident == other.question_confident
             && self.rate_limited == other.rate_limited
             && self.retry_after_ms == other.retry_after_ms
@@ -1319,6 +1622,7 @@ impl SessionState {
             && self.slash_menu_items == other.slash_menu_items
             && self.choice_prompt == other.choice_prompt
             && self.question_card == other.question_card
+            && self.question_takes_text == other.question_takes_text
             && self.terminal_mode == other.terminal_mode
     }
 }
@@ -1345,12 +1649,23 @@ pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// in its `select!`, so an unbounded one wedges the poller itself.
 pub(crate) const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Keep pooled HTTP/2 connections from surviving a dead network path forever.
+/// A request timeout cancels its stream, not the shared connection. An unanswered
+/// ping closes that connection after a 10s interval and 5s acknowledgement
+/// timeout, including while idle (subject to scheduler progress).
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
+}
+
 /// Build the shared HTTP client with explicit timeouts.
 ///
 /// Split from [`build_http_client`] so tests can drive the same builder with
 /// timeouts short enough to observe.
 fn http_client_with_timeouts(connect: Duration, request: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    http_client_builder()
         .connect_timeout(connect)
         .timeout(request)
         .build()
@@ -1794,11 +2109,17 @@ impl PtySession {
     /// Record the tab name the UI synced, from either transport. A non-custom
     /// name is an OSC or intent title, which refines a spawn name without
     /// replacing it; only a user rename (`is_custom`) ends the spawn origin.
-    pub(crate) fn set_display_name(&mut self, name: Option<String>, is_custom: bool) {
+    /// `from_spawn` restores that origin on the new PTY of a saved tab.
+    pub(crate) fn set_display_name(
+        &mut self,
+        name: Option<String>,
+        is_custom: bool,
+        from_spawn: bool,
+    ) {
         self.display_name = name;
         self.display_name_is_custom = is_custom;
-        if is_custom {
-            self.display_name_from_spawn = false;
+        if is_custom || from_spawn {
+            self.display_name_from_spawn = from_spawn;
         }
     }
 }
@@ -1875,7 +2196,7 @@ pub struct PeerAgent {
 }
 
 /// A message in the inter-agent mailbox.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMessage {
     /// Unique message ID
     pub id: String,
@@ -2085,8 +2406,8 @@ fn lifecycle_notice_kind(message: &AgentMessage) -> Option<String> {
     if kind == "state_change" && payload.get("state")?.as_str()? == "stalled" {
         return None;
     }
-    // Each child report closes a different task of the parent.
-    if kind == "child_report" {
+    // Each task report and each distinct question must survive later notices.
+    if matches!(kind, "child_report" | "child_question") {
         return None;
     }
     // Each answered question can start a new wait. Keep those notices even if
@@ -2177,6 +2498,8 @@ pub struct McpState {
     pub to_session: DashMap<String, String>,
     /// Immutable ACP channel fence; never reconstructed from a peer's latest process.
     pub(crate) acp_origins: DashMap<String, crate::acp::AcpMcpOrigin>,
+    /// MCP sessions that serve a fork of a bot's conversation, which gets no mail.
+    pub(crate) bot_forks: dashmap::DashSet<String>,
     /// Reverse index of `to_session`: tuic_session → list of mcp_session_ids.
     /// Populated alongside `to_session` at agent(register). Lets
     /// `teardown_session_state` remove entries in O(1) instead of scanning
@@ -2207,6 +2530,7 @@ impl Default for McpState {
             tools_changed: tokio::sync::broadcast::channel(16).0,
             to_session: DashMap::new(),
             acp_origins: DashMap::new(),
+            bot_forks: dashmap::DashSet::new(),
             session_to_mcp: DashMap::new(),
             // Empty until the updater task builds the real corpus.
             tool_search_index: Arc::new(parking_lot::RwLock::new(
@@ -2293,6 +2617,8 @@ pub struct SessionMaps {
     pub(crate) input_buffers: DashMap<String, Mutex<crate::input_line_buffer::InputLineBuffer>>,
     /// Serializes guarded automated submissions with raw input and its bookkeeping.
     pub(crate) input_transactions: DashMap<String, Arc<parking_lot::ReentrantMutex<()>>>,
+    /// Monotonic write revision and whether write-side text is reconstructable.
+    pub(crate) composer_revisions: DashMap<String, (u64, bool)>,
     /// A forced owner input reserves the next ready edge against FIFO/mail drains.
     pub(crate) steering_sessions: DashSet<String>,
     /// Last relevant user prompt per session (>= 10 words).
@@ -2412,6 +2738,13 @@ pub struct SessionMaps {
     pub(crate) marker_stats: DashMap<String, MarkerStats>,
 }
 
+/// A shared retry receipt for the existing command queue and phone replies.
+/// `None` is an accepted queue entry; a reply retains its wire receipt.
+pub(crate) struct CommandAcceptance {
+    pub key: String,
+    pub reply: Option<serde_json::Value>,
+}
+
 /// Global state for managing PTY sessions and worktrees
 pub struct AppState {
     pub(crate) telegram_recent: Arc<parking_lot::Mutex<crate::telegram::recent::Recent>>,
@@ -2422,6 +2755,7 @@ pub struct AppState {
     pub(crate) session_maps: SessionMaps,
     pub(crate) open_markdown_tabs:
         parking_lot::RwLock<Vec<crate::open_markdown_tabs::DesktopMarkdownTab>>,
+    pub(crate) markdown_close_responses: crate::open_markdown_tabs::close::CloseResponses,
     pub(crate) data_dir: PathBuf,
     pub(crate) worktrees_dir: PathBuf,
     pub(crate) metrics: SessionMetrics,
@@ -2488,6 +2822,8 @@ pub struct AppState {
     /// IPC listeners (Unix socket / named pipe) and the session reaper live
     /// for the whole app lifetime regardless of TCP restarts.
     pub(crate) server_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Owner held from restart request through TLS provisioning and TCP binding.
+    pub(crate) server_restart: Arc<tokio::sync::Mutex<()>>,
     /// One-shot guard: IPC listeners (Unix socket / named pipe), MCP session
     /// reaper, and upstream health checker are spawned the first time
     /// `start_server` runs and persist across restarts. Prevents a ~200ms
@@ -2600,6 +2936,9 @@ pub struct AppState {
     pub peer_agents: DashMap<String, PeerAgent>,
     /// Explicit opt-out for managed children; removed with the PTY.
     pub(crate) keep_open_sessions: DashSet<String>,
+    /// Stable identities of the agents that another agent started, also when the caller had
+    /// no identity and so left no parent. A resume reads it (#3919-41bf).
+    pub(crate) spawned_agents: DashSet<String>,
     /// Capabilities fixed by the spawn that created a managed agent (session
     /// id → set). Only spawn writes an entry; it is removed with the PTY. A
     /// session without an entry is not capped.
@@ -2607,13 +2946,6 @@ pub struct AppState {
     /// (session id, capability) refusals already mailed to the parent, so a
     /// retrying agent costs its parent one mail per capability.
     pub(crate) capability_denials_mailed: DashSet<(String, crate::agent_capabilities::Capability)>,
-    /// Managed children whose last mail to their parent starts with BLOCKED and
-    /// that nothing has mailed since. Kept outside the bounded inboxes so
-    /// overflow cannot drop the hold; removed by the idle sweep with the PTY.
-    pub(crate) blocked_children: DashSet<String>,
-    /// Children whose latest mail to their parent was a RESULT. Same lifecycle
-    /// as `blocked_children`; stall recovery does not nudge them (story 2748).
-    pub(crate) reported_children: DashSet<String>,
     /// The report each managed child owes its parent (story 3014). Removed with
     /// the exit publication or by the idle sweep with the parent link.
     pub(crate) child_obligations: DashMap<String, crate::agent_health::Obligation>,
@@ -2639,8 +2971,8 @@ pub struct AppState {
     /// delivery order is global. Peer `send` payloads are never in here — see
     /// `PendingInjection`. The inbox is the authoritative copy of every message.
     pub(crate) pending_injections: DashMap<String, VecDeque<PendingInjection>>,
-    /// Last 128 accepted queue keys per PTY, including entries already drained.
-    pub(crate) recent_queue_keys: DashMap<String, VecDeque<String>>,
+    /// Last 128 command acceptances per PTY, shared by queue and direct replies.
+    pub(crate) recent_queue_keys: DashMap<String, VecDeque<CommandAcceptance>>,
     /// Initial prompts awaiting successful PTY submission. Successful delivery
     /// removes the marker; the delivery watchdog notifies the parent once and
     /// leaves the prompt in place so a child that was blocked on a startup
@@ -2754,6 +3086,28 @@ impl AppState {
             .clone()
     }
 
+    pub(crate) fn composer_snapshot(&self, id: &str) -> serde_json::Value {
+        let (revision, known) = self
+            .session_maps
+            .composer_revisions
+            .get(id)
+            .map(|entry| *entry)
+            .unwrap_or((0, true));
+        let (text, replaceable) = self
+            .session_maps
+            .input_buffers
+            .get(id)
+            .map(|entry| {
+                let buffer = entry.lock();
+                let text = buffer.content();
+                let replaceable =
+                    buffer.cursor_pos() == text.chars().count() && !text.contains('\n');
+                (text, replaceable)
+            })
+            .unwrap_or_else(|| (String::new(), true));
+        serde_json::json!({"text":text, "revision":revision, "known":known && replaceable})
+    }
+
     /// Clone a session's independently serialized PTY writer.
     ///
     /// The session mutex is held only long enough to clone the handle. Callers
@@ -2769,21 +3123,113 @@ impl AppState {
     /// Write one atomic sequence of byte slices and flush it before another
     /// user-input or terminal-reply writer can interleave.
     pub(crate) fn write_pty_parts(&self, session_id: &str, parts: &[&[u8]]) -> Result<(), String> {
+        self.write_pty_parts_expected(session_id, parts, None)
+    }
+
+    pub(crate) fn write_pty_parts_expected(
+        &self,
+        session_id: &str,
+        parts: &[&[u8]],
+        expected_choice_signature: Option<&str>,
+    ) -> Result<(), String> {
+        let transaction = self.input_transaction(session_id);
+        let _input = transaction.lock();
         let writer = self
             .pty_writer(session_id)
             .ok_or_else(|| "Session not found".to_string())?;
+        // On the text row of a Claude question the digit of an option goes into the text.
+        // Up leaves that row first. Read before the writer lock: the reader takes the grid
+        // lock before it.
+        let digit = match parts.first() {
+            Some([digit @ b'0'..=b'9']) if expected_choice_signature.is_some() => {
+                Some(char::from(*digit).to_string())
+            }
+            _ => None,
+        };
+        let text_row = digit
+            .as_ref()
+            .and_then(|_| crate::pty::dialog_answer::claude_text_row_key(self, session_id));
+        // The row is open already, and Up with its digit would send the text in it.
+        let already_open = digit.as_deref().is_some_and(|key| {
+            text_row.as_deref() == Some(key)
+                && crate::pty::dialog_answer::key_opens_text_row(self, session_id, key)
+        });
         let mut writer = writer.lock();
+        if let Some(expected) = expected_choice_signature {
+            let prompt = self
+                .session_maps
+                .session_states
+                .get(session_id)
+                .and_then(|s| {
+                    s.choice_prompt
+                        .clone()
+                        .or_else(|| crate::agent_hook_payload::phone_choice_prompt(&s))
+                });
+            let signature = prompt.map(|p| {
+                serde_json::json!([
+                    p.dialog_id,
+                    p.title,
+                    p.selection_mode,
+                    p.dismiss_key,
+                    p.options
+                        .iter()
+                        .map(|o| (&o.key, &o.label))
+                        .collect::<Vec<_>>()
+                ])
+                .to_string()
+            }); // Cursor movement alone never changes the signature.
+            if signature.as_deref() != Some(expected) {
+                return Err("choice_changed".into());
+            }
+        }
+        if already_open {
+            return Err("choice_already_open".into());
+        }
         if parts.iter().any(|part| !part.is_empty()) {
             self.retire_turn_interrupt(session_id);
+            let mut version = self
+                .session_maps
+                .composer_revisions
+                .entry(session_id.into())
+                .or_insert((0, true));
+            version.0 += 1; // Reserve even a partially failed write; stale operations must refuse.
+            let data = parts.concat();
+            for (index, byte) in data.iter().enumerate() {
+                if matches!(byte, b'\t' | b'\n' | 0x10 | 0x0e | 0x12)
+                    || data[index..].starts_with(b"\x1b[A")
+                    || data[index..].starts_with(b"\x1b[B")
+                    || data[index..].starts_with(b"\x1bOA")
+                    || data[index..].starts_with(b"\x1bOB")
+                    || data[index..].starts_with(b"\x1b[13;5u")
+                    || data[index..].starts_with(b"\x1b[200~")
+                    || data[index..].starts_with(b"\x1b[201~")
+                {
+                    version.1 = false;
+                } else if matches!(byte, b'\r' | 0x15 | 0x03) {
+                    version.1 = true;
+                }
+            }
         }
-        for part in parts {
+        const UP: &[u8] = b"\x1b[A";
+        if text_row.is_some() {
+            crate::pty_capture::record_input(session_id, UP);
+        }
+        let result = (|| {
+            for part in text_row.map(|_| UP).iter().chain(parts) {
+                writer
+                    .write_all(part)
+                    .map_err(|error| format!("Write failed: {error}"))?;
+            }
             writer
-                .write_all(part)
-                .map_err(|error| format!("Write failed: {error}"))?;
+                .flush()
+                .map_err(|error| format!("Flush failed: {error}"))
+        })();
+        if result.is_err()
+            && let Some(mut revision) = self.session_maps.composer_revisions.get_mut(session_id)
+        {
+            revision.1 = false;
         }
-        writer
-            .flush()
-            .map_err(|error| format!("Flush failed: {error}"))
+        result
     }
 
     /// Called only under the PTY writer lock, before any user input escapes.
@@ -2870,10 +3316,38 @@ impl AppState {
         }
     }
 
-    /// Rename a tab from the backend and tell every UI. Only for renames that
-    /// start here (MCP `session action=rename`): IPC/HTTP renames come from the
-    /// frontend, and emitting for them would echo every OSC title back. Returns
-    /// false when the session does not exist.
+    /// Record the name that one client shows (IPC and HTTP). The other clients hear a new
+    /// chosen name, so that their automatic title cannot replace it. Their UI sends it
+    /// back as an echo, which repairs the record when a title arrived in between. An echo
+    /// is always silent: two names in flight would otherwise answer each other forever.
+    /// Automatic titles are silent too: a working agent sends about one per second.
+    /// Returns false when the session does not exist.
+    pub(crate) fn sync_session_name(
+        &self,
+        session_id: &str,
+        name: Option<String>,
+        is_custom: bool,
+        from_spawn: bool,
+        is_echo: bool,
+    ) -> bool {
+        let Some(entry) = self.session_maps.sessions.get(session_id) else {
+            return false;
+        };
+        let announced = {
+            let mut session = entry.lock();
+            let changed = session.display_name != name || !session.display_name_is_custom;
+            session.set_display_name(name.clone(), is_custom, from_spawn);
+            name.filter(|_| is_custom && changed && !is_echo)
+        };
+        drop(entry);
+        if let Some(name) = announced {
+            self.notify_session_renamed(session_id, name, is_custom);
+        }
+        true
+    }
+
+    /// Rename a tab from the backend (MCP `session action=rename`) and tell every UI.
+    /// Returns false when the session does not exist.
     pub(crate) fn rename_session_from_backend(
         &self,
         session_id: &str,
@@ -2883,8 +3357,15 @@ impl AppState {
         let Some(entry) = self.session_maps.sessions.get(session_id) else {
             return false;
         };
-        entry.lock().set_display_name(Some(name.clone()), is_custom);
+        entry
+            .lock()
+            .set_display_name(Some(name.clone()), is_custom, false);
         drop(entry);
+        self.notify_session_renamed(session_id, name, is_custom);
+        true
+    }
+
+    fn notify_session_renamed(&self, session_id: &str, name: String, is_custom: bool) {
         self.emit_pty_event(AppEvent::SessionRenamed {
             session_id: session_id.to_string(),
             name: name.clone(),
@@ -2897,7 +3378,6 @@ impl AppState {
                 serde_json::json!({ "session_id": session_id, "name": name, "is_custom": is_custom }),
             );
         }
-        true
     }
 
     pub(crate) fn notify_session_suspended(
@@ -2976,58 +3456,131 @@ impl AppState {
             .subscribe()
     }
 
-    /// Buffer a message into `recipient`'s bounded inbox. Replace an older
-    /// lifecycle notice for the same child and kind, except question waits;
-    /// otherwise evict FIFO at capacity.
+    /// A restored child holds under its stable identity, its PTY key or both:
+    /// a release removes every key of the child.
+    pub(crate) fn set_keep_open(&self, id: &str, enabled: bool) {
+        if enabled {
+            self.keep_open_sessions.insert(id.to_owned());
+            return;
+        }
+        self.keep_open_sessions.remove(id);
+        if let Some(pty) = self.live_pty_for_peer(id) {
+            self.keep_open_sessions.remove(&pty);
+        }
+        if let Some(peer) = crate::launch_service::session::live_tuic_session_for_pty(self, id) {
+            self.keep_open_sessions.remove(&peer);
+        }
+    }
+
+    pub(crate) fn open_child_obligation(&self, peer: &str, opened_by: &str) {
+        if self.session_maps.session_parent.contains_key(peer) {
+            self.child_obligations.insert(
+                peer.to_owned(),
+                crate::agent_health::Obligation::open(opened_by),
+            );
+        }
+    }
+
+    pub(crate) fn is_parent_of(&self, sender: &str, recipient: &str) -> bool {
+        self.session_maps
+            .session_parent
+            .get(recipient)
+            .is_some_and(|parent| parent.value() == sender)
+    }
+
+    /// TUIC types no mail notice into a Codex composer: only an active wait tells
+    /// a live or suspended Codex child about its mail.
+    fn hears_mail_only_by_wait(&self, recipient: &str) -> bool {
+        match self.live_pty_for_peer(recipient) {
+            Some(pty) => crate::pty::is_codex_session(self, &pty),
+            None => matches!(
+                crate::session_wake::retained(recipient),
+                Ok(Some(record)) if record.agent_type.as_deref() == Some("codex")
+            ),
+        }
+    }
+
+    /// The question that this terminal's agent declared got its answer.
+    pub(crate) fn answer_declared_question(&self, pty: &str) {
+        let declared = self
+            .session_maps
+            .session_states
+            .get(pty)
+            .and_then(|session| session.declared_question.clone());
+        if let Some(declared) = declared {
+            self.emit_pty_event(AppEvent::PtyParsed {
+                session_id: pty.to_owned(),
+                parsed:
+                    serde_json::json!({"type":"progress-superseded", "question_id":declared.id})
+                        .into(),
+            });
+        }
+    }
+
+    /// Settle only the question this delivered answer was written for.
+    pub(crate) fn settle_declared_question(&self, pty: &str, expected: Option<&DeclaredQuestion>) {
+        let Some(expected) = expected else {
+            return;
+        };
+        let settled = self
+            .session_maps
+            .session_states
+            .get_mut(pty)
+            .is_some_and(|mut session| {
+                if session
+                    .declared_question
+                    .as_ref()
+                    .is_some_and(|question| question.id == expected.id)
+                {
+                    session.declared_question = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        if let Some(id) = expected.progress_id {
+            crate::progress::settle_question(self, id);
+        }
+        if settled {
+            self.emit_pty_event(AppEvent::PtyParsed {
+                session_id: pty.to_owned(),
+                parsed:
+                    serde_json::json!({"type": "progress-superseded", "question_id": expected.id})
+                        .into(),
+            });
+        }
+    }
+
     /// Mail from its parent ends a child's BLOCKED hold; the child's own BLOCKED mail to
     /// its parent starts one. Lifecycle notices are TUIC's, not either party's.
     fn track_blocked_hold(&self, recipient: &str, msg: &AgentMessage) {
+        use crate::agent_health::Owed;
         if msg.id.starts_with(LIFECYCLE_MSG_ID_PREFIX) {
             return;
         }
-        if self
-            .session_maps
-            .session_parent
-            .get(recipient)
-            .is_some_and(|parent| parent.value() == &msg.from_tuic_session)
+        // Mail from another peer answers no declared question.
+        if (msg.from_tuic_session == "user" || self.is_parent_of(&msg.from_tuic_session, recipient))
+            && let Some(pty) = self.live_pty_for_peer(recipient)
         {
-            self.blocked_children.remove(recipient);
-            self.reported_children.remove(recipient);
-            self.child_obligations.insert(
-                recipient.to_owned(),
-                crate::agent_health::Obligation::open(&msg.id),
-            );
+            self.answer_declared_question(&pty);
         }
-        let to_parent = self
-            .session_maps
-            .session_parent
-            .get(&msg.from_tuic_session)
-            .is_some_and(|parent| parent.value() == recipient);
-        if !to_parent {
+        // Mail to a Codex child opens its obligation at delivery to a waiter.
+        if self.is_parent_of(&msg.from_tuic_session, recipient)
+            && !self.hears_mail_only_by_wait(recipient)
+        {
+            self.open_child_obligation(recipient, &msg.id);
+        }
+        if !self.is_parent_of(recipient, &msg.from_tuic_session) {
             return;
         }
-        // Any mail to the parent except a typed progress report is the report
-        // the child owed: TUIC then sends no `child_report` for this task. Real
-        // reports start with `REPORT` or `DECISION NEEDED` as often as with
-        // RESULT or BLOCKED (story 3240), so the text is not parsed.
-        if msg
-            .report
-            .as_ref()
-            .is_none_or(|r| r.state != crate::agent_report::ReportState::Progress)
-        {
-            self.child_obligations
-                .entry(msg.from_tuic_session.clone())
-                .or_insert_with(|| {
-                    crate::agent_health::Obligation::open(crate::agent_health::SPAWN_OBLIGATION)
-                })
-                .closed = true;
-        }
-        if msg.report.is_none() && msg.content.trim_start().starts_with("RESULT") {
-            self.reported_children.insert(msg.from_tuic_session.clone());
-        } else {
-            self.reported_children.remove(&msg.from_tuic_session);
-        }
-        if msg.report.as_ref().map_or_else(
+        let mut obligation = self
+            .child_obligations
+            .entry(msg.from_tuic_session.clone())
+            .or_insert_with(|| {
+                crate::agent_health::Obligation::open(crate::agent_health::SPAWN_OBLIGATION)
+            });
+        obligation.unknown = false;
+        let blocked = msg.report.as_ref().map_or_else(
             || msg.content.trim_start().starts_with("BLOCKED"),
             |r| {
                 matches!(
@@ -3036,24 +3589,31 @@ impl AppState {
                         | crate::agent_report::ReportState::Waiting
                 )
             },
-        ) {
-            // A closed child keeps its `session_parent` entry until its reader
-            // publishes `exited` (#2788-4bd6), but it has a teardown record and no
-            // live session. A late BLOCKED must not start a hold that outlives it
-            // and is inherited by a reused id.
-            let closed = !self
+        );
+        // A late BLOCKED from a torn-down child must not hold a reused identity.
+        let closed = !self
+            .session_maps
+            .sessions
+            .contains_key(&msg.from_tuic_session)
+            && self
                 .session_maps
-                .sessions
-                .contains_key(&msg.from_tuic_session)
-                && self
-                    .session_maps
-                    .exit_reasons
-                    .contains_key(&msg.from_tuic_session);
-            if !closed {
-                self.blocked_children.insert(msg.from_tuic_session.clone());
-            }
-        } else {
-            self.blocked_children.remove(&msg.from_tuic_session);
+                .exit_reasons
+                .contains_key(&msg.from_tuic_session);
+        if blocked && !closed {
+            obligation.status = crate::agent_health::Owed::Blocked;
+        } else if msg
+            .report
+            .as_ref()
+            .is_none_or(|r| r.state != crate::agent_report::ReportState::Progress)
+            || matches!(obligation.status, Owed::Blocked | Owed::Reported)
+        {
+            // Any non-progress mail settles the task; only RESULT suppresses a stall nudge.
+            obligation.status =
+                if msg.report.is_none() && msg.content.trim_start().starts_with("RESULT") {
+                    Owed::Reported
+                } else {
+                    Owed::Settled
+                };
         }
     }
 
@@ -3067,7 +3627,25 @@ impl AppState {
 
     /// `push_agent_inbox` without touching BLOCKED holds, for replaying mail that
     /// was already seen once (identity handoff).
-    pub(crate) fn store_agent_inbox(&self, recipient: &str, mut msg: AgentMessage) -> u64 {
+    pub(crate) fn store_agent_inbox(&self, recipient: &str, msg: AgentMessage) -> u64 {
+        self.insert_agent_inbox(recipient, msg, true)
+    }
+
+    pub(crate) fn recover_workflow_inbox(
+        &self,
+        recipient: &str,
+        id: Option<&str>,
+    ) -> Result<(), String> {
+        for message in self
+            .mail_subscriptions
+            .workflow_messages(&self.data_dir, recipient, id)?
+        {
+            self.insert_agent_inbox(recipient, message, false);
+        }
+        Ok(())
+    }
+
+    fn insert_agent_inbox(&self, recipient: &str, mut msg: AgentMessage, append: bool) -> u64 {
         let gate_entry = self
             .active_agent_waiters
             .entry(recipient.to_string())
@@ -3079,6 +3657,9 @@ impl AppState {
             .map(|entry| *entry.value());
         let (evicted, stored_timestamp) = {
             let mut inbox = self.agent_inbox.entry(recipient.to_string()).or_default();
+            if !append && let Some(existing) = inbox.iter().find(|existing| existing.id == msg.id) {
+                return existing.timestamp;
+            }
             if let Some(last_timestamp) = inbox.back().map(|message| message.timestamp)
                 && msg.timestamp <= last_timestamp
             {
@@ -3108,8 +3689,10 @@ impl AppState {
                 })
             });
             let stored_timestamp = msg.timestamp;
-            self.mail_subscriptions
-                .append(&self.data_dir, recipient, &msg);
+            if append {
+                self.mail_subscriptions
+                    .append(&self.data_dir, recipient, &msg);
+            }
             inbox.push_back(msg);
             (evicted, stored_timestamp)
         };
@@ -3239,6 +3822,7 @@ impl AppState {
             .collect();
         finish.fresh_count = finish.messages.len();
         if observed {
+            self.note_workflow_read(tuic_session, observed_ids.into_iter());
             let read_through = finish
                 .messages
                 .iter()
@@ -3690,6 +4274,17 @@ impl AppState {
         self.acknowledge_agent_snapshot_locked(tuic_session, cursor, message_ids, true, &mut gate);
     }
 
+    fn note_workflow_read(&self, recipient: &str, ids: impl Iterator<Item = String>) {
+        let ids: Vec<_> = ids.filter(|id| id.starts_with("tuic-workflow-")).collect();
+        if !ids.is_empty()
+            && let Err(error) =
+                self.mail_subscriptions
+                    .acknowledge_workflow(&self.data_dir, recipient, &ids)
+        {
+            tracing::error!(source="agent_msg", %error, "Saving workflow read position failed");
+        }
+    }
+
     fn acknowledge_agent_snapshot_locked(
         &self,
         tuic_session: &str,
@@ -3698,6 +4293,7 @@ impl AppState {
         advance_legacy_cursor: bool,
         gate: &mut AgentDeliveryGate,
     ) {
+        self.note_workflow_read(tuic_session, message_ids.iter().cloned());
         // Publish the read position while holding the delivery gate. A sender
         // cannot see a full inbox between this observation and cursor advancement.
         if advance_legacy_cursor {
@@ -3885,6 +4481,41 @@ impl AppState {
             .count()
     }
 
+    /// Give the terminal the unread mail that nothing owns: it came while the recipient
+    /// had no terminal and could not be woken. A waiter takes such mail by itself.
+    pub(crate) fn claim_unannounced_mail(&self, recipient: &str) -> Vec<String> {
+        let read_through = self
+            .agent_read_cursor
+            .get(recipient)
+            .map_or(0, |cursor| *cursor);
+        let gate = self
+            .active_agent_waiters
+            .entry(recipient.to_string())
+            .or_default();
+        let mut gate = gate.lock();
+        if !gate.active_waiters.is_empty() {
+            return Vec::new();
+        }
+        let unread: Vec<String> = self
+            .agent_inbox
+            .get(recipient)
+            .map(|inbox| {
+                inbox
+                    .iter()
+                    .filter(|message| {
+                        message.timestamp > read_through && !gate.owners.contains_key(&message.id)
+                    })
+                    .map(|message| message.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in &unread {
+            gate.owners
+                .insert(id.clone(), AgentDeliveryOwner::TerminalPending);
+        }
+        unread
+    }
+
     /// A delayed generic notice is obsolete when the recipient has already read
     /// all its mail. Resolve the peer separately from the PTY key, just as inbox
     /// acknowledgement does when removing notices already parked in the queue.
@@ -3899,6 +4530,7 @@ impl AppState {
         self.agent_inbox.get(&recipient).is_none_or(|inbox| {
             inbox.iter().all(|message| {
                 gate.owners.get(&message.id) != Some(&AgentDeliveryOwner::TerminalPending)
+                    || !crate::agent_health::mail_is_current(self, message)
             })
         })
     }
@@ -3958,15 +4590,33 @@ impl AppState {
     ///
     /// - a durable suspended tab retains it until resume or explicit forget.
     ///
-    /// Retention is bounded by live sessions and retained tabs.
+    /// - an active durable bot can resume under the same identity without a PTY.
+    ///
+    /// Retention is bounded by live sessions, retained tabs and active bot records.
     pub(crate) fn peer_identity_is_reapable(&self, peer_id: &str) -> bool {
-        !self.hibernated_peers.contains(peer_id)
-            && self.live_pty_for_peer(peer_id).is_none()
-            && !self
+        if self.hibernated_peers.contains(peer_id)
+            || self.live_pty_for_peer(peer_id).is_some()
+            || self
                 .session_maps
                 .session_parent
                 .iter()
                 .any(|entry| entry.value() == peer_id)
+        {
+            return false;
+        }
+        let path = crate::db::path(crate::db::TUIC_DB);
+        if !path.exists() {
+            return true;
+        }
+        match crate::bots::get_at(&path, peer_id) {
+            Ok(bot) => bot.deleted_ms.is_some(),
+            Err(crate::bots::BotError::NotFound) => true,
+            // An unreadable bot store cannot prove this mailbox has no owner.
+            Err(error) => {
+                tracing::warn!(source="bots", %peer_id, error=?error, "Retaining peer while bot ownership is unavailable");
+                false
+            }
+        }
     }
 
     /// Record the PTY now backing a `$TUIC_SESSION`. Called at spawn.
@@ -4019,6 +4669,18 @@ impl AppState {
             gate.active_waiters.clear();
             gate.owners
                 .retain(|_, owner| *owner != AgentDeliveryOwner::Waiter);
+        }
+    }
+
+    /// Remove one message and its delivery owner, under the gate that insertions use.
+    pub(crate) fn withdraw_agent_mail(&self, recipient: &str, message_id: &str) {
+        let gate = self.active_agent_waiters.get(recipient);
+        let mut gate = gate.as_ref().map(|gate| gate.lock());
+        if let Some(mut inbox) = self.agent_inbox.get_mut(recipient) {
+            inbox.retain(|message| message.id != message_id);
+        }
+        if let Some(gate) = &mut gate {
+            gate.owners.remove(message_id);
         }
     }
 
@@ -4127,13 +4789,14 @@ impl AppState {
             .set_signal_sink(Arc::new(crate::github::gateway::StatusInvalidator::new(
                 &git_cache,
             )));
-        Self {
+        let state = Self {
             telegram_recent: Default::default(),
             workflow_runtime: Default::default(),
             automation_runtime: Default::default(),
             secrets: crate::secrets::SecretStore::default(),
             session_maps: SessionMaps::default(),
             open_markdown_tabs: Default::default(),
+            markdown_close_responses: Default::default(),
             data_dir,
             worktrees_dir,
             metrics: SessionMetrics::new(),
@@ -4160,6 +4823,7 @@ impl AppState {
             gateway,
             github: GitHubState::default(),
             server_shutdown: parking_lot::Mutex::new(None),
+            server_restart: Arc::new(tokio::sync::Mutex::new(())),
             ipc_started: std::sync::atomic::AtomicBool::new(false),
             session_token: parking_lot::RwLock::new(session_token),
             auth_rate_limits: DashMap::new(),
@@ -4197,10 +4861,9 @@ impl AppState {
             relay: RelayState::new(),
             peer_agents: DashMap::new(),
             keep_open_sessions: DashSet::new(),
+            spawned_agents: DashSet::new(),
             agent_capabilities: DashMap::new(),
             capability_denials_mailed: DashSet::new(),
-            blocked_children: DashSet::new(),
-            reported_children: DashSet::new(),
             child_obligations: DashMap::new(),
             agent_inbox: DashMap::new(),
             agent_inbox_evictions: DashMap::new(),
@@ -4249,7 +4912,9 @@ impl AppState {
             hot_repo_paths: parking_lot::RwLock::new(std::collections::HashSet::new()),
             #[cfg(test)]
             _test_data_dir: None,
-        }
+        };
+        crate::config::restore_saved_orchestrators(&state);
+        state
     }
 
     /// Wire event bus and MCP registry after construction.
@@ -5146,7 +5811,9 @@ impl AppState {
         };
         crate::codex_binding::validate_snapshot(self, session_id, &mut state);
         crate::agent_hook_payload::apply(&mut state);
+        state.phone_choice_prompt = crate::agent_hook_payload::phone_choice_prompt(&state);
         crate::agent_question::enrich(self, session_id, &mut state);
+        state.question_takes_text = state.dialog_takes_text();
         state.queued_commands = crate::pty::queued_command_count(self, session_id) as u32;
         state.shell_state = self
             .session_maps
@@ -5192,7 +5859,8 @@ impl AppState {
         let completion_settled = !(native_authority
             && state.shell_state.as_deref() == Some("busy"))
             && (state.suggested_actions.is_some() || completion_declared);
-        // Descendants remain stored for suspend safety, not native turn state.
+        // Descendants never reopen a native turn: they are published as
+        // `background_work`, not as agent state.
         let ego_turn_idle = state.agent_type.as_deref() == Some("ego")
             && state.shell_state.as_deref() == Some("idle");
         // ego's turn ended but it still owns a subagent or background exec:
@@ -5204,7 +5872,10 @@ impl AppState {
             || (!native_authority
                 && !ego_turn_idle
                 && (state.has_pending_background_probe() || state.background_work));
-        if native_authority {
+        // ego names its owned work in its frames. For any other hooked agent the
+        // process probe is the only evidence: hiding it here let the idle limit
+        // close a child that waited on its own background shell job (#3783-f7a5).
+        if native_authority && state.agent_type.as_deref() == Some("ego") {
             state.background_work = ego_owned_work;
         }
         // A current-turn completion marker is stronger than a stale BUSY atom
@@ -5215,6 +5886,7 @@ impl AppState {
         if completion_settled && !background_work {
             state.shell_state = Some("idle".to_string());
         }
+        state.publish_declared_question();
         state.agent_state = if state.agent_type.is_none() {
             None
         } else if !native_authority && state.foreground_input_blocked {
@@ -5236,6 +5908,12 @@ impl AppState {
         } else {
             Some("starting".to_string())
         };
+        // A quiet screen before the first turn is not the end of a turn.
+        if matches!(state.agent_state.as_deref(), Some("idle" | "completed"))
+            && crate::pty::first_turn::pending(self, session_id)
+        {
+            state.agent_state = Some("starting".to_string());
+        }
         state.stalled = state.agent_state.as_deref() == Some("working")
             && self.agent_reports.health.lock().stalled(
                 session_id,
@@ -5271,46 +5949,7 @@ impl AppState {
                         }
                         let _ = state.event_bus.send(AppEvent::AcpNotice(notice.clone()));
                         crate::boss_attention::changed(&state);
-                        if notice.kind == crate::acp::AcpNoticeKind::InteractionPending {
-                            let pending = state
-                                .acp
-                                .pending_interactions(notice.connection_id)
-                                .await
-                                .ok()
-                                .and_then(|interactions| {
-                                    interactions.into_iter().find(|interaction| {
-                                        Some(interaction.request_id()) == notice.request_id
-                                            && Some(interaction.session_id())
-                                                == notice.session_id.as_ref()
-                                    })
-                                })
-                                .and_then(|interaction| {
-                                    let snapshot = state.acp.snapshot(notice.connection_id).ok()?;
-                                    let attachment =
-                                        snapshot.attachments.into_iter().find(|attachment| {
-                                            attachment.session_id == *interaction.session_id()
-                                                && (attachment
-                                                    .pending_permission_ids
-                                                    .contains(&interaction.request_id())
-                                                    || attachment
-                                                        .pending_elicitation_ids
-                                                        .contains(&interaction.request_id()))
-                                        })?;
-                                    Some((
-                                        interaction.request_id(),
-                                        attachment.cwd.to_str()?.to_owned(),
-                                    ))
-                                });
-                            if let Some((url, body)) = Self::mobile_push_for_acp_notice(
-                                &state,
-                                &notice,
-                                pending
-                                    .as_ref()
-                                    .map(|(request_id, repo)| (*request_id, repo.as_str())),
-                            ) {
-                                Self::send_mobile_push_url(&state, url, &body);
-                            }
-                        } else if notice.kind == crate::acp::AcpNoticeKind::Card {
+                        if notice.kind == crate::acp::AcpNoticeKind::Card {
                             let repo = state
                                 .acp
                                 .snapshot(notice.connection_id)
@@ -5340,21 +5979,6 @@ impl AppState {
             }
         });
         task.abort_handle()
-    }
-
-    fn mobile_push_for_acp_notice(
-        state: &Arc<AppState>,
-        notice: &crate::acp::AcpNotice,
-        pending: Option<(crate::acp::AcpHostRequestId, &str)>,
-    ) -> Option<(String, String)> {
-        if notice.kind != crate::acp::AcpNoticeKind::InteractionPending
-            || notice.request_id.is_none()
-            || notice.request_id != pending.map(|(request_id, _)| request_id)
-        {
-            return None;
-        }
-        let (_, repo) = pending?;
-        Self::mobile_push_for_acp_session(state, notice, repo)
     }
 
     /// Questions and ego cards spend the same conversation budget.
@@ -5443,7 +6067,7 @@ impl AppState {
                     }
                     event = state_rx.recv() => match event {
                         Some(queued) => {
-                            Self::apply_session_state_event(&state, &queued.event, queued.parented);
+                            Self::apply_session_state_event(&state, &queued.event);
                             Self::publish_session_state_change(&state, &queued.event, &mut published, queued.parented);
                             if let Some(session_id) = queued.event.pty_session_id() {
                                 Self::track_unnamed_wait(&mut unnamed, &published, session_id);
@@ -5675,6 +6299,16 @@ impl AppState {
                 hook();
             }
         });
+        // Request identity can change while rendered state stays equal (the
+        // same question text in a new native request). Deduplicate by request,
+        // not by the frontend snapshot's display equality.
+        if current.awaiting_input && current.question_card.is_some() {
+            let peer = crate::mcp_http::session::live_tuic_sessions_by_pty(state)
+                .get(session_id)
+                .cloned()
+                .unwrap_or_else(|| session_id.into());
+            crate::agent_health::report_question(state, &peer, session_id, &current);
+        }
         if published.get(session_id).map(Arc::as_ref) == Some(&current) {
             return;
         }
@@ -5698,23 +6332,18 @@ impl AppState {
     }
 
     fn event_is_parented(&self, event: &AppEvent) -> bool {
-        event.pty_session_id().is_some_and(|id| {
-            self.session_maps
-                .session_parent
-                .get(id)
-                .is_some_and(|parent| {
-                    !crate::mcp_http::mcp_transport::is_pending_parent(parent.value())
-                })
-        })
+        event.pty_session_id().is_some_and(|id| self.has_parent(id))
     }
 
-    /// Use the host preference at consumption time, but the event's spawn ancestry.
-    fn session_push_ready(state: &AppState, parented: bool) -> bool {
-        let push_enabled = Self::mobile_push_ready(state);
-        push_enabled
-            && (!parented
-                || !crate::config::load_notification_config_in(&state.data_dir)
-                    .silence_remote_completions)
+    /// True when a known session owns this child. The placeholder of a caller
+    /// that has not registered is not a parent: a child cannot address it.
+    pub(crate) fn has_parent(&self, session_id: &str) -> bool {
+        self.session_maps
+            .session_parent
+            .get(session_id)
+            .is_some_and(|parent| {
+                !crate::mcp_http::mcp_transport::is_pending_parent(parent.value())
+            })
     }
 
     /// Send a push with a readable label while retaining the PTY navigation id.
@@ -5778,11 +6407,10 @@ impl AppState {
 
     /// Apply a single event to the session state accumulator.
     fn apply_event_to_session_state(state: &Arc<AppState>, event: &AppEvent) {
-        let parented = state.event_is_parented(event);
-        Self::apply_session_state_event(state, event, parented);
+        Self::apply_session_state_event(state, event);
     }
 
-    fn apply_session_state_event(state: &Arc<AppState>, event: &AppEvent, parented: bool) {
+    fn apply_session_state_event(state: &Arc<AppState>, event: &AppEvent) {
         // #744-138c: awaiting-evidence side effect on the session's
         // SilenceState, applied outside the session_states entry lock (see
         // the PtyParsed arm below) to preserve the SilenceState → SessionState
@@ -5851,17 +6479,17 @@ impl AppState {
             }
             AppEvent::PtyParsed { session_id, parsed } => {
                 let event_type = parsed.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                // The exit path emits PtyParsed after SessionClosed removed the row;
-                // creating one here would leave a ghost nothing reaps (review #100).
-                if state.session_maps.pending_exits.contains(session_id)
-                    && !state.session_maps.session_states.contains_key(session_id)
+                // Close records its reason before EOF sets pending_exits. Neither
+                // path may recreate a row already removed by SessionClosed.
+                if !state.session_maps.session_states.contains_key(session_id)
+                    && (state.session_maps.pending_exits.contains(session_id)
+                        || state.session_maps.exit_reasons.contains_key(session_id))
                 {
                     return;
                 }
                 let event_turn_epoch = parsed.get("_turn_epoch").and_then(|v| v.as_u64());
 
                 // Collect push notification data outside the DashMap lock
-                let mut push_data: Option<(String, String)> = None;
                 // Wait metadata for a session that just parked, routed to the
                 // spawning orchestrator's inbox outside the lock below.
                 let mut parked_wait: Option<(String, bool, &'static str, Option<String>)> = None;
@@ -5888,7 +6516,18 @@ impl AppState {
                 // a low-confidence question. The generic rank gate reproduces
                 // this: a confident (`Protocol`-rank) verdict rejects a
                 // heuristic (`Screen`-rank) one, same-or-higher rank updates.
-                let question_admitted = (event_type == "question" && epoch_matches).then(|| {
+                let declares_question = event_type == "question"
+                    && parsed.get("source").and_then(|v| v.as_str()) == Some("progress-blocked");
+                // The startup watcher sends this wait with the full text of the screen.
+                let startup_text_follows = event_type == "choice-prompt"
+                    && state
+                        .managed_first_run
+                        .get(session_id)
+                        .is_some_and(|managed| managed.asked_at.is_some());
+                let question_admitted = (event_type == "question"
+                    && !declares_question
+                    && epoch_matches)
+                    .then(|| {
                     let unnamed = parsed.get("prompt_text").and_then(|value| value.as_str())
                         .is_none_or(|text| text.trim().is_empty());
                     if unnamed && state.session_maps.session_states.get(session_id).is_some_and(|session| {
@@ -5902,16 +6541,7 @@ impl AppState {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let (rank, source) = if new_confident {
-                        // Kept apart so `progress-superseded` can tell a
-                        // blocked report from a dialog it must never clear.
-                        let source = if parsed.get("source").and_then(|v| v.as_str())
-                            == Some("progress-blocked")
-                        {
-                            "progress-blocked"
-                        } else {
-                            "question-confident"
-                        };
-                        (crate::pty::EvidenceRank::Protocol, source)
+                        (crate::pty::EvidenceRank::Protocol, "question-confident")
                     } else {
                         (crate::pty::EvidenceRank::Screen, "question-heuristic")
                     };
@@ -5920,29 +6550,10 @@ impl AppState {
                         .silence_states
                         .get(session_id)
                         .map(|sl| {
-                            let mut silence = sl.lock();
-                            // Progress is a conversational wait, not ownership of
-                            // native dialog controls. A late report must not
-                            // relabel a live approval as a queued-answer target.
-                            if source == "progress-blocked"
-                                && silence.awaiting_rank() == Some(crate::pty::EvidenceRank::Protocol)
-                                && silence.awaiting_source() != Some("progress-blocked")
-                            {
-                                return false;
-                            }
-                            silence.record_awaiting(rank, source)
+                            sl.lock().record_awaiting(rank, source)
                         })
                         .unwrap_or(true)
                 });
-                let push_ready = matches!(event_type, "question" | "choice-prompt") && Self::session_push_ready(state, parented);
-                let window_focused = state
-                    .desktop_window_focused
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let desktop_away = matches!(event_type, "question" | "choice-prompt")
-                    && mobile_push_away(
-                        window_focused,
-                        if window_focused { hid_idle_seconds() } else { None },
-                    );
                 // "status-line" and "question-cleared" only clear a non-confident
                 // awaiting verdict — the old `!question_confident` sticky guard,
                 // read off the same ranked evidence instead of a raw bool.
@@ -5954,15 +6565,6 @@ impl AppState {
                         .is_some_and(|sl| {
                             sl.lock().awaiting_rank() == Some(crate::pty::EvidenceRank::Protocol)
                         });
-                // A later progress entry from the same PTY retracts only the
-                // badge a `progress blocked` raised; a dialog, a choice prompt
-                // or any other confident question records another source.
-                let awaiting_from_progress = event_type == "progress-superseded"
-                    && state
-                        .session_maps
-                        .silence_states
-                        .get(session_id)
-                        .is_some_and(|sl| sl.lock().awaiting_source() == Some("progress-blocked"));
                 // Applied to the session's SilenceState AFTER `s` (below) is
                 // dropped, for the same lock-order reason.
                 let mut awaiting_evidence_op: Option<AwaitingEvidenceOp> = None;
@@ -5992,8 +6594,13 @@ impl AppState {
                 }
                 match event_type {
                     "provider-recovery" => {
-                        let recovery = parsed.get("recovery").filter(|v| !v.is_null())
+                        let mut recovery: Option<crate::output_parser::ProviderRecovery> = parsed.get("recovery").filter(|v| !v.is_null())
                             .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        if let Some(current) = recovery.as_mut()
+                            && current.cause.is_none()
+                        {
+                            current.cause = s.provider_recovery.as_ref().and_then(|previous| previous.cause.clone());
+                        }
                         if s.provider_recovery != recovery {
                             if s.provider_recovery.is_none() || recovery.is_none() {
                                 recovery_notice = Some(serde_json::json!({
@@ -6017,13 +6624,38 @@ impl AppState {
                             .and_then(|v| v.as_str())
                             .map(str::to_owned);
                     }
+                    // Its own fact, not a wait of the screen: see `declared_question`.
+                    "question" if declares_question && epoch_matches => {
+                        let text = parsed
+                            .get("prompt_text")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        if !s.awaiting_input && s.declared_question.is_none() {
+                            parked_wait = Some((text.clone(), true, "question", None));
+                        }
+                        s.unread_submit_at = None;
+                        s.declared_question = Some(DeclaredQuestion {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            progress_id: parsed.get("progress_id").and_then(|value| value.as_i64()),
+                            question: parsed.get("question").cloned().and_then(|value| serde_json::from_value(value).ok()),
+                            text,
+                            turn_epoch: s.turn_epoch,
+                        });
+                    }
                     "question" if epoch_matches => {
                         let new_confident = parsed
                             .get("confident")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         if question_admitted == Some(true) {
-                            let was_awaiting = s.awaiting_input;
+                            // A guess from the screen adds nothing to a declared question.
+                            let was_awaiting = s.awaiting_input
+                                || (!new_confident && s.declared_question.is_some());
+                            // The plugin of OpenCode reports a permission a moment before
+                            // its dialog is painted: the parent needs the text too.
+                            let had_no_text = s.agent_type.as_deref() == Some("opencode")
+                                && s.question_text.as_deref().is_some_and(str::is_empty);
                             let previous_kind = s.startup_dialog.as_ref()
                                 .filter(|dialog| s.question_text.as_deref() == Some(dialog.text.as_str()))
                                 .map(|dialog| dialog.kind.clone());
@@ -6052,6 +6684,8 @@ impl AppState {
                             // transition into a wait must reach its orchestrator;
                             // otherwise plan/skill pickers park invisibly.
                             if !was_awaiting
+                                || (had_no_text
+                                    && s.question_text.as_deref().is_some_and(|text| !text.is_empty()))
                                 || (s.startup_dialog.as_ref().is_some_and(|dialog|
                                     Some(dialog.kind.as_str()) != previous_kind.as_deref()))
                             {
@@ -6063,19 +6697,6 @@ impl AppState {
                                 ));
                             }
 
-                            // Rate limit: skip if last push for this session was < 30s ago
-                            let eligible = push_ready
-                                && desktop_away
-                                && s.question_text.as_deref().is_some_and(|text| !text.trim().is_empty());
-                            let should_push = crate::push::reserve_push_slot(
-                                &mut s.last_push_ms,
-                                now_ms,
-                                eligible,
-                            );
-                            if should_push {
-                                let prompt = s.question_text.clone().unwrap_or_default();
-                                push_data = Some((session_id.clone(), prompt));
-                            }
                         }
                     }
                     "question-cleared" if epoch_matches => {
@@ -6091,6 +6712,12 @@ impl AppState {
                         }
                     }
                     "protocol-question-cleared" if epoch_matches => {
+                        if matches!(
+                            parsed.get("source").and_then(|v| v.as_str()),
+                            Some("agent-exit" | "process-exit")
+                        ) {
+                            s.declared_question = None;
+                        }
                         let expected = parsed
                             .get("expected_question_text")
                             .and_then(|value| value.as_str());
@@ -6103,13 +6730,13 @@ impl AppState {
                             awaiting_evidence_op = Some(AwaitingEvidenceOp::Clear);
                         }
                     }
-                    "progress-superseded" if awaiting_from_progress => {
-                        s.awaiting_input = false;
-                        s.question_text = None;
-                        s.startup_dialog = None;
-                        s.question_confident = false;
-                        awaiting_evidence_op = Some(AwaitingEvidenceOp::Clear);
-                    }
+                    "progress-superseded" => {
+                        if parsed.get("question_id").and_then(|value| value.as_str()).is_none_or(|id| {
+                            s.declared_question.as_ref().is_some_and(|question| question.id == id)
+                        }) {
+                            s.declared_question = None;
+                        }
+                    },
                     "user-input" => {
                         // User responded — agent will start working
                         s.awaiting_input = false;
@@ -6228,24 +6855,21 @@ impl AppState {
                         // Deserialize from the borrowed payload: `from_value`
                         // wants it owned, which would deep-clone the very tree the
                         // Arc exists to stop copying.
+                        if s.choice_prompt.is_none() {
+                            s.choice_prompt_epoch += 1;
+                        }
                         s.choice_prompt = <crate::output_parser::ChoicePromptPayload
                             as serde::Deserialize>::deserialize(&**parsed)
                         .ok();
+                        s.name_choice_dialog();
                         s.awaiting_input = true;
                         if let Some(title) = s.choice_prompt.as_ref().map(|choice| choice.title.clone()) {
                             s.question_text = Some(title.clone());
                             s.startup_dialog = None;
                             s.question_confident = true;
-                            if crate::push::reserve_push_slot(
-                                &mut s.last_push_ms,
-                                now_ms,
-                                push_ready && desktop_away && !title.trim().is_empty(),
-                            ) {
-                                push_data = Some((session_id.clone(), title));
-                            }
                         }
                         awaiting_evidence_op = Some(AwaitingEvidenceOp::RecordChoicePrompt);
-                        if !was_awaiting {
+                        if !was_awaiting && !startup_text_follows {
                             parked_wait = Some((
                                 parsed
                                     .get("title")
@@ -6349,10 +6973,7 @@ impl AppState {
                     crate::pty::push_state_change_to_parent(state, session_id, notice);
                 }
 
-                // Spawn push notification outside the DashMap lock
-                if let Some((sid, prompt)) = push_data {
-                    Self::send_mobile_push(state, &sid, &prompt);
-                }
+
             }
             AppEvent::PtyExit { session_id } => {
                 if let Some(mut session) = state.session_maps.session_states.get_mut(session_id) {
@@ -6360,18 +6981,15 @@ impl AppState {
                     session.native_children.clear();
                     session.native_turn_outcome = None;
                     session.agent_error = false;
+                    session.agent_error_transient = false;
                 }
                 crate::codex_binding::revoke(state, session_id);
-                {
-                    let mut entry = state
-                        .session_maps
-                        .session_states
-                        .entry(session_id.clone())
-                        .or_default();
+                if let Some(mut entry) = state.session_maps.session_states.get_mut(session_id) {
                     entry.awaiting_input = false;
                     entry.question_text = None;
                     entry.startup_dialog = None;
                     entry.question_confident = false;
+                    entry.declared_question = None;
                     entry.wait_request = None;
                     entry.wait_card = None;
                     entry.current_tool = None;
@@ -6409,6 +7027,7 @@ impl AppState {
             | AppEvent::WorktreeRemoved { .. }
             | AppEvent::PeerRegistered { .. }
             | AppEvent::PeerUnregistered { .. }
+            | AppEvent::OpenMarkdownTabCloseRequested(_)
             | AppEvent::UiTab { .. }
             | AppEvent::GitHubPrUpdate { .. }
             | AppEvent::GitHubTransition { .. }
@@ -6505,20 +7124,6 @@ pub(crate) struct PtyConfig {
     /// malformed or taken value is ignored. See `AppState::assign_term_alias`.
     #[serde(default)]
     pub(crate) alias: Option<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct AgentConfig {
-    #[serde(flatten)]
-    pub(crate) handoff: crate::bots::handoff::Handoff,
-    pub(crate) prompt: String,
-    pub(crate) cwd: Option<String>,
-    pub(crate) model: Option<String>,
-    pub(crate) print_mode: bool,
-    pub(crate) output_format: Option<String>,
-    pub(crate) agent_type: Option<String>,
-    pub(crate) binary_path: Option<String>,
-    pub(crate) args: Option<Vec<String>>,
 }
 
 /// Test helper: construct a minimal `AppState` for unit tests in other modules.
@@ -6785,6 +7390,7 @@ mod tests {
                     urgency: "urgent".into(),
                     origin_repo_path: origin.clone(),
                     origin_session_id: origin.as_ref().map(|_| "terminal-1".into()),
+                    question_id: origin.as_ref().map(|_| "declared:terminal-1:4".into()),
                 },
             );
             let event = bus.try_recv().expect("one toast on the bus");
@@ -6805,6 +7411,7 @@ mod tests {
                         "urgency": "urgent",
                         "origin_repo_path": origin,
                         "origin_session_id": origin.as_ref().map(|_| "terminal-1"),
+                        "question_id": origin.as_ref().map(|_| "declared:terminal-1:4"),
                     }
                 })
             );
@@ -8723,7 +9330,7 @@ mod tests {
             .get(session_id)
             .expect("test session")
             .lock()
-            .set_display_name(Some("reviewer".to_string()), true);
+            .set_display_name(Some("reviewer".to_string()), true, false);
         let alias = state.assign_term_alias(session_id, None);
 
         for reference in [
@@ -8761,7 +9368,7 @@ mod tests {
                 .get(session_id)
                 .expect("test session")
                 .lock()
-                .set_display_name(Some("reviewer".to_string()), true);
+                .set_display_name(Some("reviewer".to_string()), true, false);
         }
 
         let error = state
@@ -9015,7 +9622,7 @@ mod tests {
             .get("pty-display")
             .unwrap()
             .lock()
-            .set_display_name(Some("build".to_string()), true);
+            .set_display_name(Some("build".to_string()), true, false);
         insert_named_peer(&state, "display-uuid", "worker", 1);
         insert_named_peer(&state, "squatter-uuid", "build", 2);
 
@@ -10372,381 +10979,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_acp_question_alerts_the_chat_once_while_desktop_is_away() {
-        let state = fresh_state();
-        let (private, _) = crate::push::generate_vapid_keys().unwrap();
-        {
-            let mut config = state.config.write();
-            config.services.push.enabled = true;
-            config.services.push.vapid_private_key = private;
-        }
-        state.push_store.upsert(crate::push::PushSubscription {
-            endpoint: "https://fcm.googleapis.com/fcm/send/example".to_string(),
-            keys: crate::push::PushSubscriptionKeys {
-                p256dh: "unused".to_string(),
-                auth: "unused".to_string(),
-            },
-            created_at: chrono::Utc::now(),
-        });
-        state
-            .desktop_window_focused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let request_id = crate::acp::AcpHostRequestId::new();
-        let notice = crate::acp::AcpNotice {
-            connection_id: crate::acp::AcpConnectionId::new(),
-            generation: 1,
-            session_id: Some(crate::acp::schema::SessionId::new("conversation-1")),
-            request_id: Some(request_id),
-            sequence: 7,
-            kind: crate::acp::AcpNoticeKind::InteractionPending,
-        };
-
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(&state, &notice, Some((request_id, "/repo"))),
-            Some((
-                format!("/mobile?repo=%2Frepo&session=conversation-1&request={request_id}"),
-                "AI Chat: response needed".to_string()
-            ))
-        );
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(&state, &notice, Some((request_id, "/repo"))),
-            None,
-            "a repeated notice must not alert within 30 seconds"
-        );
-        let mut other_conversation = notice.clone();
-        other_conversation.session_id = Some(crate::acp::schema::SessionId::new("conversation-2"));
-        assert!(
-            AppState::mobile_push_for_acp_notice(
-                &state,
-                &other_conversation,
-                Some((request_id, "/repo"))
-            )
-            .is_some(),
-            "one conversation must not spend another's push budget"
-        );
-        let mut special_conversation = notice.clone();
-        special_conversation.session_id =
-            Some(crate::acp::schema::SessionId::new("conversation-special"));
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(
-                &state,
-                &special_conversation,
-                Some((request_id, "/repo/a & b")),
-            ),
-            Some((
-                format!(
-                    "/mobile?repo=%2Frepo%2Fa+%26+b&session=conversation-special&request={request_id}"
-                ),
-                "AI Chat: response needed".to_string(),
-            )),
-            "repository paths must stay inside the deep-link query value"
-        );
-        let mut card = notice.clone();
-        card.kind = crate::acp::AcpNoticeKind::Card;
-        card.request_id = None;
-        assert_eq!(
-            AppState::mobile_push_for_acp_session(&state, &card, "/repo"),
-            None,
-            "a card must not bypass the question's 30-second conversation budget"
-        );
-        card.session_id = Some(crate::acp::schema::SessionId::new("card-only"));
-        assert_eq!(
-            AppState::mobile_push_for_acp_session(&state, &card, "/repo"),
-            Some((
-                "/mobile?repo=%2Frepo&session=card-only".to_string(),
-                "AI Chat: new notice".to_string()
-            ))
-        );
-        assert_eq!(
-            AppState::mobile_push_for_acp_session(&state, &card, "/repo"),
-            None,
-            "repeated cards must not flood the phone"
-        );
-        let first_card = state
-            .acp_push_last_ms
-            .get("card-only")
-            .unwrap()
-            .value()
-            .unwrap();
-        *state.acp_push_last_ms.get_mut("card-only").unwrap() =
-            Some(first_card.saturating_sub(31_000));
-        assert!(AppState::mobile_push_for_acp_session(&state, &card, "/repo").is_some());
-        let key = "conversation-1";
-        let first = state.acp_push_last_ms.get(key).unwrap().value().unwrap();
-        *state.acp_push_last_ms.get_mut(key).unwrap() = Some(first.saturating_sub(31_000));
-        assert!(
-            AppState::mobile_push_for_acp_notice(&state, &notice, Some((request_id, "/repo")))
-                .is_some()
-        );
-        state.acp_push_last_ms.remove(key);
-        let winners = std::thread::scope(|scope| {
-            let calls: Vec<_> = (0..16)
-                .map(|_| {
-                    scope.spawn(|| {
-                        AppState::mobile_push_for_acp_notice(
-                            &state,
-                            &notice,
-                            Some((request_id, "/repo")),
-                        )
-                    })
-                })
-                .collect();
-            calls
-                .into_iter()
-                .map(|call| call.join().unwrap().is_some())
-                .filter(|sent| *sent)
-                .count()
-        });
-        assert_eq!(
-            winners, 1,
-            "concurrent notices may spend one slot only once"
-        );
-    }
-
-    #[test]
-    fn answered_or_unrelated_acp_notice_cannot_alert_the_phone() {
-        let state = fresh_state();
-        let (private, _) = crate::push::generate_vapid_keys().unwrap();
-        {
-            let mut config = state.config.write();
-            config.services.push.enabled = true;
-            config.services.push.vapid_private_key = private;
-        }
-        state.push_store.upsert(crate::push::PushSubscription {
-            endpoint: "https://fcm.googleapis.com/fcm/send/example".to_string(),
-            keys: crate::push::PushSubscriptionKeys {
-                p256dh: "unused".to_string(),
-                auth: "unused".to_string(),
-            },
-            created_at: chrono::Utc::now(),
-        });
-        state
-            .desktop_window_focused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let request_id = crate::acp::AcpHostRequestId::new();
-        let mut notice = crate::acp::AcpNotice {
-            connection_id: crate::acp::AcpConnectionId::new(),
-            generation: 1,
-            session_id: Some(crate::acp::schema::SessionId::new("conversation-1")),
-            request_id: Some(request_id),
-            sequence: 7,
-            kind: crate::acp::AcpNoticeKind::InteractionPending,
-        };
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(&state, &notice, None),
-            None
-        );
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(
-                &state,
-                &notice,
-                Some((crate::acp::AcpHostRequestId::new(), "/repo"))
-            ),
-            None
-        );
-        notice.kind = crate::acp::AcpNoticeKind::Ready;
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(&state, &notice, Some((request_id, "/repo"))),
-            None
-        );
-        notice.kind = crate::acp::AcpNoticeKind::InteractionSettled;
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(&state, &notice, Some((request_id, "/repo"))),
-            None
-        );
-        state
-            .push_store
-            .remove("https://fcm.googleapis.com/fcm/send/example");
-        notice.kind = crate::acp::AcpNoticeKind::InteractionPending;
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(&state, &notice, Some((request_id, "/repo"))),
-            None,
-            "no subscribed phone must leave the budget free"
-        );
-        state.push_store.upsert(crate::push::PushSubscription {
-            endpoint: "https://fcm.googleapis.com/fcm/send/example".to_string(),
-            keys: crate::push::PushSubscriptionKeys {
-                p256dh: "unused".to_string(),
-                auth: "unused".to_string(),
-            },
-            created_at: chrono::Utc::now(),
-        });
-        state.config.write().services.push.enabled = false;
-        assert_eq!(
-            AppState::mobile_push_for_acp_notice(&state, &notice, Some((request_id, "/repo"))),
-            None,
-            "disabled push must not alert or spend a slot"
-        );
-        assert!(state.acp_push_last_ms.get("conversation-1").is_none());
-    }
-
-    #[tokio::test]
-    async fn live_acp_permission_reaches_one_subscribed_push_service() {
-        use base64ct::Encoding;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/push", listener.local_addr().unwrap());
-        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
-        let service = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                axum::Router::new().route(
-                    "/push",
-                    axum::routing::post(move || {
-                        let accepted_tx = accepted_tx.clone();
-                        async move {
-                            accepted_tx.send(()).unwrap();
-                            axum::http::StatusCode::CREATED
-                        }
-                    }),
-                ),
-            )
-            .await
-        });
-
-        let state = fresh_state();
-        let (private, public) = crate::push::generate_vapid_keys().unwrap();
-        {
-            let mut config = state.config.write();
-            config.services.push.enabled = true;
-            config.services.push.vapid_private_key = private;
-            config.services.push.vapid_public_key = public;
-            // The loopback mock stands in for an owner-added push provider.
-            config.services.push.added_providers = vec!["127.0.0.1".into()];
-        }
-        let client_key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-        state.push_store.upsert(crate::push::PushSubscription {
-            endpoint,
-            keys: crate::push::PushSubscriptionKeys {
-                p256dh: base64ct::Base64UrlUnpadded::encode_string(
-                    client_key
-                        .verifying_key()
-                        .to_encoded_point(false)
-                        .as_bytes(),
-                ),
-                auth: base64ct::Base64UrlUnpadded::encode_string(&[7u8; 16]),
-            },
-            created_at: chrono::Utc::now(),
-        });
-        state
-            .desktop_window_focused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let pump = AppState::spawn_acp_notice_pump(state.clone());
-
-        let root = tempfile::Builder::new()
-            .prefix("acp-push-")
-            .tempdir_in(crate::test_support::test_temp_root())
-            .unwrap();
-        for (source, target) in [
-            ("permission-turn.jsonl", "scenario.jsonl"),
-            (
-                "ego-0.4.23-v2-initialize.json",
-                "ego-0.4.23-v2-initialize.json",
-            ),
-        ] {
-            std::fs::copy(
-                format!("tests/fixtures/acp/{source}"),
-                root.path().join(target),
-            )
-            .unwrap();
-        }
-        // The nextest `fixture-bins-unix`/`-windows` setup scripts
-        // (`.config/nextest.toml`) build this [[bin]] once before the run
-        // starts; `cargo nextest run --lib` never builds it on its own.
-        let executable = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(format!(
-                "tuic-acp-fixture-agent{}",
-                std::env::consts::EXE_SUFFIX
-            ));
-        assert!(
-            executable.is_file(),
-            "fixture agent missing: {}",
-            executable.display()
-        );
-        let connection = state
-            .acp
-            .connect(
-                &crate::acp::EgoAcpConfig {
-                    executable,
-                    profile: String::new(),
-                    master_prompt: String::new(),
-                    ai_chat: false,
-                },
-                crate::acp::AcpConnectRequest {
-                    root: root.path().to_path_buf(),
-                    env: None,
-                },
-            )
-            .await
-            .unwrap();
-        let session = state
-            .acp
-            .new_session(
-                connection.connection_id,
-                crate::acp::AcpSessionAuthority {
-                    cwd: root.path().to_path_buf(),
-                    additional_directories: Vec::new(),
-                    mcp_servers: Vec::new(),
-                },
-            )
-            .await
-            .unwrap();
-        state
-            .acp
-            .prompt(
-                connection.connection_id,
-                session.session_id.clone(),
-                vec![crate::acp::schema::ContentBlock::Text(
-                    crate::acp::schema::TextContent::new("hello"),
-                )],
-            )
-            .await
-            .unwrap();
-
-        tokio::time::timeout(std::time::Duration::from_secs(60), accepted_rx.recv())
-            .await
-            .expect("pending ACP permission did not reach push service")
-            .expect("push service stopped");
-        let pending = state
-            .acp
-            .pending_interactions(connection.connection_id)
-            .await
-            .unwrap();
-        let request_id = pending[0].request_id();
-        state
-            .acp
-            .respond_permission(
-                connection.connection_id,
-                request_id,
-                crate::acp::schema::RequestPermissionOutcome::Selected(
-                    crate::acp::schema::SelectedPermissionOutcome::new(
-                        crate::acp::schema::PermissionOptionId::new("allow-once"),
-                    ),
-                ),
-            )
-            .await
-            .unwrap();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), accepted_rx.recv())
-                .await
-                .is_err(),
-            "settling a permission must not send another push"
-        );
-        state
-            .acp
-            .disconnect(connection.connection_id)
-            .await
-            .unwrap();
-        pump.abort();
-        service.abort();
-    }
-
-    #[test]
     fn test_session_state_intent_sets_agent_intent() {
         let state = fresh_state();
         let event = make_parsed(
@@ -11177,341 +11409,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_question_without_a_phone_subscription_does_not_consume_the_away_push_budget() {
-        let state = fresh_state();
-        let (private, public) = crate::push::generate_vapid_keys().unwrap();
-        {
-            let mut config = state.config.write();
-            config.services.push.enabled = true;
-            config.services.push.vapid_private_key = private;
-            config.services.push.vapid_public_key = public;
-        }
-        let question = make_parsed(
-            "question",
-            serde_json::json!({ "prompt_text": "Should I deploy now?", "confident": true }),
-        );
-        let at_desk = apply(&state, &question);
-        assert!(
-            at_desk.last_push_ms.is_none(),
-            "a question without a subscribed phone must not spend the 30-second limit"
-        );
-
-        state.push_store.upsert(crate::push::PushSubscription {
-            endpoint: "https://fcm.googleapis.com/fcm/send/example".to_string(),
-            keys: crate::push::PushSubscriptionKeys {
-                p256dh: "unused".to_string(),
-                auth: "unused".to_string(),
-            },
-            created_at: chrono::Utc::now(),
-        });
-        state
-            .desktop_window_focused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let away = apply(&state, &question);
-        assert!(
-            away.last_push_ms.is_some(),
-            "the same question can alert once Boss leaves"
-        );
-
-        let first = away.last_push_ms.unwrap();
-        let recent = first.saturating_sub(1_000);
-        state
-            .session_maps
-            .session_states
-            .get_mut("s1")
-            .unwrap()
-            .last_push_ms = Some(recent);
-        let rate_limited = apply(&state, &question);
-        assert_eq!(
-            rate_limited.last_push_ms,
-            Some(recent),
-            "a repeated question within 30 seconds must not alert twice"
-        );
-
-        let old = first.saturating_sub(31_000);
-        state
-            .session_maps
-            .session_states
-            .get_mut("s1")
-            .unwrap()
-            .last_push_ms = Some(old);
-        let eligible = apply(&state, &question);
-        assert!(
-            eligible.last_push_ms.unwrap() > old,
-            "an older question alert must not block a new one"
-        );
-    }
-
-    /// Start a 6 s work cycle on `id`, so its next exit completes it (#3281-3a0d).
-    fn start_long_cycle(state: &AppState, id: &str) {
-        state
-            .session_maps
-            .session_states
-            .entry(id.to_string())
-            .or_default()
-            .completion_cycle
-            .lock()
-            .started = Some(tokio::time::Instant::now() - Duration::from_secs(6));
-    }
-
-    /// Complete one long work cycle of `id` through the publisher, the one
-    /// owner of completion and its push.
-    fn publish_completed_cycle(replay: &mut tests_support::AccumulatorReplay, id: &str) {
-        start_long_cycle(&replay.state(), id);
-        replay.event(&AppEvent::PtyExit {
-            session_id: id.to_string(),
-        });
-    }
-
-    #[tokio::test]
-    async fn subagent_push_does_not_lose_parentage_during_exit_teardown() {
-        use base64ct::Encoding;
-
-        for (parent, silence, question, muted) in [
-            (Some("parent"), true, false, true),
-            (Some("parent"), true, true, true),
-            (Some("parent"), false, false, false),
-            (Some("parent"), false, true, false),
-            (None, true, false, false),
-            (None, true, true, false),
-            (Some("pending-mcp:unbound"), true, false, false),
-            (Some("pending-mcp:unbound"), true, true, false),
-        ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = format!("http://{}/push", listener.local_addr().unwrap());
-            let (sent, mut accepted) = tokio::sync::mpsc::unbounded_channel();
-            let server = tokio::spawn(async move {
-                axum::serve(
-                    listener,
-                    axum::Router::new().route(
-                        "/push",
-                        axum::routing::post(move || {
-                            let sent = sent.clone();
-                            async move {
-                                let _ = sent.send(());
-                                axum::http::StatusCode::CREATED
-                            }
-                        }),
-                    ),
-                )
-                .await
-                .unwrap();
-            });
-            let state = fresh_state();
-            let (private, public) = crate::push::generate_vapid_keys().unwrap();
-            {
-                let mut config = state.config.write();
-                config.services.push.enabled = true;
-                config.services.push.vapid_private_key = private;
-                config.services.push.vapid_public_key = public;
-                // The loopback mock stands in for an owner-added push provider.
-                config.services.push.added_providers = vec!["127.0.0.1".into()];
-            }
-            std::fs::write(
-                state.data_dir.join("notifications.json"),
-                serde_json::to_vec(&serde_json::json!({"silence_remote_completions": silence}))
-                    .unwrap(),
-            )
-            .unwrap();
-            state
-                .desktop_window_focused
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-            state.push_store.upsert(crate::push::PushSubscription {
-                endpoint,
-                keys: crate::push::PushSubscriptionKeys {
-                    p256dh: base64ct::Base64UrlUnpadded::encode_string(
-                        key.verifying_key().to_encoded_point(false).as_bytes(),
-                    ),
-                    auth: base64ct::Base64UrlUnpadded::encode_string(&[7u8; 16]),
-                },
-                created_at: chrono::Utc::now(),
-            });
-            if let Some(parent) = parent {
-                state
-                    .session_maps
-                    .session_parent
-                    .insert("s1".into(), parent.into());
-            }
-            // The exit completes a long work cycle; only completion pushes on exit.
-            start_long_cycle(&state, "s1");
-            // Queue first, then perform the real teardown before starting the consumer.
-            // A live-map lookup in the consumer would now misclassify the child.
-            state.emit_pty_event(if question {
-                make_parsed(
-                    "question",
-                    serde_json::json!({"prompt_text": "Continue?", "confident": true}),
-                )
-            } else {
-                AppEvent::PtyExit {
-                    session_id: "s1".into(),
-                }
-            });
-            crate::pty::mark_session_exited("s1", &state);
-            assert!(!state.session_maps.session_parent.contains_key("s1"));
-            let mut events = state.event_bus.subscribe();
-            AppState::spawn_session_state_accumulator(state.clone());
-            tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                loop {
-                    if matches!(events.recv().await.unwrap(), AppEvent::SessionStateChanged { session_id, .. } if session_id == "s1") {
-                        break;
-                    }
-                }
-            }).await.expect("queued event was not applied");
-            if muted {
-                assert!(
-                    state
-                        .session_maps
-                        .session_states
-                        .get("s1")
-                        .unwrap()
-                        .last_push_ms
-                        .is_none(),
-                    "silenced child spent push budget after teardown (question={question})"
-                );
-                assert!(
-                    tokio::time::timeout(std::time::Duration::from_secs(2), accepted.recv())
-                        .await
-                        .is_err(),
-                    "silenced child sent a push after teardown (question={question})"
-                );
-            } else {
-                tokio::time::timeout(std::time::Duration::from_secs(60), accepted.recv())
-                    .await
-                    .expect("eligible session lost its push")
-                    .expect("push sink closed");
-            }
-            server.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn completion_push_shares_per_session_window_with_question() {
-        use base64ct::Encoding;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/push", listener.local_addr().unwrap());
-        let (sent, mut accepted) = tokio::sync::mpsc::unbounded_channel();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                axum::Router::new().route(
-                    "/push",
-                    axum::routing::post(move || {
-                        let sent = sent.clone();
-                        async move {
-                            sent.send(()).unwrap();
-                            axum::http::StatusCode::CREATED
-                        }
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
-
-        let state = fresh_state();
-        let (private, public) = crate::push::generate_vapid_keys().unwrap();
-        {
-            let mut config = state.config.write();
-            config.services.push.enabled = true;
-            config.services.push.vapid_private_key = private;
-            config.services.push.vapid_public_key = public;
-            // The loopback mock stands in for an owner-added push provider.
-            config.services.push.added_providers = vec!["127.0.0.1".into()];
-        }
-        state
-            .desktop_window_focused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let mut replay = tests_support::AccumulatorReplay::new(&state);
-        publish_completed_cycle(&mut replay, "s1");
-        let without_phone = state.session_maps.session_states.get("s1").unwrap().clone();
-        assert_eq!(without_phone.completion.map(|c| c.sequence), Some(1));
-        assert!(
-            without_phone.last_push_ms.is_none(),
-            "completion without a subscriber must leave the push budget available"
-        );
-        let client_key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-        state.push_store.upsert(crate::push::PushSubscription {
-            endpoint,
-            keys: crate::push::PushSubscriptionKeys {
-                p256dh: base64ct::Base64UrlUnpadded::encode_string(
-                    client_key
-                        .verifying_key()
-                        .to_encoded_point(false)
-                        .as_bytes(),
-                ),
-                auth: base64ct::Base64UrlUnpadded::encode_string(&[7u8; 16]),
-            },
-            created_at: chrono::Utc::now(),
-        });
-        let question = make_parsed(
-            "question",
-            serde_json::json!({ "prompt_text": "Done?", "confident": true }),
-        );
-        let asked = apply(&state, &question);
-        let first = asked.last_push_ms.expect("question spent the push budget");
-        tokio::time::timeout(std::time::Duration::from_secs(60), accepted.recv())
-            .await
-            .expect("question push never reached the local service")
-            .expect("local service closed");
-
-        publish_completed_cycle(&mut replay, "s1");
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), accepted.recv())
-                .await
-                .is_err(),
-            "completion bypassed the question's 30-second push limit"
-        );
-
-        state
-            .session_maps
-            .session_states
-            .get_mut("s1")
-            .unwrap()
-            .last_push_ms = Some(first.saturating_sub(31_000));
-        publish_completed_cycle(&mut replay, "s1");
-        tokio::time::timeout(std::time::Duration::from_secs(60), accepted.recv())
-            .await
-            .expect("completion stayed blocked after the window")
-            .expect("local service closed");
-        let completed_at = state
-            .session_maps
-            .session_states
-            .get("s1")
-            .unwrap()
-            .last_push_ms;
-        publish_completed_cycle(&mut replay, "s1");
-        assert_eq!(
-            state
-                .session_maps
-                .session_states
-                .get("s1")
-                .unwrap()
-                .last_push_ms,
-            completed_at,
-            "a second completion inside the window must not reserve a push"
-        );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), accepted.recv())
-                .await
-                .is_err(),
-            "a second completion inside the window reached the push service"
-        );
-
-        state
-            .session_maps
-            .session_states
-            .insert("s2".to_string(), SessionState::default());
-        publish_completed_cycle(&mut replay, "s2");
-        tokio::time::timeout(std::time::Duration::from_secs(60), accepted.recv())
-            .await
-            .expect("another session inherited the first session's limit")
-            .expect("local service closed");
-        server.abort();
-    }
-
     #[test]
     fn unit_tests_get_no_desktop_hid_sample() {
         assert_eq!(super::hid_idle_seconds(), None);
@@ -11525,64 +11422,6 @@ mod tests {
         assert!(!super::mobile_push_away(true, Some(f64::NAN)));
         assert!(!super::mobile_push_away(true, None));
         assert!(super::mobile_push_away(false, None));
-    }
-
-    #[tokio::test]
-    async fn ask_user_question_waits_for_its_title_before_spending_the_push_limit() {
-        let state = fresh_state();
-        state.push_store.upsert(crate::push::PushSubscription {
-            endpoint: "https://fcm.googleapis.com/fcm/send/example".to_string(),
-            keys: crate::push::PushSubscriptionKeys {
-                p256dh: "unused".to_string(),
-                auth: "unused".to_string(),
-            },
-            created_at: chrono::Utc::now(),
-        });
-        let (private, public) = crate::push::generate_vapid_keys().unwrap();
-        {
-            let mut config = state.config.write();
-            config.services.push.enabled = true;
-            config.services.push.vapid_private_key = private;
-            config.services.push.vapid_public_key = public;
-        }
-        state
-            .desktop_window_focused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-
-        let hook = apply(
-            &state,
-            &make_parsed(
-                "question",
-                serde_json::json!({ "prompt_text": "", "confident": true }),
-            ),
-        );
-        assert!(hook.awaiting_input);
-        assert!(
-            hook.last_push_ms.is_none(),
-            "an empty hook signal must leave room for the real question"
-        );
-
-        let titled = apply(
-            &state,
-            &make_parsed(
-                "choice-prompt",
-                serde_json::json!({
-                    "title": "Should I deploy now?",
-                    "options": [
-                        { "key": "1", "label": "Yes", "highlighted": true, "destructive": false },
-                        { "key": "2", "label": "No", "highlighted": false, "destructive": true }
-                    ]
-                }),
-            ),
-        );
-        assert_eq!(
-            titled.question_text.as_deref(),
-            Some("Should I deploy now?")
-        );
-        assert!(
-            titled.last_push_ms.is_some(),
-            "the titled question must be eligible for one push"
-        );
     }
 
     #[test]

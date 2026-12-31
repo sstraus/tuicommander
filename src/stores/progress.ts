@@ -3,6 +3,7 @@ import { createStore, reconcile } from "solid-js/store";
 import { invoke } from "../invoke";
 import { showNativeNotice } from "../services/nativeNotifications";
 import { owningConnectionFor, subscribeEvents } from "../transport";
+import { createRetry } from "../utils/createRetry";
 import { type RemoteEventPayload, remoteEventOrigin } from "../utils/remoteEventOrigin";
 import { notificationsStore } from "./notifications";
 import { remoteConnectionsStore } from "./remoteConnections";
@@ -78,6 +79,7 @@ export interface FlowEvent {
 
 export interface ProgressFlow {
 	project: string;
+	warnings: string[];
 	participants: FlowParticipant[];
 	events: FlowEvent[];
 	truncated: boolean;
@@ -102,7 +104,7 @@ export interface ProgressList {
 
 export interface ProgressRecordedPayload extends RemoteEventPayload {
 	repo_path: string;
-	payload: { entry: ProgressEntry };
+	payload: { entry: ProgressEntry; acpSessionId?: string };
 }
 
 export interface ProjectProgressState {
@@ -129,6 +131,40 @@ const [view, setView] = createSignal<ProgressView>("list");
 
 function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/** A set of ids kept in this browser and shared between its windows. */
+function createStoredIds(key: string) {
+	function stored(): Set<string> | undefined {
+		try {
+			const value: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+			return new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []);
+		} catch {
+			return undefined;
+		}
+	}
+	const [ids, setIds] = createSignal(stored() ?? new Set<string>());
+	return {
+		has: (id: string) => ids().has(id),
+		reload: () => setIds(stored() ?? ids()),
+		onStorage: (event: StorageEvent) => {
+			if (event.key === key || event.key === null) setIds(stored() ?? new Set<string>());
+		},
+		set(changed: string[], present: boolean): void {
+			// Merge other windows' changes before applying this delta.
+			const next = new Set(stored() ?? ids());
+			for (const id of changed) {
+				if (present) next.add(id);
+				else next.delete(id);
+			}
+			setIds(next);
+			try {
+				localStorage.setItem(key, JSON.stringify([...next]));
+			} catch {
+				// Storage unavailable: keep the current page functional.
+			}
+		},
+	};
 }
 
 export function createProgressStore() {
@@ -170,16 +206,9 @@ export function createProgressStore() {
 
 	// Inbox receipts are independent of project-view dividers and terminal lifetime.
 	// Use the journal identity AND backend origin: ids are only unique on one daemon.
-	const READ_KEY = "tuic.inbox.read.v1";
-	function storedReads(): Set<string> | undefined {
-		try {
-			const value: unknown = JSON.parse(localStorage.getItem(READ_KEY) ?? "[]");
-			return new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : []);
-		} catch {
-			return undefined;
-		}
-	}
-	const [inboxReads, setInboxReads] = createSignal(storedReads() ?? new Set<string>());
+	const inboxReads = createStoredIds("tuic.inbox.read.v1");
+	// Rows the user removed from the Inbox. The journal keeps them.
+	const inboxCleared = createStoredIds("tuic.inbox.cleared.v1");
 	const [inboxEntries, setInboxEntries] = createSignal<ProgressEntry[]>([]);
 	const [inboxRevision, setInboxRevision] = createSignal(0);
 	const [inboxLoading, setInboxLoading] = createSignal(true);
@@ -187,34 +216,18 @@ export function createProgressStore() {
 	const [inboxLiveFailed, setInboxLiveFailed] = createSignal(false);
 	const inboxId = (entry: ProgressEntry): string =>
 		`progress:${JSON.stringify([entry.originConnectionId ?? null, entry.project, entry.id, entry.createdAtMs])}`;
-	function setInboxReadsFor(ids: string[], read: boolean): void {
-		// Merge other windows' acknowledgements before applying this delta.
-		const next = new Set(storedReads() ?? inboxReads());
-		for (const id of ids) {
-			if (read) next.add(id);
-			else next.delete(id);
-		}
-		setInboxReads(next);
-		try {
-			localStorage.setItem(READ_KEY, JSON.stringify([...next]));
-		} catch {
-			// Storage unavailable: keep the current page functional.
-		}
-	}
-	function setInboxRead(id: string, read: boolean): void {
-		setInboxReadsFor([id], read);
-	}
-
 	let inboxHolders = 0;
 	let inboxEpoch = 0;
 	let stopInbox: (() => void) | undefined;
 	function retainInbox(): () => void {
 		if (++inboxHolders === 1) {
-			setInboxReads(storedReads() ?? inboxReads());
+			inboxReads.reload();
+			inboxCleared.reload();
 			setInboxLiveFailed(false);
 			const epoch = ++inboxEpoch;
 			let running = false;
 			let dirty = false;
+			const retry = createRetry(() => void refresh());
 			async function refresh(): Promise<void> {
 				if (epoch !== inboxEpoch) return;
 				if (running) {
@@ -226,6 +239,7 @@ export function createProgressStore() {
 				do {
 					dirty = false;
 					let failed = false;
+					let localFailed = false;
 					const scopes: (string | null)[] = [
 						null,
 						...Object.values(remoteConnectionsStore.getConnections())
@@ -254,6 +268,7 @@ export function createProgressStore() {
 								return entries;
 							} catch {
 								failed = true;
+								if (connectionId === null) localFailed = true;
 								return inboxEntries().filter((entry) => (entry.originConnectionId ?? null) === connectionId);
 							}
 						}),
@@ -263,6 +278,9 @@ export function createProgressStore() {
 					const offline = inboxEntries().filter((entry) => !scopes.includes(entry.originConnectionId ?? null));
 					setInboxEntries([...results.flat(), ...offline].sort((a, b) => b.createdAtMs - a.createdAtMs || b.id - a.id));
 					setInboxFailed(failed);
+					// A remote is read again when its connection changes; its failure must not repeat every scope.
+					if (localFailed) retry.failed();
+					else retry.stop();
 				} while (dirty && epoch === inboxEpoch);
 				running = false;
 				if (epoch === inboxEpoch) setInboxLoading(false);
@@ -310,10 +328,12 @@ export function createProgressStore() {
 				})
 				.finally(() => void refresh());
 			const storage = (event: StorageEvent) => {
-				if (event.key === READ_KEY || event.key === null) setInboxReads(storedReads() ?? new Set<string>());
+				inboxReads.onStorage(event);
+				inboxCleared.onStorage(event);
 			};
 			window.addEventListener("storage", storage);
 			stopInbox = () => {
+				retry.stop();
 				dispose();
 				unsubscribe?.();
 				window.removeEventListener("storage", storage);
@@ -452,8 +472,10 @@ export function createProgressStore() {
 			if (epoch !== sidebarFlowEpoch || seq < (sidebarFlowApplied.get(project) ?? 0)) return;
 			sidebarFlowApplied.set(project, seq);
 			setSidebarFlows(project, reconcile(flow));
-		} catch {
+		} catch (error) {
+			if (epoch !== sidebarFlowEpoch || seq < (sidebarFlowApplied.get(project) ?? 0)) return;
 			// Keep the last flow: a failed read must not blank the subagent lines.
+			toastsStore.add("Progress Flow unavailable", messageOf(error), "warn", false);
 		}
 	}
 
@@ -598,7 +620,10 @@ export function createProgressStore() {
 			repositoriesStore.get(payload.repo_path)?.displayName ??
 			payload.repo_path.split(/[\\/]/).pop() ??
 			payload.repo_path;
-		if (!notificationsStore.isSessionSilenced(entry.ptyId)) {
+		if (
+			(entry.type !== "blocked" || (payload.payload.acpSessionId && !entry.question)) &&
+			!notificationsStore.isSessionSilenced(entry.ptyId)
+		) {
 			void showNativeNotice({
 				title: `${projectName} · Progress ${entry.type}`,
 				body: entry.text,
@@ -642,10 +667,12 @@ export function createProgressStore() {
 		inboxLoading,
 		inboxFailed: () => inboxFailed() || inboxLiveFailed(),
 		inboxId,
-		inboxIsRead: (id: string) => inboxReads().has(id),
-		setInboxReadsFor,
-		inboxUnread: (entry: ProgressEntry) => !inboxReads().has(inboxId(entry)),
-		setInboxRead,
+		inboxIsRead: inboxReads.has,
+		setInboxReadsFor: inboxReads.set,
+		inboxUnread: (entry: ProgressEntry) => !inboxReads.has(inboxId(entry)),
+		setInboxRead: (id: string, read: boolean) => inboxReads.set([id], read),
+		inboxIsCleared: inboxCleared.has,
+		clearInbox: (ids: string[]) => inboxCleared.set(ids, true),
 		retainInbox,
 		popupsMuted,
 		mutePopups,

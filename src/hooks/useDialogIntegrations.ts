@@ -11,6 +11,7 @@ interface DialogIntegrationOptions {
 		okLabel: string;
 		cancelLabel: string;
 		kind: "error";
+		defaultButton: "none";
 	}) => Promise<unknown>;
 }
 
@@ -33,6 +34,7 @@ export function useDialogIntegrations(options: DialogIntegrationOptions): void {
 			okLabel: "Got it",
 			cancelLabel: "Dismiss",
 			kind: "error",
+			defaultButton: "none",
 		});
 	});
 }

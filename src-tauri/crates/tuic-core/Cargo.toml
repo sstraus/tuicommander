@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 default = []
 audio-output = ["dep:rodio"]
-test-support = ["dep:tempfile", "dep:tuic-test-support"]
+test-support = ["dep:tuic-test-support"]
 
 [dependencies]
 rodio = { version = "0.23", default-features = false, features = ["playback"], optional = true }
@@ -20,13 +20,18 @@ libc = "0.2"
 parking_lot = "0.12"
 rand = "0.10"
 regex = "1"
+ring = "0.17"
 serde_json = "1"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
-tempfile = { version = "3", optional = true }
+tempfile = "3"
 tuic-test-support = { path = "../tuic-test-support", optional = true }
 
+[dev-dependencies]
+tuic-test-support = { path = "../tuic-test-support" }
+
 [target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Wdk_System_Threading", "Win32_UI_Shell"] }
 
 [lints]

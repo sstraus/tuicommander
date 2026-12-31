@@ -1,0 +1,16 @@
+// Codex asks permission for an MCP call by id only; the update before it carries the arguments. Frames of 2026-12-28, hand-assembled on the recorded v2 handshake.
+{"step":"expect","method":"initialize","capture":"c1","params":{"protocolVersion":2}}
+{"step":"respond","to":"c1","result_file":"ego-0.4.23-v2-initialize.json"}
+{"step":"expect","method":"session/new","capture":"c2"}
+{"step":"respond","to":"c2","result":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd"}}
+{"step":"expect","method":"session/prompt","capture":"c4","params":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd"}}
+{"step":"notify","method":"session/update","params":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd","update":{"sessionUpdate":"state_update","state":"running","background":[]}}}
+{"step":"respond","to":"c4","result":{"messageId":"01a22652-b332-70b4-b873-e84b88ea39c1"}}
+{"step":"notify","method":"session/update","params":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd","update":{"sessionUpdate":"user_message","messageId":"01a22652-b332-70b4-b873-e84b88ea39c1","content":[{"type":"text","text":"Use your shell tool to run exactly `touch fixture-probe.txt`, then reply with exactly: done"}]}}}
+{"step":"notify","method":"session/update","params":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd","update":{"sessionUpdate":"tool_call_update","toolCallId":"exec-c0b5ae53-ce85-4d9b-93e4-5a131b71df1e","title":"tuicommander_bot: agent","kind":"execute","status":"in_progress","rawInput":{"server":"tuicommander_bot","tool":"agent","arguments":{"action":"inbox"}}}}}
+{"step":"notify","method":"session/update","params":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd","update":{"sessionUpdate":"tool_call_update","toolCallId":"exec-c0b5ae53-ce85-4d9b-93e4-5a131b71df1e"}}}
+{"step":"request","id":"p1","method":"session/request_permission","params":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd","title":"Run MCP tool?","description":"Allow the tuicommander_bot MCP server to run tool \"agent\"?","subject":{"type":"tool_call","toolCall":{"toolCallId":"exec-c0b5ae53-ce85-4d9b-93e4-5a131b71df1e","kind":"execute"}},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"cancel","name":"Cancel","kind":"reject_once"}],"_meta":{"is_mcp_tool_approval":true}}}
+{"step":"expect_response","id":"p1","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}
+{"step":"notify","method":"session/update","params":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd","update":{"sessionUpdate":"tool_call_update","toolCallId":"exec-c0b5ae53-ce85-4d9b-93e4-5a131b71df1e","status":"completed"}}}
+{"step":"notify","method":"session/update","params":{"sessionId":"e0feb003-0dcd-563f-922e-7c935d624ebd","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","background":[]}}}
+{"step":"await_stdin_eof"}

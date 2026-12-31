@@ -36,6 +36,7 @@ async function boot(handleBranchSelect: () => Promise<void>) {
 		pty: { listActiveSessions: vi.fn().mockResolvedValue([]), close: vi.fn().mockResolvedValue(undefined) },
 		setStatusInfo: vi.fn(),
 		handleBranchSelect,
+		restoreTabsBesideLive: async () => {},
 		refreshAllBranchStats: vi.fn(),
 		getDefaultFontSize: () => 14,
 		stores: {

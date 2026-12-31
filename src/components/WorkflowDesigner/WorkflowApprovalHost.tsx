@@ -1,4 +1,4 @@
-import { createEffect, createSignal, lazy, on, onCleanup, onMount, Show, Suspense } from "solid-js";
+import { createEffect, createMemo, createSignal, lazy, on, onCleanup, onMount, Show, Suspense } from "solid-js";
 import { registerModal } from "../../stores/modalStack";
 import {
 	answerWorkflowApproval,
@@ -8,8 +8,8 @@ import {
 } from "../../stores/workflowApprovals";
 import d from "../shared/dialog.module.css";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { Textarea } from "../ui/Textarea";
-import s from "./WorkflowDesigner.module.css";
 
 // The host mounts at startup on desktop and mobile, but the markdown renderer is
 // needed only while a question is open. A static import puts the renderer and its
@@ -17,11 +17,19 @@ import s from "./WorkflowDesigner.module.css";
 const ContentRenderer = lazy(() => import("../ui/ContentRenderer").then((m) => ({ default: m.ContentRenderer })));
 
 /** Shared by desktop and mobile; resolving elsewhere removes the selected question. */
-export function WorkflowApprovalHost(props: { hideInbox?: boolean }) {
+export function WorkflowApprovalHost(props: {
+	/** Shows **Open run** where the client can show a run. */
+	onOpenRun?: (project: string, run: string) => void;
+}) {
 	const [busy, setBusy] = createSignal(false);
 	const [error, setError] = createSignal("");
+	let dialog: HTMLDivElement | undefined;
+	let field: HTMLTextAreaElement | undefined;
 	const selected = workflowApprovals.selected;
+	const selectedId = createMemo(() => selected()?.id);
 	const [clarification, setClarification] = createSignal("");
+	// The id is a memo: a refresh of the same question must not clear the text.
+	createEffect(on(selectedId, () => setClarification("")));
 	const asksClarification = () => {
 		const request = selected()?.approval.operator_request;
 		return (
@@ -34,12 +42,6 @@ export function WorkflowApprovalHost(props: { hideInbox?: boolean }) {
 	};
 	const tooLong = () => new TextEncoder().encode(clarification()).length > 2_000;
 	const cannotSubmit = () => asksClarification() && (!clarification().trim() || tooLong());
-	createEffect(
-		on(
-			() => selected()?.id,
-			() => setClarification(""),
-		),
-	);
 	createEffect(() => {
 		const questions = workflowApprovals.pending();
 		if (!questions.length) return;
@@ -61,9 +63,27 @@ export function WorkflowApprovalHost(props: { hideInbox?: boolean }) {
 		});
 	});
 	createEffect(() => {
-		const question = selected();
+		selected();
 		setError("");
-		if (question) registerModal(() => workflowApprovals.open(undefined));
+	});
+	// Per question, not per refresh: a refresh must not take the caret out of the clarification,
+	// and the next question must not inherit the focus on an answer button.
+	createEffect(() => {
+		if (selectedId())
+			registerModal(
+				() => workflowApprovals.open(undefined),
+				() => dialog,
+				{ ignoreEnter: true },
+			);
+	});
+	// After the dialog root takes the focus: only a question that the user opened focuses the field.
+	createEffect(() => {
+		if (!selectedId() || !workflowApprovals.openedByUser()) return;
+		queueMicrotask(() => {
+			if (!workflowApprovals.openedByUser()) return;
+			if (field?.isConnected) field.focus();
+			workflowApprovals.consumeFocus();
+		});
 	});
 	async function answer(accept: boolean) {
 		const question = selected();
@@ -79,17 +99,11 @@ export function WorkflowApprovalHost(props: { hideInbox?: boolean }) {
 	}
 	return (
 		<>
-			<Show when={!props.hideInbox && workflowApprovals.pending().length > 0 && !selected()}>
-				<div class={s.approvalInbox}>
-					<Button onClick={() => workflowApprovals.open(workflowApprovals.pending()[0]?.id)}>
-						Workflow approvals ({workflowApprovals.pending().length})
-					</Button>
-				</div>
-			</Show>
 			<Show when={selected()}>
 				{(question) => (
 					<div class={d.overlay}>
 						<div
+							ref={dialog}
 							class={`${d.popover} ${d.workflowApproval}`}
 							role="dialog"
 							aria-modal="true"
@@ -99,21 +113,23 @@ export function WorkflowApprovalHost(props: { hideInbox?: boolean }) {
 								<h4>{question().name} · approval</h4>
 							</div>
 							<div class={d.body}>
-								<p>Run {question().run}</p>
 								<Suspense fallback={<p>{question().approval.question.title}</p>}>
-									<ContentRenderer content={question().approval.question.title} untrustedContent />
+									<div data-markdown-density="compact">
+										<ContentRenderer content={question().approval.question.title} untrustedContent />
+									</div>
 								</Suspense>
 								<Show when={question().approval.operator_request}>
-									<details>
-										<summary>Exact operator request</summary>
+									<Disclosure summary="Exact operator request">
 										<pre>{JSON.stringify(question().approval.operator_request, null, 2)}</pre>
-									</details>
+									</Disclosure>
 								</Show>
 								<Show when={asksClarification()}>
 									<label>
 										Clarification
 										<Textarea
+											ref={field}
 											value={clarification()}
+											readOnly={busy()}
 											aria-invalid={tooLong() ? "true" : undefined}
 											onInput={(event) => setClarification(event.currentTarget.value)}
 										/>
@@ -126,7 +142,22 @@ export function WorkflowApprovalHost(props: { hideInbox?: boolean }) {
 									<p role="alert">{error()}</p>
 								</Show>
 							</div>
-							<div class={d.actions}>
+							<div class={`${d.actions} ${d.archiveActions}`}>
+								<Show when={props.onOpenRun}>
+									{(openRun) => (
+										<Button
+											variant="ghost"
+											class={d.leadingAction}
+											onClick={() => {
+												const { project, run } = question();
+												workflowApprovals.open(undefined);
+												openRun()(project, run);
+											}}
+										>
+											Open run
+										</Button>
+									)}
+								</Show>
 								<Button onClick={() => workflowApprovals.open(undefined)}>Later</Button>
 								<Button disabled={busy()} onClick={() => void answer(false)}>
 									Decline

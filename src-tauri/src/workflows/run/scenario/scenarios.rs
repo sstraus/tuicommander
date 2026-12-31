@@ -25,11 +25,9 @@ pub(super) struct Scenario {
     pub name: &'static str,
     pub build: fn() -> Rig,
     /// Oracle for the fault-free run; fault runs are compared with that run.
-    pub expect: fn(&NeutralExecution),
+    pub expect: fn(&Rig, &NeutralExecution),
     /// Run-specific values (commit ids, clocks) removed so fault runs compare with the golden run.
     pub canon: fn(&NeutralExecution) -> Value,
-    /// Commit points where a restart is known to stall (each has an ignored RED test).
-    pub known_stalls: &'static [usize],
 }
 
 pub(super) const SCHEDULED_TEXT: &str = "scheduled literal $(never execute)";
@@ -39,9 +37,8 @@ pub(super) fn a_scheduled_text() -> Scenario {
     Scenario {
         name: "A.scheduled-text-model-condition-approval",
         build: build_a,
-        known_stalls: &[],
         canon: |run| json!(run.outputs.as_ref().map(|o| &o.values)),
-        expect: |run| {
+        expect: |rig, run| {
             assert_eq!(
                 run.status,
                 NeutralStatus::Completed {
@@ -53,6 +50,12 @@ pub(super) fn a_scheduled_text() -> Scenario {
                 run.outputs.as_ref().unwrap().values["approved"],
                 json!(true)
             );
+            assert_eq!((rig.start)(rig), run.run.id);
+            let counts: (i64, i64) = rig.owner.store.trigger_connection().unwrap().query_row(
+                "SELECT (SELECT count(*) FROM neutral_workflow_runs),(SELECT count(*) FROM neutral_trigger_intents)",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(counts, (1, 1));
         },
     }
 }
@@ -112,7 +115,7 @@ fn model_rig(drift: bool, max_concurrency: u32, define: DefineGraph) -> Rig {
     let (project_dir, runtime) = run::neutral_model_adapter_tests::fixture("{\"next\":7}", drift);
     let project = project_dir
         .path()
-        .canonical_path()
+        .canonicalize_verbatim()
         .unwrap()
         .to_string_lossy()
         .into_owned();
@@ -151,7 +154,11 @@ fn model_rig(drift: bool, max_concurrency: u32, define: DefineGraph) -> Rig {
             .get(&DescriptorId {
                 namespace: namespace.into(),
                 name: name.into(),
-                version: 1,
+                version: if namespace == "inbox" && name == "approval" {
+                    2
+                } else {
+                    1
+                },
             })
             .unwrap()
             .clone()
@@ -215,18 +222,11 @@ fn model_rig(drift: bool, max_concurrency: u32, define: DefineGraph) -> Rig {
         .unwrap();
     let now = chrono::Utc::now();
     let start: super::rig::StartFn = Box::new(move |rig| {
-        // The same occurrence ticked again returns the same run: a durable receipt.
-        // DEFECT (2026-11-15): the first tick on a freshly installed host reads the
-        // registry before the project catalog is loaded and fails with "handler
-        // unavailable". `first_tick_after_restart_admits_the_due_occurrence` is the RED;
-        // the harness retries once so the sweep can reach the recovery paths.
-        let tick = || scheduled_trigger::tick(&rig.state, now);
-        // tick() logs a failing binding and returns no admission for it.
-        let mut admissions = tick().unwrap();
-        if admissions.is_empty() {
-            admissions = tick().unwrap();
-        }
-        admissions.remove(0).run_id.unwrap()
+        scheduled_trigger::tick(&rig.state, now)
+            .unwrap()
+            .remove(0)
+            .run_id
+            .unwrap()
     });
     Rig::attach(Rig {
         owner,
@@ -245,14 +245,13 @@ pub(super) fn b_script_native_subflow() -> Scenario {
     Scenario {
         name: "B.script-native-pinned-subflow",
         build: build_b,
-        known_stalls: &[],
         canon: |run| {
             let mut value = json!(run.outputs.as_ref().map(|o| &o.values));
             // The baseline commit id differs per fixture; tree and blobs are the content.
             value["receipt"]["commit"] = Value::Null;
             value
         },
-        expect: |run| {
+        expect: |rig, run| {
             assert_eq!(
                 run.status,
                 NeutralStatus::Completed {
@@ -261,7 +260,16 @@ pub(super) fn b_script_native_subflow() -> Scenario {
                 "{run:?}"
             );
             let receipt = &run.outputs.as_ref().unwrap().values["receipt"];
-            assert!(receipt["blobs"]["artifact.txt"].is_string(), "{receipt}");
+            let blob = receipt["blobs"]["artifact.txt"].as_str().unwrap();
+            let workspace = std::path::Path::new(&rig.project);
+            assert_eq!(
+                run::check::git_output(workspace, &["cat-file", "-p", blob]).unwrap(),
+                "seed"
+            );
+            assert_eq!(
+                receipt["commit"],
+                json!(run::check::git_output(workspace, &["rev-parse", "HEAD"]).unwrap())
+            );
         },
     }
 }

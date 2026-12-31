@@ -19,6 +19,20 @@ pub struct DescriptorId {
 }
 
 impl DescriptorId {
+    fn missing_message(&self) -> String {
+        let missing = format!(
+            "missing descriptor {}:{}@{}",
+            self.namespace, self.name, self.version
+        );
+        if self.namespace == "model" && self.name == "request" && self.version == 1 {
+            format!(
+                "{missing}: no model profile is configured for workflows; configure ego executable and ego profile in Settings > General > ego"
+            )
+        } else {
+            missing
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         if !valid_name(&self.namespace) || !valid_name(&self.name) || self.version == 0 {
             return Err("descriptor identity requires ASCII names and a nonzero version".into());
@@ -103,6 +117,38 @@ impl CatalogClosure {
             .collect()
     }
 
+    pub(super) fn catalog(
+        &self,
+        catalog: &WorkflowCatalog,
+        handlers: &BTreeSet<HandlerRef>,
+    ) -> Result<WorkflowCatalog, String> {
+        let mut selected = catalog.clone();
+        for descriptor in self.resolve(catalog, handlers)? {
+            selected
+                .descriptors
+                .insert(descriptor.id.clone(), vec![descriptor.clone()]);
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn descriptor<'a>(
+        &self,
+        id: &DescriptorId,
+        bodies: &'a [ActivityDescriptor],
+    ) -> Result<&'a ActivityDescriptor, String> {
+        let pin = self
+            .pins
+            .iter()
+            .find(|pin| &pin.id == id)
+            .ok_or("retained descriptor pin unavailable")?;
+        bodies
+            .iter()
+            .find(|body| {
+                &body.id == id && descriptor_digest(body).is_ok_and(|digest| digest == pin.sha256)
+            })
+            .ok_or_else(|| "retained descriptor body unavailable".into())
+    }
+
     /// Check both pin contents and exact coverage of the supplied instances.
     pub fn verify_instances(
         &self,
@@ -110,8 +156,8 @@ impl CatalogClosure {
         instances: &[ActivityInstance],
         handlers: &BTreeSet<HandlerRef>,
     ) -> Result<(), String> {
-        self.resolve(catalog, handlers)?;
-        if *self != Self::from_instances(catalog, instances, handlers)? {
+        let selected = self.catalog(catalog, handlers)?;
+        if *self != Self::from_instances(&selected, instances, handlers)? {
             return Err("descriptor pin set does not match instances".into());
         }
         Ok(())
@@ -358,7 +404,7 @@ pub struct ActivityInstance {
 
 #[derive(Clone, Default)]
 pub struct WorkflowCatalog {
-    descriptors: BTreeMap<DescriptorId, ActivityDescriptor>,
+    descriptors: BTreeMap<DescriptorId, Vec<ActivityDescriptor>>,
 }
 
 /// Existing reusable script invocation cap, also used to bound file capture.
@@ -436,27 +482,96 @@ impl WorkflowCatalog {
                 id.namespace, id.name, id.version
             ));
         }
-        self.descriptors.insert(id.clone(), descriptor);
+        self.descriptors.insert(id.clone(), vec![descriptor]);
         Ok(())
     }
 
     pub(crate) fn descriptors(&self) -> impl Iterator<Item = &ActivityDescriptor> {
-        self.descriptors.values()
+        self.descriptors.values().map(|bodies| &bodies[0])
+    }
+
+    pub fn latest_descriptors(&self) -> impl Iterator<Item = &ActivityDescriptor> {
+        self.descriptors
+            .values()
+            .map(|bodies| &bodies[0])
+            .filter(|descriptor| {
+                let last = DescriptorId {
+                    version: u32::MAX,
+                    ..descriptor.id.clone()
+                };
+                self.descriptors
+                    .range(descriptor.id.clone()..=last)
+                    .next_back()
+                    .is_some_and(|(id, _)| id == &descriptor.id)
+            })
     }
 
     pub fn get(&self, id: &DescriptorId) -> Option<&ActivityDescriptor> {
-        self.descriptors.get(id)
+        self.descriptors.get(id).map(|bodies| &bodies[0])
+    }
+
+    pub(super) fn register_released(
+        &mut self,
+        descriptor: ActivityDescriptor,
+    ) -> Result<(), String> {
+        let mut checked = Self::new();
+        checked.register(descriptor.clone())?;
+        let bodies = self
+            .descriptors
+            .get_mut(&descriptor.id)
+            .ok_or("missing released activity")?;
+        if !bodies.contains(&descriptor) {
+            bodies.push(descriptor);
+        }
+        Ok(())
+    }
+
+    /// A draft has no pin: its routed ports name the released body it was made for.
+    pub(super) fn for_draft(
+        &self,
+        definition: &super::neutral_publication::NeutralDefinition,
+    ) -> Self {
+        use super::neutral_control::ControlNode;
+        let mut selected = self.clone();
+        for (node, edges) in &definition.control.edges {
+            let Some(ControlNode::Activity { activity }) = definition.control.nodes.get(node)
+            else {
+                continue;
+            };
+            let Some(bodies) = definition
+                .instances
+                .get(*activity)
+                .and_then(|instance| selected.descriptors.get_mut(&instance.descriptor))
+            else {
+                continue;
+            };
+            let routed = |body: &ActivityDescriptor| body.outcomes.iter().eq(edges.keys());
+            if !routed(&bodies[0])
+                && let Some(newest) = bodies.iter().rposition(routed)
+            {
+                bodies.swap(0, newest);
+            }
+        }
+        selected
+    }
+
+    pub(super) fn resolve_descriptor(
+        &self,
+        descriptor: &ActivityDescriptor,
+    ) -> Result<&ActivityDescriptor, String> {
+        self.resolve_pinned(
+            &DescriptorPin {
+                id: descriptor.id.clone(),
+                sha256: descriptor_digest(descriptor)?,
+            },
+            &BTreeSet::from([descriptor.handler.clone()]),
+        )
     }
 
     /// Pin the current descriptor body; the returned digest is a content claim.
     pub fn pin(&self, id: &DescriptorId) -> Result<DescriptorPin, String> {
         id.validate()?;
-        let descriptor = self.get(id).ok_or_else(|| {
-            format!(
-                "missing descriptor {}:{}@{}",
-                id.namespace, id.name, id.version
-            )
-        })?;
+        let descriptor = self.get(id).ok_or_else(|| id.missing_message())?;
         Ok(DescriptorPin {
             id: id.clone(),
             sha256: descriptor_digest(descriptor)?,
@@ -472,18 +587,27 @@ impl WorkflowCatalog {
     ) -> Result<&ActivityDescriptor, String> {
         pin.id.validate()?;
         validate_digest(&pin.sha256)?;
-        let descriptor = self.get(&pin.id).ok_or_else(|| {
-            format!(
-                "missing descriptor {}:{}@{}",
-                pin.id.namespace, pin.id.name, pin.id.version
-            )
-        })?;
-        if descriptor_digest(descriptor)? != pin.sha256 {
-            return Err(format!(
-                "descriptor content mismatch for {}:{}@{}",
-                pin.id.namespace, pin.id.name, pin.id.version
-            ));
-        }
+        let bodies = self
+            .descriptors
+            .get(&pin.id)
+            .ok_or_else(|| pin.id.missing_message())?;
+        let descriptor = bodies
+            .iter()
+            .find(|body| descriptor_digest(body).is_ok_and(|digest| digest == pin.sha256))
+            .ok_or_else(|| {
+                let guidance = if matches!(
+                    (pin.id.namespace.as_str(), pin.id.name.as_str()),
+                    ("model", "request") | ("agent", "role")
+                ) {
+                    "the ego executable or profile in Settings > General > ego, or this activity's contract changed. Restore the original settings or publish it again. Publishing leaves existing trigger and permission bindings on their old revision; update those bindings separately."
+                } else {
+                    "publish it again"
+                };
+                format!(
+                    "descriptor content mismatch for {}:{}@{}; {guidance}",
+                    pin.id.namespace, pin.id.name, pin.id.version
+                )
+            })?;
         if !handlers.contains(&descriptor.handler) {
             return Err(format!(
                 "handler unavailable: {}@{}",

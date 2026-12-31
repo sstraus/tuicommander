@@ -751,6 +751,10 @@ pub(crate) async fn list_agent_keys() -> Response {
 mod tests {
     use super::*;
 
+    /// For a fake ssh that ends by itself: it only stops a hung test. A script
+    /// that starts late on a busy machine must still get its turn.
+    const HANG_BOUND: Duration = Duration::from_secs(60);
+
     fn config_host(name: &str) -> DiscoveredHost {
         DiscoveredHost {
             host: name.to_string(),
@@ -969,15 +973,15 @@ exit /b %record_status%"#,
         );
 
         assert_eq!(
-            probe_host_with_binary(&config_host("host"), &shell, Duration::from_secs(1)).await,
+            probe_host_with_binary(&config_host("host"), &shell, HANG_BOUND).await,
             HostAuth::Shell
         );
         assert_eq!(
-            probe_host_with_binary(&config_host("host"), &no_shell, Duration::from_secs(1)).await,
+            probe_host_with_binary(&config_host("host"), &no_shell, HANG_BOUND).await,
             HostAuth::NoShell
         );
         assert_eq!(
-            probe_host_with_binary(&config_host("host"), &auth, Duration::from_secs(1)).await,
+            probe_host_with_binary(&config_host("host"), &auth, HANG_BOUND).await,
             HostAuth::AuthFailed
         );
         assert_eq!(
@@ -998,10 +1002,10 @@ exit /b %record_status%"#,
         );
         let hosts = vec![config_host("cached")];
 
-        let first = probe_cached(&cache, hosts.clone(), &shell, Duration::from_secs(1))
+        let first = probe_cached(&cache, hosts.clone(), &shell, HANG_BOUND)
             .await
             .unwrap();
-        let second = probe_cached(&cache, hosts, &auth, Duration::from_secs(1))
+        let second = probe_cached(&cache, hosts, &auth, HANG_BOUND)
             .await
             .unwrap();
 
@@ -1026,7 +1030,10 @@ exit /b %record_status%"#,
             port: Some(2222),
             source: discovery::HostSource::KnownHosts,
         };
-        probe_host_with_binary(&host, &recorder, Duration::from_secs(2)).await;
+        assert_eq!(
+            probe_host_with_binary(&host, &recorder, HANG_BOUND).await,
+            HostAuth::Shell
+        );
         let log = std::fs::read_to_string(format!("{}.log", recorder.display())).unwrap();
         assert!(log.contains("StrictHostKeyChecking=yes"), "{log}");
         assert!(!log.contains("accept-new"), "{log}");

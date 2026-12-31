@@ -9,6 +9,7 @@ fn channel(host: &ModelMcpHost, call: &ModelToolCall) -> (String, AcpMcpOrigin) 
         peer_id: Some("owned-peer".into()),
         connection_id: serde_json::from_value(json!(call.session.connection)).unwrap(),
         generation: call.session.generation,
+        bot_fork: false,
     };
     let id = host
         .connect_scoped(Some("owned-peer"), Arc::new(|_, _| {}), Some(&origin))

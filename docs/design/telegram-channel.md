@@ -1,6 +1,6 @@
 # Telegram channel for TUICommander
 
-**Stories:** 1438-79b4, 1959-162a, 1983-1b47, 2119-d5de, 2640-1cbf. **Updated:** 2026-11-01.
+**Stories:** 1438-79b4, 1959-162a, 1983-1b47, 2119-d5de, 2640-1cbf, 3838-e3fa. **Updated:** 2026-12-28.
 Offline implementation is available; live mint deployment remains pending.
 
 ## Consumer contract and registration
@@ -10,8 +10,9 @@ comes from its authenticated MCP session, never an argument or configured target
 Without explicit registration, the latest-connected live AI Chat peer receives
 allowlisted text. If several chats are connected, connection order selects the
 fallback, not the focused tab. Explicit registration always wins and is not
-replaced by opening or reconnecting AI Chat. Only when neither owner exists does
-the adapter send the no-agent instruction.
+replaced by opening or reconnecting AI Chat. When neither owner exists, the last
+agent that wrote to the phone receives the text; see
+[Last sender and kept messages](#last-sender-and-kept-messages).
 
 One agent is registered at a time. A new registration replaces the previous agent
 and sends it one native TUIC mail: "Your Telegram registration was replaced by
@@ -31,8 +32,8 @@ another register call. No agent dropdown or target UUID belongs in configuration
 
 An allowlisted private chat delivers text as JSON in native TUIC mail to the
 registered agent, or the live AI Chat fallback. Text never becomes shell input. Native inbox and wake arbitration
-remain authoritative: busy agents receive mail at a safe boundary. With neither a live registration nor an AI Chat fallback, the bot replies exactly "No agent is listening. Ask an agent in TUICommander to register for Telegram.", drops the text
-and advances the cursor. Non-allowlisted chats stay silently dropped.
+remain authoritative: busy agents receive mail at a safe boundary. With no live recipient at all, the adapter
+keeps the text, tells the phone so and advances the cursor. Non-allowlisted chats stay silently dropped.
 
 ## Placement and native state
 
@@ -102,11 +103,10 @@ quotes have `alias: null`; the adapter does not invent a missing address.
 After successful native delivery, the bot names the actual receiving session and
 its TUIC address. This means accepted inbox delivery, not proof that the session
 has read the reply. An acknowledgement failure does not reoffer accepted mail.
-With no owner or live AI Chat, the no-agent instruction names the unavailable
-quoted target. Unprefixed messages retain the existing generic instruction.
+With no live recipient, the kept-message notice names the unavailable quoted
+target.
 Reply routing does not register the sender; the request’s
-begin/activity/finish authority follows its delivered recipient as before. No sent
-message-ID cache is kept. Renamed or replaced peers therefore use current names,
+begin/activity/finish authority follows its delivered recipient as before. Only the last sender is remembered; no historical sender-to-message cache is kept for ordinary agent mail. Source-owned question receipts, described below, are separate. Renamed or replaced peers therefore use current names,
 not historical sender identity.
 
 The reply fixture is synthetic and derived from the official
@@ -114,11 +114,53 @@ The reply fixture is synthetic and derived from the official
 The schema defines optional `reply_to_message` as a Message in the same chat and
 thread, without nested `reply_to_message` fields.
 
+## Last sender and kept messages
+
+`telegram/kept.rs` owns one recipient order for text: the agent that a reply
+quotes, then the inbound owner or live AI Chat, then the last agent that wrote.
+An agent writes when its `send`, `finish`, streamed final answer or done/blocked
+notice reaches Telegram, registered or not. The adapter saves the stable
+`tuic_session` and name of that agent, so the route survives a restart. The
+fallback needs a live agent under that identity and does not register it. Its
+request tools work for the messages it receives, as for a quoted reply. Buttons
+still go only to the inbound owner or live AI Chat.
+
+With no live recipient the message is saved before the cursor moves, and one
+notice names the awaited agent. The awaited agent is the quoted one, else the last
+sender. Every tick tries the awaited agent first, then the same recipient order: the
+message leaves when that agent returns, or when another agent registers or an AI
+Chat connects. It
+then uses the ordinary inbox, wake and request tracking, and one notice names the
+receiver. The allowlist is read again at that moment; a message from a removed
+chat is deleted. At most 100 messages wait, as many as one inbox holds. A newer
+one is refused with a notice that says so. When native mail refuses a delivery,
+the messages stay and are offered again after 60 seconds.
+
+The native inbox lives in memory, so the saved row stays after delivery until the
+agent's inbox read cursor passes the message, or the agent answers it. A restart
+before that puts the message back in the queue, first for the agent that had it. The
+adapter sees a read at its next tick, one second later or after the Bot API calls
+that run then: a stop before that can deliver a read message once more.
+
+An agent can also end while TUICommander keeps running: its process exits, it is
+suspended, or its AI Chat disconnects. At the next tick the adapter takes each
+unread message out of that agent's inbox, so only one agent can act on it, and offers
+it again in the same run. The recipient order is the same as above, then the
+coordinator of the ended agent, recorded at delivery: the `orchestrator` role in its
+managed ancestry, else the one in its project. With no live agent the message waits
+and the phone gets the kept-message notice. A message counts as read only while it is
+in the agent's inbox and the cursor passed it: an agent that returns with a new inbox
+and reads newer mail does not remove an older message that it never got. When an
+agent without a terminal registers under a new identity, native mail moves the
+message and the request follows it; nothing is offered twice. The stopped
+notice remains for a message that the agent read. At application quit nothing moves;
+the next start offers the saved messages.
+
 ## Drafts, outbound delivery and callbacks
 
 An accepted message receives a 👀 reaction on the user's message. With a
 registered recipient, TUIC also creates a native `sendMessageDraft` bubble.
-With no agent, only the receipt reaction and existing registration instruction
+With no agent, only the receipt reaction and the kept-message notice
 are sent, not a draft. Request identity binds to the peer and recipient, not a
 turn epoch. A broadcast lag preserves the request and draft.
 
@@ -203,7 +245,8 @@ a replacement turn.
 
 ## Configuration, secrets and polling cursor
 
-`~/.config/tuic-telegram/config.json` contains only `enabled` and `bot_alias`:
+The default instance keeps its setup in `~/.config/tuic-telegram/`; a named
+instance keeps it in `telegram/` in its own config directory. `config.json` contains only `enabled` and `bot_alias`:
 
 ```json
 {"enabled":true,"bot_alias":"phone"}
@@ -232,9 +275,9 @@ restart. 429 honors `retry_after`, clamped to one second–one hour.
 Persist only `next_offset`, atomically at mode 0600 after the complete batch is
 handed off or dropped, including strangers and no-agent drops. Failed handoff
 preserves the old cursor and may reoffer earlier mail with stable IDs. There is
-no adapter payload journal, lost-mail detection, consumption receipt or durable
-outbound operation. A restart can lose unread native inbox mail; Boss resends if
-no Thinking/reply arrives. A lost send response can leave delivery uncertain.
+no adapter payload journal or durable outbound operation. Unread mail is saved and
+offered again, see [Last sender and kept messages](#last-sender-and-kept-messages).
+A lost send response can leave delivery uncertain.
 
 A missing/corrupt cursor logs a reset alert, samples and discards the last backlog
 update with `offset=-1, limit=1, timeout=0`, then saves tail+1 (zero when empty).
@@ -275,3 +318,39 @@ text and response bodies. A missing or interrupted response leaves the delivery
 outcome unknown.
 
 The app state owns a process-local 20-entry ring. Inbound native mail, setup replies, callbacks and the serialized outbound path record outcomes there. Settings snapshots return `recent_events` newest first with `id`, `time` (epoch milliseconds), `direction`, `kind`, `outcome` and `preview`. Previews are redacted before truncation to 60 Unicode characters; setup input and unauthorized message text are always replaced with `[redacted]`. Token-shaped text and six-character hexadecimal credentials are also removed from authorized previews. Draft refreshes do not fill the log. Safe errors use the existing Telegram error categories, never network response bodies. The ring is not part of `status.json` or any other persisted state; restart starts empty. Each process shows only its own activity, not a separate polling owner's history.
+
+
+## Source-owned question answers (#3743-7e9c)
+
+The existing five-second Needs-you sweep sends bot-ticket options and explicit
+progress yes/no questions while the user is away. An optional `options` list on
+`agent question` supplies up to eight short answer labels; omitting it leaves a
+free-text ticket. Role-restricted and collapsed agent tools expose the same field.
+
+`q:<source-id>:<option-index>` callbacks share the existing private-chat allowlist
+and callback sender check with `w:`. They do not use the single-message,
+process-local agent choice registry. The source record selects the bot or progress
+answer command; the current Telegram owner does not select the question recipient.
+
+`telegram_questions` in the shared database keeps one receipt per question/bot
+alias with the current chat and message ID. A repeat sends a new
+message so the phone receives an alert, then clears the old keyboard. The receipt
+names only the newest message. A visible question footer in the quoted text lets
+a reply to an older message answer the open question, or receive an
+already-closed notice after the answer receipt has been removed. No historical message table is needed.
+
+A free-text ticket reply uses the existing bot answer command. Exact Yes/No on a
+progress question uses its existing binary answer. Other progress replies go to
+that author as ordinary user mail quoting the question and also close it. A
+failed question reply is logged and follows ordinary mail routing; it cannot pin
+the poll cursor. Bot mail is committed to the common durable mail journal before
+it is acknowledged, including when its bot is offline.
+
+Source answers edit the result and clear buttons, then delete the receipt. An
+unavailable message (Bot API 400) drops its receipt instead of retrying an edit
+forever. One failed item does not discard the other notices in the batch. Failed
+taps receive short callback feedback. Long question text keeps the 4096 UTF-16
+unit wire limit, a visible truncation note, and the question footer.
+
+Native permission prompts, outside requests, secrets and UI confirmations gain
+no answer buttons. The destination, allowlist and away rule stay unchanged.

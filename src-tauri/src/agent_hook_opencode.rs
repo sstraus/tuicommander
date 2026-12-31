@@ -4,8 +4,8 @@
 //!
 //! Install writes the file only if it is absent or already ours (never clobbers a
 //! user plugin sharing that path); uninstall deletes it only if marked. The
-//! generated plugin emits OSC 7770 to the controlling tty on lifecycle events,
-//! inert outside a TUIC session.
+//! generated plugin emits OSC 7770 to the terminal of its private server's
+//! interface on lifecycle events, inert outside a TUIC session.
 
 use crate::agent_hook_installer::InstallState;
 use std::path::Path;
@@ -19,19 +19,37 @@ pub(crate) fn opencode_plugin_source() -> String {
     format!(
         r#"{OPENCODE_MARKER}
 // TUICommander native status signals. Do not edit this managed file.
-// Requires the native v2 default plugin interface and a TUIC controlling tty.
+// Requires the native v2 default plugin interface and a TUIC terminal.
+import {{ execFileSync }} from "node:child_process";
 import {{ openSync, writeSync, closeSync }} from "node:fs";
+
+let parentTerminal;
+
+// OpenCode 2.5.1 detaches its private server from the controlling tty. The
+// parent process is the interface that owns the terminal.
+function openTerminal() {{
+  if (parentTerminal === undefined) {{
+    try {{
+      return openSync("/dev/tty", "w");
+    }} catch {{
+      parentTerminal = "";
+      const tty = execFileSync("ps", ["-o", "tty=", "-p", String(process.ppid)], {{ encoding: "utf8" }});
+      parentTerminal = `/dev/${{tty.trim()}}`;
+    }}
+  }}
+  return openSync(parentTerminal, "r+");
+}}
 
 function write(frame) {{
   try {{
-    const fd = openSync("/dev/tty", "w");
+    const fd = openTerminal();
     try {{
       writeSync(fd, `\x1b]7770;${{frame}}\x1b\\`);
     }} finally {{
       closeSync(fd);
     }}
   }} catch {{
-    /* no controlling tty — no-op */
+    /* no terminal — no-op */
   }}
 }}
 
@@ -46,7 +64,7 @@ function tool(event, id, name) {{
 export default {{
   id: "tuic.state",
   setup(context) {{
-    // --standalone starts a private --stdio server with this controlling tty.
+    // --standalone starts a private --stdio server for this terminal only.
     // A shared background service has no per-terminal event/tty ownership.
     if (!process.env.TUIC_SESSION || !process.argv.includes("--stdio")) return;
     const controller = new AbortController();

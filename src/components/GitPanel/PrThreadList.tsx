@@ -3,6 +3,7 @@ import { t } from "../../i18n";
 import { ReviewThreadView, type ReviewThreadViewProps } from "../PrDiffTab/ReviewThreadView";
 import type { ReviewThread } from "../PrDiffTab/reviewThreads";
 import type { ReviewSession } from "../PrDiffTab/useReviewSession";
+import { Disclosure } from "../ui/Disclosure";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import s from "./PrTab.module.css";
 import { groupThreads, type ThreadFilter } from "./prThreads";
@@ -43,6 +44,7 @@ export const PrThreadList: Component<PrThreadListProps> = (props) => {
 	return (
 		<div class={s.threads} data-testid="pr-tab-threads">
 			<SegmentedControl
+				class={s.filter}
 				options={options()}
 				value={filter()}
 				onChange={setFilter}
@@ -64,12 +66,18 @@ export const PrThreadList: Component<PrThreadListProps> = (props) => {
 				<For each={groups().open}>{(thread) => <ThreadCard thread={thread} />}</For>
 			</Show>
 			<Show when={groups().resolved.length > 0}>
-				<details class={s.resolvedGroup} open={filter() === "all"} data-testid="pr-tab-resolved">
-					<summary>
-						{t("prTab.resolved", "Resolved")} {groups().resolved.length}
-					</summary>
+				<Disclosure
+					class={s.resolvedGroup}
+					open={filter() === "all"}
+					data-testid="pr-tab-resolved"
+					summary={
+						<>
+							{t("prTab.resolved", "Resolved")} {groups().resolved.length}
+						</>
+					}
+				>
 					<For each={groups().resolved}>{(thread) => <ThreadCard thread={thread} />}</For>
-				</details>
+				</Disclosure>
 			</Show>
 		</div>
 	);

@@ -17,6 +17,7 @@ import s from "./ChangelogModal.module.css";
  * does not.
  */
 export const ChangelogModal: Component<{ repoPath: string; onClose: () => void }> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [loading, setLoading] = createSignal(true);
 	const [markdown, setMarkdown] = createSignal("");
 	const [error, setError] = createSignal<string | null>(null);
@@ -24,7 +25,7 @@ export const ChangelogModal: Component<{ repoPath: string; onClose: () => void }
 
 	// Escape-to-close handled centrally (stores/modalStack): closes this modal and
 	// keeps Escape from reaching the terminal underneath.
-	registerModal(props.onClose);
+	registerModal(props.onClose, () => modalRoot);
 
 	onMount(async () => {
 		try {
@@ -61,7 +62,7 @@ export const ChangelogModal: Component<{ repoPath: string; onClose: () => void }
 
 	return (
 		<div class={s.overlay} onClick={props.onClose}>
-			<div class={s.modal} onClick={(e) => e.stopPropagation()}>
+			<div ref={modalRoot} class={s.modal} onClick={(e) => e.stopPropagation()}>
 				<div class={s.header}>
 					<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
 						<path d="M4 1.5A1.5 1.5 0 0 0 2.5 3v10A1.5 1.5 0 0 0 4 14.5h8a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 1.5H4Zm5 1.06L12.44 6H9.5a.5.5 0 0 1-.5-.5V2.56ZM5 8h6v1H5V8Zm0 2.5h6v1H5v-1ZM5 5.5h2v1H5v-1Z" />

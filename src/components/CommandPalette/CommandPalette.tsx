@@ -109,6 +109,7 @@ const BROWSER_ACTION_IDS = new Set([
 ]);
 
 const BROWSER_ACTION_PREFIXES = [
+	"open-bot:",
 	"hand-to:",
 	"switch-repo:",
 	"unpark-repo:",
@@ -148,6 +149,7 @@ function sanitizedActionLabel(action: ActionEntry): string {
 }
 
 export const CommandPalette: Component<CommandPaletteProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [selectedIndex, setSelectedIndex] = createSignal(0);
 	let inputRef: HTMLInputElement | undefined;
 	let listRef: HTMLDivElement | undefined;
@@ -292,25 +294,25 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
 
 	const openFileEntry = (entry: DirEntry) => {
 		const repoPath = repositoriesStore.state.activeRepoPath ?? "";
-		openFile(repoPath, entry.path);
 		commandPaletteStore.close();
+		openFile(repoPath, entry.path);
 	};
 
 	const openContentMatch = (match: ContentMatch) => {
 		// Cross-repo results carry their own repo_path; fall back to the active repo.
 		const repoPath = match.repo_path ?? repositoriesStore.state.activeRepoPath ?? "";
-		openFile(repoPath, match.path, match.line_number);
 		commandPaletteStore.close();
+		openFile(repoPath, match.path, match.line_number);
 	};
 
 	/** Navigate to a terminal match: switch tab/pane, scroll to line, focus */
 	const navigateToTerminalMatch = (match: TerminalMatch) => {
 		const { terminalId, lineIndex } = match;
+		commandPaletteStore.close();
 		terminalsStore.setActive(terminalId);
 		// Activate the pane group containing this terminal
 		const groupId = paneLayoutStore.getGroupForTab(terminalId);
 		if (groupId) paneLayoutStore.setActiveGroup(groupId);
-		commandPaletteStore.close();
 		// Scroll after a tick to ensure terminal is mounted/focused
 		requestAnimationFrame(() => {
 			const term = terminalsStore.state.terminals[terminalId];
@@ -326,7 +328,10 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to close AND stops it reaching the terminal underneath. Arrow/Enter
 		// navigation is still handled by the local listener below.
-		registerModal(() => commandPaletteStore.close());
+		registerModal(
+			() => commandPaletteStore.close(),
+			() => modalRoot,
+		);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (isImeComposing(e)) return;
@@ -413,6 +418,7 @@ export const CommandPalette: Component<CommandPaletteProps> = (props) => {
 		<Show when={isOpen()}>
 			<div class={shared.overlayTop} onClick={() => commandPaletteStore.close()}>
 				<div
+					ref={modalRoot}
 					id="command-palette"
 					class={s.palette}
 					role="dialog"

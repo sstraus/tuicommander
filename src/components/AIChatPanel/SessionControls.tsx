@@ -1,5 +1,7 @@
 import { Button } from "../ui/Button";
+import { IconClose } from "../ui/PanelWindowControls";
 import { Select } from "../ui/Select";
+import { Switch } from "../ui/Switch";
 /**
  * The knobs a session publishes, and the three verbs ego adds to a turn.
  *
@@ -15,6 +17,7 @@ import { Select } from "../ui/Select";
  */
 
 import { type Component, createSignal, For, onCleanup, Show } from "solid-js";
+import { t } from "../../i18n";
 import { detachPanel, reattachPanel } from "../../panelRouter";
 import type { AcpListedSession } from "../../services/acpClient";
 import { acpTranscript } from "../../stores/acpTranscript";
@@ -27,11 +30,30 @@ import type {
 } from "../../types/acp";
 import { cx } from "../../utils";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { offersCompact } from "../shared/compactCommand";
 import d from "../shared/dialog.module.css";
 import s from "./AIChatPanel.module.css";
 import type { AcpChat } from "./useAcpChat";
 
-type SelectOption = Extract<AcpSessionConfigOption, { type: "select" }>;
+/** The entry of the model list that lets TUIC select the model; no program publishes it. */
+export const AUTO_MODEL = "tuic:auto";
+
+/** What the session settings window needs from a conversation. */
+export interface SessionSettings
+	extends Pick<AcpChat, "configOptions" | "setOption" | "busy" | "error" | "clearError"> {
+	/** A host that keeps the choice for later sessions. Its window stays open until Done. */
+	stored?: {
+		autoOffered: () => boolean;
+		auto: () => boolean;
+		/** The model that Auto uses now, and why. */
+		autoNote: () => string;
+		isDefault: () => boolean;
+		disabled: () => boolean;
+		setDefault: (on: boolean) => Promise<void>;
+	};
+}
+
+export type SelectOption = Extract<AcpSessionConfigOption, { type: "select" }>;
 
 function isGrouped(options: SelectOption["options"]): options is AcpSessionConfigSelectGroup[] {
 	return options.length > 0 && "options" in options[0];
@@ -57,9 +79,13 @@ function optionLabel(option: SelectOption, choice: AcpSessionConfigSelectOption)
 	return `${choice.name.slice(0, -speed.length - 1)} (${speed === "fast" ? "Fast" : "Ultrafast"})`;
 }
 
+export function optionValueName(option: SelectOption, value: string): string {
+	const choice = choices(option).find((item) => item.value === value);
+	return choice ? optionLabel(option, choice) : value;
+}
+
 function choiceName(option: SelectOption): string {
-	const choice = choices(option).find((item) => item.value === option.currentValue);
-	return choice ? optionLabel(option, choice) : option.currentValue;
+	return optionValueName(option, option.currentValue);
 }
 
 export function conversationLabel(
@@ -76,54 +102,67 @@ export function conversationLabel(
 		: "Untitled conversation";
 }
 
-const ConfigSelect: Component<{ option: SelectOption; chat: AcpChat; onModelApplied: () => void }> = (props) => (
-	<Select
-		class={s.sessionSettingSelect}
-		aria-label={props.option.name}
-		disabled={props.chat.busy()}
-		onChange={(event) => {
-			const select = event.currentTarget;
-			const configId = props.option.configId;
-			const requested = select.value;
-			void props.chat.setOption(configId, { type: "id", value: requested }).then(() => {
-				const latest = props.chat.configOptions().find((option) => option.configId === configId);
-				select.value = latest?.type === "select" ? latest.currentValue : props.option.currentValue;
-				if (
-					configId === "model" &&
-					latest?.type === "select" &&
-					latest.currentValue === requested &&
-					!props.chat.error()
-				) {
-					props.onModelApplied();
-				}
-			});
-		}}
-	>
-		<For each={flat(props.option)}>
-			{(choice) => (
-				<option value={choice.value} selected={choice.value === props.option.currentValue}>
-					{optionLabel(props.option, choice)}
+const ConfigSelect: Component<{ option: SelectOption; chat: SessionSettings; onModelApplied: () => void }> = (
+	props,
+) => {
+	const offersAuto = () => props.option.category === "model" && !!props.chat.stored?.autoOffered();
+	const shown = (option: SelectOption) =>
+		option.category === "model" && props.chat.stored?.auto() ? AUTO_MODEL : option.currentValue;
+	return (
+		<Select
+			class={s.sessionSettingSelect}
+			aria-label={props.option.name}
+			disabled={props.chat.busy()}
+			onChange={(event) => {
+				const select = event.currentTarget;
+				const configId = props.option.configId;
+				const requested = select.value;
+				void props.chat.setOption(configId, { type: "id", value: requested }).then(() => {
+					const latest = props.chat.configOptions().find((option) => option.configId === configId);
+					select.value = shown(latest?.type === "select" ? latest : props.option);
+					if (
+						configId === "model" &&
+						latest?.type === "select" &&
+						latest.currentValue === requested &&
+						!props.chat.error()
+					) {
+						props.onModelApplied();
+					}
+				});
+			}}
+		>
+			<Show when={offersAuto()}>
+				<option value={AUTO_MODEL} selected={shown(props.option) === AUTO_MODEL}>
+					{t("aiChat.autoModel", "Auto (most credit)")}
 				</option>
-			)}
-		</For>
-		<For each={groups(props.option)}>
-			{(group) => (
-				<optgroup label={group.name}>
-					<For each={group.options}>
-						{(choice) => (
-							<option value={choice.value} selected={choice.value === props.option.currentValue}>
-								{optionLabel(props.option, choice)}
-							</option>
-						)}
-					</For>
-				</optgroup>
-			)}
-		</For>
-	</Select>
-);
+			</Show>
+			<For each={flat(props.option)}>
+				{(choice) => (
+					<option value={choice.value} selected={choice.value === shown(props.option)}>
+						{optionLabel(props.option, choice)}
+					</option>
+				)}
+			</For>
+			<For each={groups(props.option)}>
+				{(group) => (
+					<optgroup label={group.name}>
+						<For each={group.options}>
+							{(choice) => (
+								<option value={choice.value} selected={choice.value === shown(props.option)}>
+									{optionLabel(props.option, choice)}
+								</option>
+							)}
+						</For>
+					</optgroup>
+				)}
+			</For>
+		</Select>
+	);
+};
 
-export const SessionSettingsDialog: Component<{ chat: AcpChat; onClose: () => void }> = (props) => {
-	registerModal(props.onClose);
+export const SessionSettingsDialog: Component<{ chat: SessionSettings; onClose: () => void }> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
+	registerModal(props.onClose, () => modalRoot);
 	let active = true;
 	onCleanup(() => {
 		active = false;
@@ -132,6 +171,7 @@ export const SessionSettingsDialog: Component<{ chat: AcpChat; onClose: () => vo
 	return (
 		<div class={d.overlay} onClick={props.onClose}>
 			<div
+				ref={modalRoot}
 				class={cx(d.popover, s.sessionSettingsDialog)}
 				role="dialog"
 				aria-modal="true"
@@ -140,6 +180,9 @@ export const SessionSettingsDialog: Component<{ chat: AcpChat; onClose: () => vo
 			>
 				<div class={d.header}>
 					<h4 id="session-settings-title">Session settings</h4>
+					<Button shape="icon" variant="ghost" class={d.headerClose} aria-label="Close" onClick={props.onClose}>
+						<IconClose />
+					</Button>
 				</div>
 				<div class={d.body}>
 					<For each={sessionSelectOptions(props.chat)}>
@@ -151,16 +194,48 @@ export const SessionSettingsDialog: Component<{ chat: AcpChat; onClose: () => vo
 										option={option}
 										chat={props.chat}
 										onModelApplied={() => {
-											if (active) props.onClose();
+											if (active && !props.chat.stored) props.onClose();
 										}}
 									/>
 								</label>
-								<Show when={option.description}>
-									<p class={s.sessionSettingDescription}>{option.description}</p>
+								<Show
+									when={
+										option.category === "model" && props.chat.stored?.auto()
+											? props.chat.stored.autoNote()
+											: option.description
+									}
+								>
+									{(description) => <p class={s.sessionSettingDescription}>{description()}</p>}
 								</Show>
 							</div>
 						)}
 					</For>
+					<Show when={sessionSelectOptions(props.chat).length > 0 && props.chat.stored}>
+						{(stored) => (
+							<div class={s.sessionSettingRow}>
+								<label class={s.sessionSettingSwitch}>
+									{t("aiChat.setAsDefault", "Set as default")}
+									<Switch
+										checked={stored().isDefault()}
+										disabled={stored().disabled()}
+										onChange={(event) => {
+											const input = event.currentTarget;
+											void stored()
+												.setDefault(input.checked)
+												.then(() => {
+													input.checked = stored().isDefault();
+												});
+										}}
+									/>
+								</label>
+								<p class={s.sessionSettingDescription}>
+									{stored().isDefault()
+										? t("aiChat.defaultStays", "This choice stays after a new session and a restart.")
+										: t("aiChat.defaultOff", "This choice is only for the open session.")}
+								</p>
+							</div>
+						)}
+					</Show>
 					<Show when={props.chat.error()}>
 						<p class={d.error} role="alert">
 							{props.chat.error()}
@@ -175,7 +250,7 @@ export const SessionSettingsDialog: Component<{ chat: AcpChat; onClose: () => vo
 	);
 };
 
-export function sessionSelectOptions(chat: AcpChat): SelectOption[] {
+export function sessionSelectOptions(chat: Pick<AcpChat, "configOptions">): SelectOption[] {
 	return chat.configOptions().filter((option): option is SelectOption => option.type === "select");
 }
 
@@ -191,7 +266,7 @@ export const SessionControls: Component<{
 	const [deleteTarget, setDeleteTarget] = createSignal<AcpListedSession | null>(null);
 	const [deleting, setDeleting] = createSignal(false);
 	const holdOffered = () => props.chat.capabilities()?.egoHoldVersion != null;
-	const compactOffered = () => props.chat.capabilities()?.egoCompactVersion != null;
+	const compactOffered = () => offersCompact(props.chat.capabilities(), props.chat.availableCommands());
 	const forkOffered = () => props.chat.capabilities()?.fork === true;
 	const sessions = () => props.chat.sessions();
 	const selectOptions = () => sessionSelectOptions(props.chat);

@@ -1,6 +1,7 @@
 @import "../styles/foreground-tokens.css";
 @import "../styles/chat-tokens.css";
 @import "../styles/ready-actions.css";
+@import "../styles/native-buttons.css";
 
 /* TUICommander PWA — Standalone global styles.
  * Isolated from the desktop global.css to allow independent evolution.
@@ -90,6 +91,8 @@ html, body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overscroll-behavior: none;
+  /* With the keyboard open iOS lets a finger drag the whole page away. Only inner scrollers may pan. */
+  touch-action: none;
 }
 
 /* Prevent iOS auto-zoom on focused inputs */

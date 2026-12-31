@@ -8,10 +8,14 @@ pub(crate) struct Workspace {
     bot: Bot,
     settings_state: runtime::SettingsState,
     crew: Vec<CrewMember>,
-    trigger_health: String,
+    trigger_health: &'static str,
+    problem: Option<problem::Problem>,
     context: String,
+    context_percent: Option<u64>,
+    status: &'static str,
     workflow_runs: Vec<serde_json::Value>,
     gates: Vec<serde_json::Value>,
+    pending_hands: Vec<work::Request>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,12 +30,7 @@ struct CrewMember {
 
 pub(crate) fn project(state: &AppState, bot: Bot) -> Result<Workspace, BotError> {
     let settings_state = runtime::settings_state(state, &bot)?;
-    let projected = sidebar::rows_at(
-        &crate::db::path(crate::db::TUIC_DB),
-        &state.acp.chat_snapshots(),
-        std::slice::from_ref(&bot),
-        sidebar::workers(state),
-    )?;
+    let projected = sidebar::rows(state, std::slice::from_ref(&bot))?;
     let children = &projected[0].children;
     let mut crew = Vec::new();
     for row in &state.session_maps.session_states {
@@ -77,9 +76,8 @@ pub(crate) fn project(state: &AppState, bot: Bot) -> Result<Workspace, BotError>
     let gates = store
         .bot_gate_receipts(&workflow_runs)
         .map_err(store_error)?;
-    let context = state
-        .acp
-        .chat_snapshots()
+    let snapshots = state.acp.chat_snapshots();
+    let context_usage = snapshots
         .iter()
         .flat_map(|connection| &connection.attachments)
         .find(|attachment| {
@@ -87,25 +85,37 @@ pub(crate) fn project(state: &AppState, bot: Bot) -> Result<Workspace, BotError>
                 == Some(attachment.session_id.to_string().as_str())
         })
         .and_then(|attachment| attachment.usage.as_ref())
-        .and_then(|usage| usage.context.as_ref())
+        .and_then(|usage| usage.context.as_ref());
+    let context_percent = context_usage
+        .filter(|usage| usage.size > 0)
+        .map(|usage| usage.used.saturating_mul(100) / usage.size);
+    let context = context_usage
         .map(|usage| format!("{} / {} tokens", usage.used, usage.size))
         .unwrap_or_else(|| "Not reported".into());
     let trigger_health = if bot.definition.triggers_paused {
-        "Paused".into()
+        "Paused"
     } else {
-        runtime::refusals_at(&crate::db::path(crate::db::TUIC_DB))?
-            .into_iter()
-            .find(|(id, _, _)| id == &bot.id)
-            .map(|(_, _, reason)| reason)
-            .unwrap_or_else(|| "Enabled".into())
+        "Enabled"
     };
+    let problem = problem::current(state, &crate::db::path(crate::db::TUIC_DB), &bot)?;
+    let conn = connect(&crate::db::path(crate::db::TUIC_DB))?;
+    let mut pending_hands = Vec::new();
+    for receipt in handoffs::receipts_in(&conn, state)? {
+        if receipt.bot_id == bot.id && receipt.state != work::RequestState::Done {
+            pending_hands.push(receipt);
+        }
+    }
     Ok(Workspace {
         bot,
         settings_state,
         crew,
         trigger_health,
+        problem,
+        context_percent,
+        status: projected[0].status,
         context,
         workflow_runs,
         gates,
+        pending_hands,
     })
 }

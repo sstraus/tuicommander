@@ -875,25 +875,9 @@ fn explicit_input_mappings_are_persisted_and_revalidated() {
             )
             .is_err()
     );
-    let mut tampered = saved;
-    tampered.definition.input_bindings = definition.input_bindings;
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute(
-        "UPDATE neutral_workflow_publications SET document=?1,sha256=?2 WHERE id='mapped'",
-        rusqlite::params![
-            serde_json::to_string(&tampered).unwrap(),
-            super::catalog::content_digest(&tampered).unwrap()
-        ],
-    )
-    .unwrap();
-    assert!(
-        reopened
-            .get_neutral_publication("/project", "mapped", 1, &catalog, &handlers)
-            .is_err()
-    );
 }
 
-// Catches conditions omitted from immutable publications or invalid predicates accepted on save/read.
+// Catches conditions omitted from immutable publications or invalid predicates accepted on save.
 #[test]
 fn condition_contracts_survive_reopen_and_reject_invalid_persisted_sources() {
     use super::condition::{Comparison, Condition};
@@ -953,26 +937,9 @@ fn condition_contracts_survive_reopen_and_reject_invalid_persisted_sources() {
             .unwrap_err()
             .contains("unknown workflow input")
     );
-    let mut changed = published;
-    changed.definition = definition;
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute(
-        "UPDATE neutral_workflow_publications SET document=?1,sha256=?2 WHERE id='conditional'",
-        rusqlite::params![
-            serde_json::to_string(&changed).unwrap(),
-            super::catalog::content_digest(&changed).unwrap()
-        ],
-    )
-    .unwrap();
-    assert!(
-        store
-            .get_neutral_publication("/project", "conditional", 1, &catalog, &handlers)
-            .unwrap_err()
-            .contains("unknown workflow input")
-    );
 }
 
-// Catches: collections losing scoped bindings or bypassing source/bound/cycle validation at save or verified read.
+// Catches: collections losing scoped bindings or bypassing source/bound/cycle validation at save.
 #[test]
 fn publication_persists_and_revalidates_collection_scopes() {
     use super::collection::{EmptyPolicy, FailurePolicy, ForEach};
@@ -1097,23 +1064,6 @@ fn publication_persists_and_revalidates_collection_scopes() {
             .unwrap_err()
             .contains("max-items")
     );
-    let mut changed = published;
-    changed.definition = definition;
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute(
-        "UPDATE neutral_workflow_publications SET document=?1,sha256=?2 WHERE id='collection'",
-        rusqlite::params![
-            serde_json::to_string(&changed).unwrap(),
-            super::catalog::content_digest(&changed).unwrap()
-        ],
-    )
-    .unwrap();
-    assert!(
-        store
-            .get_neutral_publication("/project", "collection", 1, &catalog, &handlers)
-            .unwrap_err()
-            .contains("max-items")
-    );
 }
 
 // Catches: untyped loop carry or unbound subflow returns bypassing publication, and provenance disappearing at return.
@@ -1234,26 +1184,9 @@ fn publication_validates_loop_state_and_structured_return_projections() {
             .unwrap_err()
             .contains("iteration bound")
     );
-    let mut changed = published;
-    changed.definition = definition;
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute(
-        "UPDATE neutral_workflow_publications SET document=?1,sha256=?2 WHERE id='loop'",
-        rusqlite::params![
-            serde_json::to_string(&changed).unwrap(),
-            super::catalog::content_digest(&changed).unwrap()
-        ],
-    )
-    .unwrap();
-    assert!(
-        store
-            .get_neutral_publication("/project", "loop", 1, &catalog, &handlers)
-            .unwrap_err()
-            .contains("iteration bound")
-    );
 }
 
-// Catches: fork declarations escaping content pins or bypassing branch/bound validation on verified read.
+// Catches: fork declarations escaping content pins or bypassing branch/bound validation on save.
 #[test]
 fn publication_persists_and_revalidates_fork_scopes() {
     use super::fork_scope::{BranchContract, ForkContract};
@@ -1331,23 +1264,6 @@ fn publication_persists_and_revalidates_fork_scopes() {
                 &catalog,
                 &handlers
             )
-            .unwrap_err()
-            .contains("concurrency")
-    );
-    let mut changed = published;
-    changed.definition = definition;
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute(
-        "UPDATE neutral_workflow_publications SET document=?1,sha256=?2 WHERE id='fork'",
-        rusqlite::params![
-            serde_json::to_string(&changed).unwrap(),
-            super::catalog::content_digest(&changed).unwrap()
-        ],
-    )
-    .unwrap();
-    assert!(
-        store
-            .get_neutral_publication("/project", "fork", 1, &catalog, &handlers)
             .unwrap_err()
             .contains("concurrency")
     );

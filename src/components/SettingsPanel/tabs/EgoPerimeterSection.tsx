@@ -7,6 +7,7 @@ import { appLogger } from "../../../stores/appLogger";
 import { asEgoCliError, type EgoPerimeterView, type EgoRootAccess, type EgoRootsEdit } from "../../../types/ego";
 import { mergeSettingsSnapshot } from "../../../utils/mergeSettingsSnapshot";
 import { Button } from "../../ui/Button";
+import { Disclosure } from "../../ui/Disclosure";
 import { Input } from "../../ui/Input";
 import { Select } from "../../ui/Select";
 import { StatusBadge } from "../../ui/StatusBadge";
@@ -312,10 +313,9 @@ export const EgoPerimeterSection: Component<{ client?: EgoPerimeterClient }> = (
 								</Button>
 							}
 						>
-							<details>
-								<summary>{t("perimeter.preview", "Last successful effective perimeter from ego")}</summary>
+							<Disclosure summary={t("perimeter.preview", "Last successful effective perimeter from ego")}>
 								<pre class={s.mcpSnippetPre}>{loaded().preview}</pre>
-							</details>
+							</Disclosure>
 						</SectionCard>
 					</>
 				)}

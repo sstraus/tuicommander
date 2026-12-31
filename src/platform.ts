@@ -31,7 +31,8 @@ export function detectPlatform(): Platform {
 }
 
 function computePlatform(): Platform {
-	const platform = navigator.platform.toLowerCase();
+	// React Native has `navigator` without `platform`.
+	const platform = (navigator.platform ?? "").toLowerCase();
 
 	if (platform.includes("mac")) {
 		return "macos";

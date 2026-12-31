@@ -5,8 +5,8 @@ use std::{process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-// Catches a cancellation notification leaking an RPC response to stdout when an
-// older HTTP server still answers it, or disrupting the pending tool call.
+// Catches any notification leaking an RPC response to stdout when an older
+// HTTP server answers it, or cancellation disrupting the pending tool call.
 #[tokio::test]
 async fn cancellation_notification_is_silent_and_original_response_is_delivered_once() {
     let sockets = tuic_test_support::socket_dir();
@@ -52,6 +52,13 @@ async fn cancellation_notification_is_silent_and_original_response_is_delivered_
                     observed.send("tools/call").await.unwrap();
                     continue;
                 }
+                "notifications/roots/list_changed" | "notifications/unknown" | "ping"
+                    if body.get("id").is_none() =>
+                {
+                    assert!(body.get("id").is_none());
+                    observed.send("notification").await.unwrap();
+                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"Method not found"}})
+                }
                 "notifications/cancelled" => {
                     assert_eq!(body, fixture_cancel);
                     write_reply(
@@ -71,6 +78,11 @@ async fn cancellation_notification_is_silent_and_original_response_is_delivered_
     let finished = tokio::time::timeout(Duration::from_secs(20), async {
         stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"fixture__probe\",\"arguments\":{}}}\n").await.unwrap();
         assert_eq!(pending.recv().await, Some("tools/call"));
+        for method in ["notifications/roots/list_changed", "notifications/unknown", "ping"] {
+            let notification = json!({"jsonrpc":"2.0","method":method});
+            stdin.write_all(format!("{notification}\n").as_bytes()).await.unwrap();
+            assert_eq!(pending.recv().await, Some("notification"));
+        }
         stdin.write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
         assert_eq!(pending.recv().await, Some("cancel"));
         drop(stdin);

@@ -258,7 +258,7 @@ async fn native_public_worktree_check_policy_keeps_project_identity_after_invent
     let refused = f
         .host
         .verification_checks(
-            &unregistered.canonical_path().unwrap(),
+            &unregistered.canonicalize_verbatim().unwrap(),
             &["exact-tree".into()],
         )
         .unwrap_err();

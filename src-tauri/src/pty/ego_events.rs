@@ -49,12 +49,14 @@ struct Frame {
 pub(super) enum TurnEdge {
     Started,
     Ended,
+    ContextOverflow,
     CompactionEnded,
 }
 
 #[derive(Default)]
 pub(super) struct EgoEvents {
     session: Option<String>,
+    foreground_owned: bool,
     compacting: bool,
     /// The open native modal and the settled modal ids.
     wait: super::native_wait::NativeWait,
@@ -65,6 +67,8 @@ pub(super) struct EgoEvents {
     /// `(id, label)` of the children in flight, in start order.
     children: Vec<(String, String)>,
     outcome: Option<String>,
+    /// The provider or the network ended the last turn, not the request itself.
+    provider_failed: bool,
     stop_generation: u64,
 }
 
@@ -85,8 +89,17 @@ impl EgoEvents {
         self.session.is_some()
     }
 
+    /// Native foreground ownership starts with work, not session identification.
+    pub(super) fn foreground_owned(&self) -> bool {
+        self.foreground_owned
+    }
+
     pub(super) fn compacting(&self) -> bool {
         self.compacting
+    }
+
+    pub(super) fn turn_active(&self) -> bool {
+        self.turn.is_some()
     }
 
     pub(super) fn stop_generation(&self) -> u64 {
@@ -115,8 +128,15 @@ impl EgoEvents {
         self.outcome.as_deref()
     }
 
+    /// The last turn failed on the provider or the network. ego separates this from a
+    /// refused request, which fails again.
+    pub(super) fn provider_failed(&self) -> bool {
+        self.provider_failed
+    }
+
     /// Forget the turn, its children and the last outcome.
     fn end_session(&mut self) {
+        self.foreground_owned = false;
         self.compacting = false;
         self.turn = None;
         self.children.clear();
@@ -177,6 +197,7 @@ impl EgoEvents {
         let mut edge = None;
         match frame.event.as_str() {
             "compaction_start" if frame.turn.is_none() => {
+                self.foreground_owned = true;
                 if !std::mem::replace(&mut self.compacting, true) {
                     edge = Some(TurnEdge::Started);
                 }
@@ -187,6 +208,7 @@ impl EgoEvents {
                 }
             }
             "turn_start" if frame.turn.is_some() => {
+                self.foreground_owned = true;
                 self.children.clear();
                 self.outcome = None;
                 if self.turn.is_none() {
@@ -233,12 +255,19 @@ impl EgoEvents {
                                 .take(crate::agent_tool_readout::MAX_LABEL_CHARS)
                                 .collect()
                         });
+                    self.provider_failed = frame.data["reason"] == "Provider";
                     if self.outcome.as_deref() == Some("interrupted") {
                         self.stop_generation = self.stop_generation.wrapping_add(1);
                     }
                     self.turn = None;
                     self.children.clear();
-                    edge = Some(TurnEdge::Ended);
+                    // The producer suppresses coarse idle for this reason
+                    // until compaction starts or the composer reports error.
+                    edge = Some(if frame.data["reason"] == "ContextOverflow" {
+                        TurnEdge::ContextOverflow
+                    } else {
+                        TurnEdge::Ended
+                    });
                 }
                 if self.wait.is_open()
                     && (self.modal_turn.is_none() || self.modal_turn == frame.turn)

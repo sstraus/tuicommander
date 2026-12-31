@@ -8,6 +8,7 @@ import ps from "../shared/WorkItemPreview.module.css";
 import { isNewSince } from "../shared/workItemVisit";
 import { TaskComment } from "../Tasks/detail/TaskComment";
 import { TaskMarkdown } from "../Tasks/detail/TaskMarkdown";
+import { Disclosure } from "../ui/Disclosure";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import s from "./PrTab.module.css";
 import { type ConversationView, pendingCommands } from "./prConversationView";
@@ -106,14 +107,19 @@ export const PrConversation: Component<PrConversationProps> = (props) => {
 				</Show>
 				<Show when={botComment} fallback={<TaskComment entry={entry} />}>
 					{(bot) => (
-						<details class={s.botCard} data-testid="bot-card">
-							<summary>
-								<strong>{bot().author.name}</strong>
-								<span class={s.botTag}>{t("preview.bot", "bot")}</span>
-								<span class={s.botFirstLine}>{firstLine(bot().body)}</span>
-							</summary>
+						<Disclosure
+							class={s.botCard}
+							data-testid="bot-card"
+							summary={
+								<>
+									<strong>{bot().author.name}</strong>
+									<span class={s.botTag}>{t("preview.bot", "bot")}</span>
+									<span class={s.botFirstLine}>{firstLine(bot().body)}</span>
+								</>
+							}
+						>
 							<TaskMarkdown content={bot().body} onCheckboxToggle={(line) => void toggleCheckbox(bot(), line)} />
-						</details>
+						</Disclosure>
 					)}
 				</Show>
 				<Show when={comment && notes()[comment.id]}>
@@ -127,6 +133,7 @@ export const PrConversation: Component<PrConversationProps> = (props) => {
 		<div class={cx(ps.comments, s.conversation)} data-compact>
 			<Show when={(props.view?.replies.length ?? 0) > 0}>
 				<SegmentedControl
+					class={s.filter}
 					options={[
 						{ id: "grouped" as const, label: t("prTab.grouped", "Grouped") },
 						{ id: "flat" as const, label: t("prTab.flat", "Oldest first") },

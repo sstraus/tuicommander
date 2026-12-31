@@ -202,7 +202,7 @@ fn git_output(repo_path: &str, args: &[&str]) -> Option<String> {
 }
 
 /// Truncate a string to `max` bytes, appending a marker if truncated.
-fn truncate(s: String, max: usize) -> String {
+pub(crate) fn truncate(s: String, max: usize) -> String {
     if s.len() <= max {
         return s;
     }

@@ -36,8 +36,7 @@ export function SubflowPalette(props: {
 	onInspect: (item: NeutralPublication) => void;
 	onAdd: (descriptor: ActivityDescriptor) => void;
 }) {
-	const label = (item: NeutralPublication) =>
-		props.state.drafts().find((draft) => draft.id === item.id)?.name ?? item.id;
+	const label = (item: { id: string }) => props.state.drafts().find((draft) => draft.id === item.id)?.name ?? item.id;
 	async function addAsSubflow(item: NeutralPublication) {
 		const activities = props.state.catalog().activities;
 		const reused = existingOperation(activities, item);
@@ -86,6 +85,16 @@ export function SubflowPalette(props: {
 						>
 							Add
 						</Button>
+					</div>
+				)}
+			</For>
+			<For each={props.state.catalog().unreadable_metanodes}>
+				{(item) => (
+					<div class={`${s.subflowRow} ${s.unusable}`} title={`${item.id} · revision ${item.revision}`}>
+						<span>
+							<strong>{label(item)}</strong>
+							<small>Not usable: {item.reason}</small>
+						</span>
 					</div>
 				)}
 			</For>

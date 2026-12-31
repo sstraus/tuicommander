@@ -2,6 +2,7 @@ import { type Component, type ParentComponent, Show } from "solid-js";
 import { t } from "../../i18n";
 import type { WorkItemReviewFinding } from "../../types/work-items.gen";
 import { cx } from "../../utils";
+import { Disclosure } from "../ui/Disclosure";
 import s from "./ReviewFindingView.module.css";
 
 /**
@@ -35,22 +36,20 @@ export const ReviewFindingView: Component<{ finding: WorkItemReviewFinding }> = 
 		</div>
 		<Show when={props.finding.suggestion}>
 			{(text) => (
-				<details class={s.block}>
-					<summary>{t("reviewFinding.suggestion", "Suggested change")}</summary>
+				<Disclosure class={s.block} summary={t("reviewFinding.suggestion", "Suggested change")}>
 					<pre>
 						<code>{text()}</code>
 					</pre>
-				</details>
+				</Disclosure>
 			)}
 		</Show>
 		<Show when={props.finding.agentPrompt}>
 			{(text) => (
-				<details class={s.block}>
-					<summary>{t("reviewFinding.agentPrompt", "Prompt for agents (untrusted)")}</summary>
+				<Disclosure class={s.block} summary={t("reviewFinding.agentPrompt", "Prompt for agents (untrusted)")}>
 					<pre>
 						<code>{text()}</code>
 					</pre>
-				</details>
+				</Disclosure>
 			)}
 		</Show>
 	</div>
@@ -63,9 +62,8 @@ export const hidesOriginal = (finding: WorkItemReviewFinding | null | undefined)
  *  fully visible otherwise. */
 export const OriginalComment: ParentComponent<{ collapsed: boolean }> = (props) => (
 	<Show when={props.collapsed} fallback={props.children}>
-		<details class={s.block}>
-			<summary>{t("reviewFinding.showOriginal", "Show original")}</summary>
+		<Disclosure class={s.block} summary={t("reviewFinding.showOriginal", "Show original")}>
 			{props.children}
-		</details>
+		</Disclosure>
 	</Show>
 );

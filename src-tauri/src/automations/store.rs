@@ -181,6 +181,7 @@ fn reserve_in(
         RunTrigger::Manual | RunTrigger::Webhook | RunTrigger::RemoteWebhook { .. } => None,
     };
     let run = AutomationRun {
+        cause_code: RunCause::for_status(initial_status),
         target_binding: None,
         id: uuid::Uuid::now_v7().to_string(),
         definition: definition.clone(),

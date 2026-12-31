@@ -249,3 +249,99 @@ fn native_model_catalog_requires_configured_profile_and_explicit_request() {
     inv.instance.config.get_mut("request").unwrap()["profile"] = json!("another-profile");
     assert!(f.host.preview(&inv).is_err());
 }
+
+// Catches: publication refuses an invalid profile without identifying the activity or its repair.
+#[test]
+fn native_model_publication_profile_refusal_names_activity_and_request_fields() {
+    use super::native_test_support::publish_native_fixture;
+    use crate::workflows::WorkflowStore;
+    use crate::workflows::data_binding::DataSource;
+
+    let f = Fixture::new();
+    {
+        let mut config = f.state.config.write();
+        config.ego_executable = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        config.ego_profile = "workflow".into();
+    }
+    let project = f.context.workspace_path().to_string_lossy().into_owned();
+    let catalog = f.host.catalog(&project).unwrap();
+    let descriptor = catalog
+        .get(&DescriptorId {
+            namespace: "model".into(),
+            name: "request".into(),
+            version: 1,
+        })
+        .unwrap();
+    let mut definition = f
+        .start("workspace.pin", json!({}))
+        .publication
+        .definition
+        .clone();
+    definition.inputs = ObjectSchema::default();
+    definition.input_bindings.clear();
+    definition.subject = None;
+    definition.outputs = descriptor.outputs.clone();
+    definition.output_bindings = BTreeMap::from([(
+        "result".into(),
+        DataSource::ActivityOutput {
+            activity: 0,
+            field: "result".into(),
+        },
+    )]);
+    definition.instances = vec![ActivityInstance {
+        descriptor: descriptor.id.clone(),
+        execution_policy: "local".into(),
+        config: BTreeMap::from([(
+            "request".into(),
+            json!({
+                "profile":"workflow", "model":"fixture-model", "effort":"medium",
+                "instructions":"literal", "context":[], "output_schema":{"fields":{}},
+                "limits":{"timeout_ms":1000,"max_context_bytes":1024,"max_output_bytes":1024},
+                "unavailable_policy":"fail"
+            }),
+        )]),
+    }];
+    definition.control.edges.insert(
+        "work".into(),
+        BTreeMap::from([("complete".into(), "done".into())]),
+    );
+    let store = WorkflowStore::open_at(&f.dir.path().join("model-publication.sqlite3")).unwrap();
+    let mut errors = Vec::new();
+    for profile in ["", "other-profile"] {
+        definition.instances[0].config.get_mut("request").unwrap()["profile"] = json!(profile);
+        errors.push(
+            publish_native_fixture(
+                &store,
+                f.host.as_ref(),
+                &catalog,
+                &project,
+                "model",
+                0,
+                definition.clone(),
+            )
+            .unwrap_err(),
+        );
+    }
+    assert_eq!(
+        errors,
+        vec![
+            "host handler host.model@1 refused: model unavailable: exact isolated runtime/profile required; request.profile is empty (configured runtime \"workflow\"); set profile, model and effort in this activity's request [activity \"work\", instance 0]",
+            "host handler host.model@1 refused: model unavailable: exact isolated runtime/profile required; request.profile \"other-profile\" does not match configured runtime \"workflow\"; set profile, model and effort in this activity's request [activity \"work\", instance 0]",
+        ]
+    );
+    definition.instances[0].config.get_mut("request").unwrap()["profile"] = json!("workflow");
+    let publication = publish_native_fixture(
+        &store,
+        f.host.as_ref(),
+        &catalog,
+        &project,
+        "model",
+        0,
+        definition,
+    )
+    .unwrap();
+    assert_eq!(publication.revision, 1);
+}

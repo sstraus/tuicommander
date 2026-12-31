@@ -37,16 +37,10 @@ fn inherits_daemon_variable(name: &str) -> bool {
 }
 
 /// Start a local command from an empty environment plus the allowlisted daemon variables.
-/// The build-slot wrapper is an installed policy adapter, not the workflow's program: it also
-/// receives its own `BUILD_SLOT_*` and `RB_*` control variables (gate limits, scope, mbx).
-pub(in crate::workflows) fn local_environment(command: &mut Command, adapter_controls: bool) {
+pub(in crate::workflows) fn local_environment(command: &mut Command) {
     command.env_clear();
     for (name, value) in std::env::vars_os() {
-        let allowed = name.to_str().is_some_and(|name| {
-            inherits_daemon_variable(name)
-                || (adapter_controls
-                    && (name.starts_with("BUILD_SLOT_") || name.starts_with("RB_")))
-        });
+        let allowed = name.to_str().is_some_and(inherits_daemon_variable);
         if allowed {
             command.env(name, value);
         }

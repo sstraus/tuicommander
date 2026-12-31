@@ -47,6 +47,8 @@ const AGENT_ROLE_ACTIONS: &[&str] = &[
     "help",
     "spawn",
     "list_run_configs",
+    "quotas",
+    "quota_refresh",
     "task_get",
     "task_cancel",
 ];
@@ -124,6 +126,19 @@ fn gated_action(args: &Value) -> &str {
     }
 }
 
+/// Refuse the mail of a bot to a fork of its conversation: reading it there would take it
+/// from the main conversation.
+pub(super) fn refuse_mail_of_fork(tool: &str, args: &Value) -> Option<Value> {
+    let reads_mail = tool == "agent"
+        && matches!(
+            args["action"].as_str(),
+            Some("register" | "inbox" | "wait" | "subscribe" | "ack" | "unsubscribe")
+        );
+    reads_mail.then(|| {
+        serde_json::json!({"error":"This conversation is a fork of the bot. Mail, wakes and reports stay with the bot's main conversation."})
+    })
+}
+
 /// Refuse an `agent` action the caller's role does not have.
 pub(super) fn refuse_call(role: CallerRole, tool: &str, args: &Value) -> Option<Value> {
     let allowed = role_actions(role)?;
@@ -191,7 +206,9 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
         ],
     ),
     ("list_run_configs", &[]),
-    ("question", &["question"]),
+    ("quotas", &[]),
+    ("quota_refresh", &["key"]),
+    ("question", &["question", "options", "id", "answer"]),
     (
         "register",
         &["tuic_session", "replaces", "name", "path", "orchestrator"],
@@ -222,7 +239,6 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
     ("subscribe", &["subscription_id", "filter", "limit"]),
     ("ack", &["subscription_id", "cursor"]),
     ("unsubscribe", &["subscription_id"]),
-    ("question", &["question"]),
     ("task_get", &["task_id"]),
     ("task_cancel", &["task_id"]),
 ];
@@ -231,7 +247,7 @@ pub(super) const AGENT_ACTION_FIELDS: &[(&str, &[&str])] = &[
 pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     (
         "",
-        "Managed mail; no swarm action. send to=orchestrator message=<text>: registered coordinator, no discovery. help: full guide. PTYs auto-bind from TUIC_SESSION; headerless callers register without tuic_session. Every worker must report task output or blockers with send. Lifecycle is state only; output for missing results only. Wait: do NOT poll in a loop; waits cap at 300s.",
+        "Managed mail; no swarm. send to=orchestrator message=<text>: registered coordinator, no discovery. help: guide. PTYs auto-bind TUIC_SESSION; headerless register without tuic_session. Every worker must report task output or blockers with send. Lifecycle=state only; output=missing results only. Wait: do NOT poll in a loop; waits cap at 300s.",
     ),
     (
         "launch",
@@ -240,6 +256,14 @@ pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     (
         "spawn",
         "spawn: loopback or authenticated PTY, named before prompt; returns task_id. Read list_run_configs before selecting agent_type.",
+    ),
+    (
+        "quotas",
+        "quotas: cached account inventory, aliases, access reasons; no provider request.",
+    ),
+    (
+        "quota_refresh",
+        "quota_refresh: key from quotas; one policy-limited reading or unavailable reason; never switches credentials.",
     ),
     (
         "list_run_configs",
@@ -263,11 +287,11 @@ pub(super) const AGENT_GUIDE: &[(&str, &str)] = &[
     ),
     (
         "question",
-        "question: registered Bot posts optional non-blocking text; answer by normal mail, not action authorization or ACP permission.",
+        "question: Bot creates durable user question in Needs you (desktop+phone); returns at once, answer by mail. Chat alone creates no ticket. options=buttons; id+answer settles a chat reply. Not authorization or ACP permission.",
     ),
     (
         "send",
-        "send: requires to/message. to=parent (spawner), orchestrator (parent chain else unique role in path; missing/ambiguous errors), UUID, PTY, alias/name, connection/peer_id. Unknown: retry returned candidates. Optional report={state:ready|waiting|blocked|failed|dropped|progress,wait_for?:boss|review|dependency,question?:{id,text,options?:[{id,label}],recommended_option_id?}}; waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress alone never overrides stage. Normal: inbox, optional payload-free idle wake. urgent/interrupt: course change before next step; Esc safe working Claude/ego, wait <=5s idle, submit full message once; already idle skips Esc. Dialogs/approvals/drafts block. Codex never wakes/steers PTY, inbox or active reader only. Unsupported/timeout: inbox only, no queue fallback. Inspect {urgent,interrupt}_{delivered,fallback_reason}, delivery_path; interrupt_payload_and_inbox proves input, not model action. Partial work/children may survive. Active waiters own delivery.",
+        "send: requires to/message. to=parent (spawner), orchestrator (parent chain else unique role in path; missing/ambiguous errors), UUID, PTY, alias/name, connection/peer_id. Unknown: retry returned candidates. Optional report={state:ready|waiting|blocked|failed|dropped|progress,wait_for?:boss|review|dependency,question?:{id,text,options?:[{id,label}],recommended_option_id?}}; waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress alone never overrides stage. Normal: inbox, optional payload-free idle wake. urgent/interrupt: course change before next step; Busy ego+Kitty: text, Ctrl+Enter. Else: Esc, wait <=5s idle, submit text; idle skips Esc. Dialogs/approvals/drafts block. Codex never wakes/steers PTY, inbox or active reader only. Unsupported/timeout: inbox only, no queue fallback. Inspect {urgent,interrupt}_{delivered,fallback_reason}, delivery_path; interrupt_payload_and_inbox proves input, not model action. Partial work/children may survive. Active waiters own delivery.",
     ),
     (
         "inbox",

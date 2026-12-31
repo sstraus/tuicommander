@@ -28,7 +28,7 @@ pub fn mark_agent_chrome(lines: &mut [LogLine]) {
 ///
 /// Serializes as `{"idx": N}` for 256-color palette or `{"rgb": [r,g,b]}` for
 /// 24-bit color.  Default color is omitted (serialized as `null` / skipped).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LogColor {
     Idx(u8),
@@ -77,7 +77,7 @@ impl LogColor {
 }
 
 /// A contiguous run of text with uniform formatting attributes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct LogSpan {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,7 +93,7 @@ pub struct LogSpan {
 }
 
 /// A single log line composed of styled spans.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct LogLine {
     pub spans: Vec<LogSpan>,
     #[serde(skip_serializing_if = "is_zero_u16")]
@@ -836,6 +836,11 @@ impl VtLogBuffer {
 
     pub fn is_alternate_screen(&self) -> bool {
         self.grid.is_alternate_screen()
+    }
+
+    /// Whether modified Enter can be encoded with the negotiated Kitty protocol.
+    pub fn is_keyboard_disambiguation_enabled(&self) -> bool {
+        self.grid.is_keyboard_disambiguation_enabled()
     }
 
     pub fn is_mouse_reporting(&self) -> bool {

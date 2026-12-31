@@ -12327,6 +12327,21 @@ export const settingsCatalogue = {
     },
     {
       "store": "app",
+      "path": "/ai_chat_launches/{key}/agent",
+      "reason": "Saved ACP agent argument template; selected for a new conversation."
+    },
+    {
+      "store": "app",
+      "path": "/ai_chat_launches/{key}/args",
+      "reason": "Saved literal ACP adapter arguments."
+    },
+    {
+      "store": "app",
+      "path": "/ai_chat_launches/{key}/env",
+      "reason": "Saved ACP adapter launch environment; never interpreted as credentials by the host."
+    },
+    {
+      "store": "app",
       "path": "/ai_chat_launches/{key}/masterPrompt",
       "reason": "Saved conversation instruction snapshot; edited through ai_chat_master_prompt for new chats."
     },

@@ -1,12 +1,13 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
+import { t } from "../../../i18n";
 import type { WorkItemProvider } from "../../../plugins/workItemProvider";
 import { createTasksQuery } from "../../../stores/tasksQuery";
 import type { WorkItemQuery, WorkItemRef } from "../../../types/work-items.gen";
 import { Button } from "../../ui/Button";
-import { GatewayNotice } from "../../ui/GatewayNotice";
 import { Select } from "../../ui/Select";
 import { TaskRows } from "../list/TaskRows";
 import listStyles from "../list/tasksList.module.css";
+import { TasksLoadState, TasksState } from "../TasksState";
 import { projectRoadmap, type RoadmapDateFields, type RoadmapZoom, roadmapWindow } from "./calendar";
 import { RoadmapTimeline } from "./RoadmapTimeline";
 import s from "./roadmap.module.css";
@@ -91,44 +92,56 @@ export function TasksRoadmap(props: TasksRoadmapProps) {
 					Refresh
 				</Button>
 			</div>
-			<div class={s.status} role="status" aria-live="polite">
-				<span>
-					{model.state().loading
-						? "Loading tasks…"
-						: `${model.state().items.length} loaded · ${projection().dated.length} dated · ${projection().undated.length} without usable dates`}
-				</span>
-				<Show when={model.state().stale}>
-					<span class={s.warning}>Stale results</span>
-				</Show>
-				<GatewayNotice limit={model.state().limit} stale={model.state().stale} cachedAt={model.state().cachedAt} />
-				<Show when={model.state().error && !model.state().limit}>
-					<span class={s.error}>{model.state().error}</span>
-				</Show>
-			</div>
+			<Show when={props.provider && !model.state().loading && (!model.state().error || model.state().items.length > 0)}>
+				<div class={s.status} role="status" aria-live="polite">
+					{`${model.state().items.length} loaded · ${projection().dated.length} dated · ${projection().undated.length} without usable dates`}
+				</div>
+			</Show>
+			<TasksLoadState
+				loading={model.state().loading}
+				error={model.state().error}
+				hasData={model.state().items.length > 0}
+				cachedAt={model.state().cachedAt}
+				limit={model.state().limit}
+				onRetry={() => void model.refresh()}
+				disabled={props.visible === false}
+			/>
+			<Show when={props.provider && !model.state().loading && !model.state().error && !model.state().items.length}>
+				<TasksState
+					kind="empty"
+					title={t("tasks.states.noRoadmapTasks", "No tasks to show on the roadmap")}
+					description={t(
+						"tasks.states.noRoadmapTasksDescription",
+						"Create tasks in your provider, then refresh. Tasks with dates appear on the timeline.",
+					)}
+				/>
+			</Show>
 			<Show when={props.provider} fallback={<p class={s.empty}>Install a work-item provider to show the roadmap.</p>}>
-				<div class={s.content}>
-					<div class={s.dated}>
-						<Show when={projection().dated.length > 0} fallback={<p class={s.empty}>No dated tasks loaded.</p>}>
-							<RoadmapTimeline
-								rows={projection().dated}
-								window={window()}
-								zoom={zoom()}
+				<Show when={model.state().items.length > 0}>
+					<div class={s.content}>
+						<div class={s.dated}>
+							<Show when={projection().dated.length > 0} fallback={<p class={s.empty}>No dated tasks loaded.</p>}>
+								<RoadmapTimeline
+									rows={projection().dated}
+									window={window()}
+									zoom={zoom()}
+									loading={model.state().loading}
+									onOpen={props.onOpen}
+								/>
+							</Show>
+						</div>
+						<aside class={`${s.undated} ${listStyles.list}`} aria-label="Tasks without usable dates">
+							<h3>Without usable dates ({projection().undated.length})</h3>
+							<TaskRows
+								items={projection().undated}
+								groups={[]}
 								loading={model.state().loading}
+								resetKey={props.provider}
 								onOpen={props.onOpen}
 							/>
-						</Show>
+						</aside>
 					</div>
-					<aside class={`${s.undated} ${listStyles.list}`} aria-label="Tasks without usable dates">
-						<h3>Without usable dates ({projection().undated.length})</h3>
-						<TaskRows
-							items={projection().undated}
-							groups={[]}
-							loading={model.state().loading}
-							resetKey={props.provider}
-							onOpen={props.onOpen}
-						/>
-					</aside>
-				</div>
+				</Show>
 			</Show>
 			<Show when={model.state().nextCursor}>
 				<Button

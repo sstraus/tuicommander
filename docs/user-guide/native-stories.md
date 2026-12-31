@@ -1,8 +1,11 @@
 # Native plans and stories
 
+A detached **Plans and Stories** window without a project shows **No repository
+selected**. A later Stories reveal opens the target project in that same window.
+
 ## Story backend
 
-The compact backend disclosure beside **Workflow** identifies **TUIC native** or **Wiz**, automatic detection or an explicit override, availability, version and selection reason. Expand the reason for installation and failure details. A detected Wiz project does not fall back to native when its connector is missing or broken. Select **Approve installed Wiz connector** only after you inspect the displayed installation path. This one approval applies to every Wiz project on that host; installation updates require new approval. Unfinished native plans do not override automatic Wiz selection. Their records stay unchanged; choose the native override to read or continue them, then automatic selection to return to Wiz. Refresh and project changes reload both identity and supported controls. The dialog defaults to **All plans**; choose one plan only when needed. To compare the Stories ticker with the dialog, use **All plans**, non-archived plans and stories, **Open** status and no story-type filter. The ticker reads the same selected-backend aggregate across all plans, including native records when native is selected. Backend failure clears a stale ticker instead of guessing from filenames.
+The compact backend disclosure beside **Workflow** identifies **TUIC native** or **Wiz**, automatic detection or an explicit override, availability, version and selection reason. Expand the reason for installation and failure details. Select **Approve installed Wiz connector** only after you inspect the displayed installation path and identity. Approval applies to every applicable Wiz project on that host; installation updates require new approval. Without an explicit selection or a usable connector command, automatic detection keeps a project on native if it has a non-archived native plan and no connector approval has ever been saved on this host. This includes plans whose stories are all done and missing connectors. The reason shows pending approval only when a connector identity is available; otherwise it shows the connector error. A saved approval, including a broken approval file, prevents this native continuity rule. Approved connectors and explicit selections keep precedence. Projects without non-archived native plans keep the usual detection behavior. Native plans stay readable and writable. Selection reads only native records and never starts or probes an unapproved connector. Unreadable native records cause an error. Refresh and project changes reload both identity and supported controls. The dialog defaults to **All plans**; choose one plan only when needed. To compare the Stories ticker with the dialog, use **All plans**, non-archived plans and stories, **Open** status and no story-type filter. The ticker reads the same selected-backend aggregate across all plans, including native records when native is selected. Backend failure clears a stale ticker instead of guessing from filenames.
 
 Choose **All plans** in the Plans column to show stories from every non-archived plan together in List or Kanban. Each story row and card shows its plan title. Status, type and archived-story filters apply to the combined view. **Archived plans** switches the combined view to archived plans only, as it does for a single-plan view. Select a specific plan to filter back and enable plan editing or story creation. Story detail, status actions, workflow starts and run history use the selected story’s own plan; dependency choices stay inside that plan.
 
@@ -16,7 +19,7 @@ Native stories are managed directly in TUICommander. Plans, stories, criteria, d
 
 Open a project, then select **Plans and Stories** in the toolbar. Choose **New plan** to see Markdown plans in the project's `plans/` and `.claude/plans/` directories. Select a plan; its title comes from its front-matter `title` or first Markdown heading. Files in nested directories such as `plans/archive/` are excluded. Choose **Refresh** after an agent creates a plan file. **Add from path or link** remains available for another document; a web link needs a typed title because its document is not read locally. Add stories with acceptance criteria, priority, an optional story type, and optional relative file paths. Select a story to inspect its criteria, dependencies, and status. To work without an agent terminal, choose **Start work**, check criteria as they are met, then **Submit for review**. Approve the story or request changes; blocking and "Won't fix" are explicit manual actions. A dependency can be added while a story is Ready or Backlog. The dialog works in both desktop and browser mode.
 
-Story details show the saved description and acceptance criteria before operational information. You do not need to enter Edit to read the description. Below, metadata shows the persisted origin, plan step, revision and claiming session. A live terminal name appears beside the stable session ID; closed or unavailable terminals retain the ID. Transition history shows committed commands, revisions and actors in backend order, with Refresh history and explicit loading, error and empty states. Transition history uses readable command labels and 1-based criterion numbers, with the current criterion text when available. Actors show a live session name or an eight-character session ID; hover the actor to see the complete session ID. The current history API does not return timestamps. New story offers Native or Plan step origin; a plan-step story requires a step label.
+Story details show the saved description and acceptance criteria before operational information. You do not need to enter Edit to read the description. Below, metadata shows the persisted origin, plan step, revision and claiming session. A live terminal name appears beside the stable session ID; closed or unavailable terminals retain the ID. Transition history shows committed commands, revisions and actors in backend order, with Refresh history and explicit loading, error and empty states. Transition history uses readable command labels and 1-based criterion numbers, with the current criterion text when available. Actors show a live session name or an eight-character session ID; hover the actor to see the complete session ID. The current history API does not return timestamps. New story offers Native or Plan step origin; a plan-step story requires a step label. When a story has no claiming session, its detail shows all live worker names, or **Unclaimed** if there are no live workers.
 
 The dialog keeps the same viewport-bounded size when you switch tabs or select a story or plan. Long content scrolls inside its columns. On desktop, choose **Open in separate window** in its header to detach it into a resizable window. Choose **Bring back to main window** to return it; closing the detached window also restores the dialog. Browser mode keeps the dialog inline.
 
@@ -34,8 +37,74 @@ Select a story and use **Run delivery workflow** in its **Delivery workflow**
 section. The backend installs the delivery workflow on first use and owns the
 story snapshot and run link. The section lists that story's runs; **Refresh**
 reloads them. A run waiting for resume after restart offers **Resume**, which
-reuses its existing run key rather than starting another run. Errors remain
+reuses its existing run key rather than starting another run. A run that shows
+**Blocked** has one line below it that says why the delivery stopped. Errors remain
 visible in the section.
+
+On first use, enter the project test command in **Tests**; until then **Run delivery workflow** and **Allow** are off. Quotes group arguments, and the command runs directly as argv, not through a shell; the backend pins it as the verification policy for later runs in this project. Agents supply the same one-time choice as `start_delivery {story, key, verify_command: ["sh", "-c", "pnpm install --frozen-lockfile && pnpm test"]}`; an explicit `opt_out` is never a default and has no control in the app: see [Deliver without tests](../backend/workflows.md#deliver-without-tests).
+
+The commit hooks (`pre-commit`, `prepare-commit-msg`, `commit-msg` and
+`post-commit`) run once after tests and before review, in the private
+candidate copy. They run unattended with the same rights as the tests and can
+have effects outside that copy; it is not a security sandbox. The pinned test
+command must also prepare hook tools and dependencies in each fresh copy.
+Installed hooks retain their relative links and manager support files. Hook paths
+inside the project, including absolute paths, use candidate files. Global and
+repository-local configured hooks run once. Message hooks may add ticket prefixes
+and trailers while retaining the story message. Hooks are never skipped. A failure, missing tool,
+120-second hook timeout or changed candidate returns findings to the worker,
+within the same three attempts. A test-command timeout also returns correction
+findings, including in repositories without hooks. Identical-byte rewrites are
+allowed. No changes still ends as "nothing to deliver" without correction retries.
+Detached-HEAD delivery remains supported. Only the exact prepared, tested and reviewed
+commit is published locally, without running those commit hooks again. `post-commit` runs
+before that commit is on the real branch. Adapt hooks that require the real ref.
+Other Git hooks, such as `reference-transaction`, keep Git's normal behavior
+and can run in the source repository on ref updates.
+An unobserved hook result after a crash is uncertain and requires reconciliation,
+not an automatic retry. After a crash that follows the publication, TUIC finds the
+exact commit on the delivery branch and finishes the delivery without a second commit.
+
+An existing installation whose verifier supports a policy but has none configured asks for the same one-time command. The backend preserves the current child definition and publishes the repaired child and root. If that repair is needed and the root draft has unpublished edits, the refusal names it: resolve or publish those edits in **Edit in Designer**, then retry. Existing commands and `opt_out` policies are never overwritten. A supplied command that differs from an installed policy is refused; omit it to use that policy, or edit and publish the workflow before changing it.
+
+The command runs in a clean checkout and must install its dependencies. For example, enter `sh -c 'pnpm install --frozen-lockfile && pnpm test'` in the input. Agents pass `verify_command: ["sh", "-c", "pnpm install --frozen-lockfile && pnpm test"]`.
+
+The same section says in words what the implement and review commands can do, and whether
+the Orchestrator may start the workflow. **Allow** permits the bot for this registered
+project and revision; **Stop allowing** withdraws it. A new revision needs another approval,
+and a stale displayed revision is refused. When the published workflow has its tests turned off, a line above **Allow** says so,
+and **Tests** shows **Not run**.
+See [Bots](bots.md#allow-the-orchestrator-to-start-story-delivery) for the routes
+that this permission does not restrict.
+
+After an application update changes built-in scripts, the Owner can run the delivery
+workflow again to install their current text in a new revision. The dialog names
+the replaced scripts. Nodes, wiring, verification settings and labels stay as saved;
+old publications and runs remain readable. The same update adds the story binding
+and manual-recovery policy for hook preparation. The old bot permission does not move:
+review the new revision, then allow the Orchestrator again. Each built-in step can
+be in either the root or attempt graph, including a customized attempt saved in
+Designer. A step missing from both graphs refuses by name. Unpublished draft edits
+refuse only when installation needs a change; they do not block starting a current
+published workflow. An installation older than 2.1.5 whose verifier has no policy
+field refuses before writes: a script update cannot repair that graph. A non-Owner
+caller cannot replace script text and receives the refusal that names **Run delivery
+workflow** for the Owner; verification-command repair for current scripts stays available.
+
+**Merge into** names a local branch that gets the finished commit; **Do not merge** leaves
+it on its own branch. See [Bots](bots.md#allow-the-orchestrator-to-start-story-delivery)
+for the merge rules. The row of a delivered run shows the branch that holds its result. A
+click copies the full name.
+
+To replace an installed test command or the target branch, change **Tests** or **Merge
+into** in the story's **Delivery workflow** section and select **Save**, which appears
+after a change. **Run delivery workflow** waits until you save. This Owner
+action publishes a new revision through the same update path as the built-in
+scripts. It does not start a run or move the Orchestrator's permission: review the
+new revision, then allow it separately. A
+`start_delivery` request with a different command still refuses and names
+**Save**. A running delivery or a retry with its existing key keeps its
+retained revision and command.
 
 Use **Workflows** in the dialog header or **Edit in Designer** in the delivery
 section to open the Workflows space. Definitions, publication and run inspection
@@ -201,7 +270,10 @@ daemon does not prevent creating, editing, checking or closing a story.
 TUICommander retries every 30 seconds and compares story IDs and ingest revisions
 on each connection, sending only missing or newer records. It does not start or
 restart the daemon for this integration. The project must be admitted by mdkb's
-root whitelist.
+root whitelist and must already have an mdkb store (a `.mdkb` folder; a linked
+worktree uses the store of its main checkout). TUICommander does not create the
+store: run `mdkb init` in the project to include its stories in the search. The
+next sync sends them.
 
 The persisted ingest revision also advances for notes, without changing the
 story revision used by workflow proof. A deletion retains an ingest tombstone;
@@ -233,9 +305,7 @@ Provider usage shows known tokens and exact recorded money with its currency and
 
 ### Backend continuity and approval identity
 
-Automatic detection selects Wiz for marked projects even when native plans are
-unfinished. Expand backend details to choose **Use TUIC native** for retained
-native records, or **Use automatic selection** to return to the connector.
+Automatic detection follows the [native continuity rule](#story-backend). Expand backend details to choose **Use TUIC native** for retained native records, or **Use automatic selection** to return to detection.
 On phones, filters and header actions wrap to fit the screen. Each phase selector sits below its story title. Backend details open in an inset bottom sheet. Tap outside it or
 choose **Close** to return to the story without changing the backend.
 Do not change backends during an active or paused workflow run. The current

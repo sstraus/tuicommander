@@ -97,10 +97,14 @@ impl Fixture {
             config_dir: absolute("/opt/tuic"),
             app_instance: None,
         };
-        let expected = serde_json::to_string(
-            &tuicommander_lib::acp::tuicommander_stdio_mcp_server(&bridge, peer),
-        )
-        .unwrap();
+        let expected =
+            serde_json::to_string(&tuicommander_lib::acp::tuicommander_stdio_mcp_server(
+                &bridge,
+                peer,
+                "tuicommander",
+                false,
+            ))
+            .unwrap();
         let scenario = self.root().join("scenario.jsonl");
         let text = std::fs::read_to_string(&scenario).unwrap();
         std::fs::write(&scenario, text.replace("\"$stdio_server\"", &expected)).unwrap();

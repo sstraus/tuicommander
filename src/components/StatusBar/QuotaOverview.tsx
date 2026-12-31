@@ -1,10 +1,13 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { GrokUsageApiResponse } from "../../features/grokUsage";
 import { t } from "../../i18n";
-import { providerQuotaStore, type QuotaView, quotaWindowLeft } from "../../stores/providerQuota";
+import { egoAccessExpiredHint, egoAccessExpiredLabel } from "../../services/egoLogin";
+import { providerQuotaStore, type QuotaView } from "../../stores/providerQuota";
 import { formatUsageTime } from "../../utils/sessionUsageFormatting";
 import { formatTimeUntil } from "../../utils/time";
-import { Button } from "../ui";
+import { Button, SegmentedControl } from "../ui";
+import { QuotaRenew } from "./QuotaRenew";
+import { QuotaWindowRow } from "./QuotaWindowRow";
 import s from "./StatusBar.module.css";
 
 const PROVIDER_NAMES: Record<string, string> = {
@@ -12,6 +15,7 @@ const PROVIDER_NAMES: Record<string, string> = {
 	"openai-codex": "Codex",
 	openai: "OpenAI",
 	gemini: "Gemini",
+	google: "Gemini",
 	xai: "Grok",
 };
 
@@ -22,6 +26,11 @@ const OWNER_NAMES: Record<string, string> = {
 	"codex-cli": "Codex CLI",
 	"grok-cli": "Grok CLI",
 };
+
+/** ego refreshes its own expired access, so its rows reuse the Settings wording instead of the generic owner text. */
+function egoExpired(view: QuotaView): boolean {
+	return view.key.owner === "ego" && view.reason_code === "credential_expired";
+}
 
 const MONEY: Intl.NumberFormatOptions = { minimumFractionDigits: 2, maximumFractionDigits: 2 };
 
@@ -46,70 +55,120 @@ export function QuotaOverview(props: {
 	dashboard?: () => void;
 	panelRef: (el: HTMLElement) => void;
 }) {
-	// Relative times ("in 48m", "reset 2h ago") stay correct while the popover is open.
 	const [now, setNow] = createSignal(Date.now());
+	const [scope, setScope] = createSignal<"used" | "all">("used");
+	const [checking, setChecking] = createSignal<string | null>(null);
+	const [refreshFeedback, setRefreshFeedback] = createSignal<{ key: string; message: string } | null>(null);
 	onMount(() => {
 		const timer = setInterval(() => setNow(Date.now()), 60_000);
 		onCleanup(() => clearInterval(timer));
 	});
-	const accounts = createMemo(() => providerQuotaStore.overview(props.sessionId, props.agent, now()));
+	const inventory = createMemo(() => providerQuotaStore.overview(props.sessionId, props.agent, now()));
+	const used = createMemo(() => inventory().filter(({ view }) => view.used_this_launch));
+	const accounts = createMemo(() => (scope() === "all" ? inventory() : used()));
+	async function check(view: QuotaView) {
+		const key = JSON.stringify(view.key);
+		setChecking(key);
+		setRefreshFeedback(null);
+		try {
+			const result = await providerQuotaStore.refreshKey(view.key);
+			setRefreshFeedback({
+				key,
+				message: result.message ?? result.reason ?? t("statusBar.quotaChecked", "Quota check complete."),
+			});
+		} catch (error) {
+			setRefreshFeedback({ key, message: String(error) });
+		} finally {
+			setChecking(null);
+		}
+	}
+	const dashboardName = () =>
+		OWNER_NAMES[
+			props.agent === "claude"
+				? "claude-code"
+				: props.agent === "codex"
+					? "codex-cli"
+					: props.agent === "grok"
+						? "grok-cli"
+						: (props.agent ?? "")
+		] ??
+		props.agent ??
+		"";
 	return (
 		<section ref={props.panelRef} id="quota-overview" class={s.quotaOverview} aria-labelledby="quota-overview-title">
 			<header>
 				<h2 id="quota-overview-title">{t("statusBar.quotaTitle", "Remaining quota and credits")}</h2>
+				<SegmentedControl
+					options={[
+						{
+							id: "used",
+							label: t("statusBar.quotaUsedScope", "Used since launch {count}", { count: String(used().length) }),
+						},
+						{
+							id: "all",
+							label: t("statusBar.quotaAllScope", "All configured {count}", { count: String(inventory().length) }),
+						},
+					]}
+					value={scope()}
+					onChange={setScope}
+					aria-label={t("statusBar.quotaScope", "Accounts to show")}
+				/>
 			</header>
 			<div class={s.quotaAccounts}>
-				<For each={accounts()} fallback={<p>{t("statusBar.quotaEmpty", "No account quota data yet.")}</p>}>
+				<For
+					each={accounts()}
+					fallback={
+						<p class={s.quotaReason}>
+							{t(
+								"statusBar.quotaUsedEmpty",
+								"No accounts used since launch. Choose All configured to inspect an account.",
+							)}
+						</p>
+					}
+				>
 					{({ view, active, accountNumber }) => {
-						const { key, snapshot, state } = view;
+						const { key, snapshot } = view;
 						const balance = prepaid(view);
 						const credits = formatCredits(snapshot?.credits);
-						const checked = snapshot && formatUsageTime(snapshot.observed_at_ms);
-						const lastChecked = checked
-							? t("statusBar.quotaLastChecked", "Last checked {time}", { time: checked })
-							: "";
-						const stale = state !== "fresh" && !!snapshot;
+						const stale = () =>
+							!!snapshot && (view.state !== "fresh" || (view.fresh_until_ms != null && now() >= view.fresh_until_ms));
 						const isCodex = key.owner === "ego" && key.provider === "openai" && !!snapshot?.account;
 						const name = isCodex ? "Codex" : (PROVIDER_NAMES[key.provider] ?? key.provider);
 						const identity = accountNumber
 							? t("statusBar.quotaAccountNumber", "Account {number}", { number: String(accountNumber) })
-							: (key.profile ?? key.credential.split(/[/\\]/).filter(Boolean).at(-1));
-						const who = [
-							snapshot?.plan,
-							t("statusBar.quotaVia", "via {agent}", { agent: OWNER_NAMES[key.owner] ?? key.owner }),
-							identity,
-						]
+							: (key.connection ?? key.profile ?? key.credential.split(/[/\\]/).filter(Boolean).at(-1));
+						const owners = [
+							...new Set((view.aliases ?? [view]).map((alias) => OWNER_NAMES[alias.key.owner] ?? alias.key.owner)),
+						].join(" + ");
+						const who = [snapshot?.plan, t("statusBar.quotaVia", "via {agent}", { agent: owners }), identity]
 							.filter(Boolean)
 							.join(" · ");
-						const inUse = (
-							<Show when={active}>
-								<span class={s.quotaBadge} data-tone="accent">
-									{t("statusBar.quotaActive", "In use")}
-								</span>
-							</Show>
-						);
-						if (!snapshot) {
-							const [message, tone] =
-								state === "auth_invalid"
-									? [t("statusBar.quotaSignIn", "Sign-in needs attention"), "error"]
-									: state === "backoff"
-										? [t("statusBar.quotaRetry", "Temporarily unavailable"), "muted"]
-										: [t("statusBar.quotaUnavailable", "Quota unavailable"), "muted"];
-							return (
-								<div class={s.quotaStatus}>
-									<span class={s.quotaDot} data-tone={tone} aria-hidden="true" />
-									<span class={s.quotaWho}>
-										<strong>{name}</strong> <small>{who}</small>
-									</span>
-									{inUse}
-									<small data-tone={tone}>{message}</small>
-								</div>
-							);
-						}
+						const status = () =>
+							egoExpired(view)
+								? egoAccessExpiredLabel()
+								: view.reason_code === "credential_expired"
+									? t("statusBar.quotaExpired", "Login expired")
+									: view.reason_code === "api_key"
+										? t("statusBar.quotaApiKey", "API key")
+										: view.reason_code === "no_quota_source"
+											? t("statusBar.quotaNoSource", "No quota source")
+											: view.state === "auth_invalid"
+												? t("statusBar.quotaAccessRejected", "Access rejected")
+												: view.state === "backoff"
+													? t("statusBar.quotaRetry", "Temporarily unavailable")
+													: !view.used_this_launch
+														? t("statusBar.quotaUnused", "Not used since launch")
+														: stale()
+															? t("statusBar.quotaOld", "Old reading")
+															: "";
+						const tone =
+							(view.reason_code === "credential_expired" && !egoExpired(view)) || view.state === "auth_invalid"
+								? "error"
+								: "muted";
 						return (
-							<div class={s.quotaAccount} data-stale={stale}>
+							<div class={s.quotaAccount} data-stale={stale()}>
 								<div class={s.quotaHead}>
-									<span class={s.quotaWho} title={stale ? undefined : lastChecked}>
+									<span class={s.quotaWho} title={who}>
 										<strong>{name}</strong> <small>{who}</small>
 									</span>
 									<Show when={credits}>
@@ -122,78 +181,132 @@ export function QuotaOverview(props: {
 											{t("statusBar.quotaBalance", "Prepaid")} <strong>{balance}</strong>
 										</span>
 									</Show>
-									<Show when={stale}>
-										<span class={s.quotaBadge} data-tone="warning" title={lastChecked}>
-											{t("statusBar.quotaStaleBadge", "Stale · {age}", {
-												age: formatTimeUntil(now() - snapshot.observed_at_ms),
-											})}
+									<Show when={active}>
+										<span class={s.quotaBadge} data-tone="accent">
+											{t("statusBar.quotaThisTerminal", "This terminal")}
 										</span>
 									</Show>
-									{inUse}
+									<Show when={status()}>
+										<span class={s.quotaBadge} data-tone={tone}>
+											{status()}
+										</span>
+									</Show>
 								</div>
-								<Show when={snapshot.windows.length}>
-									<div class={s.quotaWindows}>
-										<For each={snapshot.windows}>
-											{(window) => {
-												const label = [window.label, window.model].filter(Boolean).join(" · ");
-												const resetAt = window.resets_at ? Date.parse(window.resets_at) : Number.NaN;
-												const absolute = window.resets_at ? formatUsageTime(window.resets_at) : null;
-												const left = () => quotaWindowLeft(window, now());
-												const level = () => {
-													const value = left();
-													return value === null ? "unknown" : value <= 0 ? "empty" : value <= 30 ? "low" : "ok";
-												};
-												const until = () => {
-													if (!Number.isFinite(resetAt)) return "";
-													const delta = resetAt - now();
-													return delta < 0
-														? t("statusBar.quotaResetPassed", "reset {time} ago", { time: formatTimeUntil(-delta) })
-														: t("statusBar.quotaResetIn", "in {time}", { time: formatTimeUntil(delta) });
-												};
-												return (
-													<div class={s.quotaWindow} data-level={level()}>
-														<span class={s.quotaLabel} title={label}>
-															{label}
-														</span>
-														<div class={s.quotaTrack} aria-hidden="true">
-															<span style={{ width: `${left() ?? 100}%` }} />
-														</div>
-														<span
-															class={s.quotaPercent}
-															title={
-																left() === null
-																	? undefined
-																	: t("statusBar.quotaLeft", "{percent}% left", {
-																			percent: String(Math.round(left() ?? 0)),
-																		})
-															}
-														>
-															{left() === null ? "—" : `${Math.round(left() ?? 0)}%`}
-														</span>
-														<span
-															class={s.quotaUntil}
-															title={
-																absolute ? t("statusBar.quotaReset", "Resets {time}", { time: absolute }) : undefined
-															}
-														>
-															{until()}
-														</span>
+								<Show when={snapshot}>
+									{(value) => {
+										const snapshot = value();
+										return (
+											<>
+												<Show when={snapshot.windows.length}>
+													<div class={s.quotaWindows}>
+														<For each={snapshot.windows}>
+															{(window) => (
+																<QuotaWindowRow
+																	window={window}
+																	label={[window.label, window.model].filter(Boolean).join(" · ")}
+																	now={now()}
+																/>
+															)}
+														</For>
 													</div>
-												);
-											}}
-										</For>
+												</Show>
+												<p class={s.quotaMeta}>
+													{t("statusBar.quotaObserved", "Observed {time} · {age} ago", {
+														time: formatUsageTime(snapshot.observed_at_ms) ?? "",
+														age: formatTimeUntil(now() - snapshot.observed_at_ms),
+													})}
+												</p>
+												<Show
+													when={
+														key.provider === "anthropic" &&
+														!snapshot.windows.some((window) => window.kind === "five_hour")
+													}
+												>
+													<p class={s.quotaMeta}>
+														{t("statusBar.quotaFiveHourMissing", "5-hour window not reported by the provider")}
+													</p>
+												</Show>
+											</>
+										);
+									}}
+								</Show>
+								<Show when={view.message || view.reason || !snapshot}>
+									<p class={s.quotaReason} data-tone={tone}>
+										{(egoExpired(view) ? egoAccessExpiredHint() : view.message) ??
+											view.reason ??
+											t(
+												"statusBar.quotaNoReading",
+												"No quota reading yet. Unused accounts are not automatically refreshed.",
+											)}
+									</p>
+								</Show>
+								<For each={view.aliases ?? []}>
+									{(alias) => (
+										<Show
+											when={
+												alias.message &&
+												alias.reason_code !== "not_read" &&
+												JSON.stringify(alias.key) !== JSON.stringify(view.key)
+											}
+										>
+											<p class={s.quotaReason}>
+												{OWNER_NAMES[alias.key.owner] ?? alias.key.owner}:{" "}
+												{egoExpired(alias) ? egoAccessExpiredHint() : alias.message}
+											</p>
+										</Show>
+									)}
+								</For>
+								<QuotaRenew view={view} />
+								<Show when={view.last_attempt_ms}>
+									<p class={s.quotaMeta}>
+										{t("statusBar.quotaAttempt", "Last attempt {time}", {
+											time: formatUsageTime(view.last_attempt_ms ?? 0) ?? "",
+										})}
+									</p>
+								</Show>
+								<Show when={view.retry_at_ms}>
+									<p class={s.quotaMeta}>
+										{t("statusBar.quotaRetryAt", "Retry after {time}", {
+											time: formatUsageTime(view.retry_at_ms ?? 0) ?? "",
+										})}
+									</p>
+								</Show>
+								<Show
+									when={
+										!view.used_this_launch &&
+										view.reason_code !== "api_key" &&
+										view.reason_code !== "no_quota_source" &&
+										view.reason_code !== "credential_missing"
+									}
+								>
+									<div>
+										<Button size="compact" disabled={checking() !== null} onClick={() => void check(view)}>
+											{checking() === JSON.stringify(view.key)
+												? t("statusBar.quotaChecking", "Checking…")
+												: t("statusBar.quotaCheckNow", "Check now")}
+										</Button>
 									</div>
+								</Show>
+								<Show when={refreshFeedback()?.key === JSON.stringify(view.key)}>
+									<p class={s.quotaReason} role="status">
+										{refreshFeedback()?.message}
+									</p>
 								</Show>
 							</div>
 						);
 					}}
 				</For>
 			</div>
-			<Show when={props.dashboard}>
-				<footer>
-					<Button onClick={() => props.dashboard?.()}>{t("statusBar.quotaDashboard", "Open dashboard")}</Button>
-				</footer>
-			</Show>
+			<footer>
+				<span class={s.quotaMeta}>
+					{t("statusBar.quotaUsedDefinition", "Used = bound to a session since TUIC started.")}
+				</span>
+				<Show when={props.dashboard}>
+					<Button onClick={() => props.dashboard?.()}>
+						{t("statusBar.quotaNamedDashboard", "Open {agent} dashboard", { agent: dashboardName() })}
+					</Button>
+				</Show>
+			</footer>
 		</section>
 	);
 }

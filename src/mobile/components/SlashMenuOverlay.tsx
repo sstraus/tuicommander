@@ -1,7 +1,5 @@
 import { createMemo, For, Show } from "solid-js";
 import { Button } from "../../components/ui";
-import { appLogger } from "../../stores/appLogger";
-import { rpc } from "../../transport";
 import type { SlashMenuItem } from "../useSessions";
 import styles from "./SlashMenuOverlay.module.css";
 
@@ -19,10 +17,14 @@ export function SlashMenuOverlay(props: SlashMenuOverlayProps) {
 		props.items.filter((item) => !/\(removed\)/i.test(`${item.command} ${item.description}`)),
 	);
 	function navigate(direction: "up" | "down") {
-		const key = direction === "up" ? "\x1b[A" : "\x1b[B";
-		rpc("write_pty", { sessionId: props.sessionId, data: key }).catch((err: unknown) => {
-			appLogger.warn("network", "SlashMenu navigate failed", { error: err });
-		});
+		const items = availableItems();
+		if (!items.length) return;
+		const current = Math.max(
+			0,
+			items.findIndex((item) => item.highlighted),
+		);
+		const next = (current + (direction === "up" ? -1 : 1) + items.length) % items.length;
+		props.onSelect(items[next].command);
 	}
 
 	return (

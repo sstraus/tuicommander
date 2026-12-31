@@ -928,7 +928,7 @@ mod tests {
         let ssh_path = crate::test_support::fake_ssh_script(
             "abort-mid-cleanup",
             &format!(
-                "echo $$ > '{}'\ntrap '' TERM\nexec sleep 3600",
+                "trap '' TERM\necho $$ > '{}'\nexec sleep 3600",
                 marker.display()
             ),
             "exit /b 0",

@@ -13,6 +13,9 @@ type ProviderRequest =
 	| { kind: "comments"; reference: WorkItemRef; cursor: string; limit: number }
 	| { kind: "act"; reference: WorkItemRef; operation: WorkItemAction };
 
+/** Requests for a URL that no provider of this window knows. Rust offers them again, for another window. */
+const unknownUrls = new Set<string>();
+
 function available(request: ProviderRequest): boolean {
 	if (request.kind === "resolve_url") return workItemProviderRegistry.list().length > 0;
 	const reference = request.kind === "find_key" ? request : request.reference;
@@ -52,7 +55,7 @@ export async function handleWorkItemProviderRequest(event: {
 	request_id: string;
 	request: ProviderRequest;
 }): Promise<void> {
-	if (!available(event.request)) return;
+	if (!available(event.request) || unknownUrls.has(event.request_id)) return;
 	const request = await invoke<ProviderRequest | null>("work_item_provider_bridge", {
 		input: { action: "claim", requestId: event.request_id },
 	});
@@ -71,6 +74,10 @@ export async function handleWorkItemProviderRequest(event: {
 		appLogger.warn("plugin", "Work-item MCP provider request failed");
 	} finally {
 		clearTimeout(timeout);
+	}
+	if (request.kind === "resolve_url" && !value) {
+		unknownUrls.add(event.request_id);
+		setTimeout(() => unknownUrls.delete(event.request_id), 30_000);
 	}
 	await invoke("work_item_provider_bridge", { input: { action: "complete", requestId: event.request_id, value } });
 }

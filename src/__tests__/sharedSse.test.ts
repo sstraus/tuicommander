@@ -122,6 +122,38 @@ describe("shared SSE lifetime and isolation", () => {
 		expect(late).toHaveBeenLastCalledWith("lagged");
 	});
 
+	it("opens a refused stream again and reloads its consumers", async () => {
+		// Catches: a proxy answers 502 while the app restarts, the browser closes the stream for
+		// good, and every store stays as it was until the page is reloaded.
+		const resync = vi.fn();
+		watch({ changed: vi.fn() }, { onResync: resync });
+		await flush();
+		Source.instances[0].onopen?.();
+		expect(resync).toHaveBeenLastCalledWith("connect");
+		vi.useFakeTimers();
+		try {
+			for (const refused of [0, 1]) {
+				Source.instances[refused].readyState = Source.CLOSED;
+				Source.instances[refused].onerror?.();
+				await vi.advanceTimersByTimeAsync(10_000);
+				expect(Source.instances).toHaveLength(refused + 2);
+			}
+			expect(resync).toHaveBeenCalledTimes(1);
+			Source.instances[2].onopen?.();
+			expect(resync).toHaveBeenLastCalledWith("reconnect");
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(Source.instances).toHaveLength(3);
+			// A stream that lost its last consumer stays closed.
+			Source.instances[2].readyState = Source.CLOSED;
+			Source.instances[2].onerror?.();
+			for (const dispose of disposers.splice(0)) dispose();
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(Source.instances).toHaveLength(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("serializes late filter updates and ignores replies after final cleanup", async () => {
 		// Catches: out-of-order POSTs narrow the stream; a stale failure resurrects a disposed stream.
 		watch({ first: vi.fn() });
@@ -144,5 +176,81 @@ describe("shared SSE lifetime and isolation", () => {
 		await flush();
 		expect(Source.instances).toHaveLength(1);
 		expect(Source.instances[0].readyState).toBe(2);
+	});
+
+	describe("silent stream", () => {
+		// The server sends `heartbeat` every 15 seconds on a stream with an id.
+		const start = async () => {
+			const change = vi.fn();
+			const resync = vi.fn();
+			watch({ changed: change }, { onResync: resync });
+			watch({ other: vi.fn() });
+			await vi.advanceTimersByTimeAsync(0);
+			Source.instances[0].onopen?.();
+			return { change, resync };
+		};
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it("opens a stream again that stays open but silent, once, and delivers the next change", async () => {
+			// Catches: a connection that dies without an error leaves the page stale until a reload (#3887-7929).
+			const { change, resync } = await start();
+			for (let beat = 0; beat < 20; beat++) {
+				Source.instances[0].emit("heartbeat", {});
+				await vi.advanceTimersByTimeAsync(15_000);
+			}
+			expect(Source.instances).toHaveLength(1);
+			expect(resync.mock.calls).toEqual([["connect"]]);
+			await vi.advanceTimersByTimeAsync(31_000);
+			expect(Source.instances).toHaveLength(2);
+			expect(Source.instances[0].readyState).toBe(Source.CLOSED);
+			await vi.advanceTimersByTimeAsync(600_000);
+			expect(Source.instances).toHaveLength(2);
+			Source.instances[1].onopen?.();
+			expect(resync.mock.calls).toEqual([["connect"], ["reconnect"]]);
+			Source.instances[1].emit("changed", { now: true });
+			expect(change.mock.calls).toEqual([[{ now: true }]]);
+		});
+
+		it("never opens a stream again for silence when its server sends no heartbeat", async () => {
+			// Catches: a page that reconnects for ever to an older server, also when that server
+			// replaced a newer one behind the same stream.
+			const { resync } = await start();
+			await vi.advanceTimersByTimeAsync(3_600_000);
+			expect(Source.instances).toHaveLength(1);
+			Source.instances[0].emit("heartbeat", {});
+			Source.instances[0].onerror?.();
+			Source.instances[0].onopen?.();
+			await vi.advanceTimersByTimeAsync(3_600_000);
+			expect(Source.instances).toHaveLength(1);
+			expect(resync.mock.calls).toEqual([["connect"], ["reconnect"]]);
+		});
+
+		it("gives a page that wakes up time to hear the next heartbeat", async () => {
+			// Catches: a healthy stream opened again after each sleep of the phone, and a stream that
+			// died during the sleep and is never opened again.
+			await start();
+			for (let sleep = 0; sleep < 3; sleep++) {
+				Source.instances[0].emit("heartbeat", {});
+				vi.setSystemTime(Date.now() + 600_000);
+				await vi.advanceTimersByTimeAsync(50_000);
+				expect(Source.instances).toHaveLength(1);
+			}
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect(Source.instances).toHaveLength(2);
+		});
+
+		it("stops waiting for a heartbeat after the last consumer leaves", async () => {
+			// Catches: a closed page part opens a stream that nobody uses.
+			await start();
+			Source.instances[0].emit("heartbeat", {});
+			for (const dispose of disposers.splice(0)) dispose();
+			await vi.advanceTimersByTimeAsync(600_000);
+			expect(Source.instances).toHaveLength(1);
+		});
 	});
 });

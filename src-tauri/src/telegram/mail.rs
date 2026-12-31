@@ -23,6 +23,8 @@ struct TextMail<'a> {
     message_id: i64,
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to_message_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reply_to_text: Option<&'a str>,
 }
 
@@ -69,6 +71,7 @@ impl Update {
             chat_id: chat_id.to_string(),
             message_id,
             text,
+            reply_to_message_id: message["reply_to_message"]["message_id"].as_i64(),
             reply_to_text: message
                 .get("reply_to_message")
                 .and_then(|reply| reply["text"].as_str()),

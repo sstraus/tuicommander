@@ -2,4 +2,5 @@
 {"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
 {"record":15,"event":{"type":"shell-state","state":"busy","agent_type":"opencode"}}
 {"record":15,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":155,"event":{"type":"intent","text":"composing a haiku about Rust","title":"Haiku","_turn_epoch":0}}
 {"ring_len":41798}

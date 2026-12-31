@@ -16,12 +16,6 @@
   font-size: var(--font-xs);
 }
 
-.muted {
-  margin: 0;
-  color: var(--fg-muted);
-  font-size: var(--font-xs);
-}
-
 .error {
   margin: 0;
   color: var(--error);

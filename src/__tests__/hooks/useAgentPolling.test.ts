@@ -276,7 +276,8 @@ describe("useAgentPolling", () => {
 
 		await syncAgentLifecycleStates();
 		expect(store.get(id)?.lastActivityAt).toBe(now - 70 * 60_000);
-		expect(store.getLastDataAt(id)).toBe(now - 30_000);
+		store.flushLastDataAt();
+		expect(store.get(id)?.lastDataAt).toBe(now - 30_000);
 	});
 
 	it("tracks the queued-command depth, treating an omitted field as an empty queue", async () => {
@@ -711,8 +712,13 @@ describe("useAgentPolling", () => {
 			});
 		});
 
-		it("skips discovery for agents without sessionDiscovery config (e.g. opencode)", async () => {
-			mockInvoke.mockResolvedValue("opencode");
+		it("keeps the launch command of an agent whose conversation is unknown", async () => {
+			mockInvoke.mockImplementation((cmd: string) => {
+				if (cmd === "get_session_foreground_process") return Promise.resolve("opencode");
+				if (cmd === "discover_agent_session")
+					return Promise.resolve({ sessionId: null, launchCommand: "opencode --auto", provider: null });
+				return Promise.resolve(null);
+			});
 
 			await testInScopeAsync(async () => {
 				const id = store.add(makeTerminal({ name: "T1", sessionId: "sess-1" }));
@@ -722,9 +728,8 @@ describe("useAgentPolling", () => {
 
 				await tick(30_000);
 				expect(store.get(id)?.agentType).toBe("opencode");
-
-				const discoveryCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === "discover_agent_session");
-				expect(discoveryCalls).toHaveLength(0);
+				expect(store.get(id)?.agentLaunchCommand).toBe("opencode --auto");
+				expect(store.get(id)?.agentSessionId).toBeNull();
 			});
 		});
 

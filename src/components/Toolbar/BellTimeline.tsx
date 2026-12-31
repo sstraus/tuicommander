@@ -15,7 +15,7 @@ import { workflowsUi } from "../../stores/workflowsUi";
 import { cx } from "../../utils";
 import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { pathBasename } from "../../utils/pathUtils";
-import { Button, Input, SegmentedControl } from "../ui";
+import { Button, ChevronIcon, Input, SegmentedControl } from "../ui";
 import s from "./BellTimeline.module.css";
 
 const REFRESH_MS = 15_000;
@@ -145,7 +145,10 @@ export const BellTimeline: Component<{ close: () => void }> = (props) => {
 								title={t("bell.scopeTitle", "Toggle between this repository and all repositories")}
 								onClick={() => setScoped(!scoped())}
 							>
-								{scoped() ? pathBasename(path()) : t("bell.allRepos", "all repos")} ▾
+								{scoped() ? pathBasename(path()) : t("bell.allRepos", "all repos")}
+								<span class={s.chevron}>
+									<ChevronIcon />
+								</span>
 							</Button>
 						)}
 					</Show>

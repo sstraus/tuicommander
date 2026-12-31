@@ -23,6 +23,7 @@ export interface PromptDialogProps {
  * in Tauri's webview. Uses shared dialog CSS module for consistent styling.
  */
 export const PromptDialog: Component<PromptDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [value, setValue] = createSignal("");
 	let inputRef: HTMLInputElement | undefined;
 
@@ -43,7 +44,7 @@ export const PromptDialog: Component<PromptDialogProps> = (props) => {
 
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to props.onClose AND stops it reaching the terminal underneath.
-		registerModal(props.onClose);
+		registerModal(props.onClose, () => modalRoot);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (e.key === "Enter" && value().trim() && !isOnActivatableControl(e)) {
@@ -60,7 +61,7 @@ export const PromptDialog: Component<PromptDialogProps> = (props) => {
 	return (
 		<Show when={props.visible}>
 			<div class={d.overlay} onClick={props.onClose}>
-				<div class={d.popover} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={d.popover} onClick={(e) => e.stopPropagation()}>
 					<div class={d.header}>
 						<div class={d.headerText}>
 							<h4>{props.title}</h4>

@@ -3,7 +3,28 @@ use crate::acp::{
     AcpClientEvent, AcpConnectRequest, AcpConnectionId, AcpSessionAuthority, EgoAcpConfig,
 };
 use crate::bots::{self, BotType, history, runtime::BotRuntime};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[path = "bot_lifecycle_tests/program_change.rs"]
+mod program_change;
+
+fn fixture_agent() -> PathBuf {
+    let executable = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!(
+            "tuic-acp-fixture-agent{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+    assert!(
+        executable.is_file(),
+        "nextest setup must build fixture agent"
+    );
+    executable
+}
 
 async fn connected_fixture(
     state: &Arc<AppState>,
@@ -60,20 +81,6 @@ async fn connected_fixture(
             .join("\n"),
     )
     .unwrap();
-    let executable = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(format!(
-            "tuic-acp-fixture-agent{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-    assert!(
-        executable.is_file(),
-        "nextest setup must build fixture agent"
-    );
     // The main bot resolves its engagement contract through the production launch path.
     // The fixture asserts every argv item, including this injected system instruction.
     if let Some(contract) = bots::contracts::for_launch(
@@ -90,7 +97,7 @@ async fn connected_fixture(
         .acp
         .connect_with_peer(
             &EgoAcpConfig {
-                executable,
+                executable: fixture_agent(),
                 profile: String::new(),
                 master_prompt: String::new(),
                 ai_chat: false,
@@ -139,14 +146,14 @@ async fn bot_mail_admission_delete_drain_and_orphaned_descendants() {
         let main = connected_fixture(&state, &root.path().join("main"), &bot.id, true, &[]).await;
         let host = AcpMcpHost::new(&state);
         // This is the actual inbox forwarder's configured waker, not direct admission.
-        assert!(!(host.wake)(bot.id.clone(), state.acp.wake_ticket(&bot.id)).await);
+        assert!((host.wake)(bot.id.clone(), state.acp.wake_ticket(&bot.id)).await.is_none());
         state.acp.list_sessions(main, Default::default()).await.unwrap();
         assert!(!state.acp.page(main, 0, None, None).unwrap().events.iter()
             .any(|event| matches!(event.event, AcpClientEvent::PromptSent { .. })));
         assert_eq!(bots::runtime::refusals_at(&path).unwrap().into_iter().find(|row| row.0 == bot.id).unwrap().2, "Bot triggers are paused");
         BotRuntime::pause(&state, bot.id.clone(), false).await.unwrap();
         let mut stream = state.acp.subscribe(main, 0).unwrap();
-        assert!((host.wake)(bot.id.clone(), state.acp.wake_ticket(&bot.id)).await);
+        assert!((host.wake)(bot.id.clone(), state.acp.wake_ticket(&bot.id)).await.is_some());
         loop {
             match stream.next_frame().await {
                 crate::acp::AcpStreamFrame::Event(row) if matches!(row.event, AcpClientEvent::TurnSettled { .. }) => break,
@@ -155,7 +162,7 @@ async fn bot_mail_admission_delete_drain_and_orphaned_descendants() {
             }
         }
         // Deliberately no history collector: the committed reply is still only in the journal.
-        assert!(!serde_json::to_string(&history::history_at(&path, &bot.id).unwrap().entries).unwrap().contains("BOT_LIVE_ALPHA"));
+        assert!(!serde_json::to_string(&history::history_at(&path, &bot.id, Some(1)).unwrap().entries).unwrap().contains("BOT_LIVE_ALPHA"));
         let child = "550e8400-e29b-41d4-a716-446655440a02";
         let unrelated = "550e8400-e29b-41d4-a716-446655440a03";
         let worker = bots::contracts::for_launch(&path, root.path(), &bot.id, None).unwrap().unwrap();
@@ -182,7 +189,7 @@ async fn bot_mail_admission_delete_drain_and_orphaned_descendants() {
         BotRuntime::delete(&state, bot.id.clone(), true).await.unwrap();
         assert!(state.acp.snapshot(descendant).unwrap().settlement.is_some());
         assert!(state.acp.snapshot(independent).unwrap().settlement.is_none());
-        let retained = history::history_at(&path, &bot.id).unwrap();
+        let retained = history::history_at(&path, &bot.id, Some(1)).unwrap();
         assert!(serde_json::to_string(&retained.entries).unwrap().contains("BOT_LIVE_ALPHA"));
         let count = retained.entries.len();
         let tool_start = retained.entries.iter().find(|entry| {
@@ -190,7 +197,7 @@ async fn bot_mail_admission_delete_drain_and_orphaned_descendants() {
             value.pointer("/event/event/update/toolCallId").and_then(Value::as_str) == Some("01a226df-345b-76af-bda9-40339fce2a7d")
         }).unwrap().seq;
         history::mark_read_at(&path, &bot.id, tool_start).unwrap();
-        let reopened = history::history_at(&path, &bot.id).unwrap();
+        let reopened = history::history_at(&path, &bot.id, Some(1)).unwrap();
         assert_eq!(reopened.entries.len(), count);
         assert_eq!(reopened.sections.len(), 1, "unread cursor must not split one binding");
         assert_eq!(reopened.sections[0].items.iter().filter(|item| matches!(item, history::HistoryItem::Unread)).count(), 1);
@@ -234,7 +241,7 @@ async fn rotation_failing_after_commit_asks_the_user() {
         });
         assert!(BotRuntime::rotate(&state, bot.id.clone()).await.is_err());
         assert_eq!(bots::get_at(&path, &bot.id).unwrap().definition.current_session_binding.as_deref(), Some("rotated"));
-        let needs_you: Vec<_> = history::history_at(&path, &bot.id).unwrap().entries.into_iter()
+        let needs_you: Vec<_> = history::history_at(&path, &bot.id, Some(1)).unwrap().entries.into_iter()
             .filter_map(|entry| match entry.content {
                 history::HistoryContent::NeedsYou { reason } => Some((entry.session_id, reason)),
                 _ => None,

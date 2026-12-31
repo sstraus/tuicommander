@@ -1,7 +1,7 @@
 //! Exact-commit review events through the existing account-bound publication path.
 use super::super::native_git::NativeFailure;
 use super::GitHubRequest;
-use crate::github_pr_api::{PrApi, RepoApi};
+use crate::github_pr_api::PrApi;
 use serde_json::{Value, json};
 
 /// The GitHub review event a native review publishes.
@@ -194,14 +194,18 @@ pub(super) async fn publish_approved(
     publish(api, number, &request.commit, base, body, verdict).await
 }
 
-pub(super) async fn pr(api: &RepoApi<'_>, number: u64, r: &GitHubRequest) -> Result<Value, String> {
+pub(in crate::workflows::run) async fn pr(
+    api: &impl PrApi,
+    number: u64,
+    r: &GitHubRequest,
+) -> Result<Value, String> {
     let v = api.read_current(&format!("pulls/{number}")).await?;
     if v["head"]["sha"] != r.commit || v["head"]["repo"]["full_name"] != r.repository {
         return Err("GitHub PR head/repository differs from approved artifact".into());
     }
     Ok(v)
 }
-pub(super) async fn branch_head(api: &RepoApi<'_>, branch: &str) -> Result<String, String> {
+pub(super) async fn branch_head(api: &impl PrApi, branch: &str) -> Result<String, String> {
     let v = api.read_current(&format!("git/ref/heads/{branch}")).await?;
     v["object"]["sha"]
         .as_str()

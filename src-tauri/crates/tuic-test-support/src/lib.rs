@@ -15,10 +15,41 @@ fn checkout_root() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
 }
 
+/// Retain the last entered operation in the two probe-stall binaries' captured stderr.
+/// Other test binaries stay silent. Entry/completion pairs also cover work before libtest
+/// starts and after it returns, when a test-body watchdog cannot report a stall.
+#[doc(hidden)]
+#[track_caller]
+pub fn probe_stall_phase(phase: &str) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = ENABLED.get_or_init(|| {
+        std::env::args_os().next().is_some_and(|program| {
+            let path = std::path::Path::new(&program);
+            let name = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            ["identity_probe", "socket_environment"]
+                .iter()
+                .any(|binary| name == *binary || name.starts_with(&format!("{binary}-")))
+        })
+    });
+    if *enabled {
+        let caller = std::panic::Location::caller();
+        eprintln!(
+            "probe phase pid={} {}:{}: {phase}",
+            std::process::id(),
+            caller.file(),
+            caller.line()
+        );
+    }
+}
+
 // Cargo's libtest runner has no per-binary setup hook. This crate is linked
 // only into test binaries, so install their temp root before the harness starts.
 #[ctor::ctor]
 fn install_test_temp_root() {
+    probe_stall_phase("constructor: enter");
     // Remember the temp dir this process was given before it is redirected
     // below, so host_temp_dir() and nested processes still see it.
     if non_empty_env("TUIC_TEST_HOST_TMPDIR").is_none() {
@@ -29,11 +60,14 @@ fn install_test_temp_root() {
     // Physical spelling, like scripts/with-test-tmp.sh and the nextest setup script: a test that
     // builds an expected path from TMPDIR is compared against paths Git and the filesystem
     // report, which are always physical (a symlinked TMPDIR must not read as a different path).
+    probe_stall_phase("constructor: resolve/create test temp root");
     let root = test_temp_root();
+    probe_stall_phase("constructor: canonicalize test temp root");
     // On Windows, canonicalize adds a verbatim prefix. Keep the runner's native
     // spelling for paths passed to Git in GIT_CONFIG_GLOBAL and GIT_TEMPLATE_DIR.
     #[cfg(not(windows))]
     let root = root.canonical_path().unwrap_or(root);
+    probe_stall_phase("constructor: set temp environment");
     // Freeze the checkout selected at process start: tests may change cwd.
     // SAFETY: this constructor runs before libtest creates worker threads.
     unsafe { std::env::set_var("TUIC_TEST_TMP_ROOT", &root) };
@@ -42,9 +76,13 @@ fn install_test_temp_root() {
         // creates its worker threads. No test can read the environment yet.
         unsafe { std::env::set_var(key, &root) };
     }
+    probe_stall_phase("constructor: isolate git config");
     isolate_git_config(&root);
+    probe_stall_phase("constructor: clear git location overrides");
     clear_git_location_overrides();
+    probe_stall_phase("constructor: install empty git template");
     install_empty_git_template(&root);
+    probe_stall_phase("constructor: complete");
 }
 
 /// Variables that point git at a specific repository or object store. An
@@ -81,8 +119,10 @@ fn install_empty_git_template(root: &std::path::Path) {
     let template = root.join("git-template-empty");
     // `hooks/` stays an empty directory: tests write `.git/hooks/*` without creating it.
     for dir in ["hooks", "info"] {
+        probe_stall_phase(&format!("constructor: create git template {dir}"));
         std::fs::create_dir_all(template.join(dir)).expect("create the empty git template dir");
     }
+    probe_stall_phase("constructor: write git template info/exclude");
     // git's own template ships this one-line file; tests read and append it.
     std::fs::write(
         template.join("info/exclude"),
@@ -124,13 +164,16 @@ static OWNED_GIT_CONFIG: std::sync::OnceLock<OwnedGitConfig> = std::sync::OnceLo
 // callback below. Abort/SIGKILL can still leave the owned file behind.
 #[ctor::dtor]
 fn remove_test_git_config() {
+    probe_stall_phase("destructor: enter");
     if let Some(config) = OWNED_GIT_CONFIG.get()
         && config.owner == std::process::id()
     {
         // Tests may replace GIT_CONFIG_GLOBAL or change cwd. Never derive the
         // cleanup target from their environment, or remove a fork parent's file.
+        probe_stall_phase("destructor: remove owned git config");
         let _ = std::fs::remove_file(&config.path);
     }
+    probe_stall_phase("destructor: complete");
 }
 
 // Windows std::process::exit calls ExitProcess, not the CRT exit path used by
@@ -181,6 +224,7 @@ fn isolate_git_config(root: &std::path::Path) {
     let owner = std::process::id();
     let path = std::path::absolute(root.join(format!("gitconfig.{owner}")))
         .expect("resolve the test gitconfig path");
+    probe_stall_phase("constructor: write owned git config");
     std::fs::write(&path, TEST_GITCONFIG).expect("write the test gitconfig");
     #[cfg(windows)]
     let wide_path = {
@@ -208,6 +252,7 @@ fn isolate_git_config(root: &std::path::Path) {
         // `git config --get` reads tests use to inspect a repo.
         std::env::remove_var("GIT_CONFIG");
     }
+    probe_stall_phase("constructor: fence git discovery");
     fence_git_discovery(root);
 }
 
@@ -413,10 +458,15 @@ pub fn test_base() -> std::path::PathBuf {
 /// default `scripts/test-tmp-lib.sh` gives the shell entry points, and outside
 /// the checkout, so `find_repo_root` from a fixture never walks up into it.
 pub fn test_temp_root() -> std::path::PathBuf {
-    let root = non_empty_env("TUIC_TEST_TMP_ROOT")
-        .unwrap_or_else(|| test_base().join(format!("tuic-co-{}", checkout_hash())));
+    let root = test_temp_root_path();
     std::fs::create_dir_all(&root).expect("create test temp root");
     root
+}
+
+/// [`test_temp_root`]'s path alone: nothing is created, so it cannot fail or touch the disk.
+fn test_temp_root_path() -> std::path::PathBuf {
+    non_empty_env("TUIC_TEST_TMP_ROOT")
+        .unwrap_or_else(|| test_base().join(format!("tuic-co-{}", checkout_hash())))
 }
 
 /// Fixture location for tests whose subject distinguishes persistent paths from
@@ -425,15 +475,21 @@ pub fn test_temp_root() -> std::path::PathBuf {
 ///
 /// It lives below the per-run test root, NOT in the checkout: the agent sandbox denies
 /// `git init`'s `.git/config` write anywhere under the checkout, and a path under
-/// `$TMPDIR` is a recognised temporary root. `tuic_core::temp_paths::is_persistent_test_fixture`
+/// `$TMPDIR` is a recognised temporary root. `tuic_core::temp_paths::persistent_fixture_roots`
 /// (feature `test-support`) exempts exactly this directory from the classifier, so the
 /// code under test sees a persistent path while the fixture stays hermetic (story 2160).
 pub fn non_temporary_fixture_root() -> std::path::PathBuf {
-    let root = test_temp_root().join("persistent-fixtures");
+    let root = non_temporary_fixture_root_path();
     std::fs::create_dir_all(&root).expect("create non-temporary fixture root");
     // Git reports worktree paths physically; a fixture spelled through `/tmp` or `/var`
     // (symlinks on macOS) would never compare equal to what the code under test returns.
     tuic_ipc::paths::canonical_path(&root).unwrap_or(root)
+}
+
+/// [`non_temporary_fixture_root`]'s location, computed without creating or resolving
+/// anything. This is what a classifier injects as its fixture root.
+pub fn non_temporary_fixture_root_path() -> std::path::PathBuf {
+    test_temp_root_path().join("persistent-fixtures")
 }
 
 /// The longest socket path Rust's std binds or connects: one byte for the NUL
@@ -985,6 +1041,7 @@ pub fn fake_ssh_script(name: &str, posix: &str, windows: &str) -> std::path::Pat
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        probe_stall_phase(&format!("install: chmod {}", staging.display()));
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake ssh script");
     }
@@ -1057,34 +1114,79 @@ pub fn identity_probe_bin() -> &'static std::path::Path {
     std::path::Path::new(env!("TUIC_IDENTITY_PROBE_BIN"))
 }
 
-/// Install the identity probe as `dir/name` (mode 0755 on Unix) and return
-/// that path. The started process then reports `dir/name` as its executable
-/// (macOS `proc_pidpath`, Linux `/proc/<pid>/exe`), so it stands in for any
-/// program a test needs to see in the foreground: `claude`, `bash`,
-/// `tuic-remote`, a `claude/versions/2.1.5` layout, or `ps` itself.
+/// Install the identity probe in a persistent, content-addressed fixture directory.
+/// `name` preserves the relative layout (`claude/versions/2.1.5`, for example).
+/// Always execute the returned path. `dir` remains available to the caller for
+/// scratch data, but owns no installed executable.
 ///
-/// Personalities (see `src/identity_probe_main.rs`): no arguments copies stdin
-/// to stdout until EOF, staying alive like `cat` while its stdin is open;
-/// `--print <words…>` prints the words and exits 0; installed as `ps` (or run
-/// with `--ps`) it answers `-p <pid> -o comm=` natively.
+/// Installed files are reused across test processes and runs. They are never
+/// replaced or removed by this helper or by a caller's temporary directory.
+/// A changed probe binary gets a separate directory. These fixtures live under
+/// `src-tauri/target/identity-probes`, outside the per-run test scratch roots.
 ///
-/// Why not copy `/bin/cat` or `/bin/sleep`: a relocated Apple platform binary
-/// is SIGKILLed on exec in the agent sandbox ("Killed: 9"), and symlinks,
-/// scripts and `exec -a` report the wrong identity. No `codesign` step is
-/// needed either: the probe is this checkout's own build output, and the
-/// linker's ad-hoc signature (Apple Silicon) is part of the file's bytes, so
-/// it survives the copy.
-///
-/// The copy is staged and renamed into place, so re-installing over a probe
-/// that is still running never rewrites an executing file's pages in place
-/// (macOS kills a process whose signed pages change under it).
-pub fn install_identity_probe(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+/// No arguments copies stdin to stdout until EOF; `--print <words…>` prints
+/// the words; `ps` (or `--ps`) answers `-p <pid> -o comm=` natively.
+/// A native copy preserves the requested executable identity, unlike a script
+/// or symlink. The build output already includes the linker's ad-hoc signature.
+pub fn install_identity_probe(_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+
+    static FIXTURE: std::sync::OnceLock<(std::path::PathBuf, Vec<u8>)> = std::sync::OnceLock::new();
+    let (root, bytes) = FIXTURE.get_or_init(|| {
+        let bytes = std::fs::read(identity_probe_bin()).expect("read the identity probe");
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hash);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/identity-probes")
+            .join(format!("{:016x}", hash.finish()));
+        (root, bytes)
+    });
+    assert!(
+        !name.is_empty()
+            && std::path::Path::new(name)
+                .components()
+                .all(|component| matches!(component, std::path::Component::Normal(_))),
+        "identity probe name must be a relative layout: {name}"
+    );
+    let mut layout = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut layout);
+    let destination = root.join(format!("{:016x}", layout.finish())).join(name);
+    if !destination.exists() {
+        let staging = stage_identity_probe(&destination);
+        // Publish complete bytes without replacing another test process's install.
+        match std::fs::hard_link(&staging, &destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("install {}: {error}", destination.display()),
+        }
+        std::fs::remove_file(&staging).expect("remove unexecuted probe staging file");
+    }
+    assert!(
+        std::fs::read(&destination).expect("read installed identity probe") == *bytes,
+        "persistent probe bytes differ; never replace an installed executable: {}",
+        destination.display()
+    );
+    destination
+}
+
+/// Make a disposable copy at a caller-chosen path. Only fixtures whose subject
+/// requires removing or replacing that path use this lower-level operation.
+/// Unlike [`install_identity_probe`], the caller owns this executable's lifetime.
+pub fn copy_identity_probe(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let destination = dir.join(name);
+    let staging = stage_identity_probe(&destination);
+    std::fs::rename(&staging, &destination)
+        .unwrap_or_else(|error| panic!("install {}: {error}", destination.display()));
+    destination
+}
+
+fn stage_identity_probe(destination: &std::path::Path) -> std::path::PathBuf {
     static INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    let destination = dir.join(name);
     let parent = destination
         .parent()
         .expect("an install path below dir has a parent");
+    probe_stall_phase(&format!("install: create parent {}", parent.display()));
     std::fs::create_dir_all(parent)
         .unwrap_or_else(|error| panic!("create {}: {error}", parent.display()));
     let staging = parent.join(format!(
@@ -1092,6 +1194,7 @@ pub fn install_identity_probe(dir: &std::path::Path, name: &str) -> std::path::P
         std::process::id(),
         INSTALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
+    probe_stall_phase(&format!("install: copy probe to {}", staging.display()));
     std::fs::copy(identity_probe_bin(), &staging).unwrap_or_else(|error| {
         panic!(
             "copy the identity probe {} to {}: {error}",
@@ -1105,9 +1208,7 @@ pub fn install_identity_probe(dir: &std::path::Path, name: &str) -> std::path::P
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
             .unwrap_or_else(|error| panic!("chmod {}: {error}", staging.display()));
     }
-    std::fs::rename(&staging, &destination)
-        .unwrap_or_else(|error| panic!("install {}: {error}", destination.display()));
-    destination
+    staging
 }
 
 /// HTTP request bytes captured by an IPC test server.

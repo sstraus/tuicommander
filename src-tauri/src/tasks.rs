@@ -149,6 +149,14 @@ impl TaskRegistry {
         self.tasks.get(task_id).map(|e| e.value().clone())
     }
 
+    /// Reconcile an acknowledged worker identity without starting another worker.
+    pub(crate) fn for_session(&self, session: &str) -> Option<TaskRecord> {
+        self.tasks
+            .iter()
+            .find(|task| task.session_id.as_deref() == Some(session))
+            .map(|task| task.value().clone())
+    }
+
     /// Move a task to `status`. Rejects any transition out of a terminal state.
     ///
     /// The check and the write happen under the same per-entry lock, so a cancel
@@ -182,6 +190,15 @@ impl TaskRegistry {
     /// Terminate a task as `cancelled`.
     pub(crate) fn cancel(&self, task_id: &str) -> Result<(), TaskError> {
         self.set_status(task_id, TaskStatus::Cancelled, TaskUpdate::default())
+    }
+
+    /// A resumed session has a new PTY key; its unfinished tasks follow it.
+    pub(crate) fn rebind_session(&self, from: &str, to: &str) {
+        for mut entry in self.tasks.iter_mut() {
+            if entry.session_id.as_deref() == Some(from) && !entry.status.is_terminal() {
+                entry.session_id = Some(to.to_owned());
+            }
+        }
     }
 
     /// Handles of still-live tasks tracking `session_id`. Terminal tasks are

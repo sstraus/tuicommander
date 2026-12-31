@@ -26,12 +26,13 @@ struct Run {
 enum SecretAction {
     Request(Request),
     Run(Run),
-    Remove {
-        names: Vec<String>,
-    },
+    Remove { names: Vec<String> },
     Put(task::Put),
-    #[schemars(rename = "put")]
-    PutReferences(provider::ReferencePut),
+    List,
+}
+
+pub(super) fn input_requirements(schema: &serde_json::Value) -> String {
+    crate::mcp_http::mcp_input_contract::action_schema_requirements::<SecretAction>(schema)
 }
 
 pub(super) fn input_schema() -> serde_json::Value {
@@ -40,18 +41,10 @@ pub(super) fn input_schema() -> serde_json::Value {
         serde_json::json!({}),
         true,
     );
-    // The existing validator checks flat field shapes; decode owns per-action
-    // errors and distinguishes the two put payloads by presence of references.
-    let object = schema.as_object_mut().unwrap();
-    object.remove("allOf");
-    schema["properties"]["action"]["enum"]
-        .as_array_mut()
-        .unwrap()
-        .dedup();
-    for (field, optional) in [("fields", "display"), ("references", "account")] {
-        schema["properties"][field]["items"]["properties"][optional]["type"] =
-            serde_json::json!("string");
-    }
+    // The existing validator checks flat field shapes; decode owns per-action errors.
+    schema.as_object_mut().unwrap().remove("allOf");
+    schema["properties"]["fields"]["items"]["properties"]["display"]["type"] =
+        serde_json::json!("string");
     schema
 }
 
@@ -69,14 +62,6 @@ impl SecretAction {
             fields.remove("action");
         }
         match selector {
-            Some("put") if args.get("references").is_some() =>
-                serde_json::from_value(payload).map(Self::PutReferences).map_err(|error| {
-                    invalid_schema(
-                        "secret reference schema",
-                        "put references takes references [{name, op, account}], scope and ttl",
-                        &error,
-                    )
-                }),
             Some("put") => serde_json::from_value(payload).map(Self::Put).map_err(|error| {
                 invalid_schema("task secret schema", "put takes names, values, scope and ttl", &error)
             }),
@@ -88,7 +73,9 @@ impl SecretAction {
                 )
             }),
             Some("run") => serde_json::from_value(payload).map(Self::Run).map_err(|error| invalid_run(&error)),
-            _ => Err("Secret actions: request, run, remove, put".into()),
+            Some("list") if payload.as_object().is_some_and(serde_json::Map::is_empty) => Ok(Self::List),
+            Some("list") => Err("Invalid secret list: list takes no other field".into()),
+            _ => Err("Secret actions: list, request, run, remove, put".into()),
         }
     }
 }
@@ -135,54 +122,16 @@ fn schedule_expiry(
     serde_json::json!(status)
 }
 
-/// `put` with `references`: the same scope store as `put` with `values`, filled
-/// through the SecretProvider port. The reply carries names only; a provider
-/// error is the typed message and stores nothing.
-pub(super) fn put_references<R>(
-    state: &Arc<AppState>,
-    put: provider::ReferencePut,
-    provider: &provider_op::OpProvider<R>,
-) -> Result<serde_json::Value, String>
-where
-    R: provider_op::OpRunner,
-{
-    let entries: Vec<_> = put
-        .references
-        .into_iter()
-        .map(provider::ReferenceEntry::into_ref)
-        .collect();
-    // `op` blocks on a prompt up to its timeout: keep it off the async workers.
-    let resolve = || {
-        state
-            .secrets
-            .put_references(provider, &put.scope, &entries, put.ttl)
-    };
-    let multi_thread = tokio::runtime::Handle::current().runtime_flavor()
-        == tokio::runtime::RuntimeFlavor::MultiThread;
-    let (_, outcome) = if multi_thread {
-        tokio::task::block_in_place(resolve)
-    } else {
-        resolve()
-    }
-    .map_err(|e| e.to_string())?;
-    Ok(schedule_expiry(state, put.scope, outcome))
-}
-
+/// `local` is false for a request from another machine: it can use no saved key.
 pub(crate) async fn handle_secret(
     state: &Arc<AppState>,
     args: &serde_json::Value,
+    mcp_session_id: Option<&str>,
+    local: bool,
 ) -> serde_json::Value {
     tracing::info!(source = "secrets", "Secret tool dispatched");
     let result = match SecretAction::decode(args) {
-        Ok(SecretAction::PutReferences(put)) => put_references(
-            state,
-            put,
-            &provider_op::OpProvider(provider_op::CommandOpRunner::new(
-                "op",
-                &[],
-                std::time::Duration::from_secs(30),
-            )),
-        ),
+        Ok(SecretAction::List) => Ok(blocking(vault::list)),
         Ok(SecretAction::Put(put)) => {
             let scope = put.scope.clone();
             state
@@ -196,7 +145,7 @@ pub(crate) async fn handle_secret(
             }),
             Err(error) => Err(error),
         },
-        Ok(SecretAction::Run(run)) => execute(state, run).await,
+        Ok(SecretAction::Run(run)) => execute(state, run, mcp_session_id, local).await,
         Ok(SecretAction::Remove { names }) => {
             state.secrets.remove(&names);
             Ok(serde_json::json!({"names": names, "status": "removed"}))
@@ -210,7 +159,12 @@ pub(crate) async fn handle_secret(
     result.unwrap_or_else(|error| serde_json::json!({"error": error}))
 }
 
-async fn execute(state: &Arc<AppState>, run: Run) -> Result<serde_json::Value, String> {
+async fn execute(
+    state: &Arc<AppState>,
+    run: Run,
+    mcp_session_id: Option<&str>,
+    local: bool,
+) -> Result<serde_json::Value, String> {
     policy::validate_argv(&run.argv)?;
     if run.names.is_empty() || run.names.len() > 16 || run.names.iter().any(|n| !valid_name(n)) {
         return Err("Invalid secret names".into());
@@ -220,19 +174,34 @@ async fn execute(state: &Arc<AppState>, run: Run) -> Result<serde_json::Value, S
     if !cwd.is_dir() {
         return Err("Working directory is not a directory".into());
     }
-    let environment = match state.secrets.environment(&run.names) {
-        Ok(env) => env,
-        Err(_) => return Ok(serde_json::json!({"names": run.names, "status": "missing"})),
+    // The store is read only for a name that no form filled in this process.
+    let saved = state.secrets.not_held(&run.names);
+    if !local && !saved.is_empty() {
+        return Ok(serde_json::json!({"names": run.names, "status": "local_only"}));
+    }
+    let mut keys = match blocking(|| vault::named(&saved)) {
+        Ok(keys) => keys,
+        Err(refusal) => return Ok(refusal.reply(&run.names)),
     };
     let program = resolve_program(&run.argv[0])?;
     let mut resolved_argv = run.argv.clone();
     resolved_argv[0] = program.to_string_lossy().into_owned();
     policy::validate_argv(&resolved_argv)?;
-    // A template grants precisely this argv. Fixed absolute executable paths
+    let directory = cwd.to_string_lossy().into_owned();
+    let held: Vec<String> = run
+        .names
+        .iter()
+        .filter(|name| !saved.contains(name))
+        .cloned()
+        .collect();
+    // Saving a key approved its use. A form value needs consent for the whole
+    // command, also when the command uses saved keys too.
+    // An approval grants precisely this argv. Fixed absolute executable paths
     // prevent a later PATH change from silently selecting a different program.
-    let allowed = state
-        .secrets
-        .allowed(&resolved_argv, &run.names, &cwd.to_string_lossy());
+    let allowed = held.is_empty()
+        || state
+            .secrets
+            .allowed(&resolved_argv, &run.names, &directory);
     if !allowed {
         let fields = run
             .names
@@ -243,21 +212,79 @@ async fn execute(state: &Arc<AppState>, run: Run) -> Result<serde_json::Value, S
                 display: None,
             })
             .collect();
-        let mut form = Form::request(
-            fields,
-            match run.reason.as_deref().filter(|r| !r.is_empty()) {
-                Some(reason) => format!("{reason} — approve this exact argv in {}", cwd.display()),
-                None => format!("Approve this exact argv in {}", cwd.display()),
-            },
-        )?;
+        let mut form = Form::request(fields, run.reason.clone().unwrap_or_default())?;
         form.argv = Some(resolved_argv.clone());
-        form.cwd = Some(cwd.to_string_lossy().into_owned());
+        form.cwd = Some(directory.clone());
         let status = forms::ask(state, form).await?;
         if status.status != "approved" {
             return Ok(serde_json::json!({"names": run.names, "status": "declined"}));
         }
+        // The answer can take minutes; a key deleted meanwhile counts.
+        keys = match blocking(|| vault::named(&saved)) {
+            Ok(keys) => keys,
+            Err(refusal) => return Ok(refusal.reply(&run.names)),
+        };
+    }
+    let Ok(mut environment) = state.secrets.environment(&held) else {
+        return Ok(serde_json::json!({"names": run.names, "status": "missing"}));
+    };
+    let provider = provider_op::OpProvider(provider_op::CommandOpRunner::new(
+        "op",
+        &[],
+        tuic_ipc::SECRET_PROVIDER_TIMEOUT,
+    ));
+    let resolved = blocking(|| {
+        keys.iter()
+            .map(|(name, entry)| Ok((name.clone(), entry.source.resolve(&provider)?)))
+            .collect::<Result<Vec<_>, provider::ProviderError>>()
+    });
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return Ok(serde_json::json!({
+                "names": run.names,
+                "status": "key_unavailable",
+                "hint": error.to_string(),
+            }));
+        }
+    };
+    environment.extend(resolved.into_iter().map(|(name, value)| {
+        let value = FormValue {
+            value,
+            kind: FieldKind::Password,
+        };
+        (name, value)
+    }));
+    if !keys.is_empty() {
+        let session = crate::mcp_http::mcp_transport_ancillary::resolve_mcp_origin_session(
+            state,
+            mcp_session_id,
+        );
+        let path = state.data_dir.join(crate::db::TUIC_DB);
+        let needles = needles(&environment);
+        blocking(|| {
+            vault_uses::record(
+                &path,
+                keys.keys(),
+                session.as_deref(),
+                &resolved_argv,
+                &directory,
+                &needles,
+            )
+        })
+        .map_err(|error| {
+            tracing::warn!(source = "secrets", %error, "Register of key uses was not written");
+            "The register of key uses cannot be written; the command did not start"
+        })?;
     }
     run_child(&resolved_argv, &cwd, &environment).await
+}
+
+fn needles(environment: &BTreeMap<String, FormValue>) -> Vec<Zeroizing<String>> {
+    environment
+        .values()
+        .flat_map(FormValue::mask_representations)
+        .collect()
 }
 
 fn resolve_program(program: &str) -> Result<std::path::PathBuf, String> {
@@ -371,10 +398,7 @@ async fn run_child_within(
             return Err("Secret command timed out; output withheld".into());
         }
     };
-    let needles: Vec<_> = environment
-        .values()
-        .flat_map(FormValue::mask_representations)
-        .collect();
+    let needles = needles(environment);
     Ok(
         serde_json::json!({"status": "completed", "exit_code": status.code(), "stdout": mask::mask_bytes(&stdout, &needles), "stderr": mask::mask_bytes(&stderr, &needles)}),
     )

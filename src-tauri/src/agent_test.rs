@@ -71,50 +71,6 @@ pub(crate) fn without_launch_activation(app: tauri::App) -> tauri::App {
     app
 }
 
-/// Ready runs on the main thread, after Tao's initial application activation.
-/// The test window starts hidden so Tao's visible-window activation sweep skips it.
-#[cfg(all(feature = "desktop", target_os = "macos"))]
-pub(crate) fn present_without_focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    if let Some(monitor) = window.primary_monitor()? {
-        let area = monitor.work_area();
-        let size = window.outer_size()?;
-        let margin = (16.0 * monitor.scale_factor()) as i32;
-        window.set_position(tauri::PhysicalPosition::new(
-            area.position.x + (area.size.width as i32 - size.width as i32 - margin).max(0),
-            area.position.y + (area.size.height as i32 - size.height as i32 - margin).max(0),
-        ))?;
-    }
-    // Always-on-top does not stop a higher or another floating window (a second
-    // agent-test, a system prompt) from fully covering the corner. WebKit then
-    // reports the page hidden and stops rAF (story 2095). Visibility here must
-    // follow window visibility only.
-    window.with_webview(|view| {
-        use objc2::{msg_send, runtime::AnyObject, sel};
-        // SAFETY: with_webview runs on AppKit's main thread with this live
-        // window's WKWebView; the selector is checked before it is sent.
-        unsafe {
-            let webview = &*view.inner().cast::<AnyObject>();
-            let supported: bool =
-                msg_send![webview, respondsToSelector: sel!(_setWindowOcclusionDetectionEnabled:)];
-            if supported {
-                let _: () = msg_send![webview, _setWindowOcclusionDetectionEnabled: false];
-            } else {
-                tracing::warn!(
-                    "WebKit cannot ignore occlusion; a covered agent-test page turns hidden"
-                );
-            }
-        }
-    })?;
-    let pointer = window.ns_window()?;
-    // SAFETY: Tauri returns this live window's NSWindow; Ready is on AppKit's
-    // main thread and the borrowed native window cannot outlive the Tauri window.
-    unsafe {
-        let native = &*pointer.cast::<objc2_app_kit::NSWindow>();
-        native.orderFront(None);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

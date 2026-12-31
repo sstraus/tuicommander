@@ -140,17 +140,24 @@ fn valid_account(account: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'))
 }
 
+/// A reference and account that cannot be read as an option of the CLI.
+pub(super) fn validate(reference: &str, account: Option<&str>) -> Result<(), ProviderError> {
+    if !reference.starts_with("op://")
+        || reference.len() > 2048
+        || reference.chars().any(|c| c.is_control())
+        || account.is_some_and(|a| !valid_account(a))
+    {
+        return Err(ProviderError::Invalid);
+    }
+    Ok(())
+}
+
 pub(crate) struct OpProvider<R: OpRunner>(pub R);
 
 impl<R: OpRunner> SecretProvider for OpProvider<R> {
     fn resolve(&self, reference: &SecretRef) -> Result<Zeroizing<String>, ProviderError> {
         let SecretRef::Op { reference, account } = reference;
-        if !reference.starts_with("op://")
-            || reference.chars().any(|c| c.is_control())
-            || account.as_deref().is_some_and(|a| !valid_account(a))
-        {
-            return Err(ProviderError::Invalid);
-        }
+        validate(reference, account.as_deref())?;
         let output = self.0.read(reference, account.as_deref())?;
         if !output.success {
             return Err(classify(&output.stderr));

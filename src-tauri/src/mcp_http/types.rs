@@ -20,10 +20,11 @@ pub(super) struct HealthResponse {
     pub instance_id: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, schemars::JsonSchema)]
 pub(super) struct VersionResponse {
     pub version: &'static str,
     pub git_hash: &'static str,
+    pub phone: crate::phone_wire::PhoneSupport,
 }
 
 /// One row of the session list, on every transport.
@@ -31,7 +32,7 @@ pub(super) struct VersionResponse {
 /// `Deserialize` because a mirrored row comes back from a remote daemon's own
 /// `GET /sessions` (#791-055e), and `serde(default)` because that daemon skips
 /// every field it has nothing to say about.
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 pub(crate) struct SessionInfo {
     pub session_id: String,
@@ -98,11 +99,20 @@ pub(super) struct CreateSessionRequest {
 #[derive(Deserialize)]
 pub(super) struct WriteRequest {
     pub data: String,
+    pub expected_choice_signature: Option<String>,
+    /// The input comes from a text composer, not from a key that a person chose. It is
+    /// refused while a dialog would take it as keys.
+    #[serde(default)]
+    pub composer_text: bool,
 }
 
 #[derive(Deserialize)]
 pub(super) struct WritePartsRequest {
     pub parts: Vec<String>,
+    pub expected_choice_signature: Option<String>,
+    /// See [`WriteRequest::composer_text`].
+    #[serde(default)]
+    pub composer_text: bool,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +120,12 @@ pub(super) struct SetNameRequest {
     pub name: Option<String>,
     #[serde(default, rename = "isCustom")]
     pub is_custom: Option<bool>,
+    /// A restored tab whose name came from the spawn of its first session.
+    #[serde(default, rename = "fromSpawn")]
+    pub from_spawn: bool,
+    /// The client returns a name that it heard in `session-renamed`.
+    #[serde(default, rename = "isEcho")]
+    pub is_echo: bool,
 }
 
 /// Compose-panel enqueue: text delivered on the session's next idle window.
@@ -907,6 +923,8 @@ pub(super) struct ExecuteShellScriptRequest {
 
 #[derive(Deserialize)]
 pub(super) struct DiscoverAgentSessionRequest {
+    #[serde(rename = "sessionId")]
+    pub session_id: Option<String>,
     #[serde(rename = "agentType")]
     pub agent_type: String,
     pub cwd: String,

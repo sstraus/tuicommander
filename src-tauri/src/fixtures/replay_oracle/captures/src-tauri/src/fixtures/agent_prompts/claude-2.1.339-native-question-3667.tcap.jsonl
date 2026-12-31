@@ -1,0 +1,12 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-2.1.339-native-question-3667.tcap","agent":"claude","geometry":[40,120]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":4,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":6,"event":{"type":"status-line","task_name":"Doodling","full_line":"· Doodling…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":6,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":6,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":13,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":24,"event":{"type":"question","prompt_text":"Which color do you choose: Red or Blue?","confident":true,"_turn_epoch":0}}
+{"record":24,"event":{"type":"choice-prompt","title":"Which color do you choose: Red or Blue?","options":[{"key":"1","label":"Red","highlighted":true,"destructive":false},{"key":"2","label":"Blue","highlighted":false,"destructive":false},{"key":"3","label":"Type something else","highlighted":false,"destructive":false}],"selection_mode":"navigate-enter","dismiss_key":"cancel","_turn_epoch":0}}
+{"record":24,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Which color do you choose: Red or Blue?","confident":true,"last_question":"Which color do you choose: Red or Blue?","choice_sig":"Which color do you choose: Red or Blue?|1,2,3","fullscreen":false}}
+{"record":26,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"ring_len":4939}

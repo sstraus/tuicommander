@@ -32,11 +32,15 @@ const EGO_CARD_REPLAY_EXTENSION: &str = "cardReplay";
 const EGO_SESSION_FORK_EXTENSION: &str = "sessionFork";
 
 mod activity;
+mod bot_forks;
+mod compat;
 mod connection;
 mod ego_ext;
 mod events;
+mod leftover;
 mod manager;
 mod mcp_bridge;
+mod mcp_call;
 mod mcp_over_acp;
 pub(crate) mod oneshot;
 
@@ -51,6 +55,10 @@ pub use mcp_bridge::{
     McpBridgeError, McpBridgeHost, McpGrant, McpNotify, McpReply, McpServerFrame,
 };
 pub use mcp_over_acp::TUICOMMANDER_MCP_SERVER_ID;
+
+/// The prompts that the agent accepted in one session, by message id, with the
+/// submission's key and its turn: the agent answers a retry with the same id.
+pub(crate) type AcceptedPrompts = std::collections::HashMap<String, (Option<String>, AcpTurnId)>;
 
 /// The three ways a connection attaches to a session ego already owns.
 ///
@@ -151,13 +159,11 @@ pub const TUICOMMANDER_MCP_SERVER_NAME: &str = "tuicommander";
 /// The `tuicommander` server served on the ACP connection itself, for an agent
 /// that advertises `capabilities.session.mcp.acp`: the priority channel
 /// (Boss, 2026-11-29). No process, no listener and no credential; the agent
-/// addresses it by `serverId` on every `mcp/message`.
+/// addresses it by `serverId` on every `mcp/message`. `name` is what the agent shows
+/// and prefixes tools with (`ChatAgent::bot_mcp_server_name`).
 #[must_use]
-pub fn tuicommander_acp_mcp_server() -> acp::McpServer {
-    acp::McpServer::Acp(acp::McpServerAcp::new(
-        TUICOMMANDER_MCP_SERVER_NAME,
-        TUICOMMANDER_MCP_SERVER_ID,
-    ))
+pub fn tuicommander_acp_mcp_server(name: &str) -> acp::McpServer {
+    acp::McpServer::Acp(acp::McpServerAcp::new(name, TUICOMMANDER_MCP_SERVER_ID))
 }
 
 /// Where the stdio `tuicommander` server comes from: the installed
@@ -178,10 +184,19 @@ pub struct StdioBridge {
     pub app_instance: Option<String>,
 }
 
-/// The stdio `tuicommander` server for the peer `peer_id`.
+/// The stdio `tuicommander` server for the peer `peer_id`, under `name`. `bot_fork` marks a
+/// fork of a bot's conversation, which gets no mail.
 #[must_use]
-pub fn tuicommander_stdio_mcp_server(bridge: &StdioBridge, peer_id: &str) -> acp::McpServer {
+pub fn tuicommander_stdio_mcp_server(
+    bridge: &StdioBridge,
+    peer_id: &str,
+    name: &str,
+    bot_fork: bool,
+) -> acp::McpServer {
     let mut env = vec![acp::EnvVariable::new("TUIC_SESSION", peer_id)];
+    if bot_fork {
+        env.push(acp::EnvVariable::new("TUIC_BOT_FORK", "1"));
+    }
     if let Some(socket) = &bridge.socket {
         env.push(acp::EnvVariable::new(
             "TUIC_SOCKET",
@@ -195,10 +210,8 @@ pub fn tuicommander_stdio_mcp_server(bridge: &StdioBridge, peer_id: &str) -> acp
         "TUIC_CONFIG_DIR",
         bridge.config_dir.to_string_lossy().into_owned(),
     ));
-    let mut server = acp::McpServerStdio::new(
-        TUICOMMANDER_MCP_SERVER_NAME,
-        acp::AbsolutePath::from(bridge.command.clone()),
-    );
+    let mut server =
+        acp::McpServerStdio::new(name, acp::AbsolutePath::from(bridge.command.clone()));
     server.env = env;
     acp::McpServer::Stdio(server)
 }
@@ -215,6 +228,64 @@ pub struct EgoAcpConfig {
     pub master_prompt: String,
     /// Host presentation guidance is for attended AI Chat, never unattended work.
     pub ai_chat: bool,
+}
+
+/// A stdio ACP agent. Arguments are literal argv, never a shell command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcpAgentDefinition {
+    pub executable: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Only the reported state is retained, not account identities or credentials.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpAuthentication {
+    Authenticated,
+    NeedsLogin,
+    #[default]
+    Unknown,
+}
+
+/// The argument template is the only distinction in the shared process launcher.
+pub(super) enum AcpLaunch<'a> {
+    Ego(&'a EgoAcpConfig),
+    Agent(&'a AcpAgentDefinition),
+}
+
+impl AcpLaunch<'_> {
+    pub(super) fn executable(&self) -> &Path {
+        match self {
+            Self::Ego(config) => &config.executable,
+            Self::Agent(agent) => &agent.executable,
+        }
+    }
+
+    pub(super) fn spec(&self, root: &Path) -> Result<LaunchSpec, AcpClientError> {
+        match self {
+            Self::Ego(config) => launch_spec(config, root),
+            Self::Agent(agent) => {
+                if !agent.executable.is_absolute() || !root.is_absolute() {
+                    return Err(AcpClientError::invalid_input(
+                        "ACP executable and root must be absolute",
+                    ));
+                }
+                if agent.args.iter().any(|arg| arg.contains('\0')) {
+                    return Err(AcpClientError::invalid_input(
+                        "ACP arguments must not contain NUL",
+                    ));
+                }
+                Ok(LaunchSpec {
+                    program: agent.executable.clone(),
+                    args: agent.args.clone(),
+                })
+            }
+        }
+    }
 }
 
 pub(crate) const AI_CHAT_DEFAULT_INSTRUCTIONS: &str =
@@ -384,6 +455,8 @@ pub struct AcpMcpOrigin {
     pub peer_id: Option<String>,
     pub connection_id: AcpConnectionId,
     pub generation: u64,
+    /// The channel serves the forks of a bot's conversation, which get no mail.
+    pub bot_fork: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -691,6 +764,12 @@ pub enum AcpClientEvent {
         code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<Value>,
+    },
+    /// A resume asked for before the pause boundary was sent at the boundary and
+    /// failed. Its caller was answered long before, so every view hears it here,
+    /// as the error the request itself would have returned.
+    TurnResumeFailed {
+        error: Box<AcpClientError>,
     },
     /// The agent is waiting on a person, and this is what it asked.
     ///
@@ -1010,6 +1089,21 @@ pub struct EgoCompactResponse {
     pub publication: AcpTargetPublication,
 }
 
+/// How one compaction was asked for. The session keeps its id on both routes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "route", rename_all = "camelCase")]
+pub enum AcpCompactReceipt {
+    /// The agent answered the compaction extension: the compaction has ended.
+    Extension(EgoCompactResponse),
+    /// The agent runs its own `/compact` command as `turn_id`: the compaction has only
+    /// started, and its `compaction_update` reports the result.
+    #[serde(rename_all = "camelCase")]
+    Command {
+        session_id: acp::SessionId,
+        turn_id: AcpTurnId,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpTurnSnapshot {
@@ -1102,9 +1196,28 @@ pub struct AcpAttachmentSnapshot {
     pub pending_elicitation_ids: Vec<AcpHostRequestId>,
     #[serde(default)]
     pub activity: AcpChatActivity,
+    /// Host-side only: no client renders it.
+    #[serde(skip)]
+    pub open_prompts: AcpOpenPrompts,
+}
+
+/// Prompts that the running turn has not taken in. A prompt sent as the turn ends
+/// outlives that turn, so an idle turn alone does not prove that no work is left.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpOpenPrompts {
+    pub(super) unanswered: usize,
+    /// The agent took a prompt in after its turn ended, and will start a turn for it.
+    pub(super) turn_due: bool,
 }
 
 impl AcpAttachmentSnapshot {
+    /// No turn, prompt, tool, child or question is left that ending the process would lose.
+    pub(crate) fn at_rest(&self) -> bool {
+        self.state == AcpAttachmentState::Idle
+            && self.activity.state == activity::AcpChatActivityState::Idle
+            && self.open_prompts == AcpOpenPrompts::default()
+    }
+
     /// `None` means the option has not been advertised. A present non-select
     /// option has no absolute select values.
     pub(crate) fn config_select_values(&self, id: &str) -> Option<impl Iterator<Item = &str>> {
@@ -1226,7 +1339,35 @@ pub struct AcpClientError {
     pub(super) replay_truncated: bool,
 }
 
+impl AcpClientEvent {
+    /// Whether this end of a turn leaves a session that refuses every later prompt.
+    #[must_use]
+    pub(crate) fn leaves_session_uncertain(&self) -> bool {
+        matches!(self, Self::TurnFailed { code, data, .. }
+            if ego_ext::session_uncertain(*code, data.as_ref()))
+    }
+
+    /// Whether this is the refusal of a prompt that never ran.
+    #[must_use]
+    pub(crate) fn refuses_uncertain_session(&self) -> bool {
+        matches!(self, Self::TurnFailed { code, data, .. } | Self::PromptRefused { code, data, .. }
+            if ego_ext::refuses_uncertain_session(*code, data.as_ref()))
+    }
+}
+
 impl AcpClientError {
+    /// The agent's JSON-RPC error code, for an `agent_error`.
+    #[must_use]
+    pub(crate) fn agent_code(&self) -> Option<i32> {
+        self.agent_code
+    }
+
+    /// Whether the agent refuses every later prompt of the session that gave this error.
+    #[must_use]
+    pub(crate) fn session_uncertain(&self) -> bool {
+        ego_ext::session_uncertain(self.agent_code, self.agent_data.as_deref())
+    }
+
     pub(super) fn invalid_input(message: impl Into<String>) -> Self {
         Self::new(AcpClientErrorCode::InvalidInput, message)
     }
@@ -1391,6 +1532,17 @@ impl AcpClientError {
         .with_session_id(session_id)
     }
 
+    /// A compaction arrived for a session that is not idle. The agent would take a
+    /// `/compact` prompt as a part of the running turn.
+    pub(super) fn not_idle(connection_id: AcpConnectionId, session_id: acp::SessionId) -> Self {
+        Self::new(
+            AcpClientErrorCode::InvalidInput,
+            format!("ACP session {session_id} is not idle; wait for its turn to finish"),
+        )
+        .with_connection_id(connection_id)
+        .with_session_id(session_id)
+    }
+
     /// The events asked for fell out of the journal before they were read.
     ///
     /// Not retryable: asking again for the same cursor gets the same answer,
@@ -1528,6 +1680,8 @@ enum ExtensionAvailability {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpCapabilitySnapshot {
+    pub authentication: AcpAuthentication,
+    pub mcp_missing_session_id: bool,
     pub protocol: ProtocolVersion,
     pub load: bool,
     pub list: bool,
@@ -1594,7 +1748,7 @@ pub fn capability_snapshot(
 ) -> Result<AcpCapabilitySnapshot, AcpClientError> {
     if response.protocol_version != ProtocolVersion::V2 {
         return Err(AcpClientError::unsupported_protocol(format!(
-            "unsupported ACP protocol version {}",
+            "unsupported ACP protocol version {}; AI Chat requires v2 (keep v1 agents such as Grok on the terminal path)",
             response.protocol_version
         )));
     }
@@ -1605,6 +1759,15 @@ pub fn capability_snapshot(
     // their own capability object.
     let session_capabilities = agent.session.as_ref();
     let baseline = session_capabilities.is_some();
+    let v1 = agent
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get(compat::V1_CAPABILITIES));
+    let advertised = |name: &str| {
+        v1.map_or(baseline, |flags| {
+            flags.get(name).and_then(Value::as_bool) == Some(true)
+        })
+    };
     let session = session_capabilities.cloned().unwrap_or_default();
     let prompt = session.prompt.clone().unwrap_or_default();
     let mcp = session.mcp.clone().unwrap_or_default();
@@ -1613,10 +1776,16 @@ pub fn capability_snapshot(
     let retry = method_availability(agent, "retry", EGO_RETRY_METHOD);
 
     Ok(AcpCapabilitySnapshot {
-        protocol: response.protocol_version,
-        load: baseline,
-        list: baseline,
-        resume: baseline,
+        authentication: AcpAuthentication::Unknown,
+        mcp_missing_session_id: false,
+        protocol: if v1.is_some() {
+            ProtocolVersion::V1
+        } else {
+            response.protocol_version
+        },
+        load: advertised("load"),
+        list: advertised("list"),
+        resume: advertised("resume"),
         fork: session.fork.is_some(),
         fork_at_message: session
             .fork
@@ -1625,7 +1794,7 @@ pub fn capability_snapshot(
             .and_then(Value::as_bool)
             == Some(true),
         delete: session.delete.is_some(),
-        close: baseline,
+        close: advertised("close"),
         additional_directories: session.additional_directories.is_some(),
         prompt_image: prompt.image.is_some(),
         prompt_audio: prompt.audio.is_some(),

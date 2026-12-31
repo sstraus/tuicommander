@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::{AppEvent, AppState};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct CodexBinding {
     pub session_id: String,
     #[serde(skip)]
@@ -117,6 +117,43 @@ pub(crate) fn transcript(state: &AppState, sid: &str) -> Option<PathBuf> {
         session.codex_binding.clone()?
     };
     validated(state, sid, &binding)
+}
+
+/// A conversation that a running Codex reported itself.
+pub(crate) enum Reported {
+    Confirmed(String),
+    /// Its transcript is not confirmed (not written yet, or another folder). A search would
+    /// then only find the conversation of another tab.
+    Unconfirmed,
+}
+
+/// The report of the Codex running in `sid`. `None`: this process reported nothing, so a
+/// search by folder is the best there is.
+pub(crate) fn reported(state: &AppState, sid: &str) -> Option<Reported> {
+    let binding = state
+        .session_maps
+        .session_states
+        .get(sid)?
+        .codex_binding
+        .clone()?;
+    if crate::pty::session_leaf_pid(state, sid) != Some(binding.owner_pid) {
+        return None;
+    }
+    Some(match validated(state, sid, &binding) {
+        Some(_) => Reported::Confirmed(binding.session_id),
+        None => Reported::Unconfirmed,
+    })
+}
+
+/// Conversations that the other Codex tabs reported as their own.
+pub(crate) fn reported_by_others(state: &AppState, sid: Option<&str>) -> Vec<String> {
+    state
+        .session_maps
+        .session_states
+        .iter()
+        .filter(|entry| Some(entry.key().as_str()) != sid)
+        .filter_map(|entry| Some(entry.codex_binding.as_ref()?.session_id.clone()))
+        .collect()
 }
 
 /// Only live, validated evidence is serialized to IPC/HTTP consumers.

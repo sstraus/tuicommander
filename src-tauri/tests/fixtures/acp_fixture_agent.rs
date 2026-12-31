@@ -29,6 +29,8 @@
 //! | `stderr` | Write diagnostic bytes to stderr, which is never protocol. |
 //! | `close_stdout` | Close stdout while staying alive, so the client sees EOF from a live process. |
 //! | `await_stdin_eof` | Block until the client closes stdin. |
+//! | `start_command` | Start a command in a process group of its own, as ego does, and write its pid to `command.pid` in the root. |
+//! | `stop_command` | Stop that command. |
 //! //! | `exit` | Flush and exit with `code`. |
 //!
 //! `respond`, `error`, `notify` and `request` accept `fragments`: a list of
@@ -134,6 +136,8 @@ struct Agent {
     /// The params of each captured request, for steps that act on what the
     /// client sent rather than on its id.
     captured_params: HashMap<String, Value>,
+    /// The command `start_command` left running.
+    command: Option<std::process::Child>,
 }
 
 impl Agent {
@@ -144,6 +148,7 @@ impl Agent {
             captured: HashMap::new(),
             remembered: HashMap::new(),
             captured_params: HashMap::new(),
+            command: None,
         }
     }
 
@@ -234,6 +239,26 @@ impl Agent {
             Some("await_stdin_eof") => {
                 let mut drained = Vec::new();
                 let _ = self.stdin.read_to_end(&mut drained);
+            }
+            #[cfg(unix)]
+            Some("start_command") => {
+                use std::os::unix::process::CommandExt as _;
+                let child = tuic_ipc::process::background_command("sleep")
+                    .arg("30")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .expect("start the command");
+                fs::write(self.root.join("command.pid"), child.id().to_string())
+                    .expect("command pid");
+                self.command = Some(child);
+            }
+            Some("stop_command") => {
+                let mut child = self.command.take().expect("a started command");
+                child.kill().expect("stop the command");
+                child.wait().expect("reap the command");
             }
             // The assertion a scenario cannot otherwise make: that nothing was
             // sent. Waiting for EOF alone would let a wrongly-sent request sit

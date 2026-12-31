@@ -4,17 +4,27 @@ import * as ts from "@typescript/typescript6";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { desktopHttpBindings, ROUTE_ARG, tauriCommandNames } from "./helpers/commandParity";
 
+// Catches: remote contract edits losing the draft, role, baseline or bot settings.
+it("maps every bot contract action without changing its envelope", () => {
+	for (const request of [
+		{ action: "read", botType: "architect" },
+		{ action: "validate", botType: "orchestrator", text: "draft" },
+		{ action: "save", id: "b/1", input: { name: "Architect" }, text: "draft", expectedText: "saved" },
+	]) {
+		expect(mapCommandToHttp("bot_contract", { request })).toEqual({
+			method: "POST",
+			path: "/bots/contract",
+			body: request,
+		});
+	}
+});
+
 // Catches: browser bot CRUD loses definition fields, history filtering, or URL-safe bot identity.
 it("maps bot CRUD to identical HTTP inputs", () => {
 	const hand = { action: "hand", path: "/repo", target: "bot:b1", branch: "main" };
 	expect(mapCommandToHttp("bot_hand", { input: hand })).toEqual({ method: "POST", path: "/bots/hand", body: hand });
 	const input = { name: "Architect", botType: "architect", currentSessionBinding: "s-2" };
 	expect(mapCommandToHttp("create_bot", { input })).toEqual({ method: "POST", path: "/bots", body: input });
-	expect(mapCommandToHttp("bot_cutover", { id: "b/1", repositories: ["/repo"] })).toEqual({
-		method: "POST",
-		path: "/bots/b%2F1/cutover",
-		body: { repositories: ["/repo"] },
-	});
 	expect(mapCommandToHttp("bot_workspace", { id: "b/1" })).toEqual({ method: "GET", path: "/bots/b%2F1/workspace" });
 	expect(mapCommandToHttp("get_bot", { id: "b/1" })).toEqual({ method: "GET", path: "/bots/b%2F1" });
 	expect(mapCommandToHttp("suggest_bot_notes_folder", { botType: "architect" })).toEqual({
@@ -48,6 +58,16 @@ it("maps bot lifecycle commands without losing mutation inputs", () => {
 		expect(mapCommandToHttp(command, { id: "b/1" })).toEqual({ method: "POST", path: `/bots/b%2F1/${suffix}` });
 	}
 	expect(mapCommandToHttp("bot_history", { id: "b/1" })).toEqual({ method: "GET", path: "/bots/b%2F1/history" });
+	expect(mapCommandToHttp("bot_history", { id: "b/1", from: 501 })).toEqual({
+		method: "GET",
+		path: "/bots/b%2F1/history?from=501",
+	});
+	expect(mapCommandToHttp("bot_fork", { id: "b/1" })).toEqual({ method: "POST", path: "/bots/b%2F1/fork" });
+	expect(mapCommandToHttp("bot_fork_close", { id: "b/1" })).toEqual({ method: "DELETE", path: "/bots/b%2F1/fork" });
+	expect(mapCommandToHttp("bot_fork_history", { id: "b/1", from: 7 })).toEqual({
+		method: "GET",
+		path: "/bots/b%2F1/fork?from=7",
+	});
 	expect(mapCommandToHttp("bot_pause", { id: "b/1", paused: true })).toEqual({
 		method: "POST",
 		path: "/bots/b%2F1/pause",
@@ -58,10 +78,21 @@ it("maps bot lifecycle commands without losing mutation inputs", () => {
 		path: "/bots/b%2F1/work",
 		body: { text: "work" },
 	});
+	expect(
+		mapCommandToHttp("bot_submit", { id: "b/1", text: "correction", steerTurnId: "turn-a", idempotencyKey: "send-a" }),
+	).toEqual({
+		method: "POST",
+		path: "/bots/b%2F1/work",
+		body: { text: "correction", steerTurnId: "turn-a", idempotencyKey: "send-a" },
+	});
 	expect(mapCommandToHttp("bot_mark_read", { id: "b/1", through: 4 })).toEqual({
 		method: "POST",
 		path: "/bots/b%2F1/read",
 		body: { through: 4 },
+	});
+	expect(mapCommandToHttp("bot_check_setup", { id: "b/1" })).toEqual({
+		method: "POST",
+		path: "/bots/b%2F1/check-setup",
 	});
 });
 
@@ -69,6 +100,15 @@ it("maps bot lifecycle commands without losing mutation inputs", () => {
 it("maps plain bot question answers without changing their envelope", () => {
 	const input = { action: "answer", id: "ticket-1", answer: "Use the existing branch" };
 	expect(mapCommandToHttp("bot_question", { input })).toEqual({ method: "POST", path: "/bots/questions", body: input });
+});
+
+it("maps the model settings of a bot to their HTTP twin", () => {
+	const input = { action: "setModel", id: "bot-a", model: "anthropic/claude-opus-5-6" };
+	expect(mapCommandToHttp("bot_model_settings", { input })).toEqual({
+		method: "POST",
+		path: "/bots/model-settings",
+		body: input,
+	});
 });
 
 it("maps the Boss attention projection to its HTTP twin", () => {
@@ -330,6 +370,14 @@ describe("transport", () => {
 				body: { input: "answer" },
 			});
 		});
+
+		it("maps the phone Yes and No keys to the route that reads the screen, not to raw keys", () => {
+			expect(mapCommandToHttp("answer_yes_no", { sessionId: "s1", yes: false })).toEqual({
+				method: "POST",
+				path: "/sessions/s1/answer",
+				body: { yes: false },
+			});
+		});
 		it("maps every Design Mode command with matching IPC request fields", () => {
 			expect(mapCommandToHttp("start_design_mode", { sessionId: "agent-1" })).toEqual({
 				method: "POST",
@@ -587,6 +635,10 @@ describe("transport", () => {
 			expect(result.method).toBe("POST");
 			expect(result.path).toBe("/sessions/abc/write");
 			expect(result.body).toEqual({ data: "hello" });
+			expect(mapCommandToHttp("write_pty", { sessionId: "abc", data: "no", composerText: true }).body).toEqual({
+				data: "no",
+				composer_text: true,
+			});
 		});
 
 		it("catches dropping expectedDraft at the mobile queue transport boundary", () => {
@@ -646,11 +698,13 @@ describe("transport", () => {
 				sessionId: "abc",
 				name: "Ollama audit",
 				isCustom: false,
+				fromSpawn: true,
+				isEcho: true,
 			});
 			expect(result).toEqual({
 				method: "PUT",
 				path: "/sessions/abc/name",
-				body: { name: "Ollama audit", isCustom: false },
+				body: { name: "Ollama audit", isCustom: false, fromSpawn: true, isEcho: true },
 			});
 		});
 
@@ -2238,6 +2292,7 @@ describe("transport", () => {
 			expect(sh.body).toEqual({ scriptContent: "echo hi", timeoutMs: 5000, repoPath: "/r" });
 			expect(mapCommandToHttp("list_audio_output_devices", {}).path).toBe("/audio/output-devices");
 			const disc = mapCommandToHttp("discover_agent_session", {
+				sessionId: "s1",
 				agentType: "claude",
 				cwd: "/r",
 				claimedIds: [],
@@ -2246,6 +2301,7 @@ describe("transport", () => {
 			});
 			expect(disc.path).toBe("/agent/discover-session");
 			expect(disc.body).toEqual({
+				sessionId: "s1",
 				agentType: "claude",
 				cwd: "/r",
 				claimedIds: [],
@@ -3001,7 +3057,7 @@ describe("transport", () => {
 			const dispatch = [...mapped, ...INTENTIONALLY_UNMAPPED, ...DEDICATED_WS_COMMANDS.keys()];
 			const classified = new Set(dispatch);
 			// Browser-only dispatch keys, not Tauri invoke names.
-			const browserOnly = new Set(["detect_agents", "submit_agent_reply"]);
+			const browserOnly = new Set(["answer_yes_no", "detect_agents", "submit_agent_reply", "spawn_agent"]);
 			const errors: string[] = [];
 			for (const name of dispatch) {
 				if (!registered.has(name) && !(browserOnly.has(name) && mapped.has(name))) {
@@ -3365,6 +3421,69 @@ describe("transport", () => {
 			expect(requests[0].parts).toEqual(["h"]);
 		});
 
+		it("orders caller-signalled draft transfers between raw native keys", async () => {
+			const { rpc } = await import("../transport");
+			const wire: string[][] = [];
+			let release!: () => void;
+			const firstReply = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+				const body = JSON.parse(String(init.body));
+				wire.push(body.parts ?? [body.data]);
+				if (wire.length === 1) await firstReply;
+				return jsonResponse("{}");
+			});
+			const escapeWrite = rpc("write_pty", { sessionId: "mixed-key-order", data: "\x1b" });
+			const controller = new AbortController();
+			const slash = rpc("write_pty", { sessionId: "mixed-key-order", data: "/" }, undefined, controller.signal);
+			const down = rpc("write_pty", { sessionId: "mixed-key-order", data: "\x1b[B" });
+			const beforeFirstReply = wire.map((parts) => [...parts]);
+			release();
+			await Promise.all([escapeWrite, slash, down]);
+			expect({ beforeFirstReply, wire }).toEqual({
+				beforeFirstReply: [["\x1b"]],
+				wire: [["\x1b"], ["/"], ["\x1b[B"]],
+			});
+		});
+
+		it("orders revision-checked composer operations with raw keys and drops an aborted operation before it starts", async () => {
+			const { rpc } = await import("../transport");
+			const wire: string[] = [];
+			let release!: () => void;
+			const held = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init: RequestInit) => {
+				const body = JSON.parse(String(init.body));
+				wire.push(body.composer_action ?? body.data);
+				if (wire.length === 1) await held;
+				return jsonResponse("{}");
+			});
+			const first = rpc("write_pty", { sessionId: "composer-order", data: "first" });
+			const controller = new AbortController();
+			const cancelled = rpc(
+				"submit_agent_reply",
+				{ sessionId: "composer-order", input: "/old", composerAction: "replace", expectedRevision: 0 },
+				undefined,
+				controller.signal,
+			);
+			const refused = expect(cancelled).rejects.toThrow();
+			const next = rpc("submit_agent_reply", {
+				sessionId: "composer-order",
+				input: "/new",
+				composerAction: "replace",
+				expectedRevision: 1,
+			});
+			const last = rpc("write_pty", { sessionId: "composer-order", data: "last" });
+			controller.abort();
+			await Promise.resolve();
+			expect(wire).toEqual(["first"]);
+			release();
+			await Promise.all([first, refused, next, last]);
+			expect(wire).toEqual(["first", "replace", "last"]);
+		});
+
 		it("keeps coalesced keystrokes separate instead of joining them", async () => {
 			// The bytes reaching the PTY are the same either way, but `write_pty` is
 			// not a byte pipe: the backend runs its per-input bookkeeping once per
@@ -3382,6 +3501,27 @@ describe("transport", () => {
 				expect(request.url).toContain("/write-parts");
 			}
 			expect(coalesced.flatMap((r) => r.parts)).toEqual(["/", "h"]);
+		});
+
+		it("keeps a coalesced batch marked when one of its writes is composer text", async () => {
+			// Catches: a typed reply that loses its mark behind a key, so the host lets it
+			// confirm an open dialog (#3883-767f).
+			const { rpc } = await import("../transport");
+			const bodies: unknown[] = [];
+			globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init: { body: string }) => {
+				bodies.push(JSON.parse(init.body));
+				return {
+					ok: true,
+					headers: new Headers({ "content-type": "application/json" }),
+					text: vi.fn().mockResolvedValue("{}"),
+				};
+			});
+			await Promise.all([
+				rpc("write_pty", { sessionId: "s1", data: "\x1b[B" }),
+				rpc("write_pty", { sessionId: "s1", data: "no", composerText: true }),
+				rpc("write_pty", { sessionId: "s1", data: "\r" }),
+			]);
+			expect(bodies).toEqual([{ data: "\x1b[B" }, { parts: ["no", "\r"], composer_text: true }]);
 		});
 
 		it("sends a solitary keystroke on the single-input route", async () => {
@@ -4508,6 +4648,13 @@ describe("owningConnectionFor", () => {
 describe("private secret transport boundary", () => {
 	it("keeps native nonce bootstrap unmapped and submits the same envelope over HTTP", () => {
 		expect(INTENTIONALLY_UNMAPPED.has("secret_form_bootstrap")).toBe(true);
+		expect(INTENTIONALLY_UNMAPPED.has("vault_change")).toBe(true);
+		expect(mapCommandToHttp("vault_overview", {})).toEqual({ method: "GET", path: "/vault/keys" });
+		expect(mapCommandToHttp("vault_open", { add: true })).toEqual({
+			method: "POST",
+			path: "/vault/open",
+			body: { add: true },
+		});
 		const request = mapCommandToHttp("secret_form_submit", {
 			submission: { nonce: "one-time", status: "declined", values: {}, template: null },
 		});
@@ -4634,6 +4781,20 @@ it("maps open Markdown metadata reads and loopback publication without document 
 		method: "PUT",
 		path: "/config/open-markdown-tabs",
 		body: { tabs },
+	});
+});
+
+// Catches: phone close or desktop refusal losing its identical IPC/HTTP envelope.
+it("maps desktop-decided Markdown close requests and acknowledgements", () => {
+	expect(mapCommandToHttp("close_open_markdown_tab", { cwd: "/repo", id: "md-1" })).toEqual({
+		method: "DELETE",
+		path: "/repo/open-markdown-tabs",
+		body: { cwd: "/repo", id: "md-1" },
+	});
+	expect(mapCommandToHttp("resolve_open_markdown_tab_close", { requestId: "request", reason: "Unsent work" })).toEqual({
+		method: "POST",
+		path: "/config/open-markdown-tabs/close-result",
+		body: { requestId: "request", reason: "Unsent work" },
 	});
 });
 

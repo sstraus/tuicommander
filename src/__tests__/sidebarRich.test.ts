@@ -114,6 +114,7 @@ describe("subagentRows", () => {
 		project: "/r",
 		participants,
 		events,
+		warnings: [],
 		truncated: false,
 	});
 

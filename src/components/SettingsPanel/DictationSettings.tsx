@@ -13,6 +13,7 @@ import { keyFor } from "../../utils/hotkey";
 import { handsFreePhaseLabel } from "../DictationToast/handsFreePhaseLabel";
 import { KeyComboCapture } from "../shared/KeyComboCapture";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { Input } from "../ui/Input";
 import { Select } from "../ui/Select";
 import { StatusBadge } from "../ui/StatusBadge";
@@ -629,10 +630,9 @@ const SpeechRecognition: Component = () => {
 						</>
 					)}
 				</SettingRow>
-				<details>
-					<summary>Manage Pocket TTS voices</summary>
+				<Disclosure summary="Manage Pocket TTS voices">
 					<VoiceLibrary language={dictationStore.state.language} />
-				</details>
+				</Disclosure>
 			</SectionCard>
 		</>
 	);
@@ -996,14 +996,20 @@ const VoiceLibrary: Component<{ language: string }> = (props) => {
 				{/* Collapsed: a language offers two dozen voices, and listed open they
 				    push the volume sliders out of sight. A native <summary> is
 				    focusable and toggles on Enter and Space. */}
-				<details class={d.voiceGroup} data-voice-group="downloadable">
-					<summary class={cx(d.voiceGroupTitle, d.voiceGroupToggle)}>
-						{t("dictation.voiceGroupDownloadable", "Downloadable")} ({downloadable().length})
-					</summary>
+				<Disclosure
+					class={d.voiceGroup}
+					data-voice-group="downloadable"
+					summaryClass={cx(d.voiceGroupTitle, d.voiceGroupToggle)}
+					summary={
+						<>
+							{t("dictation.voiceGroupDownloadable", "Downloadable")} ({downloadable().length})
+						</>
+					}
+				>
 					<div class={d.assetList}>
 						<For each={downloadable()}>{(asset) => <SpeechAssetRow asset={asset} />}</For>
 					</div>
-				</details>
+				</Disclosure>
 			</Show>
 			<div class={d.voiceGroup} data-voice-group="yours">
 				<span class={d.voiceGroupTitle}>{t("dictation.voiceGroupYours", "Yours")}</span>

@@ -25,6 +25,34 @@ pub(super) enum RepoAction {
         /// Absolute path to git repository (required for worktree_list, worktree_lifecycle, worktree_create, worktree_remove, branch_delete, progress_list, get_settings, set_settings; optional filter for status)
         path: Option<String>,
     },
+    /// Open GitHub issues in this registered project (same read as the Issues view).
+    GithubIssues {
+        path: String,
+    },
+    /// Open GitHub pull requests with head and review/check status.
+    PullRequests {
+        path: String,
+    },
+    /// Current GitHub pull request metadata, including a closed or merged request.
+    PullRequest {
+        path: String,
+        number: i64,
+    },
+    /// Published review bodies and their commit_id; follow next_page until null.
+    PullRequestReviews {
+        path: String,
+        number: i64,
+        /// Read one published review by id, otherwise a page of reviews.
+        review_id: Option<u64>,
+        /// One-based page, default 1; each page contains at most 100 reviews.
+        page: Option<u32>,
+    },
+    /// Resolve a local branch/ref to its exact commit and subject; optional patch.
+    Commit {
+        path: String,
+        git_ref: String,
+        include_diff: Option<bool>,
+    },
     BranchIntegrations {
         /// Absolute path to git repository (required for worktree_list, worktree_lifecycle, worktree_create, worktree_remove, branch_delete, progress_list, get_settings, set_settings; optional filter for status)
         path: String,

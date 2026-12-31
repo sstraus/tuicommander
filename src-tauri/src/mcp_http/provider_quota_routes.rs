@@ -52,8 +52,7 @@ pub(super) async fn status_line(
     .await
     .unwrap_or_default();
     if let Some(key) = &relayed.changed {
-        // Pulls the new value through `observed()`; a fresh value never reads.
-        state.provider_quota.ensure(key).await;
+        state.provider_quota.ensure_in_background(key.clone());
     }
     relayed.user_command.unwrap_or_default()
 }

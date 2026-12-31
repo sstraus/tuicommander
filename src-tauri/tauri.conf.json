@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TUICommander",
-  "version": "2.1.6",
+  "version": "2.1.7",
   "identifier": "com.tuic.commander",
   "build": {
     "features": [
@@ -69,7 +69,8 @@
       "resources/workflow-scripts/plan-delivery/implement.py",
       "resources/workflow-scripts/plan-delivery/verify.py",
       "resources/workflow-scripts/plan-delivery/review.py",
-      "resources/workflow-scripts/plan-delivery/deliver.py"
+      "resources/workflow-scripts/plan-delivery/deliver.py",
+      "resources/workflow-scripts/plan-delivery/merge.py"
     ],
     "createUpdaterArtifacts": true,
     "externalBin": [

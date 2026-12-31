@@ -572,6 +572,7 @@ fn build_story(input: NewStory) -> Story {
         status: StoryStatus::Ready,
         revision: 1,
         claim_session: None,
+        workers: Vec::new(),
         problem: None,
         risk: None,
     }

@@ -334,7 +334,7 @@
   gap: 4px;
 }
 
-/* Downloadable is a <details>; its <summary> is the title and the toggle. */
+/* Downloadable is a shared Disclosure; its summary is the title and the toggle. */
 .voiceGroupToggle {
   cursor: pointer;
 }

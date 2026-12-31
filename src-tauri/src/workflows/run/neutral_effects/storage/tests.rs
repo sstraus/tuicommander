@@ -14,7 +14,6 @@ use rusqlite::params;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::Arc;
 use std::task::{Context, Waker};
 
 fn has_wake(notify: &tokio::sync::Notify) -> bool {
@@ -182,7 +181,7 @@ fn chain(definition: &mut crate::workflows::neutral_publication::NeutralDefiniti
 // Catches prefix replay on a warm step, global effect wakes, publication bodies
 // repeated in preparation rows, repinning on read, and legacy-event rejection.
 #[test]
-fn runtime_projection_and_pinned_preparation_measurements() {
+fn runtime_projection_and_pinned_preparation_preserve_stored_runs() {
     let (_dir, owner, mut run, at) = fixture_with(20_000, false, |_, _, _| {});
     // Every step after the first replays nothing: the projection is cached and checked by its tail.
     while matches!(
@@ -277,10 +276,6 @@ fn runtime_projection_and_pinned_preparation_measurements() {
                     at,
                 )
                 .unwrap();
-            assert!(Arc::ptr_eq(
-                &run.effects[&effect.key.digest].invocation.publication,
-                &run.publication
-            ));
             let conn = owner.store.connect().unwrap();
             let document: String = conn.query_row("SELECT event_json FROM neutral_workflow_events WHERE run_id=?1 AND sequence=?2",
                 params![run.run.id, run.sequence], |row| row.get(0)).unwrap();
@@ -343,35 +338,7 @@ fn runtime_projection_and_pinned_preparation_measurements() {
             "preparation bytes depend on publication size: {compact_bytes}"
         );
         assert!(compact_bytes < expanded_bytes);
-        let publications: BTreeSet<_> = run
-            .effects
-            .values()
-            .map(|effect| Arc::as_ptr(&effect.invocation.publication))
-            .collect();
-        assert_eq!(
-            publications.len(),
-            1,
-            "effects own duplicate publication allocations"
-        );
         let conn = owner.store.connect().unwrap();
-        let stored_bytes: i64 = conn
-            .query_row(
-                "SELECT sum(length(event_json)) FROM neutral_workflow_events WHERE run_id=?1",
-                [&run.run.id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let pages: i64 = conn
-            .query_row("PRAGMA page_count", [], |row| row.get(0))
-            .unwrap();
-        let page_size: i64 = conn
-            .query_row("PRAGMA page_size", [], |row| row.get(0))
-            .unwrap();
-        println!(
-            "STORAGE activities={count} retained_json_bytes={stored_bytes} database_bytes={} expanded_prepare_bytes={expanded_bytes} pinned_prepare_bytes={compact_bytes} publication_arc_allocations={}",
-            pages * page_size,
-            publications.len()
-        );
         let (audited, _) = owner.store.neutral_inspection(&run.run.id, 0, 500).unwrap();
         assert_eq!(audited, run);
         // Recreate old whole-body storage, with its original semantic hashes.

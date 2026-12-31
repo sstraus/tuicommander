@@ -52,14 +52,13 @@ const {
 vi.mock("../../actions/actionRegistry", () => ({ getActionEntries: mockGetActionEntries }));
 vi.mock("../../utils/revealRepoInSidebar", () => ({ revealRepoInSidebar: mockReveal }));
 
-vi.mock("../../stores/commandPalette", () => ({ commandPaletteStore: { openWithQuery: vi.fn() } }));
 vi.mock("../../stores/contextMenuActionsStore", () => ({ contextMenuActionsStore: mockContextActions }));
 vi.mock("../../stores/pluginStore", () => ({ pluginStore: mockPluginStore }));
 vi.mock("../../stores/promptLibrary", () => ({
 	promptLibraryStore: { getSmartByPlacement: vi.fn(() => [mockPrompt]) },
 }));
 vi.mock("../../stores/repositories", () => ({ repositoriesStore: mockRepositories }));
-vi.mock("../../stores/terminals", () => ({ terminalsStore: mockTerminals }));
+vi.mock("../../stores/terminals", () => ({ registerBlockFoldingGate: vi.fn(), terminalsStore: mockTerminals }));
 vi.mock("../../invoke", () => ({
 	invoke: vi.fn().mockResolvedValue(undefined),
 	listen: vi.fn().mockResolvedValue(vi.fn()),

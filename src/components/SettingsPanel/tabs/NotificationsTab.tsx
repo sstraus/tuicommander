@@ -55,17 +55,7 @@ function SoundPatternSvg(props: { sound: NotificationSound }) {
 		],
 	};
 
-	const colors: Record<NotificationSound, string> = {
-		question: "var(--warning)",
-		completion: "var(--success)",
-		error: "var(--error)",
-		warning: "var(--accent)",
-		info: "var(--fg-muted)",
-		attention: "var(--error)",
-	};
-
 	const notes = patterns[props.sound];
-	const color = colors[props.sound];
 	const w = props.sound === "completion" || props.sound === "attention" ? 36 : props.sound === "info" ? 24 : 32;
 
 	return (
@@ -79,8 +69,8 @@ function SoundPatternSvg(props: { sound: NotificationSound }) {
 					const sx = (note.x / 48) * w;
 					return (
 						<>
-							<ellipse cx={sx} cy={sy} rx="2.5" ry="1.8" fill={color} transform={`rotate(-15 ${sx} ${sy})`} />
-							<line x1={sx + 2.3} y1={sy - 0.5} x2={sx + 2.3} y2={sy - 7} stroke={color} stroke-width="0.7" />
+							<ellipse cx={sx} cy={sy} rx="2.5" ry="1.8" fill="currentColor" transform={`rotate(-15 ${sx} ${sy})`} />
+							<line x1={sx + 2.3} y1={sy - 0.5} x2={sx + 2.3} y2={sy - 7} stroke="currentColor" stroke-width="0.7" />
 						</>
 					);
 				}}

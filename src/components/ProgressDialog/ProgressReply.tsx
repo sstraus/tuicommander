@@ -102,7 +102,6 @@ export const ProgressReply: Component<{
 							>
 								{t("progress.reply.send", "Send")}
 							</Button>
-							<span class={s.hint}>{t("progress.reply.hint", "Enter to send · Shift+Enter for a new line")}</span>
 						</div>
 					</div>
 				</Show>

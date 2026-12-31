@@ -1,7 +1,7 @@
 import { createStore, reconcile } from "solid-js/store";
 import { invoke, listen } from "../invoke";
 import { reportSettingsConflicts, settingsRefresh } from "../services/settingsRefresh";
-import { isTauri } from "../transport";
+import { HttpRpcError, isTauri } from "../transport";
 import { type BrowserVoiceSession, connectBrowserVoice } from "../utils/browserVoice";
 import { browserVoiceMediaSession } from "../utils/browserVoiceMediaSession";
 import { type Earcon, playEarcon, primeEarcons } from "../utils/earcon";
@@ -559,7 +559,11 @@ function createDictationStore() {
 				? {
 						...current,
 						rendering: event.payload.state === "rendering",
-						speaking: event.payload.state === "speaking",
+						// Another reply that waits, renders or fails says nothing about the
+						// one being played. Rust sends these two only when nothing plays any more.
+						speaking:
+							event.payload.state === "speaking" ||
+							(current.speaking && !["finished", "interrupted"].includes(event.payload.state)),
 						// Only a reply starting or ending settles this; a push for a
 						// queued or rendering one says nothing about a held reply.
 						paused: ["speaking", "finished", "interrupted", "failed"].includes(event.payload.state)
@@ -721,6 +725,7 @@ function createDictationStore() {
 			} catch (err) {
 				const cause = err instanceof Error && err.cause ? err.cause : err;
 				if (
+					(cause instanceof HttpRpcError && cause.command === "get_dictation_config" && cause.status === 404) ||
 					cause === "Command get_dictation_config not found" ||
 					(cause instanceof Error && cause.message === "Command get_dictation_config not found")
 				) {
@@ -1244,12 +1249,14 @@ function createDictationStore() {
 				// Inside the arming gesture, so the first earcon is not lost
 				// to a context that started suspended.
 				primeEarcons();
-				// Refresh earcons at each arm, including after another client saved.
+				// Refresh earcons and the phrase at each arm, including after another client saved.
 				// Never a reason to refuse capture.
 				void invoke<DictationConfig>("get_dictation_config")
 					.then((config) => {
 						if (typeof config?.hands_free_earcons === "boolean")
 							setState("handsFreeEarcons", config.hands_free_earcons);
+						if (typeof config?.hands_free_activation_phrase === "string")
+							setState("handsFreeActivationPhrase", config.hands_free_activation_phrase);
 					})
 					.catch(() => {});
 				if (!isTauri()) {

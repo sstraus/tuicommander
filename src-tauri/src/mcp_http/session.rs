@@ -6,6 +6,7 @@ use crate::launch_service::session::emit_native_agent_session_created;
 #[cfg(test)]
 use crate::launch_service::session::live_tuic_session_for_pty;
 use crate::launch_service::session::register_pty_session;
+use crate::phone_wire::{LogStreamFrame, LogWindow};
 use crate::pty::{build_shell_command, resolve_shell, spawn_reader_thread};
 use crate::state::OUTPUT_RING_BUFFER_CAPACITY;
 use crate::{AppState, MAX_CONCURRENT_SESSIONS, PtySession};
@@ -27,6 +28,46 @@ use uuid::Uuid;
 
 use super::types::*;
 use super::ws_compression::{DEFLATE_SUBPROTOCOL, WsCompression, WsFrameSender};
+
+/// Carries a resumed command into `cmd.exe /K` without command-line quoting.
+#[cfg(windows)]
+const CMD_STARTUP_VAR: &str = "TUIC_STARTUP_COMMAND";
+
+/// Expand percent references once against the environment supplied to the child.
+/// Like ExpandEnvironmentStringsW, leave unknown names and cmd substitution syntax alone.
+#[cfg(windows)]
+fn expand_cmd_startup(command: &str, cmd: &portable_pty::CommandBuilder) -> String {
+    let mut expanded = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(start) = rest.find('%') {
+        expanded.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest[1..].find('%').map(|end| end + 1) else {
+            break;
+        };
+        let name = &rest[1..end];
+        if let Some(value) = cmd.get_env(name) {
+            expanded.push_str(&value.to_string_lossy());
+        } else if name.eq_ignore_ascii_case("CD") {
+            // cmd supplies CD dynamically only when no environment entry overrides it.
+            let cwd = cmd
+                .get_cwd()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok());
+            if let Some(cwd) = cwd {
+                let cwd = tuic_ipc::paths::canonical_path(&cwd).unwrap_or(cwd);
+                expanded.push_str(&cwd.to_string_lossy());
+            } else {
+                expanded.push_str(&rest[..=end]);
+            }
+        } else {
+            expanded.push_str(&rest[..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    expanded.push_str(rest);
+    expanded
+}
 
 pub(super) async fn get_session_usage(
     State(state): State<Arc<AppState>>,
@@ -84,6 +125,7 @@ pub(super) async fn app_version() -> Json<super::types::VersionResponse> {
     Json(super::types::VersionResponse {
         version: env!("CARGO_PKG_VERSION"),
         git_hash: env!("BUILD_GIT_HASH"),
+        phone: crate::phone_wire::PHONE_SUPPORT,
     })
 }
 
@@ -201,20 +243,62 @@ pub(super) async fn write_to_session(
     Path(session_id): Path<String>,
     Json(body): Json<WriteRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) =
-        crate::pty::run_bounded_pty_input(move || write_pty_input(&state, &session_id, &body.data))
-            .await
-    {
-        if e == "Session not found" {
-            return session_not_found();
-        }
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e})),
-        );
-    }
+    write_response(
+        state,
+        session_id,
+        vec![body.data],
+        body.expected_choice_signature,
+        body.composer_text,
+    )
+    .await
+}
 
-    (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+/// Shared by `/write` and `/write-parts`.
+async fn write_response(
+    state: Arc<AppState>,
+    session_id: String,
+    parts: Vec<String>,
+    expected_choice_signature: Option<String>,
+    composer_text: bool,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let written = {
+        let (state, session_id) = (state.clone(), session_id.clone());
+        crate::pty::run_bounded_pty_input(move || {
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            // The check and the write are one transaction.
+            let transaction = state.input_transaction(&session_id);
+            let _input = transaction.lock();
+            if composer_text
+                && crate::pty::dialog_answer::typed_reply_would_select(&state, &session_id)
+            {
+                return Ok(false);
+            }
+            write_pty_input_parts_expected(
+                &state,
+                &session_id,
+                &parts,
+                expected_choice_signature.as_deref(),
+            )
+            .map(|()| true)
+        })
+        .await
+    };
+    match written {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))),
+        Ok(false) => {
+            let reason = "selection_required";
+            let detail = crate::pty::agent_submission_rejection_detail(&state, &session_id, reason);
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": detail, "reason": reason})),
+            )
+        }
+        Err(error) if error == "Session not found" => session_not_found(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error})),
+        ),
+    }
 }
 
 /// MCP `session action=input` forwarded by a desktop that routes the session to
@@ -238,22 +322,14 @@ pub(super) async fn write_parts_to_session(
     Path(session_id): Path<String>,
     Json(body): Json<WritePartsRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = crate::pty::run_bounded_pty_input(move || {
-        let parts: Vec<&str> = body.parts.iter().map(String::as_str).collect();
-        write_pty_input_parts(&state, &session_id, &parts)
-    })
+    write_response(
+        state,
+        session_id,
+        body.parts,
+        body.expected_choice_signature,
+        body.composer_text,
+    )
     .await
-    {
-        if e == "Session not found" {
-            return session_not_found();
-        }
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e})),
-        );
-    }
-
-    (StatusCode::OK, Json(serde_json::json!({"ok": true})))
 }
 
 /// Browser/PWA counterpart of the `enqueue_agent_command` Tauri command.
@@ -277,7 +353,13 @@ pub(super) async fn enqueue_command(
             );
         }
         if let Some(draft) = body.expected_draft.as_deref() {
-            return crate::pty::enqueue_owned_draft(&state, &session_id, &body.text, draft);
+            return crate::pty::enqueue_owned_draft(
+                &state,
+                &session_id,
+                &body.text,
+                draft,
+                body.idempotency_key.as_deref(),
+            );
         }
         let session_id = crate::session_wake::ensure_live(&state, &session_id)?;
         crate::pty::enqueue_user_command(
@@ -363,16 +445,39 @@ pub(crate) fn write_pty_input_parts(
     session_id: &str,
     parts: &[&str],
 ) -> Result<(), String> {
+    write_pty_input_parts_expected(state, session_id, parts, None)
+}
+
+pub(crate) fn write_pty_input_parts_expected(
+    state: &Arc<AppState>,
+    session_id: &str,
+    parts: &[&str],
+    expected_choice_signature: Option<&str>,
+) -> Result<(), String> {
     crate::background_mode::hidden::record_remote_activity(state, session_id);
     let transaction = state.input_transaction(session_id);
     let _input = transaction.lock();
+    let signed = expected_choice_signature.is_some();
+    let arrows =
+        crate::pty::dialog_answer::live_selection_answer(state, session_id, parts, signed)?;
+    let arrows: Option<Vec<&str>> = arrows
+        .as_ref()
+        .map(|keys| keys.iter().map(String::as_str).collect());
+    let parts = arrows.as_deref().unwrap_or(parts);
     let byte_parts: Vec<&[u8]> = parts.iter().map(|part| part.as_bytes()).collect();
     crate::pty::stamp_input_ms(state, session_id);
-    state.write_pty_parts(session_id, &byte_parts)?;
+    state.write_pty_parts_expected(session_id, &byte_parts, expected_choice_signature)?;
 
     for part in parts {
         crate::pty_capture::record_input(session_id, part.as_bytes());
-        apply_input_bookkeeping(state, session_id, part);
+        for line in apply_input_part_bookkeeping(
+            state,
+            session_id,
+            part,
+            expected_choice_signature.is_some(),
+        ) {
+            crate::progress::answer_from_terminal(state, session_id, &line);
+        }
     }
 
     Ok(())
@@ -405,6 +510,15 @@ pub(crate) fn write_pty_input_pair(
         .pty_writer(session_id)
         .ok_or_else(|| "Session not found".to_string())?;
     let mut writer = writer.lock();
+    {
+        let mut revision = state
+            .session_maps
+            .composer_revisions
+            .entry(session_id.to_string())
+            .or_insert((0, true));
+        revision.0 += 1;
+        revision.1 = false;
+    }
     state.retire_turn_interrupt(session_id);
     crate::pty::stamp_input_ms(state, session_id);
     writer
@@ -422,6 +536,9 @@ pub(crate) fn write_pty_input_pair(
         .flush()
         .map_err(|error| format!("Flush failed: {error}"))?;
     drop(writer);
+    if let Some(mut revision) = state.session_maps.composer_revisions.get_mut(session_id) {
+        revision.1 = true;
+    }
     crate::pty_capture::record_input(session_id, text.as_bytes());
     crate::pty_capture::record_input(session_id, key.as_bytes());
     apply_input_bookkeeping(state, session_id, text);
@@ -441,7 +558,9 @@ fn write_pty_input_bytes(
     state.write_pty_parts(session_id, &[data])?;
     crate::pty_capture::record_input(session_id, data);
     if let Ok(text) = std::str::from_utf8(data) {
-        apply_input_bookkeeping(state, session_id, text);
+        for line in apply_input_bookkeeping(state, session_id, text) {
+            crate::progress::answer_from_terminal(state, session_id, &line);
+        }
     }
     Ok(())
 }
@@ -450,11 +569,27 @@ fn write_pty_input_bytes(
 /// last-input time and feeds the
 /// InputLineBuffer FSM to track slash_mode accurately. Runs once per input
 /// part, after the single PTY lock for the complete write has been released.
-pub(crate) fn apply_input_bookkeeping(state: &Arc<AppState>, session_id: &str, data: &str) {
+/// Returns the submitted lines: only the raw input adapters know that a user typed them.
+pub(crate) fn apply_input_bookkeeping(
+    state: &Arc<AppState>,
+    session_id: &str,
+    data: &str,
+) -> Vec<String> {
+    apply_input_part_bookkeeping(state, session_id, data, false)
+}
+
+fn apply_input_part_bookkeeping(
+    state: &Arc<AppState>,
+    session_id: &str,
+    data: &str,
+    native_choice: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     // Stamp last-input time (same as desktop write_pty) so the grid ticker
     // throttles frames for remote/PWA typing under CPU saturation too.
     crate::pty::record_input_ms(state, session_id);
-    crate::state::resolve_choice_prompt_input(state, session_id, data);
+    let line_input =
+        crate::state::choice_input_for_line_buffer(state, session_id, data, native_choice);
 
     // Feed input through InputLineBuffer FSM to track slash_mode accurately.
     // The old substring heuristic false-positived on pastes starting with '/'.
@@ -471,7 +606,7 @@ pub(crate) fn apply_input_bookkeeping(state: &Arc<AppState>, session_id: &str, d
                 parking_lot::Mutex::new(crate::input_line_buffer::InputLineBuffer::new())
             });
         let mut buf = input_entry.lock();
-        let actions = buf.feed(data);
+        let actions = buf.feed(line_input);
         let buffer_content = buf.content();
         (actions, buffer_content)
     };
@@ -493,6 +628,7 @@ pub(crate) fn apply_input_bookkeeping(state: &Arc<AppState>, session_id: &str, d
         for action in &actions {
             if let crate::input_line_buffer::InputAction::Line(content) = action {
                 crate::pty::record_submitted_line(state, session_id, content.clone(), -1);
+                lines.push(content.clone());
             }
         }
     }
@@ -535,6 +671,7 @@ pub(crate) fn apply_input_bookkeeping(state: &Arc<AppState>, session_id: &str, d
     if line_submitted {
         crate::boss_attention::changed(state);
     }
+    lines
 }
 
 pub(super) async fn set_session_name(
@@ -542,13 +679,15 @@ pub(super) async fn set_session_name(
     Path(session_id): Path<String>,
     Json(body): Json<SetNameRequest>,
 ) -> impl IntoResponse {
-    let entry = match state.session_maps.sessions.get(&session_id) {
-        Some(e) => e,
-        None => return session_not_found(),
-    };
-    entry
-        .lock()
-        .set_display_name(body.name, body.is_custom.unwrap_or(true));
+    if !state.sync_session_name(
+        &session_id,
+        body.name,
+        body.is_custom.unwrap_or(true),
+        body.from_spawn,
+        body.is_echo,
+    ) {
+        return session_not_found();
+    }
     (StatusCode::OK, Json(serde_json::json!({"ok": true})))
 }
 
@@ -651,9 +790,9 @@ pub(super) async fn get_output(
     if format == "log" {
         // Snapshot identity before taking the grid lock, as in the log stream.
         // Retained agent rows are history after confirmed shell return.
-        let agent_active = state
+        let agent = state
             .session_state_with_shell(&session_id)
-            .is_some_and(|session| session.agent_type.is_some());
+            .and_then(|session| session.agent_type);
         let vt_log = match state.grid.vt_log_buffers.get(&session_id) {
             Some(b) => b,
             None => return session_not_found(),
@@ -671,19 +810,15 @@ pub(super) async fn get_output(
         // so a client subtracting the length would land inside the window it already
         // holds and replay those lines when scrolling up.
         let window_start = offset.max(buf.oldest_offset()).min(total);
-        let projected = poll_screen(&buf, 0, agent_active);
-        let screen = projected.screen.unwrap_or_default();
-        let input_line = projected.input_line;
-        let mut resp = serde_json::json!({
-            "lines": lines,
-            "total_lines": total,
-            "offset": window_start,
-            "screen": screen,
-        });
-        if let Some(il) = &input_line {
-            resp["input_line"] = serde_json::json!(il);
-        }
-        return (StatusCode::OK, Json(resp));
+        let projected = poll_screen(&buf, 0, agent.as_deref());
+        let window = LogWindow {
+            lines,
+            total_lines: total,
+            offset: window_start,
+            screen: projected.screen.unwrap_or_default(),
+            input_line: projected.input_line,
+        };
+        return (StatusCode::OK, Json(serde_json::json!(window)));
     }
 
     // format=text: serve one canonical terminal snapshot. Do not concatenate
@@ -737,25 +872,28 @@ pub(super) async fn close_session(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
 ) -> impl IntoResponse {
-    if state.session_maps.sessions.contains_key(&session_id)
-        || state.grid.vt_log_buffers.contains_key(&session_id)
-    {
-        let cleanup_state = Arc::clone(&state);
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            super::mcp_transport_session_agent::handle_session(
-                &cleanup_state,
-                &serde_json::json!({"action":"close", "session_id":session_id}),
-                None,
-            )
-        })
-        .await
-        {
-            tracing::warn!(%error, "session cleanup task failed");
+    // The shared close action resolves live, suspended and exited sessions.
+    let closed = tokio::task::spawn_blocking(move || {
+        super::mcp_transport_session_agent::handle_session(
+            &state,
+            &serde_json::json!({"action":"close", "session_id":session_id}),
+            None,
+        )
+    })
+    .await;
+    match closed {
+        Ok(result) => {
+            let status = match result["error"].as_str() {
+                None => StatusCode::OK,
+                Some("Session not found") => StatusCode::NOT_FOUND,
+                Some(_) => StatusCode::BAD_REQUEST,
+            };
+            (status, Json(result))
         }
-
-        (StatusCode::OK, Json(serde_json::json!({"ok": true})))
-    } else {
-        session_not_found()
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("Session close failed: {error}")})),
+        ),
     }
 }
 
@@ -785,6 +923,7 @@ struct PtyLaunch {
     worktree: Option<crate::state::WorktreeInfo>,
     requested: RequestedIdentity,
     direct: Option<portable_pty::CommandBuilder>,
+    retained: Option<crate::suspended_sessions::SuspendedSession>,
 }
 
 pub(crate) fn spawn_pty_session(
@@ -806,6 +945,36 @@ pub(crate) fn spawn_pty_session(
             worktree,
             requested,
             direct: None,
+            retained: None,
+        },
+    )
+}
+
+/// Only the backend's durable suspend record can restore a managed parent.
+/// No HTTP request field or launch-command environment supplies this authority.
+pub(crate) fn spawn_retained_pty_session(
+    state: Arc<AppState>,
+    record: crate::suspended_sessions::SuspendedSession,
+    command: Option<String>,
+) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    spawn_pty_launch(
+        state,
+        PtyLaunch {
+            shell: record.host_shell(),
+            cwd: Some(record.cwd.clone()),
+            rows: 24,
+            cols: 80,
+            worktree: record.worktree.clone(),
+            requested: RequestedIdentity {
+                tuic_session: Some(record.tuic_session.clone()),
+                alias: record.alias.clone(),
+                startup_command: command,
+                agent_type: record.agent_type.clone(),
+                restored: true,
+                ..Default::default()
+            },
+            direct: None,
+            retained: Some(record),
         },
     )
 }
@@ -839,6 +1008,7 @@ pub(crate) fn spawn_pty_command(
             worktree: None,
             requested: RequestedIdentity::default(),
             direct: Some(command),
+            retained: None,
         },
     )
 }
@@ -874,6 +1044,7 @@ fn spawn_pty_launch_with_emitter(
         worktree,
         requested,
         direct,
+        retained,
     } = launch;
     // portable-pty can report a successful spawn even when the child fails to
     // enter its requested directory. Reject that request before registering a
@@ -913,6 +1084,14 @@ fn spawn_pty_launch_with_emitter(
             )
         })?;
     }
+    let parent = crate::pty::restored_pty_parent(
+        &state,
+        requested
+            .tuic_session
+            .as_deref()
+            .filter(|_| requested.restored),
+        retained.as_ref(),
+    );
     let (pair, child) = crate::pty::spawn_pty_pair_with_retry(
         PtySize {
             rows,
@@ -961,14 +1140,23 @@ fn spawn_pty_launch_with_emitter(
                     if name.contains("powershell") || name.contains("pwsh") {
                         cmd.arg("-NoExit");
                         cmd.arg("-Command");
+                        cmd.arg(&command);
                     } else if name.contains("cmd.exe") {
+                        // portable-pty escapes embedded quotes as \", which cmd.exe does
+                        // not parse (`'\"C:\...\claude.exe\"' is not recognized`, mini
+                        // guest 2026-12-20). Expand before transport: cmd does not
+                        // recursively expand the carrier value, and CALL alters carets.
+                        let command = expand_cmd_startup(&command, &cmd);
+                        cmd.env(CMD_STARTUP_VAR, &command);
                         cmd.arg("/K");
+                        cmd.arg(format!("%{CMD_STARTUP_VAR}%"));
                     } else {
                         cmd.arg("-c");
+                        cmd.arg(&command);
                     }
-                    cmd.arg(&command);
                 }
             }
+            crate::pty::apply_pty_parent_env(&mut cmd, parent.as_deref());
             cmd
         },
     )
@@ -1005,8 +1193,25 @@ fn spawn_pty_launch_with_emitter(
         snapshot.seed_configured_agent(requested.agent_type);
         snapshot.agent_state = Some("starting".into());
     }
+    if let Some(parent) = parent.as_ref() {
+        let identity = requested.tuic_session.as_deref().unwrap_or(&session_id);
+        state
+            .session_maps
+            .session_parent
+            .insert(identity.to_owned(), parent.clone());
+        state
+            .session_maps
+            .session_parent
+            .insert(session_id.clone(), parent.clone());
+    }
+    if let Some(record) = retained.as_ref() {
+        record
+            .managed
+            .restore(&state, &record.tuic_session, Some(&session_id));
+    }
     let paused = Arc::new(AtomicBool::new(false));
-    register_pty_session(
+    #[cfg_attr(not(feature = "desktop"), allow(unused_variables))]
+    let cwd = register_pty_session(
         &state,
         &session_id,
         PtySession {
@@ -1017,7 +1222,7 @@ fn spawn_pty_launch_with_emitter(
             paused: paused.clone(),
             worktree,
             initial_cwd: cwd.clone(),
-            cwd: cwd.clone(),
+            cwd,
             display_name: None,
             display_name_is_custom: false,
             display_name_from_spawn: false,
@@ -1028,7 +1233,7 @@ fn spawn_pty_launch_with_emitter(
         cols,
         None,
         requested.alias.as_deref(),
-        None,
+        parent.clone(),
     );
 
     #[cfg(feature = "desktop")]
@@ -1043,7 +1248,7 @@ fn spawn_pty_launch_with_emitter(
         cwd.as_deref(),
         None,
         None,
-        None,
+        parent.as_deref(),
     );
 
     Ok(session_id)
@@ -1887,7 +2092,16 @@ async fn handle_ws_log_session(
                         // total_lines is the post-read cursor (monotonic): the client
                         // stores it and passes it back as ?offset= on reconnect, so the
                         // next catch-up resumes from here instead of replaying from mount.
-                        Some(serde_json::json!({"type": "log", "lines": lines, "offset": skip_offset, "total_lines": total}).to_string())
+                        Some(
+                            LogStreamFrame::Log {
+                                offset: skip_offset,
+                                total_lines: total,
+                                lines: &lines,
+                                screen: None,
+                                input_line: None,
+                            }
+                            .to_text(),
+                        )
                     } else {
                         None
                     }
@@ -1917,9 +2131,9 @@ async fn handle_ws_log_session(
 
         // Send initial state snapshot so the client has the correct status immediately
         if let Some(current) = state_poll.session_state_with_shell(&sid_poll) {
-            let frame = serde_json::json!({"type": "state", "state": &current});
+            let frame = LogStreamFrame::State { state: &current }.to_text();
             prev_state = Some(current);
-            let _ = ws_sender.text(frame.to_string()).await;
+            let _ = ws_sender.text(frame).await;
         }
 
         // Event traffic must not restart the batching deadline: animated titles
@@ -1951,13 +2165,13 @@ async fn handle_ws_log_session(
                     // the immediately-ready error arm. Lagged is a transient skip.
                     match event {
                         Ok(crate::state::AppEvent::PtyBell { .. }) => {
-                            if ws_sender.text(serde_json::json!({"type": "bell"}).to_string()).await.is_err() {
+                            if ws_sender.text(LogStreamFrame::Bell.to_text()).await.is_err() {
                                 break;
                             }
                             LoopAction::Skip
                         }
                         Ok(crate::state::AppEvent::PtyTitle { title, .. }) => {
-                            if ws_sender.text(serde_json::json!({"type": "title", "title": title}).to_string()).await.is_err() {
+                            if ws_sender.text(LogStreamFrame::Title { title: &title }.to_text()).await.is_err() {
                                 break;
                             }
                             LoopAction::Skip
@@ -1988,9 +2202,9 @@ async fn handle_ws_log_session(
             if let Some(current) = state_poll.session_state_with_shell(&sid_poll)
                 && prev_state.as_ref() != Some(&current)
             {
-                let frame = serde_json::json!({"type": "state", "state": &current});
+                let frame = LogStreamFrame::State { state: &current }.to_text();
                 prev_state = Some(current);
-                if ws_sender.text(frame.to_string()).await.is_err() {
+                if ws_sender.text(frame).await.is_err() {
                     break;
                 }
             }
@@ -2011,7 +2225,7 @@ async fn handle_ws_log_session(
                             prev_screen_hash,
                             prev_state
                                 .as_ref()
-                                .is_some_and(|session| session.agent_type.is_some()),
+                                .and_then(|session| session.agent_type.as_deref()),
                         ),
                     )
                 }; // lock released
@@ -2027,17 +2241,15 @@ async fn handle_ws_log_session(
                 if !lines.is_empty() || screen_changed {
                     // total_lines = post-read monotonic cursor (== offset when no new
                     // lines). The client tracks it for reconnect resume — see catch-up above.
-                    let mut frame = serde_json::json!({"type": "log", "offset": offset, "total_lines": new_offset});
-                    if !lines.is_empty() {
-                        frame["lines"] = serde_json::json!(lines);
+                    let frame = LogStreamFrame::Log {
+                        offset,
+                        total_lines: new_offset,
+                        lines: &lines,
+                        screen: screen_lines.as_deref(),
+                        input_line: input_line.as_deref().filter(|_| screen_changed),
                     }
-                    if let Some(ref screen) = screen_lines {
-                        frame["screen"] = serde_json::json!(screen);
-                        if let Some(ref il) = input_line {
-                            frame["input_line"] = serde_json::json!(il);
-                        }
-                    }
-                    if ws_sender.text(frame.to_string()).await.is_err() {
+                    .to_text();
+                    if ws_sender.text(frame).await.is_err() {
                         break;
                     }
                     if !lines.is_empty() {
@@ -2255,6 +2467,18 @@ async fn handle_ws_grid_session(
                 result = event_rx.recv() => {
                     match result {
                         Ok(event) => {
+                            // The ticker publishes before exit, but select! may
+                            // pick exit first. Drain its last unseen delta before
+                            // the client closes or the event channel disappears.
+                            if matches!(event, crate::state::AppEvent::PtyExit { .. }) {
+                                let (seq, frame) = select_grid_frame(&mut frame_rx, last_seq, |_| {
+                                    full_frame_for_single_client(&resync_state, &resync_sid)
+                                });
+                                if seq != last_seq && !frame.is_empty() && ws_sender.binary(frame).await.is_err() {
+                                    break;
+                                }
+                                last_seq = seq;
+                            }
                             let Some(payload) = grid_ws_frame(&event) else { continue };
                             if ws_sender.text(payload.to_string()).await.is_err() {
                                 break;
@@ -2336,11 +2560,14 @@ fn trim_screen_chrome(rows: &[String]) -> TrimResult {
         .iter()
         .rev()
         .find(|row| !row.trim().is_empty())
-        .map(|row| row.trim())
+        // agy shows this hint below its composer during a whole turn.
+        .filter(|row| !row.trim().starts_with("esc to cancel"))
+        // Claude 2.1.358 writes its footers in lower case.
+        .map(|row| row.trim().to_ascii_lowercase())
         .is_some_and(|footer| {
-            (footer.contains("Esc to cancel") || footer.contains("Esc to clear"))
-                && (footer.starts_with("Enter to ")
-                    || footer.starts_with("Esc to ")
+            (footer.contains("esc to cancel") || footer.contains("esc to clear"))
+                && (footer.starts_with("enter to ")
+                    || footer.starts_with("esc to ")
                     || footer.contains(" · "))
         });
     // A picker taller than the screen scrolls its footer off, so the footer test
@@ -2354,10 +2581,12 @@ fn trim_screen_chrome(rows: &[String]) -> TrimResult {
                 .iter()
                 .any(|row| crate::chrome::is_agent_prompt_row(row))
         });
-    if interaction_footer || open_picker {
+    if interaction_footer || open_picker || crate::pty::dialog_answer::dialog_is_open(rows) {
         return TrimResult { cutoff: rows.len() };
     }
-    let cutoff = find_chrome_cutoff(rows).unwrap_or(rows.len());
+    let cutoff = find_chrome_cutoff(rows).map_or(rows.len(), |cutoff| {
+        crate::chrome::keep_tool_results(rows, cutoff)
+    });
     TrimResult { cutoff }
 }
 
@@ -2386,19 +2615,24 @@ struct ScreenPoll {
 ///
 /// The styled build stays inside the caller's lock because it reads the grid;
 /// what changed is how often it runs, not where.
-fn poll_screen(buf: &crate::state::VtLogBuffer, prev_hash: u64, agent_active: bool) -> ScreenPoll {
+fn poll_screen(buf: &crate::state::VtLogBuffer, prev_hash: u64, agent: Option<&str>) -> ScreenPoll {
     use std::hash::{Hash, Hasher};
 
     // Only a live agent owns composer chrome. After identity release, a
     // retained prompt/selection cannot truncate later shell output or become
     // the mobile input line. REST and WS share this projection.
     let (cutoff, input_line, hash) = buf.with_screen_rows(|rows| {
-        let cutoff = if agent_active {
-            trim_screen_chrome(rows).cutoff
-        } else {
-            buf.grid_screen_lines()
+        let cutoff = match agent {
+            // OpenCode repeats the submitted prompt in a `›` row and draws its composer
+            // with `┃`, so the shared rule would cut away the whole turn.
+            None | Some("opencode") => buf.grid_screen_lines(),
+            // The same for the `> prompt` row of goose, with the answer below it (#3890-a070).
+            Some("goose") => {
+                crate::chrome::find_agent_chrome_cutoff(rows, agent).unwrap_or(rows.len())
+            }
+            Some(_) => trim_screen_chrome(rows).cutoff,
         };
-        let input_line = agent_active.then(|| buf.prompt_input_text()).flatten();
+        let input_line = agent.and_then(|_| buf.prompt_input_text());
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for row in &rows[..cutoff.min(rows.len())] {
@@ -2969,6 +3203,7 @@ mod tests {
                 // Same absent caller identity as create_session (POST /sessions).
                 requested: super::RequestedIdentity::default(),
                 direct: None,
+                retained: None,
             },
             |event, payload| {
                 assert_eq!(event, "session-created");
@@ -3879,6 +4114,8 @@ mod tests {
             crate::state::SessionState {
                 awaiting_input: true,
                 choice_prompt: Some(crate::output_parser::ChoicePromptPayload {
+                    command: None,
+                    dialog_id: None,
                     title: "Choose an option".to_string(),
                     options: vec![crate::output_parser::ChoiceOption {
                         key: "1".to_string(),
@@ -3965,6 +4202,67 @@ mod tests {
         (reader, writer)
     }
 
+    /// Catches: the second typed "no" of the phone, sent as raw input, confirms the
+    /// selected option of an open startup dialog; or the refusal also takes the Enter
+    /// key of the key bar, or text for an agent without a dialog (#3883-767f).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn composer_text_never_reaches_an_open_startup_dialog() {
+        let dialog: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../fixtures/agent_prompts/codex-0.180.0-new-model-dialog-3851.json"
+        ))
+        .unwrap();
+        let dialog: Vec<String> = serde_json::from_value(dialog["rows"].clone()).unwrap();
+        let refused = Some("selection_required".to_owned());
+        for (screen, data, composer_text, reason, keys) in [
+            (dialog.join("\r\n"), "no", true, refused.clone(), ""),
+            (dialog.join("\r\n"), "\r", true, refused, ""),
+            (dialog.join("\r\n"), "\r", false, None, "\r"),
+            ("Shall I continue?".to_owned(), "no", true, None, "no"),
+        ] {
+            let state = super::super::tests::test_state();
+            let sid = "composer-text-3883";
+            let written = crate::test_support::insert_recording_session(&state, sid);
+            state.session_maps.session_states.insert(
+                sid.into(),
+                crate::state::SessionState {
+                    agent_type: Some("codex".into()),
+                    ..Default::default()
+                },
+            );
+            let mut grid = crate::state::VtLogBuffer::new(37, 132, 100);
+            grid.process(screen.as_bytes());
+            state
+                .grid
+                .vt_log_buffers
+                .insert(sid.into(), parking_lot::Mutex::new(grid));
+            let response = write_to_session(
+                State(state.clone()),
+                Path(sid.to_string()),
+                Json(WriteRequest {
+                    data: data.into(),
+                    expected_choice_signature: None,
+                    composer_text,
+                }),
+            )
+            .await
+            .into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let typed = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            crate::pty::close_pty_core(&state, sid, false);
+            assert_eq!(
+                (body["reason"].as_str().map(str::to_owned), typed.as_str()),
+                (reason.clone(), keys),
+                "{data:?} composer_text={composer_text}"
+            );
+            assert_eq!(status == StatusCode::CONFLICT, reason.is_some());
+        }
+    }
+
     /// Catches: a blocked kernel PTY write parks an HTTP runtime worker and
     /// prevents the request from returning its own bounded uncertainty error.
     #[cfg(unix)]
@@ -3984,7 +4282,11 @@ mod tests {
         let response = write_to_session(
             State(state.clone()),
             Path(sid.to_string()),
-            Json(WriteRequest { data: "x".into() }),
+            Json(WriteRequest {
+                data: "x".into(),
+                expected_choice_signature: None,
+                composer_text: false,
+            }),
         )
         .await
         .into_response();
@@ -4132,6 +4434,79 @@ mod tests {
         assert_eq!(parsed["content"], "");
     }
 
+    // N2: a native answer has the same submission semantics over HTTP as IPC.
+    #[test]
+    fn native_digit_answers_leave_no_composer_draft() {
+        let capture = crate::pty_capture::decode_capture(include_bytes!(
+            "../fixtures/agent_prompts/claude-2.1.358-native-digit-draft-3679.tcap"
+        ))
+        .unwrap();
+        let (rows, cols) = capture.geometry.unwrap();
+        let mut grid = crate::terminal_grid::TerminalGrid::new(rows, cols, 10000);
+        let prompt = capture
+            .records
+            .iter()
+            .find_map(|record| {
+                if record.direction != crate::pty_capture::CaptureDirection::Output {
+                    return None;
+                }
+                grid.process(&record.data);
+                crate::output_parser::parse_claude_ask_user_question(&grid.screen_text_rows())
+            })
+            .expect("recorded real native question");
+        let prompt: crate::output_parser::ChoicePromptPayload =
+            serde_json::from_value(serde_json::to_value(prompt).unwrap()).unwrap();
+        use crate::output_parser::ChoiceSelectionMode::{NavigateEnter, ToggleEnter};
+        for (agent, mode, input, expected_draft, expected_held, expected_submitted) in [
+            ("claude", NavigateEnter, "2", "", false, true),
+            ("ego", NavigateEnter, "2", "", false, true),
+            ("agy", NavigateEnter, "2", "2", true, false),
+            ("ego", ToggleEnter, "2", "", true, false),
+            ("ego", NavigateEnter, "9", "9", true, false),
+            ("claude", ToggleEnter, "2", "", true, false),
+            ("claude", NavigateEnter, "9", "9", true, false),
+            ("claude", NavigateEnter, "\r", "", false, true),
+        ] {
+            let state = super::super::tests::test_state();
+            let sid = "native-bookkeeping";
+            let mut question = prompt.clone();
+            question.selection_mode = Some(mode);
+            state.session_maps.session_states.insert(
+                sid.into(),
+                crate::state::SessionState {
+                    agent_type: Some(agent.into()),
+                    choice_prompt: Some(question),
+                    awaiting_input: true,
+                    agent_error: true,
+                    ..Default::default()
+                },
+            );
+            let mut events = state.event_bus.subscribe();
+            apply_input_bookkeeping(&state, sid, input);
+            let draft = state
+                .session_maps
+                .input_buffers
+                .get(sid)
+                .unwrap()
+                .lock()
+                .content();
+            let session = state.session_maps.session_states.get(sid).unwrap();
+            let mut submitted = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let crate::state::AppEvent::PtyParsed { parsed, .. } = event
+                    && parsed["type"] == "user-input"
+                {
+                    submitted.push(parsed["content"].clone());
+                }
+            }
+            assert_eq!(
+                serde_json::json!({"draft":draft,"held":session.choice_prompt.is_some(),"submitted":submitted,"agent_error":session.agent_error}),
+                serde_json::json!({"draft":expected_draft,"held":expected_held,"submitted":if expected_submitted {vec![serde_json::json!("")]} else {vec![]},"agent_error":!expected_submitted}),
+                "agent={agent} mode={mode:?} input={input:?}"
+            );
+        }
+    }
+
     // is_separator_line tests live in chrome.rs (canonical location)
 
     // --- trim_screen_chrome ---
@@ -4177,6 +4552,83 @@ mod tests {
     fn trim_empty_input() {
         let result = trim_screen_chrome(&[]);
         assert_eq!(result.cutoff, 0);
+    }
+
+    // Catches: the result row of a declined or interrupted tool is cut with the task
+    // list above the composer, so the phone shows the command as one that ran.
+    #[test]
+    fn captured_tool_results_above_the_composer_stay_on_the_phone() {
+        for (fixture, agent, result) in [
+            (
+                include_bytes!("../fixtures/agent_prompts/claude-stop-hook-steer-forced-2869.tcap")
+                    .as_slice(),
+                "claude",
+                "Interrupted · What should Claude do instead?",
+            ),
+            (
+                include_bytes!("../fixtures/agent_prompts/agy-1.6.4-command-declined-3927.tcap")
+                    .as_slice(),
+                "agy",
+                "User declined the tool call",
+            ),
+        ] {
+            let capture =
+                crate::pty_capture::decode_capture(fixture).expect("recorded interrupted turn");
+            let (rows, cols) = capture.geometry.expect("recorded geometry");
+            let mut grid = crate::state::VtLogBuffer::new(rows, cols, 10_000);
+            let mut utf8 = crate::state::Utf8ReadBuffer::new();
+            let mut escape = crate::state::EscapeAwareBuffer::new();
+            let mut observed = false;
+            for record in capture.records {
+                if record.direction != crate::pty_capture::CaptureDirection::Output {
+                    continue;
+                }
+                let data = utf8.push(&record.data);
+                let data = escape.push(&data);
+                let clean: &str = &data;
+                grid.process(clean.as_bytes());
+                if !grid.screen_rows().iter().any(|row| row.contains(result)) {
+                    continue;
+                }
+                observed = true;
+                let streamed = poll_screen(&grid, 0, Some(agent))
+                    .screen
+                    .expect("log-WS screen");
+                assert!(
+                    streamed.iter().any(|row| row.text().contains(result)),
+                    "{agent}: the phone screen lost {result:?}"
+                );
+            }
+            assert!(observed, "{agent}: capture must contain {result:?}");
+        }
+    }
+
+    #[test]
+    fn trim_keeps_tool_results_and_cuts_tips_and_tasks_above_the_composer() {
+        let kept = |above: &[&str]| {
+            let mut rows: Vec<String> = above.iter().map(|row| row.to_string()).collect();
+            rows.extend(["", "────────", "❯ ⎿ draft", "────────", "status"].map(String::from));
+            trim_screen_chrome(&rows).cutoff
+        };
+        assert_eq!(
+            kept(&[
+                "● Ran (touch made.txt) failed",
+                "Command",
+                "  ⎿  User declined the tool call",
+                "",
+                "  ⎿  Interrupted · What should Antigravity CLI do instead?",
+            ]),
+            5
+        );
+        assert_eq!(
+            kept(&["✻ Working…", "  ⎿ \u{a0}Tip: Connect Claude to your IDE"]),
+            1
+        );
+        assert_eq!(
+            kept(&["✻ Working…", "  ⎿  ✔ Done task", "     ◻ Open task"]),
+            1
+        );
+        assert_eq!(kept(&["✻ Working…", "  ⎿  4 tasks (1 done, 3 open)"]), 1);
     }
 
     // Catches: mobile log capture or chrome trimming drops a tool header while
@@ -4340,7 +4792,9 @@ mod tests {
                 continue;
             };
             let visible = &rows[..trim_screen_chrome(&rows).cutoff];
-            let streamed = poll_screen(&grid, 0, true).screen.expect("log-WS screen");
+            let streamed = poll_screen(&grid, 0, Some("claude"))
+                .screen
+                .expect("log-WS screen");
             for expected in expected {
                 assert!(
                     visible.iter().any(|row| row.contains(expected)),
@@ -4400,7 +4854,9 @@ mod tests {
                     .any(|row| row.contains("Reply with the single word beta")),
                 "HTTP screen lost the session rows: {visible:#?}"
             );
-            let streamed = poll_screen(&grid, 0, true).screen.expect("log-WS screen");
+            let streamed = poll_screen(&grid, 0, Some("claude"))
+                .screen
+                .expect("log-WS screen");
             assert!(
                 streamed
                     .iter()
@@ -4437,7 +4893,9 @@ mod tests {
             }
             observed = true;
             let visible = &rows[..trim_screen_chrome(&rows).cutoff];
-            let streamed = poll_screen(&grid, 0, true).screen.expect("log-WS screen");
+            let streamed = poll_screen(&grid, 0, Some("claude"))
+                .screen
+                .expect("log-WS screen");
             for text in expected {
                 assert!(
                     visible.iter().any(|row| row.contains(text)),
@@ -4487,6 +4945,167 @@ mod tests {
                 "Yes, allow external imports",
                 "Enter to confirm",
             ],
+        );
+    }
+
+    // Catches: a dialog whose footer does not say "Esc to cancel" in that case, cut
+    // from its separator or from its selected option (#3879-a417).
+    #[test]
+    fn captured_mobile_startup_dialogs_of_every_footer_keep_their_options() {
+        let claude =
+            include_bytes!("../fixtures/agent_prompts/claude-2.1.358-startup-lowercase-3815.tcap")
+                .as_slice();
+        for (capture, expected) in [
+            (
+                claude,
+                [
+                    "Trust this folder?",
+                    "No, exit",
+                    "Yes, I trust this folder",
+                    "enter to confirm · esc to cancel",
+                ],
+            ),
+            (
+                claude,
+                [
+                    "Adding a new directory:",
+                    "No, start without it",
+                    "Yes, add it",
+                    "enter to confirm · esc to exit",
+                ],
+            ),
+            (
+                claude,
+                [
+                    "Allow external CLAUDE.md file imports?",
+                    "No, disable external imports",
+                    "Yes, allow external imports",
+                    "enter to confirm · esc to disable",
+                ],
+            ),
+            (
+                include_bytes!("../fixtures/agent_prompts/codex-startup-3428.tcap").as_slice(),
+                [
+                    "Trust this folder?",
+                    "1. Trust and continue",
+                    "2. Back to Agent Command Center",
+                    "enter continue · esc back",
+                ],
+            ),
+            (
+                include_bytes!("../fixtures/agent_prompts/codex-hook-trust-3428.tcap").as_slice(),
+                [
+                    "Hooks need review",
+                    "1. Review hooks",
+                    "3. Continue without trusting",
+                    "enter confirm · esc skip",
+                ],
+            ),
+        ] {
+            assert_captured_mobile_dialog(capture, &expected);
+        }
+
+        // The Codex model choice comes with more than one title.
+        let model: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../fixtures/agent_prompts/codex-0.180.0-new-model-dialog-3851.json"
+        ))
+        .unwrap();
+        let mut model: Vec<String> = serde_json::from_value(model["rows"].clone()).unwrap();
+        assert_eq!(trim_screen_chrome(&model).cutoff, model.len());
+        model[0] = "  GPT-5.6 Terra retires on December 23, 2026.".into();
+        assert_eq!(trim_screen_chrome(&model).cutoff, model.len());
+    }
+
+    // Catches: the hint row of a working agy turn read as a dialog footer, so the
+    // phone shows the composer of agy as output (#3879-a417).
+    #[test]
+    fn captured_mobile_agy_turn_is_cut_above_its_composer() {
+        let capture = crate::pty_capture::decode_capture(include_bytes!(
+            "../fixtures/agent_prompts/agy-1.5.10-osc7501-reports-3173.tcap"
+        ))
+        .expect("real agy capture");
+        let (rows, cols) = capture.geometry.expect("captured geometry");
+        let mut grid = crate::state::VtLogBuffer::new(rows, cols, 2000);
+        let mut observed = false;
+        for record in capture.records {
+            if record.direction != crate::pty_capture::CaptureDirection::Output {
+                continue;
+            }
+            grid.process(&record.data);
+            let rows = grid.screen_rows();
+            let working = rows
+                .iter()
+                .rfind(|row| !row.trim().is_empty())
+                .is_some_and(|row| row.starts_with("esc to cancel"));
+            let composer = rows.iter().rposition(|row| row.trim_end() == ">");
+            let (true, Some(composer)) = (working, composer) else {
+                continue;
+            };
+            observed = true;
+            let cutoff = trim_screen_chrome(&rows).cutoff;
+            assert!(cutoff <= composer, "cutoff {cutoff}: {rows:#?}");
+        }
+        assert!(observed, "capture must contain a working turn");
+    }
+
+    // Catches: the submitted prompt of OpenCode read as its composer, so the phone shows
+    // only the header while a permission dialog waits, and no answer after it (#3889-c1df).
+    #[test]
+    fn captured_mobile_opencode_turn_keeps_prompt_dialog_and_answer() {
+        use crate::pty_capture::CaptureDirection;
+        let capture = crate::pty_capture::decode_capture(include_bytes!(
+            "../fixtures/agent_prompts/opencode-2.5.1-mini-permission-3872.tcap"
+        ))
+        .expect("real OpenCode capture");
+        let (rows, cols) = capture.geometry.expect("captured geometry");
+        let mut grid = crate::state::VtLogBuffer::new(rows, cols, 2000);
+        let mut utf8 = crate::state::Utf8ReadBuffer::new();
+        let mut escape = crate::state::EscapeAwareBuffer::new();
+        let phone_rows = |grid: &crate::state::VtLogBuffer| -> Vec<String> {
+            poll_screen(grid, 0, Some("opencode"))
+                .screen
+                .unwrap_or_default()
+                .iter()
+                .map(|line| line.text().trim_end_matches([' ', '█']).trim().to_owned())
+                .filter(|row| !row.is_empty())
+                .collect()
+        };
+        let mut at_inputs = Vec::new();
+        for record in capture.records {
+            match record.direction {
+                CaptureDirection::Output => {
+                    let data = utf8.push(&record.data);
+                    let data = escape.push(&data);
+                    let clean: &str = &data;
+                    grid.process(clean.as_bytes());
+                }
+                CaptureDirection::Input => at_inputs.push(phone_rows(&grid)),
+                CaptureDirection::Reply => {}
+            }
+        }
+        // Inputs: the prompt text, Enter, Enter on `Allow once`.
+        let [_, _, dialog] = at_inputs.as_slice() else {
+            panic!("three recorded inputs: {at_inputs:#?}");
+        };
+        assert_eq!(
+            dialog[1..],
+            [
+                "› write a file with the shell",
+                "△ Permission required",
+                "# Shell command",
+                "$ echo done > out.txt",
+                "Allow once   Always allow   Reject     ⇆ select  enter confirm  esc reject",
+            ]
+        );
+        assert_eq!(
+            phone_rows(&grid)[1..],
+            [
+                "› write a file with the shell",
+                "All done.",
+                "Build · m1 · 1m 7s",
+                "┃",
+                "Build · m1 · Fake · ctrl+p menu",
+            ]
         );
     }
 
@@ -4577,9 +5196,9 @@ mod tests {
         buf.process(include_bytes!(
             "../fixtures/agent_prompts/claude-exit-sigterm-2178.raw"
         ));
-        let before = poll_screen(&buf, 0, true);
+        let before = poll_screen(&buf, 0, Some("claude"));
         assert_eq!(before.input_line.as_deref(), Some("✔ Dark mode"));
-        let after = poll_screen(&buf, before.hash, false);
+        let after = poll_screen(&buf, before.hash, None);
         let text = after
             .screen
             .expect("identity release must publish the untrimmed screen")
@@ -4590,7 +5209,7 @@ mod tests {
         assert!(text.contains("SHELL_SIGTERM_2178"));
         assert!(text.contains("shell2178$"));
         assert!(after.input_line.is_none());
-        assert!(poll_screen(&buf, after.hash, false).screen.is_none());
+        assert!(poll_screen(&buf, after.hash, None).screen.is_none());
     }
 
     // --- Log-WS screen polling (604-cb45 F14) ---
@@ -4609,14 +5228,14 @@ mod tests {
     fn screen_poll_materializes_only_on_a_change() {
         let buf = vt_log_with("hello world\r\n");
 
-        let first = poll_screen(&buf, 0, true);
+        let first = poll_screen(&buf, 0, Some("claude"));
         assert!(
             first.screen.is_some(),
             "the first poll has nothing to compare against"
         );
 
         // Same buffer, same hash: nothing to send, so nothing to build.
-        let second = poll_screen(&buf, first.hash, true);
+        let second = poll_screen(&buf, first.hash, Some("claude"));
         assert!(
             second.screen.is_none(),
             "an unchanged screen must not be materialized"
@@ -4630,10 +5249,10 @@ mod tests {
     #[test]
     fn screen_poll_reports_a_change_after_new_output() {
         let mut buf = vt_log_with("first\r\n");
-        let first = poll_screen(&buf, 0, true);
+        let first = poll_screen(&buf, 0, Some("claude"));
 
         buf.process(b"second\r\n");
-        let second = poll_screen(&buf, first.hash, true);
+        let second = poll_screen(&buf, first.hash, Some("claude"));
 
         assert!(second.screen.is_some(), "new output must reach the client");
         assert_ne!(second.hash, first.hash);
@@ -4643,7 +5262,7 @@ mod tests {
     fn screen_poll_returns_the_same_rows_the_old_path_built() {
         let buf = vt_log_with("alpha\r\nbeta\r\n");
 
-        let polled = poll_screen(&buf, 0, true)
+        let polled = poll_screen(&buf, 0, Some("claude"))
             .screen
             .expect("a fresh screen is a change");
         let expected: Vec<_> = buf
@@ -4673,7 +5292,7 @@ mod tests {
         // because the styled screen came back empty after trailing-blank
         // trimming, and the cheap hash must not start sending one.
         let buf = vt_log_with("");
-        assert!(poll_screen(&buf, 0, true).screen.is_none());
+        assert!(poll_screen(&buf, 0, Some("claude")).screen.is_none());
     }
 
     // --- WebSocket catch-up/subscribe race ---
@@ -5981,6 +6600,8 @@ mod tests {
                 axum::Json(super::SetNameRequest {
                     name: Some(name.to_string()),
                     is_custom: Some(is_custom),
+                    from_spawn: false,
+                    is_echo: false,
                 }),
             )
         };
@@ -6019,6 +6640,172 @@ mod tests {
             !renamed.display_name_from_spawn,
             "a user rename replaces the spawn name"
         );
+
+        // A restored tab gives its spawn name to its new PTY.
+        super::set_session_name(
+            AxState(state.clone()),
+            AxPath(session_id.clone()),
+            axum::Json(
+                serde_json::from_value(serde_json::json!({
+                    "name": "Call mapping", "isCustom": false, "fromSpawn": true,
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        let restored = row();
+        assert_eq!(restored.display_name.as_deref(), Some("Call mapping"));
+        assert!(!restored.display_name_is_custom);
+        assert!(restored.display_name_from_spawn);
+    }
+
+    /// Catches: a name that the user chose in one window stays unknown to the other open
+    /// windows, and the title that their terminal shows replaces it here.
+    #[tokio::test]
+    async fn a_chosen_name_reaches_the_other_clients_and_an_automatic_title_does_not() {
+        use axum::extract::{Path as AxPath, State as AxState};
+        let state = super::super::tests::test_state();
+        let session_id = match super::spawn_pty_session(
+            state.clone(),
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+            None,
+            24,
+            80,
+            None,
+            super::RequestedIdentity::default(),
+        ) {
+            Ok(id) => id,
+            Err(_) => return, // PTY unavailable in CI — skip gracefully
+        };
+        let mut events = state.event_bus.subscribe();
+        for (name, is_custom) in [
+            ("title one", false),
+            ("X one", true),
+            ("X one", true),
+            ("X two", true),
+            ("title two", false),
+            ("X two", true),
+        ] {
+            super::set_session_name(
+                AxState(state.clone()),
+                AxPath(session_id.clone()),
+                axum::Json(super::SetNameRequest {
+                    name: Some(name.to_string()),
+                    is_custom: Some(is_custom),
+                    from_spawn: false,
+                    is_echo: false,
+                }),
+            )
+            .await;
+        }
+        let renamed: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                crate::state::AppEvent::SessionRenamed {
+                    session_id: renamed,
+                    name,
+                    is_custom,
+                } if renamed == session_id => Some((name, is_custom)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            renamed,
+            [
+                ("X one".to_string(), true),
+                ("X two".to_string(), true),
+                ("X two".to_string(), true),
+            ]
+        );
+    }
+
+    /// Catches: two quick names answer each other forever, because every client returns the
+    /// name that it hears, and a title that arrives late replaces the chosen name.
+    #[tokio::test]
+    async fn an_echoed_name_repairs_the_record_and_is_not_announced() {
+        use axum::extract::{Path as AxPath, State as AxState};
+        let state = super::super::tests::test_state();
+        let session_id = match super::spawn_pty_session(
+            state.clone(),
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+            None,
+            24,
+            80,
+            None,
+            super::RequestedIdentity::default(),
+        ) {
+            Ok(id) => id,
+            Err(_) => return, // PTY unavailable in CI — skip gracefully
+        };
+        let send = |name: &str, is_custom: bool, is_echo: bool| {
+            super::set_session_name(
+                AxState(state.clone()),
+                AxPath(session_id.clone()),
+                axum::Json(
+                    serde_json::from_value(serde_json::json!({
+                        "name": name, "isCustom": is_custom, "isEcho": is_echo,
+                    }))
+                    .unwrap(),
+                ),
+            )
+        };
+        let mut events = state.event_bus.subscribe();
+        assert!(state.rename_session_from_backend(&session_id, "A".into(), true));
+        assert!(state.rename_session_from_backend(&session_id, "B".into(), true));
+        send("late title", false, false).await;
+
+        // The client returns every name that it hears. The bound stops an endless exchange.
+        let mut heard = Vec::new();
+        while heard.len() < 10 {
+            let Ok(event) = events.try_recv() else { break };
+            if let crate::state::AppEvent::SessionRenamed { name, .. } = event {
+                send(&name, true, true).await;
+                heard.push(name);
+            }
+        }
+        assert_eq!(heard, ["A", "B"]);
+        let row = super::local_session_rows(&state)
+            .into_iter()
+            .find(|row| row.session_id == session_id)
+            .expect("the spawned session is listed");
+        assert_eq!(row.display_name.as_deref(), Some("B"));
+        assert!(row.display_name_is_custom);
+    }
+
+    /// Catches: a tab opened in the desktop window is unknown to a browser that is already
+    /// open, so the browser can start the same conversation again.
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn a_pty_of_the_desktop_window_is_announced_to_the_other_clients() {
+        let state = super::super::tests::test_state();
+        let mut events = state.event_bus.subscribe();
+        let config: crate::state::PtyConfig = serde_json::from_value(serde_json::json!({
+            "rows": 24, "cols": 80, "shell": null, "cwd": null,
+            "tuic_session": "restored-tab", "alias": "de-7",
+        }))
+        .unwrap();
+        let Ok(session_id) = crate::pty::create_desktop_pty(&state, config).await else {
+            return; // PTY unavailable in CI — skip gracefully
+        };
+        let announced: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                crate::state::AppEvent::SessionCreated {
+                    session_id,
+                    tuic_session,
+                    ..
+                } => Some((session_id, tuic_session)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            [(session_id.clone(), Some("restored-tab".to_string()))]
+        );
+        let row = super::local_session_rows(&state)
+            .into_iter()
+            .find(|row| row.session_id == session_id)
+            .expect("the session is listed");
+        assert_eq!(row.alias.as_deref(), Some("de-7"));
+        assert!(!row.is_remote);
     }
 
     /// The parent is published once, on `session-created`; a reload or a

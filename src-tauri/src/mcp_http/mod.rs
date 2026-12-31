@@ -38,6 +38,7 @@ pub(crate) mod mcp_input_contract;
 mod mcp_progress_input;
 mod mcp_remote_action;
 mod mcp_repo_action;
+mod mcp_repo_facts;
 mod mcp_repo_settings;
 mod mcp_session_action;
 pub(crate) mod mcp_transport;
@@ -47,6 +48,8 @@ pub(crate) mod mcp_usage_rollup;
 mod mcp_voice_action;
 #[cfg(all(test, not(feature = "heap-profile")))]
 mod output_poll_probe;
+#[cfg(test)]
+mod phone_contract_tests;
 mod provider_quota_routes;
 #[cfg(test)]
 mod settings_policy_confirm_tests;
@@ -82,6 +85,7 @@ pub(crate) mod suspended_routes;
 mod system_routes;
 mod telegram_routes;
 pub(crate) mod types;
+mod vault_routes;
 mod watcher_routes;
 mod work_item_bridge_routes;
 mod work_item_query_routes;
@@ -117,6 +121,7 @@ pub(crate) fn retire_peer(state: &AppState, id: &str, keep_capabilities: bool) {
     state.active_agent_waiters.remove(id);
     if !keep_capabilities {
         state.agent_capabilities.remove(id);
+        state.spawned_agents.remove(id);
         state
             .capability_denials_mailed
             .retain(|(denied, _)| denied != id);
@@ -545,6 +550,9 @@ async fn force_retry_provider_recovery(
 struct SubmitAgentReplyRequest {
     input: String,
     timeout_ms: Option<u64>,
+    idempotency_key: Option<String>,
+    composer_action: Option<String>,
+    expected_revision: Option<u64>,
 }
 
 /// Browser counterpart of the managed session `submit` action. Both transports
@@ -558,7 +566,7 @@ async fn submit_agent_reply(
     if let Err(resp) = caller.require_owner() {
         return resp.into_response();
     }
-    if body.input.is_empty() {
+    if body.input.is_empty() && body.composer_action.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -569,25 +577,70 @@ async fn submit_agent_reply(
         )
             .into_response();
     }
-    let result = mcp_transport_session_agent::submit_session(
-        &state,
-        session_id,
-        body.input,
-        body.timeout_ms,
-        crate::launch_service::description::PtyDescriptionUpdate::Unchanged,
-        true,
-    )
-    .await;
+    let result = mcp_transport_session_agent::submit_phone_reply(&state, session_id, body).await;
     let status = if result["reason"] == "session_not_found" {
         StatusCode::NOT_FOUND
     } else if result.get("error").is_some() {
         StatusCode::BAD_REQUEST
-    } else if result["submitted"] == false {
+    } else if result["submitted"] == false && result["accepted"] != true {
         StatusCode::CONFLICT
     } else {
         StatusCode::OK
     };
     (status, Json(result)).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct AnswerYesNoRequest {
+    yes: bool,
+}
+
+/// The Yes and No keys of the phone. The refusal has the shape of `/submit`.
+async fn answer_session_yes_no(
+    caller: CallerAuthority,
+    AxumPath(session_id): AxumPath<String>,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<AnswerYesNoRequest>,
+) -> Response {
+    if let Err(resp) = caller.require_owner() {
+        return resp.into_response();
+    }
+    let result = {
+        let (state, session_id) = (state.clone(), session_id.clone());
+        crate::pty::run_bounded_pty_input(move || {
+            crate::pty::dialog_answer::answer_yes_no(
+                &state,
+                &session_id,
+                body.yes,
+                crate::pty::dialog_answer::ANSWER_LIMIT,
+            )
+        })
+        .await
+    };
+    let reason = match result {
+        Ok(None) => return Json(serde_json::json!({ "submitted": true })).into_response(),
+        Ok(Some(reason)) => reason,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response();
+        }
+    };
+    let status = if reason == "session_not_found" {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::CONFLICT
+    };
+    let detail = crate::pty::agent_submission_rejection_detail(&state, &session_id, reason);
+    (
+        status,
+        Json(serde_json::json!({
+            "submitted": false, "reason": reason, "error": detail,
+        })),
+    )
+        .into_response()
 }
 
 async fn post_progress_list(
@@ -756,7 +809,7 @@ async fn plugin_data_write_http(
 /// Return the VAPID public key so the frontend can call PushManager.subscribe().
 /// No auth required — the public key is not secret.
 async fn push_vapid_key(State(state): State<Arc<AppState>>) -> Response {
-    let public_key = {
+    let (public_key, enabled) = {
         let config = state.config.read();
         if config.services.push.vapid_public_key.is_empty() {
             return (
@@ -765,9 +818,12 @@ async fn push_vapid_key(State(state): State<Arc<AppState>>) -> Response {
             )
                 .into_response();
         }
-        config.services.push.vapid_public_key.clone()
+        (
+            config.services.push.vapid_public_key.clone(),
+            config.services.push.enabled,
+        )
     };
-    Json(serde_json::json!({ "publicKey": public_key })).into_response()
+    Json(serde_json::json!({ "publicKey": public_key, "enabled": enabled })).into_response()
 }
 
 /// Register a push subscription from a browser.
@@ -1151,11 +1207,15 @@ fn shared_routes() -> Router<Arc<AppState>> {
         .route("/sessions/suspended", post(suspended_routes::action_http))
         .route(
             "/repo/open-markdown-tabs",
-            get(open_markdown_routes::get_tabs),
+            get(open_markdown_routes::get_tabs).delete(open_markdown_routes::close_tab),
         )
         .route(
             "/config/open-markdown-tabs",
             put(open_markdown_routes::put_tabs),
+        )
+        .route(
+            "/config/open-markdown-tabs/close-result",
+            post(open_markdown_routes::resolve_close),
         )
         .route("/sessions/{id}/write", post(session::write_to_session))
         .route(
@@ -1163,6 +1223,7 @@ fn shared_routes() -> Router<Arc<AppState>> {
             post(session::mcp_input_to_session),
         )
         .route("/sessions/{id}/submit", post(submit_agent_reply))
+        .route("/sessions/{id}/answer", post(answer_session_yes_no))
         .route(
             "/sessions/{id}/force-retry",
             post(force_retry_provider_recovery),
@@ -1924,22 +1985,36 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
                 .put(crate::bots::http_update)
                 .delete(crate::bots::http_delete),
         )
+        .route("/bots/contract", post(crate::bots::http_contract))
         .route("/bots/notes-folder", get(crate::bots::http_notes_folder))
         .route("/bots/{id}/session", post(crate::bots::http_session))
         .route("/bots/{id}/work", post(crate::bots::http_submit))
         .route("/bots/{id}/rotate", post(crate::bots::http_rotate))
+        .route(
+            "/bots/{id}/fork",
+            get(crate::bots::http_fork_history)
+                .post(crate::bots::http_fork)
+                .delete(crate::bots::http_fork_close),
+        )
         .route("/bots/{id}/pause", post(crate::bots::http_pause))
         .route(
             "/bots/{id}/stop-children",
             post(crate::bots::http_stop_children),
         )
         .route("/bots/questions", post(crate::bots::http_question))
+        .route(
+            "/bots/model-settings",
+            post(crate::bots::http_model_settings),
+        )
         .route("/bots/requests", post(crate::bots::http_request))
         .route("/bots/{id}/workspace", get(crate::bots::http_workspace))
-        .route("/bots/{id}/cutover", post(crate::bots::http_cutover))
         .route("/bots/hand", post(crate::bots::http_hand))
         .route("/bots/{id}/history", get(crate::bots::http_history))
         .route("/bots/{id}/read", post(crate::bots::http_mark_read))
+        .route(
+            "/bots/{id}/check-setup",
+            post(crate::bots::http_check_setup),
+        )
         .route("/timeline/list", post(crate::timeline::endpoint_list))
         .route("/timeline/record", post(crate::timeline::endpoint_record))
         .route(
@@ -2215,6 +2290,8 @@ pub fn build_router(state: Arc<AppState>, remote_auth: bool, mcp_enabled: bool) 
             post(log_routes::save_frame_workload)
                 .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route("/vault/keys", get(vault_routes::keys))
+        .route("/vault/open", post(vault_routes::open))
         .route("/secrets/forms/{nonce}", get(crate::secrets::form_http))
         .route("/secrets/forms/submit", post(crate::secrets::submit_http))
         // Debug: put the main WebView back on the app natively (local or
@@ -3092,6 +3169,16 @@ pub async fn start_server(
     remote_enabled: bool,
     tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
 ) -> bool {
+    start_server_inner(state, mcp_enabled, remote_enabled, tls_config, None).await
+}
+
+pub(crate) async fn start_server_inner(
+    state: Arc<AppState>,
+    mcp_enabled: bool,
+    remote_enabled: bool,
+    tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
+    restart_owner: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> bool {
     let config = state.config.read().clone();
     *state.tls_listener.write() = std::sync::Weak::new();
 
@@ -3122,7 +3209,6 @@ pub async fn start_server(
     if first_start {
         crate::pty::spawn_process_snapshot_refresher(Arc::clone(&state));
 
-        acp_mcp::install(&state);
         // Reap idle MCP sessions, expired rate limits and expired tasks every 60s.
         spawn_maintenance_sweep(&state);
 
@@ -3302,6 +3388,9 @@ pub async fn start_server(
     } else {
         None
     };
+
+    // The restart remains pending until binding and renewal setup have finished.
+    drop(restart_owner);
 
     // Wait for shutdown signal
     let _ = shutdown_rx.await;
@@ -3613,8 +3702,13 @@ mod tests {
             "provider-quota-changed"
         );
         let payload = super::sse_routes::event_payload_for_test(&event);
-        assert_eq!(payload["key"]["owner"], "ego");
-        assert_eq!(payload["snapshot"]["plan"], "pro");
+        // The push is the full inventory, so the observed account is one row of it.
+        let account = payload
+            .as_array()
+            .and_then(|accounts| accounts.iter().find(|a| a["key"]["owner"] == "ego"))
+            .unwrap_or_else(|| panic!("observed account missing from {payload}"));
+        assert_eq!(account["key"]["provider"], "openai");
+        assert_eq!(account["snapshot"]["plan"], "pro");
         assert!(matches!(
             event,
             crate::state::AppEvent::ProviderQuotaChanged(_)
@@ -3803,34 +3897,44 @@ mod tests {
 
     #[tokio::test]
     async fn mobile_reply_to_a_closed_session_returns_a_structured_rejection() {
-        let response = build_router(test_state(), false, true)
-            .oneshot(mcp_post(
-                "/sessions/closed-session/submit",
-                &serde_json::json!({ "input": "yes" }),
-            ))
-            .await
-            .expect("reply response");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("reply body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON rejection");
-        assert_eq!(body["submitted"], false);
-        assert_eq!(body["reason"], "session_not_found");
+        for (route, input) in [
+            ("submit", serde_json::json!({ "input": "yes" })),
+            ("answer", serde_json::json!({ "yes": true })),
+        ] {
+            let response = build_router(test_state(), false, true)
+                .oneshot(mcp_post(
+                    &format!("/sessions/closed-session/{route}"),
+                    &input,
+                ))
+                .await
+                .expect("reply response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("reply body");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON rejection");
+            assert_eq!(body["submitted"], false, "{route}");
+            assert_eq!(body["reason"], "session_not_found", "{route}");
+        }
     }
 
     #[tokio::test]
     async fn mobile_reply_rejects_an_unauthenticated_remote_caller() {
         let remote = std::net::SocketAddr::from(([203, 0, 113, 1], 4444));
-        let response = build_router(test_state(), false, true)
-            .oneshot(mcp_post_from(
-                "/sessions/closed-session/submit",
-                &serde_json::json!({ "input": "yes" }),
-                remote,
-            ))
-            .await
-            .expect("remote reply response");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        for (route, input) in [
+            ("submit", serde_json::json!({ "input": "yes" })),
+            ("answer", serde_json::json!({ "yes": true })),
+        ] {
+            let response = build_router(test_state(), false, true)
+                .oneshot(mcp_post_from(
+                    &format!("/sessions/closed-session/{route}"),
+                    &input,
+                    remote,
+                ))
+                .await
+                .expect("remote reply response");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{route}");
+        }
     }
 
     #[tokio::test]
@@ -5408,7 +5512,7 @@ mod tests {
             "a receipt carries the identity and nothing else"
         );
 
-        let owner = project.path().canonical_path().unwrap();
+        let owner = project.path().canonicalize_verbatim().unwrap();
         let stored = crate::progress::ProgressStore::open()
             .unwrap()
             .list(&owner.to_string_lossy(), &Default::default())
@@ -5524,6 +5628,7 @@ mod tests {
             "/sessions/x/write",
             "/sessions/x/mcp-input",
             "/sessions/x/submit",
+            "/sessions/x/answer",
             "/sessions/x/output",
             "/sessions/x/terminal/scroll",
             "/sessions/x/terminal/lines",
@@ -5686,7 +5791,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let owner = project
             .path()
-            .canonical_path()
+            .canonicalize_verbatim()
             .unwrap()
             .to_string_lossy()
             .into_owned();
@@ -8282,8 +8387,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_session_close_nonexistent_is_idempotent() {
-        // close is idempotent: returns ok even for unknown sessions (tombstone design)
+    async fn test_session_close_nonexistent() {
         let state = test_state();
         let result = call_mcp_tool(
             &state,
@@ -8294,7 +8398,7 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(result["ok"], true);
+        assert_eq!(result["error"], "Session not found");
     }
 
     #[tokio::test]
@@ -8677,12 +8781,38 @@ mod tests {
     #[tokio::test]
     async fn test_repo_unknown_action() {
         let state = test_state();
-        let result = call_mcp_tool(&state, "repo", serde_json::json!({"action": "commit"})).await;
+        let result = call_mcp_tool(
+            &state,
+            "repo",
+            serde_json::json!({"action": "unknown_action"}),
+        )
+        .await;
         let allowed = crate::test_support::mcp_argument_constraint(&result, "/action", "enum");
         let allowed = allowed.as_array().unwrap();
         assert!(allowed.contains(&serde_json::json!("list")));
         assert!(allowed.contains(&serde_json::json!("worktree_list")));
-        assert!(!allowed.contains(&serde_json::json!("commit")));
+        assert!(allowed.contains(&serde_json::json!("commit")));
+        assert!(!allowed.contains(&serde_json::json!("unknown_action")));
+        assert_eq!(
+            result["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|violation| violation["path"].clone())
+                .collect::<Vec<_>>(),
+            vec![serde_json::json!("/action")],
+        );
+        // A known fact action still requires its own inputs, not an enum repair.
+        let result = call_mcp_tool(
+            &state,
+            "repo",
+            serde_json::json!({"action": "commit", "path": "/unused"}),
+        )
+        .await;
+        assert_eq!(
+            crate::test_support::mcp_argument_constraint(&result, "", "required"),
+            &serde_json::json!(["git_ref"]),
+        );
     }
 
     /// Helper: create a temporary git repo with an initial commit for worktree tests.
@@ -9233,7 +9363,8 @@ mod tests {
                 "name":name,"is_current":main,"is_remote":false,"is_main":main,
                 "ahead":null,"behind":null,"upstream":null,
                 "last_commit_message":"initial","last_commit_author":"Test",
-                "base_ahead":null,"base_behind":null,"base_branch":null
+                "base_ahead":null,"base_behind":null,"base_branch":null,
+                "push_remote":null,"fetch_remote":null,"fetch_ref":null
             })
         };
         let without_dates = |mut value: Value| {
@@ -12111,7 +12242,11 @@ mod tests {
         )
         .await;
 
-        // Close a different session — should succeed
+        // Close a different, already exited session — should succeed
+        state.grid.vt_log_buffers.insert(
+            "other-agent-session".to_string(),
+            parking_lot::Mutex::new(crate::state::VtLogBuffer::new(24, 220, 500)),
+        );
         let result = call_mcp_tool_with_session(
             &state,
             "session",
@@ -13426,3 +13561,5 @@ mod remote_settings_tests;
 mod remote_settings_confirm_tests;
 
 pub(crate) mod spawn_adapter;
+
+pub(crate) mod bot_tool_policy;

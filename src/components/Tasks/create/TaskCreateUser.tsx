@@ -1,6 +1,7 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import type { WorkItemProvider } from "../../../plugins/workItemProvider";
 import type { WorkItemFieldSchema, WorkItemOption } from "../../../types/work-items.gen";
+import { Button } from "../../ui/Button";
 import { Input } from "../../ui/Input";
 import { CreateField as SettingField } from "./CreateField";
 import type { DraftValue } from "./createDraft";
@@ -72,13 +73,12 @@ export function TaskCreateUser(props: {
 					<span id={`${id}-selected`}>{selected().length ? `Selected: ${selected().map(name).join(", ")}` : ""}</span>
 					<For each={selected()}>
 						{(userId) => (
-							<button
-								type="button"
+							<Button
 								disabled={props.disabled}
 								onClick={() => props.onInput(selected().filter((value) => value !== userId))}
 							>
 								Remove {name(userId)}
-							</button>
+							</Button>
 						)}
 					</For>
 					<Show when={loading()}>
@@ -90,8 +90,7 @@ export function TaskCreateUser(props: {
 					</Show>
 					<For each={choices().filter((option) => !selected().includes(option.id))}>
 						{(option) => (
-							<button
-								type="button"
+							<Button
 								disabled={props.disabled}
 								onClick={() => {
 									setNames((previous) => ({ ...previous, [option.id]: option.name }));
@@ -100,7 +99,7 @@ export function TaskCreateUser(props: {
 								}}
 							>
 								{option.name}
-							</button>
+							</Button>
 						)}
 					</For>
 				</>

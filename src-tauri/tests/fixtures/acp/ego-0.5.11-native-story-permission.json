@@ -1,0 +1,66 @@
+{
+  "sessionId": "ea6d105c-cbca-57ba-a074-83194d07dec1",
+  "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:b4a90f9fe6634c7de41948b16fbcbd9bb79b9f2ad7d8bae039dc4cab65a72c50) on its own\n- invoke tuicommander/call_tool (sha256:b4a90f9fe6634c7de41948b16fbcbd9bb79b9f2ad7d8bae039dc4cab65a72c50) over acp:tuicommander\n- invoke tuicommander/story (sha256:59dea866e5e6511f0bfaab1d0532eee57a53a508930c0189359feaead71efc6f) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/story)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+  "subject": {
+    "type": "tool_call",
+    "toolCall": {
+      "toolCallId": "01a2c680-3b1e-740d-938b-a5440a2555b7",
+      "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:b4a90f9fe6634c7de41948b16fbcbd9bb79b9f2ad7d8bae039dc4cab65a72c50) on its own\n- invoke tuicommander/call_tool (sha256:b4a90f9fe6634c7de41948b16fbcbd9bb79b9f2ad7d8bae039dc4cab65a72c50) over acp:tuicommander\n- invoke tuicommander/story (sha256:59dea866e5e6511f0bfaab1d0532eee57a53a508930c0189359feaead71efc6f) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/story)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+      "rawInput": {
+        "tool_name": "story",
+        "arguments": {
+          "action": "create_plan",
+          "path": "/Users/stefano.straus/Gits/.tmp/github-e2e-c23-1230/plan/tally",
+          "title": "Issue #93: Add sum for space-separated numbers"
+        }
+      },
+      "_meta": {
+        "it.straus.ego/mcpTool": {
+          "server": "tuicommander",
+          "tool": "call_tool"
+        }
+      }
+    }
+  },
+  "options": [
+    {
+      "optionId": "allow-once",
+      "name": "Allow once",
+      "kind": "allow_once"
+    },
+    {
+      "optionId": "reject-once",
+      "name": "Reject once",
+      "kind": "reject_once"
+    },
+    {
+      "optionId": "allow-session",
+      "name": "Allow all for this session",
+      "kind": "allow_always"
+    },
+    {
+      "optionId": "allow-always",
+      "name": "Allow always (remember displayed rules)",
+      "kind": "allow_always"
+    },
+    {
+      "optionId": "reject-always",
+      "name": "Reject always (remember displayed rules)",
+      "kind": "reject_always"
+    }
+  ],
+  "_meta": {
+    "it.straus.tuicommander/mcpCall": {
+      "server": "tuicommander",
+      "tool": "call_tool",
+      "arguments": {
+        "tool_name": "story",
+        "arguments": {
+          "action": "create_plan",
+          "path": "/Users/stefano.straus/Gits/.tmp/github-e2e-c23-1230/plan/tally",
+          "title": "Issue #93: Add sum for space-separated numbers"
+        }
+      }
+    }
+  }
+}

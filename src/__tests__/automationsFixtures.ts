@@ -19,7 +19,6 @@ export function fakeAdapter(overrides: Partial<AutomationAdapter> = {}): Automat
 	return {
 		targets: async () => [{ key: "agent", label: "Agent", target: { type: "agent" }, repository: null }],
 		templates: async () => [],
-		activityAlerts: async () => [],
 		profiles: async () => ["claude:unattended", "Claude Max", "Claude Team"],
 		template: async () => {
 			throw new Error("Unexpected template request");

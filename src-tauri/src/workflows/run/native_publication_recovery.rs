@@ -96,6 +96,48 @@ pub(super) fn pushed(output: &str, branch: &str, commit: &str) -> Result<(), Str
     Ok(())
 }
 
+fn url(pr: &Value) -> Result<String, String> {
+    pr["html_url"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "GitHub PR URL missing".into())
+}
+
+/// An open PR at the same head that is not a draft has what this write wanted, also
+/// when a person marked it ready after a write that never left.
+async fn marked_ready(api: &impl PrApi, number: u64, r: &GitHubRequest) -> Result<String, String> {
+    let pr = super::native_github::pr(api, number, r).await?;
+    if pr["state"] != "open" || pr["draft"] != false {
+        return Err("GitHub PR is not open and ready; no write repeated".into());
+    }
+    url(&pr)
+}
+
+/// A merge commit with the approved head as its second parent. A squash or a
+/// rebase by another person is not this write, and neither is a merge into another
+/// branch than the one of the source.
+async fn merged(
+    api: &impl PrApi,
+    number: u64,
+    r: &GitHubRequest,
+    base_ref: Option<&str>,
+) -> Result<String, String> {
+    let pr = super::native_github::pr(api, number, r).await?;
+    if base_ref.is_some_and(|base_ref| pr["base"]["ref"] != base_ref) {
+        return Err("GitHub PR has another base branch; no write repeated".into());
+    }
+    let sha = pr["merge_commit_sha"]
+        .as_str()
+        .filter(|sha| pr["merged"] == true && !sha.is_empty())
+        .ok_or("GitHub shows no merge of this PR; no write repeated")?;
+    let commit = api.read_current(&format!("commits/{sha}")).await?;
+    let parents = commit["parents"].as_array().map_or(&[][..], Vec::as_slice);
+    if parents.len() != 2 || parents[1]["sha"] != r.commit {
+        return Err("GitHub merge differs from the approved head; no write repeated".into());
+    }
+    url(&pr)
+}
+
 pub(super) fn owns(effect: &NeutralEffect) -> bool {
     let input = match effect.invocation.descriptor.handler.name.as_str() {
         "native.issue.effect" => return true,
@@ -115,6 +157,8 @@ pub(super) fn owns(effect: &NeutralEffect) -> bool {
                 GitHubAction::PushBranch { .. }
                     | GitHubAction::OpenPr { .. }
                     | GitHubAction::Comment { .. }
+                    | GitHubAction::MarkReady { .. }
+                    | GitHubAction::MergePr { .. }
             )
         })
 }
@@ -164,6 +208,11 @@ pub(super) async fn reconcile(
         {
             return Err("publication recovery account/repository differs".into());
         }
+        let run = bound.store.neutral_run(&effect.key.fence.run)?;
+        let source = match run.request.request_id.strip_prefix("trigger:") {
+            Some(receipt) => bound.store.trigger_intent(receipt)?,
+            None => None,
+        };
         let (number, url) = match &r.action {
             GitHubAction::PushBranch { branch, .. } => {
                 let remote = format!("https://{}/{}.git", api.account.host.as_str(), r.repository);
@@ -190,22 +239,20 @@ pub(super) async fn reconcile(
                     observed["html_url"].as_str().map(str::to_owned),
                 )
             }
+            GitHubAction::MarkReady { number } => {
+                (Some(*number), Some(marked_ready(&api, *number, &r).await?))
+            }
+            GitHubAction::MergePr { number } => {
+                let base_ref = source
+                    .as_ref()
+                    .filter(|source| source.event.kind == "pull_request")
+                    .and_then(|source| source.event.values.get("base_ref")?.as_str());
+                (
+                    Some(*number),
+                    Some(merged(&api, *number, &r, base_ref).await?),
+                )
+            }
             _ => return Err("publication action has no read-only reconciler".into()),
-        };
-        let source_generation = if let Some(receipt) = bound
-            .store
-            .neutral_execution(&effect.key.fence.run)?
-            .run
-            .request
-            .request_id
-            .strip_prefix("trigger:")
-        {
-            bound
-                .store
-                .trigger_intent(receipt)?
-                .map(|intent| intent.event.generation)
-        } else {
-            None
         };
         let receipt = GitHubReceipt {
             account: r.account.clone(),
@@ -214,7 +261,7 @@ pub(super) async fn reconcile(
             action: r.action.clone(),
             number,
             url,
-            source_generation,
+            source_generation: source.map(|source| source.event.generation),
         };
         if handler == "native.issue.publication" {
             json!({"source":input["source"],"effect":effect.key,"publication":receipt})

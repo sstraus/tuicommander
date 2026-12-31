@@ -922,12 +922,34 @@ mod tests {
         }
     }
 
+    /// The PID the script has published, or `None` while the line is not complete.
+    #[cfg(unix)]
+    fn published_sleeper(workspace: &Path) -> Option<u32> {
+        let line = std::fs::read_to_string(workspace.join("sleeper.pid")).ok()?;
+        line.strip_suffix('\n')?.parse().ok()
+    }
+
+    /// Whether the sleeper is known to exist. The Windows script publishes no PID.
+    fn sleeper_started(workspace: &Path) -> bool {
+        #[cfg(unix)]
+        return published_sleeper(workspace).is_some();
+        #[cfg(windows)]
+        return workspace.exists();
+    }
+
+    /// Setup, not the behaviour under test: a loaded machine may start the shell late.
+    fn wait_until_running(workspace: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        std::thread::sleep(Duration::from_millis(100));
+        while !sleeper_started(workspace) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     // Catches: stopping only the shell leaves its sleep child running.
     #[cfg(unix)]
     fn assert_sleeper_stopped(workspace: &Path) {
-        let pid = std::fs::read_to_string(workspace.join("sleeper.pid"))
-            .expect("shell must publish the sleeper PID");
-        let pid: u32 = pid.trim().parse().expect("sleeper PID must be numeric");
+        let pid = published_sleeper(workspace).expect("shell must publish the sleeper PID");
         let deadline = Instant::now() + Duration::from_secs(2);
         // `info` is `None` once the process is gone or a zombie: the states `ps` printed as empty or Z.
         while tuic_core::process_info::info(pid).is_some() {
@@ -945,14 +967,23 @@ mod tests {
         let (shell, flag) = host_shell();
         let workspace = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
         let script = sleeping_script(workspace.path());
-        let engine = ExternalSpeech::new(template(&[shell, flag, &script]))
-            .unwrap()
-            .with_timeout(Duration::from_millis(300));
-
-        let started = Instant::now();
-        let error = engine
-            .synthesize("Ciao", "any", &SpeechCancel::new())
-            .unwrap_err();
+        // The timeout starts with the shell. A run that ends before the sleeper exists proves
+        // nothing, so a loaded machine gets another one with more time.
+        let mut timeout = Duration::from_millis(300);
+        let (error, elapsed) = loop {
+            let engine = ExternalSpeech::new(template(&[shell, flag, &script]))
+                .unwrap()
+                .with_timeout(timeout);
+            let started = Instant::now();
+            let error = engine
+                .synthesize("Ciao", "any", &SpeechCancel::new())
+                .unwrap_err();
+            let elapsed = started.elapsed();
+            if sleeper_started(workspace.path()) || timeout > Duration::from_secs(4) {
+                break (error, elapsed);
+            }
+            timeout *= 4;
+        };
 
         #[cfg(unix)]
         assert_sleeper_stopped(workspace.path());
@@ -961,7 +992,7 @@ mod tests {
         };
         assert!(reason.contains("did not finish"), "{reason}");
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            elapsed < Duration::from_secs(20),
             "the timeout must be the one configured, not the floor"
         );
     }
@@ -977,19 +1008,22 @@ mod tests {
         let cancel = SpeechCancel::new();
 
         let caller = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+        let running_in = workspace.path().to_path_buf();
+        let canceller = std::thread::spawn(move || {
+            wait_until_running(&running_in);
+            let cancelled = Instant::now();
             caller.cancel();
+            cancelled
         });
 
-        let started = Instant::now();
         let error = engine.synthesize("Ciao", "any", &cancel).unwrap_err();
+        let elapsed = canceller.join().unwrap().elapsed();
 
         #[cfg(unix)]
         assert_sleeper_stopped(workspace.path());
         assert_eq!(error, SpeechError::Cancelled);
         assert!(
-            started.elapsed() < Duration::from_secs(30),
+            elapsed < Duration::from_secs(20),
             "cancelling must not wait for the timeout"
         );
     }

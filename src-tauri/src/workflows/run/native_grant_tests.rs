@@ -70,6 +70,7 @@ async fn standing_grant_source_effect_has_zero_questions_but_other_binding_asks(
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let mut f = Fixture::new();
+    f.state.workflow_runtime.attach_owner(f.owner.clone());
     f.context = super::NativeContext::capture(
         &f.state,
         super::NativeCaller::Owner,
@@ -135,7 +136,7 @@ async fn standing_grant_source_effect_has_zero_questions_but_other_binding_asks(
     let binding = store
         .save_neutral_trigger_binding(&project, 0, draft, &catalog, &handlers)
         .unwrap();
-    store
+    let binding = store
         .enable_neutral_trigger_binding(
             &project,
             "intake",
@@ -185,8 +186,113 @@ async fn standing_grant_source_effect_has_zero_questions_but_other_binding_asks(
             .neutral_effect_command(&run.run.id, command)
             .unwrap();
     }
+    // No recorded grant or Owner answer means there is nothing to settle.
+    assert!(
+        bound
+            .context
+            .settle_authorized(&bound.store, &key, "native.issue.effect", &request)
+            .is_err()
+    );
+    bound
+        .context
+        .authorize(&bound.store, &key, "native.issue.effect", &request, None)
+        .unwrap();
+    let first = bound.store.neutral_execution(&run.run.id).unwrap();
+    assert_eq!(
+        first
+            .effect(&key)
+            .unwrap()
+            .automatic_authority
+            .as_ref()
+            .unwrap()
+            .revision,
+        Some(2)
+    );
+    // The same exact action remains covered at a newer binding revision.
+    let binding = store
+        .enable_neutral_trigger_binding(
+            &project,
+            "intake",
+            binding.revision,
+            true,
+            &BTreeMap::new(),
+            &catalog,
+            &handlers,
+        )
+        .unwrap();
     let api = super::native_issue_tests::api();
     let outputs = publish_with(&bound, &key, &request, &api).await.unwrap();
+    let written = bound.store.neutral_execution(&run.run.id).unwrap();
+    assert_eq!(
+        written
+            .effect(&key)
+            .unwrap()
+            .automatic_authority
+            .as_ref()
+            .unwrap()
+            .revision,
+        Some(3)
+    );
+    let revisions: Vec<_> = bound
+        .store
+        .neutral_events_after(&run.run.id, 0, 500)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| {
+            if let super::neutral::NeutralEventKind::Execution { decision, .. } = event.kind
+                && let super::neutral_execution::NeutralDecision::Effect { decision } = *decision
+                && let super::neutral_effects::EffectDecision::RecordAuthority { authority, .. } =
+                    *decision
+            {
+                return authority.revision;
+            }
+            None
+        })
+        .collect();
+    assert_eq!(revisions, [2, 3]);
+    store
+        .enable_neutral_trigger_binding(
+            &project,
+            "intake",
+            binding.revision,
+            false,
+            &BTreeMap::new(),
+            &catalog,
+            &handlers,
+        )
+        .unwrap();
+    // Revocation before another write must ask, even with an older receipt.
+    let invocation = super::native_agent_test_support::invocation(&run);
+    assert!(f.host.prepare(&invocation).unwrap().approval.is_some());
+    let Err(super::native_git::NativeFailure::Refused(reason)) =
+        publish_with(&bound, &key, &request, &api).await
+    else {
+        panic!("a revoked grant must refuse before a second write");
+    };
+    assert_eq!(
+        reason,
+        "native write lacks current exact effect ownership and approval"
+    );
+    assert_eq!(api.writes.lock().unwrap().len(), 1);
+    // Revocation after the completed write does not create a new permission or receipt.
+    bound
+        .context
+        .settle_authorized(&bound.store, &key, "native.issue.effect", &request)
+        .unwrap();
+    assert_eq!(
+        bound.store.neutral_execution(&run.run.id).unwrap().sequence,
+        written.sequence
+    );
+    let mut foreign_request = request.clone();
+    foreign_request.action = IssueAction::AddLabel {
+        label: "foreign".into(),
+    };
+    assert!(
+        bound
+            .context
+            .settle_authorized(&bound.store, &key, "native.issue.effect", &foreign_request)
+            .is_err()
+    );
     f.owner
         .neutral_effect_command(
             &run.run.id,
@@ -235,4 +341,137 @@ async fn standing_grant_source_effect_has_zero_questions_but_other_binding_asks(
             .values()
             .all(|effect| effect.question.is_some() && !effect.dispatched)
     );
+}
+
+/// The two writes that repair a pull request for the merge gate.
+pub(crate) enum NeutralRepair {
+    RerunFailed,
+    UpdateBranch,
+}
+
+/// What one repair write of a pull request does while no Owner answer exists.
+pub(crate) struct UnansweredRepair {
+    pub question: Option<String>,
+    pub dispatched: bool,
+    pub dispatch: Result<(), String>,
+    /// The connector, given a dispatched effect that lacks only the answer.
+    pub invoke: Result<(), String>,
+    /// The same dispatch after the Owner said yes.
+    pub dispatch_after_yes: Result<(), String>,
+    pub grantable: bool,
+}
+
+/// Drives `rerun_failed` or `update_branch` in an Owner run on the native host.
+/// Nothing is invoked after the answer, so no request can leave.
+pub(crate) async fn unanswered_repair(op: NeutralRepair) -> UnansweredRepair {
+    use super::neutral_effects::EffectCommand;
+    use super::neutral_github_review::{GitHubHost, Operation, descriptor};
+    use crate::workflows::catalog::ObjectSchema;
+    use crate::workflows::data_binding::DataSource;
+    use std::collections::BTreeMap;
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().into());
+    let f = Fixture::new();
+    let mut inputs = BTreeMap::from([
+        ("repository".to_owned(), json!("owner/repo")),
+        ("number".to_owned(), json!(7)),
+        ("head".to_owned(), json!("a".repeat(40))),
+    ]);
+    let descriptor = descriptor(match op {
+        NeutralRepair::RerunFailed => {
+            inputs.insert("run_id".into(), json!(42));
+            inputs.insert("attempt".into(), json!(1));
+            Operation::RerunFailed
+        }
+        NeutralRepair::UpdateBranch => Operation::UpdateBranch,
+    });
+    let runtime = crate::acp::EgoAcpConfig {
+        executable: std::env::current_exe().unwrap(),
+        profile: "fixture".into(),
+        master_prompt: String::new(),
+        ai_chat: false,
+    };
+    let run = super::native_agent_test_support::role_run_custom(
+        &f,
+        "repair",
+        &runtime,
+        super::NativeCaller::Owner,
+        None,
+        |definition| {
+            definition.outputs = ObjectSchema::default();
+            definition.output_bindings.clear();
+            definition.instances[0].descriptor = descriptor.id.clone();
+            definition.instances[0].config.clear();
+            definition.input_bindings = BTreeMap::from([(
+                0,
+                inputs
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.clone(),
+                            DataSource::Constant {
+                                value: value.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+            )]);
+            definition.control.edges.insert(
+                "work".into(),
+                descriptor
+                    .outcomes
+                    .iter()
+                    .map(|outcome| (outcome.clone(), "done".into()))
+                    .collect(),
+            );
+        },
+    );
+    let every_action = StandingGrant {
+        repository: "owner/repo".into(),
+        actions: [
+            "pr.open_pr",
+            "pr.comment",
+            "pr.mark_ready",
+            "pr.review",
+            "pr.close_pr",
+            "pr.merge_pr",
+        ]
+        .map(str::to_owned)
+        .into(),
+    };
+    every_action.validate().unwrap();
+    let run = f.dispatch(&run).await;
+    let effect = run.effects.values().next().unwrap().clone();
+    let dispatch = || {
+        f.owner
+            .neutral_effect_command(
+                &run.run.id,
+                EffectCommand::Dispatch {
+                    key: effect.key.clone(),
+                },
+            )
+            .map(|_| ())
+    };
+    let refused = dispatch();
+    let mut forced = effect.clone();
+    forced.dispatched = true;
+    let connector = GitHubHost {
+        state: f.state.clone(),
+        authority: std::sync::Arc::new(|| Ok(())),
+        approval: forced.preparation.approval.clone(),
+    };
+    assert_eq!(
+        connector.prepare(&forced.invocation).unwrap(),
+        forced.preparation
+    );
+    let invoke = connector.invoke_effect(forced).await.map(|_| ());
+    f.approve(&run);
+    UnansweredRepair {
+        question: effect.question.as_ref().map(|q| q.title.clone()),
+        dispatched: effect.dispatched,
+        dispatch: refused,
+        invoke,
+        dispatch_after_yes: dispatch(),
+        grantable: every_action.covers(&descriptor.handler.name, &inputs),
+    }
 }

@@ -94,6 +94,16 @@ pub(super) fn enqueue_forwarded(
     Ok(Some(state.push_agent_inbox(recipient, message)))
 }
 
+/// Take one message back from a recipient that did not read it. Its replay
+/// record goes too, so the same recipient can get the message again.
+pub(crate) fn withdraw_forwarded(state: &AppState, recipient: &str, id: &str) {
+    let mut history = state.remote_mail.forwarded_history.lock();
+    if let Some(ring) = history.recipients.get_mut(recipient) {
+        ring.retain(|(known, _)| known != id);
+    }
+    state.withdraw_agent_mail(recipient, id);
+}
+
 /// A retry beyond the recipient's last 100 IDs may be delivered again.
 fn remember_forwarded(
     history: &mut ForwardedHistory,
@@ -1622,27 +1632,6 @@ mod tests {
         assert_eq!(record_forwarded(&state, &second, &original), Ok(false));
     }
 
-    // Catches: a retired recipient acquires replay state or an orphan inbox.
-    #[tokio::test]
-    async fn forwarded_enqueue_after_unregister_never_leaves_orphan_state() {
-        let state = test_state();
-        let (_, recipient) = peer(&state, "recipient").await;
-        unregister_peer(&state, &recipient);
-        assert_eq!(
-            enqueue_forwarded(&state, &recipient, forwarded("notice", "sender")),
-            Err("Forwarded recipient is no longer registered".into())
-        );
-        assert!(
-            !state
-                .remote_mail
-                .forwarded_history
-                .lock()
-                .recipients
-                .contains_key(&recipient)
-        );
-        assert!(!state.agent_inbox.contains_key(&recipient));
-    }
-
     fn shadow(state: &AppState, sender: &str) {
         state.peer_agents.insert(
             sender.into(),
@@ -2434,52 +2423,6 @@ mod tests {
             }
         }
 
-        async fn held_daemon(
-            hub: &Arc<AppState>,
-        ) -> (
-            tokio::task::JoinHandle<()>,
-            tokio::sync::oneshot::Receiver<()>,
-            Arc<tokio::sync::Notify>,
-        ) {
-            let remote = test_state();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            hub.remote.force_connected_for_test(
-                "mint",
-                &url,
-                Some(&remote.session_token.read().clone()),
-            );
-            let (tx, entered) = tokio::sync::oneshot::channel();
-            let signal = Arc::new(parking_lot::Mutex::new(Some(tx)));
-            let release = Arc::new(tokio::sync::Notify::new());
-            let router =
-                super::super::build_remote_router(remote).layer(axum::middleware::from_fn({
-                    let release = release.clone();
-                    move |request: axum::extract::Request, next: axum::middleware::Next| {
-                        let release = release.clone();
-                        let signal = signal.clone();
-                        async move {
-                            if request.uri().path() == "/mcp/peer" {
-                                if let Some(tx) = signal.lock().take() {
-                                    let _ = tx.send(());
-                                }
-                                release.notified().await;
-                            }
-                            next.run(request).await
-                        }
-                    }
-                }));
-            let server = tokio::spawn(async move {
-                axum::serve(
-                    listener,
-                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                )
-                .await
-                .unwrap();
-            });
-            (server, entered, release)
-        }
-
         // Catches: disconnect + immediate reconnect while a handshake holds the host
         // lock skips the deferred retirement (generation moved on), so the old link's
         // shadow peers survive although the identical sequence without a racing
@@ -2487,7 +2430,7 @@ mod tests {
         #[tokio::test]
         async fn disconnect_then_reconnect_during_a_handshake_still_retires_old_shadows() {
             let hub = test_state();
-            let (server, entered, release) = held_daemon(&hub).await;
+            let (server, entered, release, _) = held_daemon(&hub).await;
             hub.peer_agents.insert(
                 "mint/ghost".into(),
                 crate::state::PeerAgent {

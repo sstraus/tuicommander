@@ -311,20 +311,7 @@ fn story_action_with_source(
         }
         _ => {}
     }
-    // Resolve once so content and execution overlay cannot use different generations.
-    let external = crate::story_adapter::binding::external_for(std::path::Path::new(&project))?
-        .map(|backend| {
-            crate::story_adapter::ExternalStories::new(backend, std::path::PathBuf::from(&project))
-        });
-    let native;
-    let store: &dyn super::StoryBackend = match external.as_ref() {
-        Some(backend) => backend,
-        None => {
-            native = super::story_backend()?;
-            native.as_ref()
-        }
-    };
-    let ledger = super::execution_ledger;
+    let store = super::story_backend_for(&project)?;
     let plan_in_project = |plan_id: &str| -> Result<Plan, String> {
         let plan = store.get_plan(plan_id)?;
         // Stored plans can predate canonical owner spelling (notably the verbatim prefix on Windows).
@@ -570,19 +557,15 @@ fn story_action_with_source(
         } => {
             story_in_project(&story_id)?;
             let actor = archive_actor(actor_session, unauthenticated_http);
-            Ok(StoryReply::AvailableTransitions(match &external {
-                Some(external) => {
-                    external.available_transitions(&story_id, expected_revision, actor)?
-                }
-                None => ledger()?.available_transitions(&story_id, expected_revision, actor)?,
-            }))
+            Ok(StoryReply::AvailableTransitions(
+                store.available_transitions(&story_id, expected_revision, actor)?,
+            ))
         }
         StoryAction::TransitionHistory { story_id } => {
             story_in_project(&story_id)?;
-            Ok(StoryReply::Transitions(match &external {
-                Some(external) => external.transition_history(&story_id)?,
-                None => ledger()?.transition_history(&story_id)?,
-            }))
+            Ok(StoryReply::Transitions(
+                store.transition_history(&story_id)?,
+            ))
         }
         StoryAction::AddDependency {
             story_id,
@@ -617,10 +600,11 @@ fn story_action_with_source(
         } => {
             story_in_project(&story_id)?;
             let session = actor_session.ok_or("claim requires a live session")?;
-            Ok(StoryReply::Story(match &external {
-                Some(external) => external.claim(&story_id, session, expected_revision)?,
-                None => ledger()?.claim(&story_id, session, expected_revision)?,
-            }))
+            Ok(StoryReply::Story(store.claim(
+                &story_id,
+                session,
+                expected_revision,
+            )?))
         }
         StoryAction::Transition {
             story_id,
@@ -628,22 +612,10 @@ fn story_action_with_source(
             command,
         } => {
             story_in_project(&story_id)?;
-            let changed = if let Some(external) = &external {
-                external.transition(
-                    &story_id,
-                    expected_revision,
-                    command,
-                    archive_actor(actor_session, unauthenticated_http),
-                )?
-            } else if unauthenticated_http && actor_session.is_none() {
-                ledger()?.transition_from_local_api(&story_id, expected_revision, command)?
+            let changed = if unauthenticated_http && actor_session.is_none() {
+                store.transition_from_local_api(&story_id, expected_revision, command)?
             } else {
-                ledger()?.transition_for_actor(
-                    &story_id,
-                    expected_revision,
-                    command,
-                    actor_session,
-                )?
+                store.transition_for_actor(&story_id, expected_revision, command, actor_session)?
             };
             Ok(StoryReply::Story(changed))
         }
@@ -721,9 +693,10 @@ pub fn story_action_for_session(
 pub(crate) fn story_action_for_acp_peer(
     state: &crate::AppState,
     peer_id: &str,
+    project: &std::path::Path,
     action: StoryAction,
 ) -> Result<StoryReply, String> {
-    let project = state.acp.peer_root(peer_id).ok_or("ACP peer is not live")?;
+    state.acp.peer_root(peer_id).ok_or("ACP peer is not live")?;
     if matches!(action, StoryAction::Claim { .. }) {
         return Err("manual story claim requires a live PTY session".into());
     }
@@ -732,14 +705,26 @@ pub(crate) fn story_action_for_acp_peer(
         StoryAction::AddIdea { .. } | StoryAction::UpdateIdea { .. }
     );
     let changes_count = changes_story_count(&action);
-    let reply = story_action_with_source(&project.to_string_lossy(), action, Some(peer_id), false)?;
+    let mut reply =
+        story_action_with_source(&project.to_string_lossy(), action, Some(peer_id), false)?;
+    if let StoryReply::ProjectStoryView(view) = &mut reply
+        && crate::bots::is_bot_peer(peer_id)?
+    {
+        view.open_questions = Some(
+            crate::bots::questions::open_at(
+                &crate::db::path(crate::db::TUIC_DB),
+                &project.to_string_lossy(),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+    }
     if changes_count {
         crate::boss_attention::changed(state);
     }
     if changes_ideas {
         state.notify_ideas_changed();
     }
-    Ok(reply)
+    Ok(with_live_workers(state, &project.to_string_lossy(), reply))
 }
 
 pub(crate) fn story_action_for_http_authenticated(
@@ -783,7 +768,64 @@ fn story_action_for_session_with_source(
     if changes_ideas {
         state.notify_ideas_changed();
     }
-    Ok(reply)
+    Ok(with_live_workers(state, project, reply))
+}
+
+/// The runtime reads the stage record; the story store keeps no worker ownership.
+fn with_live_workers(state: &crate::AppState, project: &str, mut reply: StoryReply) -> StoryReply {
+    let stories: Vec<&mut Story> = match &mut reply {
+        StoryReply::Story(story) => vec![story],
+        StoryReply::Stories(page) => page.value.iter_mut().collect(),
+        StoryReply::PlanView(view) => view
+            .stories
+            .iter_mut()
+            .map(|read| &mut read.story)
+            .collect(),
+        StoryReply::ProjectStoryView(view) => view
+            .stories
+            .iter_mut()
+            .map(|read| &mut read.story)
+            .collect(),
+        _ => return reply,
+    };
+    let ids: std::collections::HashSet<_> = stories.iter().map(|story| story.id.clone()).collect();
+    let matches: Vec<_> = state
+        .peer_agents
+        .iter()
+        .filter_map(|peer| {
+            let item = state.agent_reports.work_item(state, &peer.tuic_session)?;
+            (item.source == crate::bots::work::Source::Story && ids.contains(&item.id)).then(|| {
+                (
+                    item.id,
+                    peer.project.clone(),
+                    super::StoryWorker {
+                        tuic_session: peer.tuic_session.clone(),
+                        name: peer.name.clone(),
+                    },
+                )
+            })
+        })
+        .collect();
+    // Resolve paths only after releasing the peer-map guards.
+    let owner = crate::progress::resolve_owning_project(Some(project)).ok();
+    let mut workers: std::collections::HashMap<String, Vec<super::StoryWorker>> =
+        std::collections::HashMap::new();
+    for (id, path, worker) in matches {
+        let worker_owner = path
+            .as_deref()
+            .and_then(|path| crate::progress::project_for_path(state, path))
+            .and_then(|path| crate::progress::resolve_owning_project(Some(&path)).ok());
+        if owner.is_some() && worker_owner == owner {
+            workers.entry(id).or_default().push(worker);
+        }
+    }
+    for entries in workers.values_mut() {
+        entries.sort_by(|a, b| a.tuic_session.cmp(&b.tuic_session));
+    }
+    for story in stories {
+        story.workers = workers.get(&story.id).cloned().unwrap_or_default();
+    }
+    reply
 }
 
 fn archive_actor(session: Option<&str>, unauthenticated_http: bool) -> super::StoryTransitionActor {

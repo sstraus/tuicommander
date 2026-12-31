@@ -14,7 +14,12 @@ import {
 
 export function useNeutralDraft(project: () => string) {
 	const call = neutralClient(project);
-	const [catalog, setCatalog] = createSignal<Catalog>({ activities: [], metanodes: [] });
+	const [catalog, setCatalog] = createSignal<Catalog>({
+		activities: [],
+		latest_activities: [],
+		metanodes: [],
+		unreadable_metanodes: [],
+	});
 	const [drafts, setDrafts] = createSignal<NeutralDraft[]>([]);
 	const [templates, setTemplates] = createSignal<NeutralTemplate[]>([]);
 	const [draft, setDraft] = createSignal<NeutralDraft>();
@@ -72,7 +77,7 @@ export function useNeutralDraft(project: () => string) {
 			setCatalog(entries.value);
 			setCatalogError("");
 		} else {
-			setCatalog({ activities: [], metanodes: [] });
+			setCatalog({ activities: [], latest_activities: [], metanodes: [], unreadable_metanodes: [] });
 			setCatalogError(plainMessage(entries.reason));
 		}
 		if (builtIn.status === "fulfilled") setTemplates(builtIn.value);

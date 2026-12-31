@@ -452,14 +452,14 @@ async fn ordinary_rest_4xx_responses_do_not_poison_account_availability() {
 }
 
 /// The gateway opens a host after three consecutive transport failures (a 5xx
-/// is a caller-readable response, not one). The fourth call is refused unsent.
+/// is a caller-readable response, not one). A reachable receiver is then refused unsent.
 #[tokio::test]
 async fn three_transport_failures_close_the_host_and_a_5xx_does_not() {
     let mut server = mockito::Server::new_async().await;
     let unavailable = server
         .mock("GET", "/unavailable")
         .with_status(503)
-        .expect(3)
+        .expect(6)
         .create_async()
         .await;
     let state = crate::state::tests_support::make_test_app_state();
@@ -477,11 +477,21 @@ async fn three_transport_failures_close_the_host_and_a_5xx_does_not() {
         .expect("5xx body remains caller-readable");
         assert_eq!(response.status().as_u16(), 503);
     }
-    unavailable.assert_async().await;
 
     let closed = closed_port_url();
     for _ in 0..3 {
-        let err = send_rest_with_breaker(
+        let response = send_rest_with_breaker(
+            &state,
+            &account,
+            Origin::interactive("test"),
+            state
+                .http_client
+                .get(format!("{}/unavailable", server.url())),
+        )
+        .await
+        .expect("the host still admits requests before three transport failures");
+        assert_eq!(response.status().as_u16(), 503);
+        send_rest_with_breaker(
             &state,
             &account,
             Origin::interactive("test"),
@@ -489,17 +499,18 @@ async fn three_transport_failures_close_the_host_and_a_5xx_does_not() {
         )
         .await
         .expect_err("nothing listens there");
-        assert!(!err.contains("backing off"), "{err}");
     }
-    let err = send_rest_with_breaker(
+    send_rest_with_breaker(
         &state,
         &account,
         Origin::interactive("test"),
-        state.http_client.get(&closed),
+        state
+            .http_client
+            .get(format!("{}/unavailable", server.url())),
     )
     .await
     .expect_err("the host is closed");
-    assert!(err.contains("backing off"), "{err}");
+    unavailable.assert_async().await;
 }
 
 #[tokio::test]
@@ -517,6 +528,12 @@ async fn a_successful_rest_call_clears_earlier_transport_failures() {
                 .await,
         );
     }
+    let unavailable = server
+        .mock("GET", "/unavailable")
+        .with_status(503)
+        .expect(4)
+        .create_async()
+        .await;
     let state = crate::state::tests_support::make_test_app_state();
     let account = github_com_account(&state);
     let closed = closed_port_url();
@@ -534,15 +551,23 @@ async fn a_successful_rest_call_clears_earlier_transport_failures() {
     };
 
     for _ in 0..2 {
+        let response = call(&format!("{}/unavailable", server.url()))
+            .await
+            .expect("the host still admits requests");
+        assert_eq!(response.status().as_u16(), 503);
         call(&closed).await.unwrap_err();
     }
     call(&ok1).await.expect("2xx");
     for _ in 0..2 {
-        let err = call(&closed).await.unwrap_err();
-        assert!(!err.contains("backing off"), "{err}");
+        let response = call(&format!("{}/unavailable", server.url()))
+            .await
+            .expect("the successful call reset the transport-failure streak");
+        assert_eq!(response.status().as_u16(), 503);
+        call(&closed).await.unwrap_err();
     }
     // Four failures in total, but never three in a row.
     call(&ok2).await.expect("the host is still open");
+    unavailable.assert_async().await;
     for mock in ok {
         mock.assert_async().await;
     }

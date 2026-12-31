@@ -1,7 +1,8 @@
 import { render, waitFor } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const { ptyOptions } = vi.hoisted(() => ({
+const { ptyOptions, ptyExits } = vi.hoisted(() => ({
+	ptyExits: new Map<string, () => void>(),
 	ptyOptions: new Map<
 		string,
 		Array<{
@@ -25,11 +26,12 @@ vi.mock("../../transport", async (importOriginal) => ({
 	subscribePty: (
 		sessionId: string,
 		_onData: unknown,
-		_onExit: unknown,
+		onExit: () => void,
 		options: typeof ptyOptions extends Map<string, Array<infer V>> ? V : never,
 	) => {
 		const listeners = ptyOptions.get(sessionId) ?? [];
 		listeners.push(options);
+		ptyExits.set(sessionId, onExit);
 		ptyOptions.set(sessionId, listeners);
 		return Promise.resolve(() => {
 			const index = listeners.indexOf(options);
@@ -63,6 +65,7 @@ vi.mock("../../components/Terminal/CanvasTerminal", () => ({
 import { Terminal } from "../../components/Terminal/Terminal";
 import { appLogger } from "../../stores/appLogger";
 import { terminalsStore } from "../../stores/terminals";
+import { keepDraft } from "../../utils/endedTabDrafts";
 
 let mounted: { unmount: () => void } | undefined;
 function openIdleAgentTab() {
@@ -162,4 +165,37 @@ it("keeps Error when a submitted continue leaves the harness idle", () => {
 	expect(terminalsStore.get(id)?.sessionActivity).toBe("error");
 	snapshot("idle", "error", "Connection lost mid-response.");
 	expect(terminalsStore.get(id)?.sessionActivity).toBe("error");
+});
+
+// Catches: after an app restart the store binds the open tab to the new PTY of its agent, but
+// the tab stays on the old one, whose late exit then ends the new binding.
+it("follows the store to the new session of its agent", async () => {
+	terminalsStore.update(id, { shellState: "exited", sessionId: null });
+	terminalsStore.setSessionId(id, "next-session");
+	await waitFor(() => expect(ptyOptions.get("next-session")).toHaveLength(1));
+	expect(ptyOptions.get("live-session")).toHaveLength(0);
+	ptyExits.get("live-session")?.();
+	expect(terminalsStore.get(id)).toMatchObject({ sessionId: "next-session", agentType: "claude" });
+	for (const options of ptyOptions.get("next-session") ?? [])
+		options.onStateChange?.({ agent_type: "claude", agent_state: "working", shell_state: "busy", activity: "busy" });
+	expect(terminalsStore.get(id)?.shellState).toBe("busy");
+	expect(ptyOptions.has("fresh-session")).toBe(false);
+});
+
+// Catches: an app restart removes the tab, its agent returns in a new one, and the text that
+// was typed in Compose but not sent is lost.
+it("hands the unsent Compose text to the new tab of the same agent once", () => {
+	terminalsStore.get(id)?.ref?.openComposeWithText("not sent yet");
+	keepDraft(id);
+	mounted?.unmount();
+	terminalsStore.remove(id);
+	const reopen = () => {
+		const tab = openIdleAgentTab();
+		const draft = terminalsStore.get(tab)?.ref?.composeDraft?.();
+		mounted?.unmount();
+		terminalsStore.remove(tab);
+		return draft;
+	};
+	expect(reopen()).toEqual({ text: "not sent yet", open: true });
+	expect(reopen()).toEqual({ text: "", open: false });
 });
