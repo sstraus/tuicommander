@@ -675,10 +675,20 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 	}
 
 	async function doPush(branch: BranchDetail) {
-		const args = branch.upstream ? ["push"] : ["push", "-u", "origin", branch.name];
-		await runGitAction(args, "Push failed", `Could not push "${branch.name}"`, () =>
-			appLogger.info("git", `Pushed ${branch.name}`),
-		);
+		// A bare `git push` pushes the checked-out branch, whichever row was
+		// clicked. Naming the full local ref with no destination lets git apply
+		// `push.default` and push refspecs, so a branch that tracks `origin/main`
+		// under the default "simple" mode is not pushed into main.
+		const args = [
+			"push",
+			...(branch.upstream ? [] : ["-u"]),
+			branch.push_remote ?? "origin",
+			`refs/heads/${branch.name}`,
+		];
+		await runGitAction(args, "Push failed", `Could not push "${branch.name}"`, () => {
+			appLogger.info("git", `Pushed ${branch.name}`);
+			toastsStore.add("Pushed", `Pushed "${branch.name}"`, "info");
+		});
 	}
 
 	async function doPull(branch: BranchDetail) {
@@ -708,7 +718,10 @@ export const BranchesTab: Component<BranchesTabProps> = (props) => {
 	}
 
 	async function doFetch(branch: BranchDetail) {
-		await runGitAction(["fetch", "origin", branch.name], "Fetch failed", `Could not fetch "${branch.name}"`, () =>
+		// A remote-only row fetches its whole remote: with a custom refspec its
+		// name does not say which branch it holds on the server.
+		const args = ["fetch", branch.fetch_remote ?? "origin", ...(branch.fetch_ref ? [branch.fetch_ref] : [])];
+		await runGitAction(args, "Fetch failed", `Could not fetch "${branch.name}"`, () =>
 			appLogger.info("git", `Fetched ${branch.name}`),
 		);
 	}

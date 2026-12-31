@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Push** on a branch row in the Git panel now pushes that branch, not the checked-out one, and confirms when it succeeds. Push follows git's `push.default`, and **Fetch** uses the configured upstream, so Fetch on a remote branch no longer fails with "couldn't find remote ref".
 - A worktree setup or archive script that hits its timeout now also stops the processes it started in its process group, not only the shell, and gives them a moment to clean up. A script that leaves a background job running no longer hangs the operation waiting for that job.
 - When a remote SSH command times out, TUICommander now also stops the helpers it started, such as a `ProxyCommand`.
 - Archiving a worktree that is in the middle of a rebase, merge, cherry-pick, revert or bisect is now refused, so the operation is not stranded in the archive.

@@ -1091,6 +1091,15 @@ pub struct BranchDetail {
     pub base_behind: Option<u32>,
     /// The stored base branch name, if any
     pub base_branch: Option<String>,
+    /// Remote git pushes a local branch to (honours `pushRemote`); `None` when
+    /// none is configured or the branch tracks a local branch.
+    pub push_remote: Option<String>,
+    /// Remote to fetch for this row: a local branch's upstream remote, or the
+    /// remote a remote-tracking row belongs to.
+    pub fetch_remote: Option<String>,
+    /// Upstream ref on `fetch_remote` (local branches only), as configured. Not
+    /// derivable from `upstream`, which follows the fetch refspec.
+    pub fetch_ref: Option<String>,
 }
 
 /// Field separator used in `git for-each-ref` output.
@@ -1197,6 +1206,9 @@ pub fn get_branches_detail_impl(path: &Path) -> Result<Vec<BranchDetail>, String
                 base_ahead: None,
                 base_behind: None,
                 base_branch: None,
+                push_remote: None,
+                fetch_remote: None,
+                fetch_ref: None,
             })
         })
         .collect();
@@ -1205,11 +1217,76 @@ pub fn get_branches_detail_impl(path: &Path) -> Result<Vec<BranchDetail>, String
     Ok(branches)
 }
 
-/// Backend-agnostic tail for `branches_detail`: fill base ahead/behind for local
-/// branches that have a `tuicommander-base` set, then sort (main first, then
+/// Fill each row's configured remotes. Read from git's configuration because a
+/// tracking ref such as `team/fork/mirror/main` cannot be split reliably.
+fn apply_branch_remotes(path: &Path, branches: &mut [BranchDetail]) {
+    let sep = BRANCH_FIELD_SEP;
+    let format = format!(
+        "--format=%(refname){sep}%(push:remotename){sep}%(upstream:remotename){sep}%(upstream:remoteref)"
+    );
+    // "." is git's name for this repository: a branch tracking a local one.
+    let remote = |value: &str| (!value.is_empty() && value != ".").then(|| value.to_string());
+    let mut configured = std::collections::HashMap::new();
+    match git_cmd(path)
+        .args(["for-each-ref", &format, "refs/heads/"])
+        .run()
+    {
+        Ok(out) => {
+            for line in out.stdout.lines() {
+                let mut parts = line.split(BRANCH_FIELD_SEP);
+                let (Some(refname), Some(push), Some(fetch), Some(fetch_ref)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Some(name) = refname.strip_prefix("refs/heads/") else {
+                    continue;
+                };
+                let fetch = remote(fetch);
+                let fetch_ref = fetch
+                    .is_some()
+                    .then(|| fetch_ref.to_string())
+                    .filter(|value| !value.is_empty());
+                configured.insert(name.to_string(), (remote(push), fetch, fetch_ref));
+            }
+        }
+        Err(error) => tracing::warn!(%error, "cannot read branch remotes"),
+    }
+    let mut remotes: Vec<String> = match git_cmd(path).args(["remote"]).run() {
+        Ok(out) => out.stdout.lines().map(str::to_string).collect(),
+        Err(error) => {
+            tracing::warn!(%error, "cannot list remotes");
+            Vec::new()
+        }
+    };
+    // Longest first, so `team/fork` wins over a remote named `team`.
+    remotes.sort_by_key(|name| std::cmp::Reverse(name.len()));
+
+    for branch in branches.iter_mut() {
+        if branch.is_remote {
+            branch.fetch_remote = remotes
+                .iter()
+                .find(|remote| {
+                    branch
+                        .name
+                        .strip_prefix(remote.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .cloned();
+        } else if let Some((push, fetch, fetch_ref)) = configured.remove(&branch.name) {
+            branch.push_remote = push;
+            branch.fetch_remote = fetch;
+            branch.fetch_ref = fetch_ref;
+        }
+    }
+}
+
+/// Backend-agnostic tail for `branches_detail`: fill remotes, and base
+/// ahead/behind for local branches that have a `tuicommander-base` set, then sort (main first, then
 /// alphabetical). Routed through the GitReads port so it auto-upgrades with the
 /// ahead/behind backend. Shared by the CLI and gix adapters for byte parity.
 pub fn apply_base_ahead_behind_and_sort(path: &Path, branches: &mut [BranchDetail]) {
+    apply_branch_remotes(path, branches);
     let path_str = path.to_string_lossy();
     // One `git config --get-regexp` for all branch bases, not one subprocess
     // per local branch.
@@ -4871,6 +4948,48 @@ filename test.txt
     }
 
     // --- get_branches_detail tests ---
+
+    // Catches: deriving the remote or the remote branch by splitting the tracking
+    // ref, which is wrong for a remote named with "/" and for a custom refspec.
+    #[test]
+    fn branch_details_report_configured_remotes_not_tracking_ref_pieces() {
+        let (_dir, repo_root) = history_fixture_repo(1);
+        let git = |args: &[&str]| git_in(&repo_root, args);
+        git(&["remote", "add", "team/fork", "."]);
+        git(&[
+            "config",
+            "remote.team/fork.fetch",
+            "+refs/heads/*:refs/remotes/team/fork/mirror/*",
+        ]);
+        git(&["update-ref", "refs/remotes/team/fork/mirror/main", "main"]);
+        git(&["config", "branch.main.remote", "team/fork"]);
+        git(&["config", "branch.main.merge", "refs/heads/main"]);
+        git(&["branch", "lone", "main"]);
+
+        let branches = get_branches_detail_impl(&repo_root).expect("branch details");
+        let row = |name: &str| {
+            let branch = branches.iter().find(|b| b.name == name).expect(name);
+            (
+                branch.push_remote.as_deref(),
+                branch.fetch_remote.as_deref(),
+                branch.fetch_ref.as_deref(),
+            )
+        };
+
+        assert_eq!(
+            row("main"),
+            (
+                Some("team/fork"),
+                Some("team/fork"),
+                Some("refs/heads/main")
+            )
+        );
+        assert_eq!(row("lone"), (None, None, None));
+        assert_eq!(
+            row("team/fork/mirror/main"),
+            (None, Some("team/fork"), None)
+        );
+    }
 
     #[test]
     fn test_get_branches_detail_returns_rich_info() {
