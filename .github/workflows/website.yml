@@ -7,6 +7,7 @@ on:
       - "website/**"
       - "src/community.ts"
       - "docs/**"
+      - "scripts/docs-site-seo.py"
       - ".github/workflows/website.yml"
   workflow_dispatch:
 
@@ -63,6 +64,9 @@ jobs:
       # Also generates the Pagefind search index — same script as `make docs`.
       - name: Build docs
         run: ./scripts/build-docs.sh "${{ github.workspace }}/website/dist/docs"
+
+      - name: Add documentation canonicals and sitemap
+        run: python3 scripts/docs-site-seo.py website/dist/docs
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
