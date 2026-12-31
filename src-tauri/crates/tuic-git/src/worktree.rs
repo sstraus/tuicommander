@@ -6630,6 +6630,14 @@ fn archive_worktree_at_impl(
     if !wt_path.exists() {
         return Err("Cannot archive worktree: checkout directory is missing".into());
     }
+    // Checked for every caller, and before the archive script runs: moving a
+    // checkout mid-rebase or mid-merge leaves the operation stranded in it.
+    if has_operation_in_progress(&workspace.path) {
+        return Err(
+            "Cannot archive worktree: a Git operation is in progress. Finish or abort it first."
+                .into(),
+        );
+    }
 
     let _exclusive = check_occupancy
         .is_some()
@@ -7056,7 +7064,7 @@ fn run_shell_script(
             .and_then(|(_, value)| value)
             .map(|path| (path.to_os_string(), cwd.to_path_buf()));
     });
-    let result = crate::git_cli::output_with_deadline(&mut cmd, timeout);
+    let result = crate::git_cli::output_with_deadline_tree(&mut cmd, timeout);
     #[cfg(test)]
     SHELL_SCRIPT_DIAGNOSTICS.with(|diagnostics| {
         diagnostics.borrow_mut().push(match &result {
@@ -11019,6 +11027,30 @@ mod tests {
     }
 
     #[test]
+    fn archive_worktree_refuses_a_checkout_mid_rebase() {
+        let repo = setup_test_repo();
+        let config = WorktreeConfig {
+            task_name: "mid-rebase".to_string(),
+            base_repo: repo.path().to_string_lossy().to_string(),
+            branch: Some("mid-rebase".to_string()),
+            create_branch: true,
+        };
+        let wt = create_worktree_internal(&repo.path().join("worktrees"), &config, None)
+            .expect("create worktree");
+        let admin = worktree_admin_dir(&wt.path.to_string_lossy()).expect("admin dir");
+        let state = admin.join("rebase-merge");
+        fs::create_dir_all(&state).expect("rebase state");
+        fs::write(state.join("head-name"), "refs/heads/mid-rebase\n").expect("head name");
+
+        let error = archive_worktree(repo.path(), "mid-rebase", Some("echo ran > ran.txt"))
+            .expect_err("a mid-rebase checkout must stay put");
+
+        assert!(error.contains("Git operation is in progress"), "{error}");
+        assert!(wt.path.exists(), "the checkout was moved");
+        assert!(!wt.path.join("ran.txt").exists(), "the archive script ran");
+    }
+
+    #[test]
     fn archive_worktree_moves_directory() {
         let repo = setup_test_repo();
         let repo_path = repo.path().to_string_lossy().to_string();
@@ -11992,6 +12024,62 @@ branch refs/heads/feat
             waited < Duration::from_secs(5),
             "must not wait for the script; waited {waited:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_script_timeout_kills_what_the_script_started() {
+        let dir = TempDir::new().expect("temp dir");
+        let pid_file = dir.path().join("child.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+
+        run_shell_script(&script, dir.path(), Duration::from_secs(1))
+            .expect_err("the script outlives its deadline");
+
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("the child wrote its pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let gone_by = std::time::Instant::now() + Duration::from_secs(5);
+        while tuic_core::process_info::is_alive(pid) && std::time::Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let alive = tuic_core::process_info::is_alive(pid);
+        if alive {
+            tuic_core::process_info::kill(pid);
+        }
+        assert!(!alive, "the script's child survived the timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_script_timeout_gives_the_scripts_children_time_to_clean_up() {
+        let dir = TempDir::new().expect("temp dir");
+        // The outer shell dies on SIGTERM at once; the inner one needs a moment.
+        let script =
+            r#"sh -c 'trap "sleep 0.3; echo done > marker; exit" TERM; sleep 30 & wait' & wait"#;
+
+        run_shell_script(script, dir.path(), Duration::from_secs(1))
+            .expect_err("the script outlives its deadline");
+
+        assert!(
+            dir.path().join("marker").exists(),
+            "the child was killed before its TERM handler finished"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_script_returns_while_a_background_job_holds_its_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let started = std::time::Instant::now();
+
+        let out = run_shell_script("sleep 8 & echo done", dir.path(), Duration::from_secs(30))
+            .expect("the script itself finished");
+
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 
     /// The control: a script that finishes inside its deadline is not truncated.
