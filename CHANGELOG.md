@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `tuic agent type` now sends Ctrl-U in its own write. Claude Code dropped one bundled with the text as an invisible character and then did not submit on the first Enter.
+
 ## [2.1.6] - 2026-12-18
 
 ### Added
