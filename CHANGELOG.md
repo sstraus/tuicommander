@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - A worktree setup or archive script that hits its timeout now also stops the processes it started in its process group, not only the shell, and gives them a moment to clean up. A script that leaves a background job running no longer hangs the operation waiting for that job.
+- When a remote SSH command times out, TUICommander now also stops the helpers it started, such as a `ProxyCommand`.
+- Archiving a worktree that is in the middle of a rebase, merge, cherry-pick, revert or bisect is now refused, so the operation is not stranded in the archive.
+- `tuic agent type` now sends Ctrl-U in its own write. Claude Code dropped one bundled with the text as an invisible character and then did not submit on the first Enter.
 
 ## [2.1.6] - 2026-12-18
 

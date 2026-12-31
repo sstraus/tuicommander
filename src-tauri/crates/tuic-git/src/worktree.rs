@@ -6630,6 +6630,14 @@ fn archive_worktree_at_impl(
     if !wt_path.exists() {
         return Err("Cannot archive worktree: checkout directory is missing".into());
     }
+    // Checked for every caller, and before the archive script runs: moving a
+    // checkout mid-rebase or mid-merge leaves the operation stranded in it.
+    if has_operation_in_progress(&workspace.path) {
+        return Err(
+            "Cannot archive worktree: a Git operation is in progress. Finish or abort it first."
+                .into(),
+        );
+    }
 
     let _exclusive = check_occupancy
         .is_some()
@@ -11016,6 +11024,30 @@ mod tests {
                 "{report:?}: {reason}"
             );
         }
+    }
+
+    #[test]
+    fn archive_worktree_refuses_a_checkout_mid_rebase() {
+        let repo = setup_test_repo();
+        let config = WorktreeConfig {
+            task_name: "mid-rebase".to_string(),
+            base_repo: repo.path().to_string_lossy().to_string(),
+            branch: Some("mid-rebase".to_string()),
+            create_branch: true,
+        };
+        let wt = create_worktree_internal(&repo.path().join("worktrees"), &config, None)
+            .expect("create worktree");
+        let admin = worktree_admin_dir(&wt.path.to_string_lossy()).expect("admin dir");
+        let state = admin.join("rebase-merge");
+        fs::create_dir_all(&state).expect("rebase state");
+        fs::write(state.join("head-name"), "refs/heads/mid-rebase\n").expect("head name");
+
+        let error = archive_worktree(repo.path(), "mid-rebase", Some("echo ran > ran.txt"))
+            .expect_err("a mid-rebase checkout must stay put");
+
+        assert!(error.contains("Git operation is in progress"), "{error}");
+        assert!(wt.path.exists(), "the checkout was moved");
+        assert!(!wt.path.join("ran.txt").exists(), "the archive script ran");
     }
 
     #[test]
