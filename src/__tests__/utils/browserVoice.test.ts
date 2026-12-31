@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { appLogger } from "../../stores/appLogger";
 import {
 	audioSocketUrl,
 	type BrowserVoiceDeps,
@@ -455,6 +456,20 @@ describe("a browser voice session", () => {
 		expect(tracks[0].stop).toHaveBeenCalled();
 		expect(nodes.capture.disconnect).toHaveBeenCalled();
 		expect(socket.closed).toBe(true);
+	});
+
+	// Catches: an ordinary stop reported as "Browser voice socket failed" when the
+	// browser raises an error event after the page closed the socket.
+	it("reports a socket error during the conversation, not after a stop", async () => {
+		vi.mocked(appLogger.error).mockClear();
+		const session = await connectBrowserVoice("b1", deps);
+
+		socket.onerror?.();
+		expect(vi.mocked(appLogger.error).mock.calls).toEqual([["dictation", "Browser voice socket failed"]]);
+
+		session.stop();
+		socket.onerror?.();
+		expect(vi.mocked(appLogger.error).mock.calls).toEqual([["dictation", "Browser voice socket failed"]]);
 	});
 });
 

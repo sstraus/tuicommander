@@ -4,7 +4,7 @@ use super::{
     definitions::DefinitionStore,
     model::{AutomationDefinition, Workspace},
     precheck::run_precheck,
-    run::{AutomationRun, RunDetails, RunStatus, RunTrigger},
+    run::{AutomationRun, RunCause, RunDetails, RunStatus, RunTrigger},
     scheduler,
     store::RunStore,
 };
@@ -37,6 +37,9 @@ pub(crate) struct ResolvedWorkspace {
 
 /// Only TUIC-owned workspace/managed-process effects vary in integration tests.
 pub(crate) trait DispatchEffects: Send + Sync {
+    fn validate_run_config(&self, _definition: &AutomationDefinition) -> Result<(), String> {
+        Ok(())
+    }
     fn workspace(
         &self,
         definition: &AutomationDefinition,
@@ -48,6 +51,32 @@ pub(crate) trait DispatchEffects: Send + Sync {
     ) -> impl Future<Output = Result<LaunchBinding, String>> + Send;
     fn stop(&self, binding: &LaunchBinding) -> impl Future<Output = Result<(), String>> + Send;
     fn publish(&self, _run: &AutomationRun) {}
+}
+
+struct DispatchFailure {
+    cause: RunCause,
+    reason: String,
+}
+
+impl DispatchFailure {
+    fn at(cause: RunCause, reason: impl Into<String>) -> Self {
+        Self {
+            cause,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<String> for DispatchFailure {
+    fn from(reason: String) -> Self {
+        Self::at(RunCause::Execution, reason)
+    }
+}
+
+impl From<&str> for DispatchFailure {
+    fn from(reason: &str) -> Self {
+        Self::at(RunCause::Execution, reason)
+    }
 }
 
 pub(crate) struct Dispatcher<E> {
@@ -112,7 +141,8 @@ impl<E: DispatchEffects> Dispatcher<E> {
                 id,
                 RunStatus::Failed,
                 RunDetails {
-                    reason: Some(error),
+                    reason: Some(error.reason),
+                    cause_code: Some(error.cause),
                     ..Default::default()
                 },
                 now_ms(),
@@ -122,14 +152,26 @@ impl<E: DispatchEffects> Dispatcher<E> {
         Ok(())
     }
 
-    async fn dispatch_claimed(&self, run: &AutomationRun) -> Result<(), String> {
+    async fn dispatch_claimed(&self, run: &AutomationRun) -> Result<(), DispatchFailure> {
         self.require_current(run)?;
-        let workspace = self.effects.workspace(&run.definition, &run.id).await?;
+        let workspace = self
+            .effects
+            .workspace(&run.definition, &run.id)
+            .await
+            .map_err(|error| DispatchFailure::at(RunCause::Repository, error))?;
         let path = Path::new(&workspace.path)
             .canonicalize_verbatim()
-            .map_err(|e| format!("resolve automation workspace: {e}"))?;
+            .map_err(|e| {
+                DispatchFailure::at(
+                    RunCause::Repository,
+                    format!("resolve automation workspace: {e}"),
+                )
+            })?;
         if !path.is_dir() {
-            return Err("Automation workspace is not a directory".into());
+            return Err(DispatchFailure::at(
+                RunCause::Repository,
+                "Automation workspace is not a directory",
+            ));
         }
         let path = path.to_string_lossy().into_owned();
         self.runs.transition(
@@ -179,8 +221,14 @@ impl<E: DispatchEffects> Dispatcher<E> {
         }
         self.require_current(run)?;
         if !Path::new(&path).is_dir() {
-            return Err("Automation workspace disappeared before launch".into());
+            return Err(DispatchFailure::at(
+                RunCause::Repository,
+                "Automation workspace disappeared before launch",
+            ));
         }
+        self.effects
+            .validate_run_config(&run.definition)
+            .map_err(|error| DispatchFailure::at(RunCause::RunConfig, error))?;
         let binding = self
             .effects
             .launch(LaunchRequest {

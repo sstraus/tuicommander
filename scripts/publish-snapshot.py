@@ -68,9 +68,12 @@ def publish(args):
     if args.action == 'release':
         destination = f'refs/heads/release/{args.version}'
         if args.phase == 'prepare':
-            snapshot = json.loads(tool('snapshot', '--source', source,
-                                       '--version', args.version, '--notes', args.notes))
-            tool('guard', '--commit', snapshot['commit'], '--destination', destination)
+            frozen = json.loads(tool('freeze', '--source', source, '--cut-point', source,
+                                     '--version', args.version, '--notes', args.notes))
+            snapshot = json.loads(tool('export', '--version', args.version,
+                                       '--candidate', str(frozen['number'])))
+            tool('preflight', '--commit', snapshot['commit'])
+            tool('guard', '--commit', snapshot['commit'], '--destination', snapshot['ref'])
             print(json.dumps(snapshot))
             return
         # publish starts public CI on release/<version>; verify and integrate move

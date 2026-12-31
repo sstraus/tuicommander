@@ -1,0 +1,12 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": { "lib": ["ES2024"], "types": [], "noEmit": true },
+	"include": [],
+	"files": [
+		"globals.d.ts",
+		"../../src/transport.ts",
+		"../../src/transportRuntime.ts",
+		"../../src/services/acpStream.ts",
+		"../../src/utils/sendCommand.ts"
+	]
+}

@@ -209,7 +209,7 @@ fn alt_screen_toast_text_names_the_fix_per_agent() {
     assert!(claude.contains("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"));
     assert!(claude.contains("CLAUDE_CODE_DISABLE_AGENT_VIEW"));
     assert!(alt_screen_toast_message("s", Some("codex")).contains("--no-alt-screen"));
-    assert!(alt_screen_toast_message("s", Some("opencode")).contains("--mini"));
+    assert!(alt_screen_toast_message("s", Some("opencode")).contains("\"opencode mini\""));
     for agent in [None, Some("opencode")] {
         let text = alt_screen_toast_message("s", agent);
         assert!(text.contains("scrollback"), "{agent:?}: {text}");
@@ -7613,6 +7613,277 @@ fn raw_stream_carry_recognises_st_termination() {
 }
 
 // --- Awaiting-signal fixtures -----------------------------------------
+
+// Declared progress waits: claude-2.1.358-declared-question-busy-4004.tcap
+// records the real root CLI busy -> idle sequence. The progress tool is not a
+// PTY byte event; declared_progress_question_waits_only_while_idle_and_keeps_native_dialog_priority
+// in claude_turn_end_tests drives that producer and verifies its published state.
+
+// Catches: the captured closing rule dropping controls and therefore the owned command.
+#[tokio::test]
+async fn captured_claude_multiline_bash_approval_keeps_owned_command_and_choices() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().to_path_buf());
+    let sid = "f075e0ff-7ca9-4399-ab23-71a73a2be9dd";
+    let (state, silence) = chunk_trace_state(sid);
+    state.config.write().progress_tracking = false;
+    {
+        let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
+        session.agent_type = Some("claude".into());
+        session.hook_instrumented = true;
+    }
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "claude-2.1.358-bash-multiline-3753.tcap",
+    ))
+    .unwrap();
+    let (rows, cols) = capture.geometry.unwrap();
+    state
+        .grid
+        .vt_log_buffers
+        .get(sid)
+        .unwrap()
+        .lock()
+        .resize(rows, cols);
+    let mut processor = ChunkProcessor::new(None, Some(sid.into()));
+    let mut utf8 = Utf8ReadBuffer::new();
+    let mut escapes = EscapeAwareBuffer::new();
+    let mut rx = state.event_bus.subscribe();
+    for (index, record) in capture.records.iter().enumerate() {
+        // The incident log records a 37x132 resize before this full redraw.
+        if index == 334 {
+            state
+                .grid
+                .vt_log_buffers
+                .get(sid)
+                .unwrap()
+                .lock()
+                .resize(37, 132);
+        }
+        if record.direction != crate::pty_capture::CaptureDirection::Output {
+            continue;
+        }
+        let data = escapes.push(utf8.push(&record.data));
+        processor.process_chunk(&data, &silence, sid, &state);
+        while let Ok(event) = rx.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+    }
+    let session = state.session_state_with_shell(sid).unwrap();
+    let choice = session
+        .choice_prompt
+        .as_ref()
+        .expect("captured Bash approval");
+    assert_eq!(choice.title, "Do you want to proceed?");
+    assert_eq!(
+        choice
+            .options
+            .iter()
+            .map(|option| (option.key.as_str(), option.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("1", "Yes"),
+            ("2", "Yes, and don’t ask again for: python3 *"),
+            (
+                "3",
+                "Yes, and switch to auto mode · auto mode handles these prompts for you"
+            ),
+            ("4", "No"),
+        ]
+    );
+    assert_eq!(
+        choice.command.as_deref(),
+        Some(
+            "python3 - <<'PY'\nfrom pathlib import Path\nPath(\"approval-marker.txt\").write_text(\"live-c\\n\")\nprint(\"marker created\")\nPY"
+        )
+    );
+    assert_eq!(choice.dismiss_key.as_deref(), Some("cancel"));
+    assert_eq!(choice.amend_key.as_deref(), Some("amend"));
+    assert!(session.awaiting_input);
+}
+
+// Catches: the Field selector falling back to an animated title with no controls,
+// and a delayed idle retiring an unanswered native selector.
+#[tokio::test]
+async fn captured_codex_mcp_approval_retains_native_wait_and_choices() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().to_path_buf());
+    for (fixture, title, labels) in [
+        (
+            "codex-0.180.0-mcp-incident-3723.tcap",
+            "Allow the tuicommander MCP server to run tool \"story\"?",
+            vec!["Allow", "Allow for this session", "Always allow", "Cancel"],
+        ),
+        (
+            "codex-0.180.0-mcp-live-3723.tcap",
+            "Allow the approval_fixture MCP server to run tool \"probe\"?",
+            vec!["Allow", "Allow for this session", "Always allow", "Cancel"],
+        ),
+        (
+            "codex-0.180.0-mcp-two-options-3723.tcap",
+            "Allow the approval_fixture MCP server to run tool \"probe\"?",
+            vec!["Allow", "Cancel"],
+        ),
+    ] {
+        let sid = fixture;
+        let parent = "codex-mcp-parent";
+        let (state, silence) = chunk_trace_state(sid);
+        state.config.write().progress_tracking = false;
+        managed_codex_child(&state, sid, parent);
+        let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(fixture)).unwrap();
+        let (rows, cols) = capture.geometry.unwrap();
+        state
+            .grid
+            .vt_log_buffers
+            .get(sid)
+            .unwrap()
+            .lock()
+            .resize(rows, cols);
+        let mut processor = ChunkProcessor::new(None, None);
+        let mut utf8 = Utf8ReadBuffer::new();
+        let mut escapes = EscapeAwareBuffer::new();
+        let mut rx = state.event_bus.subscribe();
+        for record in capture.records {
+            if record.direction != crate::pty_capture::CaptureDirection::Output {
+                continue;
+            }
+            let data = escapes.push(utf8.push(&record.data));
+            processor.process_chunk(&data, &silence, sid, &state);
+            while let Ok(event) = rx.try_recv() {
+                crate::state::tests_support::apply_replay_event(&state, &event);
+            }
+        }
+        let session = state.session_state_with_shell(sid).unwrap();
+        assert_eq!(
+            session.agent_state.as_deref(),
+            Some("awaiting_input"),
+            "{fixture}"
+        );
+        assert_eq!(session.question_text.as_deref(), Some(title));
+        let choice = session.choice_prompt.as_ref().expect("native MCP options");
+        assert_eq!(choice.title, title);
+        assert_eq!(
+            choice
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            labels
+        );
+        assert_eq!(
+            choice.selection_mode,
+            Some(crate::output_parser::ChoiceSelectionMode::NavigateEnter)
+        );
+        assert_eq!(choice.dismiss_key.as_deref(), Some("cancel"));
+
+        // Derived adjacent timeline, not a claim that the original incident had
+        // this receipt: 2075 recorded the same delayed-idle wire form.
+        processor.process_chunk("\x1b]7770;state=idle\x1b\\", &silence, sid, &state);
+        while let Ok(event) = rx.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+        let session = state.session_state_with_shell(sid).unwrap();
+        assert_eq!(session.agent_state.as_deref(), Some("awaiting_input"));
+        assert_eq!(session.question_text.as_deref(), Some(title));
+        assert_eq!(parent_stop_mails(&state, parent), 0);
+        crate::agent_health::report_question(&state, sid, sid, &session);
+        crate::agent_health::report_question(&state, sid, sid, &session);
+        let inbox = state.agent_inbox.get(parent).unwrap();
+        let questions = inbox
+            .iter()
+            .filter_map(|mail| serde_json::from_str::<serde_json::Value>(&mail.content).ok())
+            .filter(|mail| mail["type"] == "child_question")
+            .collect::<Vec<_>>();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0]["state"], "blocked_dialog");
+        assert_eq!(questions[0]["question"], title);
+        drop(inbox);
+    }
+}
+
+// N4: preserve the recorded choices and cursor move, then retract the answered
+// modal. Snapshot boundaries come from the recorder, not parser transitions.
+#[test]
+fn captured_ego_single_choice_preserves_cursor_move_and_completion() {
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "ego-0.5.9-native-choice-red-3681.tcap",
+    ))
+    .unwrap();
+    for (count, highlighted) in [(10, Some("Red")), (12, Some("Green")), (20, None)] {
+        let mut grid = crate::terminal_grid::TerminalGrid::new(40, 120, 2000);
+        for record in capture.records.iter().take(count) {
+            grid.process(&record.data);
+        }
+        let actual =
+            crate::output_parser::parse_ego_question(&grid.screen_text_rows()).map(|event| {
+                match event {
+                    ParsedEvent::ChoicePrompt {
+                        title,
+                        options,
+                        selection_mode,
+                        ..
+                    } => (
+                        title,
+                        options
+                            .iter()
+                            .map(|o| (o.key.clone(), o.label.clone()))
+                            .collect::<Vec<_>>(),
+                        options
+                            .iter()
+                            .find(|o| o.highlighted)
+                            .map(|o| o.label.clone()),
+                        selection_mode,
+                    ),
+                    other => panic!("expected captured choices, got {other:?}"),
+                }
+            });
+        let expected = highlighted.map(|label| {
+            (
+                "Which deployment color?".to_owned(),
+                [("1", "Red"), ("2", "Green"), ("3", "Blue")]
+                    .into_iter()
+                    .map(|(key, label)| (key.to_owned(), label.to_owned()))
+                    .collect(),
+                Some(label.to_owned()),
+                Some(crate::output_parser::ChoiceSelectionMode::NavigateEnter),
+            )
+        });
+        assert_eq!(actual, expected, "recorded output prefix {count}");
+    }
+}
+
+// Inputs and expected state come from the 2026-12-24 capture report: the
+// owner opens its modal at 16_175_494 us; nested busy, prompt and idle follow
+// without an answer or native modal_end. All four snapshots must still wait.
+// Catches: a nested hook clears the terminal owner's unanswered native modal.
+#[tokio::test]
+async fn captured_ego_native_modal_survives_nested_hook_states() {
+    for (upgraded, expected) in [
+        (true, [true, true, true, true]),
+        (false, [true, false, false, false]),
+    ] {
+        let mut snapshots = Vec::new();
+        replay_native_question_with_writer(
+            "ego-0.5.9-native-modal-nested-hooks-3659.tcap",
+            "ego",
+            false,
+            upgraded,
+            |record, session| {
+                if [16_175_494, 90_709_975, 105_971_141, 109_258_817].contains(&record.elapsed_us) {
+                    snapshots.push((record.elapsed_us, session.awaiting_input));
+                }
+            },
+        );
+        assert_eq!(
+            snapshots,
+            [16_175_494, 90_709_975, 105_971_141, 109_258_817]
+                .into_iter()
+                .zip(expected)
+                .collect::<Vec<_>>(),
+            "identified owner retains the modal; old producer keeps scoped legacy behavior"
+        );
+    }
+}
+
 //
 // Captures of real agent output, replayed through the SAME composition the
 // PTY hot path runs. Unit tests cover each parser in isolation; what kept
@@ -7627,6 +7898,288 @@ fn raw_stream_carry_recognises_st_termination() {
 //   file reported by GET /diagnostics/capture from the config-dir captures/
 //   directory into src/fixtures/agent_prompts/. `/sessions/:id/output` is a
 //   rendered/ring-buffer snapshot and is not valid raw-stream evidence.
+
+// Real screen-fallback dialogs: preserve the recorded frame in all consumers.
+#[test]
+fn native_dialog_captures_share_parser_chrome_and_answer_readout() {
+    for (name, question) in [
+        ("claude-2.1.339-native-question-3667.tcap", true),
+        ("claude-2.1.358-native-question-3667.tcap", true),
+        ("claude-2.1.339-native-permission-3667.tcap", false),
+        ("claude-2.1.358-native-permission-3667.tcap", false),
+    ] {
+        let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(name)).unwrap();
+        assert_eq!(capture.geometry, Some((40, 120)));
+        let mut grid = crate::terminal_grid::TerminalGrid::new(40, 120, 2000);
+        for record in capture.records {
+            grid.process(&record.data);
+        }
+        let rows = grid.screen_text_rows();
+        let event = if question {
+            crate::output_parser::parse_claude_ask_user_question(&rows)
+        } else {
+            claude_hooks::permission_choices(&rows)
+        };
+        let Some(ParsedEvent::ChoicePrompt { title, options, .. }) = event else {
+            panic!("missing native answer controls: {name}")
+        };
+        let expected = if question {
+            (
+                "Which color do you choose: Red or Blue?",
+                vec![("1", "Red"), ("2", "Blue"), ("3", "Type something else")],
+            )
+        } else {
+            ("Do you want to proceed?", vec![("1", "Yes"), ("2", "No")])
+        };
+        assert_eq!(
+            (
+                title.as_str(),
+                options
+                    .iter()
+                    .map(|o| (o.key.as_str(), o.label.as_str()))
+                    .collect::<Vec<_>>()
+            ),
+            expected,
+            "{name}"
+        );
+        assert!(claude_hooks::has_answer_footer(&rows), "{name}");
+        assert!(!claude_hooks::composer_has_draft(&rows), "{name}");
+        assert_eq!(crate::chrome::find_chrome_cutoff(&rows), None, "{name}");
+    }
+}
+
+// Catches: the next question/review disappears from the readout, or the submitted
+// answers disagree with the real digit-tap recording. Boundaries come from the
+// recorder's stable snapshots, not from parser transitions.
+#[test]
+fn captured_native_digit_form_preserves_questions_review_and_answers() {
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "claude-2.1.358-native-multi-question-digits-3679.tcap",
+    ))
+    .unwrap();
+    let expected: &[(usize, &[&str])] = &[
+        (
+            28,
+            &["North", "South", "East", "West", "Type something else"],
+        ),
+        (29, &["Red", "Green", "Blue", "Type something else"]),
+        (30, &["Submit answers", "Cancel"]),
+        (52, &[]),
+    ];
+    for (count, expected_options) in expected {
+        let mut grid = crate::terminal_grid::TerminalGrid::new(40, 120, 2000);
+        for record in capture.records.iter().take(*count) {
+            grid.process(&record.data);
+        }
+        let rows = grid.screen_text_rows();
+        let options = match crate::output_parser::parse_claude_ask_user_question(&rows) {
+            Some(ParsedEvent::ChoicePrompt { options, .. }) => {
+                options.into_iter().map(|o| o.label).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            options, *expected_options,
+            "snapshot at output record {count}"
+        );
+        if expected_options.is_empty() {
+            let answers = rows
+                .iter()
+                .filter_map(|row| {
+                    row.find("Which deployment")
+                        .map(|offset| row[offset..].trim().to_string())
+                })
+                .filter(|row| row.contains('→'))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                answers,
+                [
+                    "Which deployment region? → South",
+                    "Which deployment color? → Blue",
+                ]
+            );
+        }
+    }
+}
+
+// Catches: the immediate single-digit answer leaves the native form open or
+// submits a different option. Expected output comes from the live GREEN run.
+#[test]
+fn captured_native_single_digit_submits_south_and_leaves_no_composer_draft() {
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "claude-2.1.358-native-digit-submitted-3679.tcap",
+    ))
+    .unwrap();
+    let mut grid = crate::terminal_grid::TerminalGrid::new(40, 120, 2000);
+    for record in capture.records {
+        grid.process(&record.data);
+    }
+    let rows = grid.screen_text_rows();
+    let answers = rows
+        .iter()
+        .filter_map(|row| {
+            row.find("Which deployment region? →")
+                .map(|offset| row[offset..].trim().to_string())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["Which deployment region? → South"]);
+    assert!(crate::output_parser::parse_claude_ask_user_question(&rows).is_none());
+    assert!(!claude_hooks::composer_has_draft(&rows));
+}
+
+// Recorded OSC frames from ego 0.5.8, TUIC 2.1.6, 2026-12-23. The retained
+// output ring preserves their order, not original read timing or geometry.
+// This native-state boundary does not depend on either; no screen is inferred.
+#[cfg(unix)]
+fn ego_native_turn_incident_reads() -> Vec<String> {
+    ego_reads(
+        include_str!("../fixtures/agent_prompts/ego-0.5.8-native-turn-nested-idle-3657.pty"),
+        None,
+    )
+}
+
+/// Catches: an anonymous nested idle closes an open native turn, so a queued
+/// background wake can be typed into that turn's steer queue.
+#[cfg(unix)]
+#[test]
+fn ego_native_turn_incident_keeps_nested_idle_and_prompt_from_closing_work() {
+    let sid = "ego-native-nested-idle";
+    let state = crate::state::tests_support::make_test_app_state();
+    let bytes = insert_recording_session(&state, sid);
+    agent_session(&state, sid, SHELL_IDLE);
+    state
+        .session_maps
+        .session_states
+        .get_mut(sid)
+        .unwrap()
+        .agent_type = Some("ego".into());
+    state
+        .grid
+        .vt_log_buffers
+        .insert(sid.into(), Mutex::new(VtLogBuffer::new(40, 100, 2000)));
+    let silence = state.session_maps.silence_states.get(sid).unwrap().clone();
+    let mut processor = ChunkProcessor::new(None, None);
+    let reads = ego_native_turn_incident_reads();
+    // The final two recorded frames are the genuine coarse idle and native
+    // turn_end, after recovery and the commands that the incident misreported.
+    for read in &reads[..reads.len() - 2] {
+        processor.process_chunk(read, &silence, sid, &state);
+    }
+    let snapshot = state.session_state_with_shell(sid).unwrap();
+    assert_eq!(
+        (
+            snapshot.shell_state.as_deref(),
+            snapshot.agent_state.as_deref(),
+            snapshot.awaiting_input
+        ),
+        (Some("busy"), Some("working"), false),
+    );
+    assert_eq!(
+        deliver_notice_to_pty(&state, sid, "[TUIC] background task done"),
+        PtyDelivery::Queued
+    );
+    flush_pending_injections_blocking(&state, sid);
+    assert_eq!(&*bytes.lock().unwrap(), b"");
+    assert_eq!(state.pending_injections.get(sid).unwrap().len(), 1);
+}
+
+/// Catches: removing coarse idle without giving the native end the ordinary
+/// no-background-work case strands a completed turn busy.
+#[cfg(unix)]
+#[test]
+fn ego_native_turn_incident_closes_ordinary_work_only_at_native_end() {
+    let sid = "ego-native-ordinary-end";
+    let (state, silence, mut processor) = ego_turn_session(sid);
+    let reads = ego_native_turn_incident_reads();
+    for read in &reads[..3] {
+        processor.process_chunk(read, &silence, sid, &state);
+    }
+    processor.process_chunk(&reads[reads.len() - 2], &silence, sid, &state);
+    let before = state.session_state_with_shell(sid).unwrap();
+    assert_eq!(
+        (
+            before.shell_state.as_deref(),
+            before.agent_state.as_deref(),
+            before.background_work
+        ),
+        (Some("busy"), Some("working"), false),
+    );
+    processor.process_chunk(reads.last().unwrap(), &silence, sid, &state);
+    let after = state.session_state_with_shell(sid).unwrap();
+    assert_eq!(
+        (
+            after.shell_state.as_deref(),
+            after.agent_state.as_deref(),
+            after.background_work
+        ),
+        (Some("idle"), Some("idle"), false),
+    );
+}
+
+/// Catches: the recorded ContextOverflow end opens an idle composer before
+/// compaction starts, admitting a wake that belongs after recovery.
+#[cfg(unix)]
+#[test]
+fn ego_native_turn_incident_overflow_holds_busy_until_compaction_or_error() {
+    // The overflow frame and screen are retained real output. Session/start
+    // and compaction boundaries supply their published lifecycle contract,
+    // as in ego_native_compaction_lifecycle_keeps_working_until_settlement.
+    let native_session = "af85bdd3-9138-57d0-bf70-ca777654e207";
+    let native_turn = "01a2583e-bae1-7029-85ea-97ade4b47d3c";
+    for recovery in ["compaction", "error"] {
+        let sid = format!("ego-overflow-{recovery}");
+        let (state, silence, mut processor) = ego_turn_session(&sid);
+        state
+            .grid
+            .vt_log_buffers
+            .insert(sid.clone(), Mutex::new(VtLogBuffer::new(63, 160, 2000)));
+        let frame = |event, turn| {
+            let payload = ego_frame(native_session, turn, event, None, serde_json::json!({}));
+            format!("\x1b]7770;agent-event={payload}\x07")
+        };
+        processor.process_chunk(&frame("session_start", None), &silence, &sid, &state);
+        processor.process_chunk(
+            &frame("turn_start", Some(native_turn)),
+            &silence,
+            &sid,
+            &state,
+        );
+        processor.process_chunk(
+            include_str!("../fixtures/agent_prompts/ego-compaction-entry-3434.pty"),
+            &silence,
+            &sid,
+            &state,
+        );
+        let entry = state.session_state_with_shell(&sid).unwrap();
+        assert_eq!(
+            (entry.shell_state.as_deref(), entry.agent_state.as_deref()),
+            (Some("busy"), Some("working")),
+            "overflow must not admit queued input before {recovery}",
+        );
+        if recovery == "compaction" {
+            processor.process_chunk(&frame("compaction_start", None), &silence, &sid, &state);
+            let during = state.session_state_with_shell(&sid).unwrap();
+            assert_eq!(during.agent_state.as_deref(), Some("working"));
+            processor.process_chunk(&frame("compaction_end", None), &silence, &sid, &state);
+        } else {
+            // The producer's ready composer calls hold_error when compaction
+            // is unavailable; its error close must not be discarded.
+            processor.process_chunk("\x1b]7770;state=error\x07", &silence, &sid, &state);
+        }
+        let after = state.session_state_with_shell(&sid).unwrap();
+        assert_eq!(
+            (after.shell_state.as_deref(), after.agent_state.as_deref()),
+            (
+                Some("idle"),
+                Some(if recovery == "compaction" {
+                    "idle"
+                } else {
+                    "error"
+                })
+            ),
+        );
+    }
+}
 
 fn agent_prompt_fixture(name: &str) -> Vec<u8> {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -9369,7 +9922,7 @@ mod grid_delivery_tests {
                 TtyMode::Raw,
             );
             if desktop {
-                write_pty_parts_off_thread(state.clone(), sid.into(), vec!["x".into()])
+                write_pty_parts_off_thread(state.clone(), sid.into(), vec!["x".into()], None)
                     .await
                     .unwrap();
             } else {
@@ -9916,6 +10469,78 @@ fn agy_quote_four_rows_above_the_bottom_is_not_a_ready_prompt() {
         detect_agy_screen_activity(&screen),
         AgentScreenActivity::Unknown
     );
+}
+
+#[test]
+fn codex_composer_above_a_wrapped_footer_is_ready() {
+    // catches: a wrapped status line pushes the composer out of the prompt window,
+    // or the wider window reads a submitted `›` row in history as the composer.
+    let three_rows = json_fixture_rows("codex-0.180.0-three-row-footer-3869.json");
+    for screen in [&three_rows, &with_a_fourth_footer_row(&three_rows)] {
+        assert_eq!(
+            detect_codex_screen_activity(screen),
+            AgentScreenActivity::Ready,
+            "{screen:?}"
+        );
+    }
+
+    for history in [
+        vec!["› earlier prompt", "", "• Ran ls", "  file_a", "  file_b"],
+        vec!["› earlier prompt", "", "• Ran ls", "  a", "  b", "  c"],
+        vec!["› earlier prompt", "", "  file_a", "", "  file_b"],
+        vec!["› earlier prompt", "  its second row", "  a", "  b", "  c"],
+    ] {
+        let screen: Vec<String> = history.into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            detect_codex_screen_activity(&screen),
+            AgentScreenActivity::Unknown,
+            "{screen:?}"
+        );
+    }
+}
+
+#[test]
+fn codex_composer_above_the_recorded_four_row_footer_is_ready() {
+    // catches: the composer lost above the footer that Codex wraps in its alternate screen.
+    const PANEL_OPENS_US: u64 = 260_000_000;
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "codex-0.180.0-four-row-footer-3869.tcap",
+    ))
+    .unwrap();
+    let (rows, cols) = capture.geometry.expect("real recorded geometry");
+    let mut vt = VtLogBuffer::new(rows, cols, 2000);
+    for record in &capture.records {
+        if record.direction == crate::pty_capture::CaptureDirection::Output
+            && record.elapsed_us < PANEL_OPENS_US
+        {
+            vt.process(&record.data);
+        }
+    }
+    let screen = vt.screen_rows();
+    let prompt = find_codex_prompt_row(&screen).expect("the composer row");
+    assert_eq!(screen[prompt].trim_end(), "› Ask Codex to do anything");
+    let footer = screen[prompt + 1..]
+        .iter()
+        .filter(|row| !row.trim().is_empty())
+        .count();
+    assert_eq!(footer, 4, "{:?}", &screen[prompt..]);
+    assert_eq!(
+        detect_codex_screen_activity(&screen),
+        AgentScreenActivity::Ready
+    );
+}
+
+fn json_fixture_rows(name: &str) -> Vec<String> {
+    let fixture: serde_json::Value = serde_json::from_slice(&agent_prompt_fixture(name)).unwrap();
+    serde_json::from_value(fixture["rows"].clone()).unwrap()
+}
+
+/// Constructed: a longer status line wraps once more.
+fn with_a_fourth_footer_row(three_rows: &[String]) -> Vec<String> {
+    let mut rows = three_rows.to_vec();
+    let last_status_row = rows.len() - 2;
+    rows.insert(last_status_row, "  five-hour 80% left ·".to_owned());
+    rows
 }
 
 #[test]

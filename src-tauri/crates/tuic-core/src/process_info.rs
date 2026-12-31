@@ -1539,7 +1539,7 @@ mod tests {
         #[test]
         fn a_process_whose_executable_was_deleted_is_still_readable() {
             let dir = tempfile_dir();
-            let probe = tuic_test_support::install_identity_probe(&dir, "deleted-probe");
+            let probe = tuic_test_support::copy_identity_probe(&dir, "deleted-probe");
             let child = KillOnDrop(
                 tuic_ipc::process::background_command(&probe)
                     .stdin(Stdio::piped())
@@ -1581,61 +1581,125 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// The native table against the real `ps`, where `ps` can run (it
-        /// cannot in the agent sandbox: the setuid exec is denied, and the test
-        /// says UNCHECKED). For every pid both list, the parent, group and uid
-        /// agree, and the native snapshot misses no more than churn explains.
+        #[cfg(target_os = "macos")]
+        fn compare_ps_snapshot(
+            before: &str,
+            native: &HashMap<u32, (u32, u32, u32)>,
+            after: &str,
+        ) -> Result<usize, String> {
+            let live_rows = |listing: &str| -> HashMap<u32, (u32, u32, u32)> {
+                listing
+                    .lines()
+                    .filter_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        let pid = fields.next()?.parse().ok()?;
+                        let ppid = fields.next()?.parse().ok()?;
+                        let pgid = fields.next()?.parse().ok()?;
+                        let uid = fields.next()?.parse().ok()?;
+                        let status = fields.next()?;
+                        // Native snapshots deliberately exclude unreaped zombies and
+                        // processes that are exiting (`E`): once the kernel sets P_WEXIT,
+                        // proc_pidinfo answers ESRCH, as for a zombie. Such a process can
+                        // stay in both ps listings: on 2026-12-27 one had `?Es+` for more
+                        // than two hours, and SIGKILL did not remove it.
+                        (!status.starts_with('Z') && !status.contains('E'))
+                            .then_some((pid, (ppid, pgid, uid)))
+                    })
+                    .collect()
+            };
+            let after = live_rows(after);
+            let mut compared = 0;
+            for (pid, expected) in live_rows(before) {
+                // The two ps listings bracket the native snapshot. Only an
+                // unchanged, live identity in both is a stable comparison.
+                if after.get(&pid) != Some(&expected) {
+                    continue;
+                }
+                let process = native
+                    .get(&pid)
+                    .ok_or_else(|| format!("native snapshot missed stable pid {pid}"))?;
+                if *process != expected {
+                    return Err(format!(
+                        "pid {pid}: native {process:?} vs stable ps {expected:?}"
+                    ));
+                }
+                compared += 1;
+            }
+            Ok(compared)
+        }
+
+        /// Compare every identity that stays live and unchanged across two ps
+        /// listings bracketing the native snapshot. No percentage of genuinely
+        /// missing stable processes is permitted.
         #[cfg(target_os = "macos")]
         #[test]
         fn native_snapshot_agrees_with_ps() {
-            let ps = match tuic_ipc::process::background_command("/bin/ps")
-                .args(["-axo", "pid=,ppid=,pgid=,uid="])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            {
+            let ps = || {
+                tuic_ipc::process::background_command("/bin/ps")
+                    .args(["-axo", "pid=,ppid=,pgid=,uid=,stat="])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+            };
+            let before = match ps() {
                 Ok(output) if output.status.success() => output,
                 other => {
                     eprintln!("UNCHECKED: /bin/ps cannot run here: {other:?}");
                     return;
                 }
             };
-            let native: HashMap<u32, ProcInfo> = snapshot(false)
+            let native: HashMap<u32, (u32, u32, u32)> = snapshot(false)
                 .expect("the native table is listable")
                 .into_iter()
-                .map(|process| (process.pid, process))
+                .map(|process| (process.pid, (process.ppid, process.pgid, process.uid)))
                 .collect();
-            let mut compared = 0;
-            let mut missing = Vec::new();
-            for line in String::from_utf8_lossy(&ps.stdout).lines() {
-                let fields: Vec<u32> = line
-                    .split_whitespace()
-                    .filter_map(|field| field.parse().ok())
-                    .collect();
-                let [pid, ppid, pgid, uid] = fields[..] else {
-                    continue;
-                };
-                let Some(process) = native.get(&pid) else {
-                    missing.push(pid);
-                    continue;
-                };
-                assert_eq!(
-                    (process.ppid, process.pgid, process.uid),
-                    (ppid, pgid, uid),
-                    "pid {pid}: native {process:?} vs ps {line:?}"
-                );
-                compared += 1;
-            }
+            let after = ps().expect("second ps listing");
+            assert!(after.status.success(), "second ps listing failed");
+            let compared = compare_ps_snapshot(
+                &String::from_utf8_lossy(&before.stdout),
+                &native,
+                &String::from_utf8_lossy(&after.stdout),
+            )
+            .unwrap();
             assert!(compared > 10, "ps and native shared only {compared} pids");
-            // Processes that exited between the two listings (and ps's own
-            // short-lived pid) are fine; a large gap is not.
-            assert!(
-                missing.len() * 20 <= compared,
-                "native snapshot missed {} of {} ps pids: {missing:?}",
-                missing.len(),
-                compared + missing.len()
-            );
             assert!(native.contains_key(&std::process::id()));
+        }
+
+        /// Fixed listings isolate ordinary exit, stuck exit and zombie visibility from
+        /// missing live processes, without creating process churn on the host.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn snapshot_comparison_tolerates_churn_but_rejects_missing_stable_pids() {
+            use std::fmt::Write as _;
+
+            let mut stable = String::new();
+            for pid in 1..=11 {
+                writeln!(stable, "{pid} 1 {pid} 501 S").unwrap();
+            }
+            let before =
+                format!("{stable}12 1 12 501 S\n13 1 13 501 Z\n15 1 15 501 S\n16 1 16 501 ?Es+\n");
+            let after =
+                format!("{stable}13 1 13 501 Z\n14 1 14 501 S\n15 1 15 501 Z\n16 1 16 501 ?Es+\n");
+            let mut native: HashMap<_, _> = (1..=11)
+                .chain([14])
+                .map(|pid| (pid, (1, pid, 501)))
+                .collect();
+            assert_eq!(compare_ps_snapshot(&before, &native, &after), Ok(11));
+            native.remove(&7);
+            assert_eq!(
+                compare_ps_snapshot(&before, &native, &after),
+                Err("native snapshot missed stable pid 7".into())
+            );
+            native.insert(7, (1, 7, 501));
+            native.insert(4, (99, 4, 501));
+            assert_eq!(
+                compare_ps_snapshot(&before, &native, &after),
+                Err("pid 4: native (99, 4, 501) vs stable ps (1, 4, 501)".into())
+            );
+            native.insert(4, (1, 4, 501));
+            native.insert(5, (2, 5, 501));
+            let reparented = after.replace("5 1 5 501 S", "5 2 5 501 S");
+            assert_eq!(compare_ps_snapshot(&before, &native, &reparented), Ok(10));
         }
 
         fn tempfile_dir() -> PathBuf {

@@ -37,7 +37,7 @@ describe("terminalsStore - lastDataAt", () => {
 		expect(terminalsStore.get(id)?.lastDataAt).toBe(now);
 	});
 
-	it("touchLastDataAt writes to non-reactive map, readable via getLastDataAt", () => {
+	it("touchLastDataAt does not write to the store before a flush", () => {
 		const id = terminalsStore.add({
 			sessionId: null,
 			fontSize: 14,
@@ -47,9 +47,6 @@ describe("terminalsStore - lastDataAt", () => {
 		});
 		const now = Date.now();
 		terminalsStore.touchLastDataAt(id, now);
-		// Non-reactive read should return the value immediately
-		expect(terminalsStore.getLastDataAt(id)).toBe(now);
-		// Store value should still be null (not flushed yet)
 		expect(terminalsStore.get(id)?.lastDataAt).toBeNull();
 	});
 
@@ -65,18 +62,5 @@ describe("terminalsStore - lastDataAt", () => {
 		terminalsStore.touchLastDataAt(id, now);
 		terminalsStore.flushLastDataAt();
 		expect(terminalsStore.get(id)?.lastDataAt).toBe(now);
-	});
-
-	it("getLastDataAt falls back to store value when map has no entry", () => {
-		const id = terminalsStore.add({
-			sessionId: null,
-			fontSize: 14,
-			name: "Test",
-			cwd: null,
-			awaitingInput: null,
-		});
-		const now = Date.now();
-		terminalsStore.update(id, { lastDataAt: now });
-		expect(terminalsStore.getLastDataAt(id)).toBe(now);
 	});
 });

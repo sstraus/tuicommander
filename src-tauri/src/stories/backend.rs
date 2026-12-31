@@ -8,9 +8,9 @@
 //! the ledger together, so a run reads and moves stories through its project's backend.
 
 use super::{
-    ArchiveEvent, NewPlan, NewStory, Plan, PlanPatch, PlanState, PlanView, ProjectStoryView, Story,
-    StoryCommand, StoryFilter, StoryListFilter, StoryListPage, StoryNote, StoryPatch,
-    StoryReceiptReference, StoryStore, StoryTransitionActor,
+    ArchiveEvent, AvailableTransitions, NewPlan, NewStory, Plan, PlanPatch, PlanState, PlanView,
+    ProjectStoryView, Story, StoryCommand, StoryFilter, StoryListFilter, StoryListPage, StoryNote,
+    StoryPatch, StoryReceiptReference, StoryStore, StoryTransition, StoryTransitionActor,
 };
 #[cfg(test)]
 use serde::Deserialize;
@@ -140,6 +140,21 @@ pub trait StoryBackend: Send + Sync {
         actor: StoryTransitionActor,
     ) -> Result<Plan, String>;
     fn archive_history(&self, id: &str) -> Result<Vec<ArchiveEvent>, String>;
+    fn claim(&self, story_id: &str, session: &str, expected_revision: i64)
+    -> Result<Story, String>;
+    fn available_transitions(
+        &self,
+        story_id: &str,
+        expected_revision: i64,
+        actor: StoryTransitionActor,
+    ) -> Result<AvailableTransitions, String>;
+    fn transition_history(&self, story_id: &str) -> Result<Vec<StoryTransition>, String>;
+    fn transition_from_local_api(
+        &self,
+        story_id: &str,
+        expected_revision: i64,
+        command: StoryCommand,
+    ) -> Result<Story, String>;
     /// A transition by a managed session, or by a person when `actor_session` is `None`.
     fn transition_for_actor(
         &self,
@@ -429,6 +444,33 @@ impl StoryBackend for StoryStore {
     }
     fn archive_history(&self, id: &str) -> Result<Vec<ArchiveEvent>, String> {
         StoryStore::archive_history(self, id)
+    }
+    fn claim(
+        &self,
+        story_id: &str,
+        session: &str,
+        expected_revision: i64,
+    ) -> Result<Story, String> {
+        StoryStore::claim(self, story_id, session, expected_revision)
+    }
+    fn available_transitions(
+        &self,
+        story_id: &str,
+        expected_revision: i64,
+        actor: StoryTransitionActor,
+    ) -> Result<AvailableTransitions, String> {
+        StoryStore::available_transitions(self, story_id, expected_revision, actor)
+    }
+    fn transition_history(&self, story_id: &str) -> Result<Vec<StoryTransition>, String> {
+        StoryStore::transition_history(self, story_id)
+    }
+    fn transition_from_local_api(
+        &self,
+        story_id: &str,
+        expected_revision: i64,
+        command: StoryCommand,
+    ) -> Result<Story, String> {
+        StoryStore::transition_from_local_api(self, story_id, expected_revision, command)
     }
     fn transition_for_actor(
         &self,

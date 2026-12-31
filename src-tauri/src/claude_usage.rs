@@ -743,29 +743,7 @@ fn parse_jsonl_file_from_offset(
 // Credential reading (with macOS keychain → JSON fallback)
 // ---------------------------------------------------------------------------
 
-/// Read the Claude OAuth credentials (access token + plan info). On macOS, tries
-/// Read the selected Claude profile's Keychain entry first, then its
-/// `.credentials.json` file. On other platforms, read the file directly.
-/// Both the token and plan may be absent; callers decide how to react.
-#[cfg(test)]
-fn read_claude_credentials(
-    config_dir: Option<&str>,
-) -> Result<(Option<String>, Option<PlanInfo>), String> {
-    let home = dirs::home_dir().ok_or("Cannot determine home directory")?;
-    let raw_json = read_credential_json(config_dir, &home, |service| {
-        crate::plugin_credentials::cached_read(service)
-    });
-
-    let Some(json_str) = raw_json else {
-        return Ok((None, None));
-    };
-
-    parse_credentials_json(&json_str)
-}
-
-/// Parse the `claudeAiOauth` object out of raw credentials JSON into a token + `PlanInfo`.
-/// Pure function (no I/O) — split out of `read_claude_credentials` so it's unit-testable
-/// without touching the filesystem or macOS Keychain.
+/// Parse the `claudeAiOauth` object into a token and plan without credential-store I/O.
 #[cfg(test)]
 fn parse_credentials_json(json_str: &str) -> Result<(Option<String>, Option<PlanInfo>), String> {
     let parsed: serde_json::Value =
@@ -932,10 +910,10 @@ struct FetchError {
 
 /// Raw HTTP fetch — no caching, no retry.
 #[cfg(test)]
-async fn fetch_usage_from_api(token: &str) -> Result<UsageApiResponse, FetchError> {
+async fn fetch_usage_from_api(token: &str, url: &str) -> Result<UsageApiResponse, FetchError> {
     let client = reqwest::Client::new();
     let resp = client
-        .get("https://api.anthropic.com/api/oauth/usage")
+        .get(url)
         .header("Authorization", format!("Bearer {token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
         .send()
@@ -1278,7 +1256,7 @@ async fn profile_registry_usage(
     key: &crate::provider_quota::SubscriptionKey,
     profile: &CredentialProfile,
 ) -> Result<(UsageApiResponse, bool), String> {
-    use crate::provider_quota::{QuotaDetail, QuotaState};
+    use crate::provider_quota::QuotaDetail;
     hydrate_profile_once(profile);
     if registry.accepts_legacy_seed(key) {
         if let Some(cached) = API_CACHE.lock().get(profile) {
@@ -1318,8 +1296,8 @@ async fn profile_registry_usage(
             },
         );
     }
-    match view.state {
-        QuotaState::Backoff { until_ms } => {
+    match view.retry_at_ms {
+        Some(until_ms) => {
             RATE_LIMITED_UNTIL.lock().insert(
                 profile.clone(),
                 Instant::now() + Duration::from_millis(until_ms.saturating_sub(unix_now_ms())),
@@ -2280,7 +2258,7 @@ mod tests {
 
     async fn wait_for_usage_event(state: &crate::AppState, path: &Path) {
         // Production watches the canonical projects root, so event paths use it too.
-        let path = path.canonical_path().unwrap();
+        let path = path.canonicalize_verbatim().unwrap();
         // Setup only: the next assertion is about incremental parsing, not the
         // operating system's watcher delivery latency under machine load.
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -2395,7 +2373,7 @@ mod tests {
         SESSION_FILE_STATS.with(|stats| assert_eq!(stats.get(), 1));
         // Recorded in Windows CI 40150611058 and 40331854991: a project
         // directory Modify(Any) does not mean every transcript changed.
-        let canonical_project = project.canonical_path().unwrap();
+        let canonical_project = project.canonicalize_verbatim().unwrap();
         {
             let scan = state.claude_usage_scan.lock();
             scan.events.lock().record(
@@ -3173,41 +3151,33 @@ mod tests {
         assert!(parsed.meta.is_none());
     }
 
-    /// Call the real Anthropic usage API and verify the response deserializes.
-    /// Requires a valid OAuth token in the macOS keychain or ~/.claude/.credentials.json.
-    /// Skipped automatically if no token is available.
     #[tokio::test]
-    async fn live_usage_api_deserializes() {
-        let token = match read_claude_credentials(None) {
-            Ok((Some(t), _)) => t,
-            _ => {
-                eprintln!("Skipping live API test: no OAuth token available");
-                return;
+    async fn usage_api_deserializes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/oauth/usage", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
             }
-        };
-        match fetch_usage_from_api(&token).await {
-            Ok(data) => {
-                // At minimum the response should parse — print it for manual inspection
-                eprintln!("Live API response: {data:?}");
-            }
-            Err(e) if e.status == 429 => {
-                eprintln!("Skipping live API test: rate limited (429)");
-            }
-            Err(e) if e.status == 401 => {
-                // Token present but rejected (expired/rotated) — same outcome as
-                // "no token available", skip rather than fail the suite.
-                eprintln!("Skipping live API test: token rejected (401)");
-            }
-            Err(e) if e.status == 0 => {
-                eprintln!("Skipping live API test: network error ({})", e.message);
-            }
-            Err(e) => {
-                panic!(
-                    "Live API call failed: status={} msg={}",
-                    e.status, e.message
-                );
-            }
-        }
+            let body = r#"{"five_hour":{"utilization":42.0,"resets_at":null},"seven_day":{"utilization":17.0,"resets_at":null}}"#;
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_usage_from_api("test-only", &url),
+        )
+        .await
+        .expect("local usage response must finish");
+        let response = result.unwrap_or_else(|e| panic!("{}: {}", e.status, e.message));
+        assert_eq!(response.five_hour.unwrap().utilization, 42.0);
+        assert_eq!(response.seven_day.unwrap().utilization, 17.0);
+        server.await.unwrap();
     }
 }
 

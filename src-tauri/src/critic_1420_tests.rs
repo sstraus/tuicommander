@@ -97,9 +97,7 @@ fn not_managed_agent_detail_names_the_process_but_never_a_path() {
 fn executable_under_an_agent_named_directory_is_not_an_agent() {
     use std::process::Stdio;
     let scratch = tempfile::tempdir_in(tuic_test_support::test_temp_root()).unwrap();
-    let dir = scratch.path().join("pi");
-    std::fs::create_dir(&dir).unwrap();
-    let exe = tuic_test_support::install_identity_probe(&dir, "tool");
+    let exe = tuic_test_support::install_identity_probe(scratch.path(), "pi/tool");
     let mut child = tuic_ipc::process::background_command(&exe)
         .stdin(Stdio::piped())
         .spawn()

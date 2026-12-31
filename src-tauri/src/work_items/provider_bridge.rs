@@ -3,8 +3,20 @@ use super::{model::WorkItemRef, protocol::WorkItemAction};
 use crate::{AppState, state::AppEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
-use tokio::sync::oneshot;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{sync::oneshot, time::Instant};
+
+/// A client claims a request before its provider starts to work, so a longer silence means
+/// that no client has the provider or that its window is busy. How long a claim takes was
+/// not measured; `app_nap` records a gap of 2.561 s in a hidden window under load.
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+const NO_CLIENT: &str = "No work-item provider is available: no TUICommander window or browser is open. Nothing was read or changed.";
+const NO_ANSWER: &str = "Work-item provider unavailable or request failed";
+const UNCLAIMED: &str = "No open TUICommander window or browser with a work-item provider took this request within 5 seconds. Nothing was read or changed. Try once more; if it fails again, no provider is set up.";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(
@@ -71,21 +83,53 @@ pub(crate) async fn request(
     state: &Arc<AppState>,
     request: ProviderRequest,
 ) -> Result<Value, String> {
+    let clients = client_count(state);
+    if clients == 0 {
+        return Err(NO_CLIENT.into());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let deadline = Instant::now() + REPLY_TIMEOUT;
+    let mut value = offer(state, &id, &request, deadline).await?;
+    if matches!(request, ProviderRequest::ResolveUrl { .. }) {
+        // A client learns only from its provider whether a URL is its own. The same id goes
+        // to the other clients, and a client does not take an id that it could not answer.
+        for _ in 1..clients {
+            if !value.is_null() {
+                break;
+            }
+            value = match offer(state, &id, &request, deadline).await {
+                Err(error) if error == UNCLAIMED => break,
+                answer => answer?,
+            };
+        }
+    }
+    if value.is_null() {
+        return Err(NO_ANSWER.into());
+    }
+    Ok(value)
+}
+
+/// Offers `request` to every client and waits for the answer of the one that claims it.
+async fn offer(
+    state: &Arc<AppState>,
+    id: &str,
+    request: &ProviderRequest,
+    deadline: Instant,
+) -> Result<Value, String> {
     if state.work_item_requests.len() >= 64 {
         return Err("Work-item providers are busy".into());
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    let (sender, receiver) = oneshot::channel();
+    let (sender, mut receiver) = oneshot::channel();
     state.work_item_requests.insert(
-        id.clone(),
+        id.to_owned(),
         PendingProviderRequest {
             request: Some(request.clone()),
             sender,
         },
     );
-    let _guard = PendingGuard(state, id.clone());
+    let _guard = PendingGuard(state, id.to_owned());
     let event = AppEvent::WorkItemProviderRequest {
-        request_id: id.clone(),
+        request_id: id.to_owned(),
         request: request.clone(),
     };
     let _ = state.event_bus.send(event);
@@ -97,10 +141,39 @@ pub(crate) async fn request(
             serde_json::json!({"request_id":id,"request":request}),
         );
     }
-    tokio::time::timeout(std::time::Duration::from_secs(30), receiver).await
-        .map_err(|_| "Work-item provider timed out; a dispatched write may have completed, read before retrying".to_string())?
-        .map_err(|_| "Work-item provider disconnected".to_string())
-        .and_then(|value| if value.is_null() { Err("Work-item provider unavailable or request failed".into()) } else { Ok(value) })
+    let claim_by = deadline.min(Instant::now() + CLAIM_TIMEOUT);
+    let reply = match tokio::time::timeout_at(claim_by, &mut receiver).await {
+        Err(_) if withdraw_unclaimed(state, id) => return Err(UNCLAIMED.into()),
+        Err(_) => tokio::time::timeout_at(deadline, receiver).await,
+        reply => reply,
+    };
+    reply
+        .map_err(|_| {
+            if request.is_write() {
+                "Work-item provider timed out; a dispatched write may have completed, read before retrying"
+            } else {
+                "Work-item provider timed out"
+            }
+        })?
+        .map_err(|_| "Work-item provider disconnected".into())
+}
+
+/// The loaded desktop window and the open event streams; only these receive a request.
+fn client_count(state: &AppState) -> usize {
+    let streams = state.sse_client_count.load(Ordering::Relaxed);
+    #[cfg(feature = "desktop")]
+    if state.app_handle.read().is_some() && !state.webview_unloaded.load(Ordering::Acquire) {
+        return streams + 1;
+    }
+    streams
+}
+
+/// Atomic with a claim: no client can run a request that this withdrew.
+fn withdraw_unclaimed(state: &AppState, id: &str) -> bool {
+    state
+        .work_item_requests
+        .remove_if(id, |_, pending| pending.request.is_some())
+        .is_some()
 }
 
 pub(crate) fn execute(state: &AppState, input: BridgeInput) -> Result<Value, String> {

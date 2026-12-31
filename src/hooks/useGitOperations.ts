@@ -249,13 +249,18 @@ export function useGitOperations(deps: GitOperationsDeps) {
 		setStatusInfo: deps.setStatusInfo,
 	});
 
-	const { handleAddTerminalToWorkspace, handleBranchSelect, handleBranchSelectInner, resumeAgentTabsAfterUpdate } =
-		createBranchSelectionCoordinator({
-			repo: deps.repo,
-			pty: deps.pty,
-			setStatusInfo: deps.setStatusInfo,
-			getDefaultFontSize: deps.getDefaultFontSize,
-		});
+	const {
+		handleAddTerminalToWorkspace,
+		handleBranchSelect,
+		handleBranchSelectInner,
+		restoreTabsBesideLive,
+		resumeAgentTabsAfterUpdate,
+	} = createBranchSelectionCoordinator({
+		repo: deps.repo,
+		pty: deps.pty,
+		setStatusInfo: deps.setStatusInfo,
+		getDefaultFontSize: deps.getDefaultFontSize,
+	});
 
 	const handleRemoveRepo = async (repoPath: string) => {
 		const repoState = repositoriesStore.get(repoPath);
@@ -825,6 +830,7 @@ export function useGitOperations(deps: GitOperationsDeps) {
 		setBranchToRename,
 		refreshAllBranchStats: refreshAllBranchStatsAndLists,
 		handleBranchSelect,
+		restoreTabsBesideLive,
 		resumeAgentTabsAfterUpdate,
 		handleAddTerminalToWorkspace,
 		handleRemoveRepo,

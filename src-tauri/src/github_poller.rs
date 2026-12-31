@@ -117,11 +117,8 @@ const DEBOUNCE_WINDOW: Duration = Duration::from_secs(2);
 const RATE_BUDGET_LOW: u32 = 500;
 /// Proactive throttle: pause at MAX_INTERVAL when critically low on budget.
 const RATE_BUDGET_CRITICAL: u32 = 100;
-/// Repos with PR changes within this window are polled every tick.
-/// Repos idle longer are polled every IDLE_POLL_DIVISOR ticks.
+/// Repos with PR changes within this window are polled every tick, even without terminals.
 const ACTIVE_WINDOW: Duration = Duration::from_secs(15 * 60);
-/// Idle repos are included every Nth poll cycle.
-const IDLE_POLL_DIVISOR: u32 = 5;
 /// Cold repos (no active terminals) are included every Nth poll cycle (~10min at 60s base).
 const DORMANT_POLL_DIVISOR: u32 = 10;
 
@@ -450,8 +447,9 @@ fn path_hash(path: &str) -> u32 {
 }
 
 /// Select which repos to include in this poll cycle.
-/// Active repos (PR data changed within ACTIVE_WINDOW) are polled every tick.
-/// Idle repos are polled every IDLE_POLL_DIVISOR ticks.
+/// Hot repos (live terminals) and active repos (PR data changed within ACTIVE_WINDOW)
+/// are polled every tick: a PR closed outside TUIC must leave the sidebar within one
+/// interval, and the full batch is no larger than the one every startup already sends.
 /// Dormant repos (cold — no active terminals) are polled every DORMANT_POLL_DIVISOR
 /// ticks with per-path jitter so they don't all fire on the same cycle.
 /// Repos never seen yet are always included (ensures first fetch).
@@ -465,14 +463,14 @@ fn tiered_paths(
     all_paths
         .iter()
         .filter(|p| {
-            let is_hot = hot_paths.contains(p.as_str());
+            if hot_paths.contains(p.as_str()) {
+                return true;
+            }
             match last_changed.get(p.as_str()) {
                 None => true,
                 Some(t) => {
                     if now.duration_since(*t) < ACTIVE_WINDOW {
                         true
-                    } else if is_hot {
-                        cycle.is_multiple_of(IDLE_POLL_DIVISOR)
                     } else {
                         let offset = path_hash(p) % DORMANT_POLL_DIVISOR;
                         cycle % DORMANT_POLL_DIVISOR == offset
@@ -1652,30 +1650,6 @@ mod tests {
         );
         assert_eq!(included_cycles[0], offset);
         assert_eq!(included_cycles[1], offset + DORMANT_POLL_DIVISOR);
-    }
-
-    #[test]
-    fn hot_repo_uses_idle_divisor_not_dormant() {
-        let paths = vec!["/hot/repo".to_string()];
-        let mut last_changed = HashMap::new();
-        last_changed.insert(
-            "/hot/repo".to_string(),
-            Instant::now() - Duration::from_secs(3600),
-        );
-        let mut hot_paths = HashSet::new();
-        hot_paths.insert("/hot/repo".to_string());
-
-        let mut count = 0;
-        for cycle in 0..10 {
-            let batch = tiered_paths(&paths, &last_changed, cycle, &hot_paths);
-            if !batch.is_empty() {
-                count += 1;
-            }
-        }
-        assert_eq!(
-            count, 2,
-            "hot idle repo should appear every 5th cycle = 2 times in 10"
-        );
     }
 
     #[test]

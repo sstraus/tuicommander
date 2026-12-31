@@ -58,6 +58,7 @@ impl NativeContext {
             project,
             workspace,
             checks,
+            factory_merge_grant: None,
             bound: None,
             created_story_ids: None,
         })

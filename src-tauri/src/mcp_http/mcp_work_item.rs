@@ -155,12 +155,15 @@ async fn resolve(
 }
 
 /// Every provider-owned field stays inside one block, including IDs and labels.
-fn untrusted(value: impl serde::Serialize) -> Result<Value, String> {
+pub(super) fn untrusted(
+    value: impl serde::Serialize,
+    source: &'static str,
+) -> Result<Value, String> {
     let text = serde_json::to_string(&value).map_err(|_| INVALID_REPLY)?;
     // JSON escaping preserves the data while making forged closing tags inert.
     let text = text.replace('<', "\\u003c").replace('>', "\\u003e");
     Ok(
-        json!({"content": format!("<untrusted-content source=\"work item\">\n{text}\n</untrusted-content>")}),
+        json!({"content": format!("<untrusted-content source=\"{source}\">\n{text}\n</untrusted-content>")}),
     )
 }
 
@@ -206,7 +209,7 @@ async fn execute(
         if detail.item.reference != reference {
             return Err(INVALID_REPLY.into());
         }
-        return untrusted(detail);
+        return untrusted(detail, "work item");
     }
     if let Some(cursor) = input.cursor {
         let page: WorkItemCommentPage = decode(
@@ -220,7 +223,7 @@ async fn execute(
             )
             .await?,
         )?;
-        return untrusted(page);
+        return untrusted(page, "work item");
     }
     let detail: WorkItemDetail = decode(
         provider_bridge::request(
@@ -234,7 +237,7 @@ async fn execute(
     if detail.item.reference != reference {
         return Err(INVALID_REPLY.into());
     }
-    untrusted(detail)
+    untrusted(detail, "work item")
 }
 
 pub(super) async fn read(

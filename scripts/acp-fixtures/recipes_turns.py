@@ -13,6 +13,17 @@ def prompt_turn() -> list[Step]:
     return r.init() + r.new() + r.turn(1) + eof()
 
 
+@recipe(
+    "prompt-idle-then-running",
+    "The turn of `prompt-cancel` with one more idle, of earlier work, before its running and its answer. The agent "
+    "waits for the cancel, so the client reads the answer before the idle that ends the turn.",
+)
+def prompt_idle_then_running() -> list[Step]:
+    r = Recording("cancel")
+    prompt, *rest = r.turn(1)
+    return r.init() + r.new() + [prompt, rest[-1], *rest] + eof()
+
+
 @recipe("prompt-second-turn", "Two turns in sequence (recording `second-turn`), each ended by its own idle.")
 def prompt_second_turn() -> list[Step]:
     r = Recording("second-turn")

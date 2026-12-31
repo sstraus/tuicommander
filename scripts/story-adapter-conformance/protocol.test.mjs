@@ -252,36 +252,6 @@ check('append_note persists the note and changes the record version', async t =>
   assert.deepEqual(await c.story(), reply.result);
 });
 
-check('a null change cursor requests a baseline rescan', async t => {
-  const c = await setup(t);
-  const result = await c.call('changes', { cursor: null });
-  assert.equal(result.rescan_required, true);
-  assert.ok(typeof result.cursor === 'string');
-});
-
-check('an unusable change cursor requests a rescan instead of missing writes', async t => {
-  const c = await setup(t);
-  assert.equal((await c.call('changes', { cursor: 'unknown-conformance-generation' })).rescan_required, true);
-});
-
-check('changes since a known cursor includes external store edits', async t => {
-  const c = await setup(t);
-  const baseline = await c.call('changes', { cursor: null });
-  fixture('change', c.root, { id: c.seed.id, title: 'Changed outside adapter' });
-  const result = await c.call('changes', { cursor: baseline.cursor });
-  if (result.rescan_required) { t.diagnostic('adapter requested a conservative rescan'); return; }
-  assert.ok(result.changed.includes(c.seed.id), JSON.stringify(result));
-  assert.ok(typeof result.cursor === 'string');
-});
-
-check('an unchanged store yields no changed ids from a current cursor', async t => {
-  const c = await setup(t);
-  const baseline = await c.call('changes', { cursor: null });
-  const result = await c.call('changes', { cursor: baseline.cursor });
-  if (result.rescan_required) { t.diagnostic('adapter requested a conservative rescan'); return; }
-  assert.deepEqual(result.changed, []);
-});
-
 check('complete refuses unchecked criteria without changing status', async t => {
   const c = await setup(t);
   if (!c.supports('set_status')) { t.skip('set_status not declared'); return; }

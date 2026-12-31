@@ -1,3 +1,5 @@
+import type { SessionActivity } from "../types/phone.gen";
+
 /** Visual priority shared by desktop terminal dots and mobile session badges. */
 export type TerminalVisualState =
 	| "error"
@@ -11,15 +13,7 @@ export type TerminalVisualState =
 
 /** The backend's one activity value per session (Rust `SessionActivity`,
  * #3281-3a0d). Every screen renders it; none derives it from the raw atoms. */
-export type SessionActivity =
-	| "error"
-	| "question"
-	| "stalled"
-	| "busy"
-	| "background"
-	| "completed"
-	| "idle"
-	| "unknown";
+export type { SessionActivity };
 
 const SESSION_ACTIVITIES: ReadonlySet<string> = new Set<SessionActivity>([
 	"error",

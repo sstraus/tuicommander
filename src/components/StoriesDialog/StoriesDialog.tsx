@@ -25,22 +25,26 @@ import { uiStore } from "../../stores/ui";
 import { workflowsUi } from "../../stores/workflowsUi";
 import { HttpRpcError, isTauri } from "../../transport";
 import type { PlanState, StoryStatus, StoryType, StoryVisibility } from "../../types/stories.gen";
+import { writeClipboard } from "../../utils/clipboard";
 import { hasErrorCode } from "../../utils/errorCode";
 import { openFileAction } from "../../utils/filePreview";
 import { handleOpenUrl } from "../../utils/openUrl";
 import d from "../shared/dialog.module.css";
+import { PanelToolbar } from "../shared/PanelToolbar";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { Input } from "../ui/Input";
 import { IconClose, PanelWindowControls } from "../ui/PanelWindowControls";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { Select } from "../ui/Select";
 import { SplitResizer } from "../ui/SplitResizer";
+import { type BadgeVariant, StatusBadge } from "../ui/StatusBadge";
 import { Textarea } from "../ui/Textarea";
 import { type EditablePlan, PlanEditForm, type PlanEditPatch } from "./PlanEditForm";
 import s from "./StoriesDialog.module.css";
 import { StoryDelivery } from "./StoryDelivery";
 import { type EditableStory, StoryEditForm, type StoryEditPatch, type StoryEdits } from "./StoryEditForm";
-import { StoryMetadata } from "./StoryMetadata";
+import { StoryMetadata, type StoryWorker } from "./StoryMetadata";
 import { StoryNotes } from "./StoryNotes";
 
 interface Plan extends EditablePlan {
@@ -61,6 +65,7 @@ interface Story extends EditableStory {
 	checked: boolean[];
 	status: StoryStatus;
 	claimSession: string | null;
+	workers?: StoryWorker[];
 	abandoned: boolean;
 	/** Done in its external backend without a TUIC integration receipt. */
 	completedOutside?: boolean;
@@ -151,6 +156,17 @@ const statusLabel = (status: StoryStatus): string => {
 	}
 };
 
+const STATUS_VARIANT: Partial<Record<StoryStatus, BadgeVariant>> = {
+	ready: "info",
+	in_progress: "warning",
+	review: "warning",
+	blocked: "error",
+	done: "success",
+};
+
+/** Native stories are keyed by a UUID, which says nothing to a reader; other sources have a short readable id. */
+const readableId = (id: string): string | undefined => (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-/i.test(id) ? undefined : id);
+
 function PhaseSelector(props: {
 	story: Story;
 	choices: PhaseChoices | undefined;
@@ -227,6 +243,7 @@ export interface StoriesDialogProps {
 }
 
 export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const ownerArgs = props.connectionId === undefined ? ([] as const) : ([props.connectionId] as const);
 	const mode = () => props.mode ?? "inline";
 	const [plans, setPlans] = createSignal<Plan[]>([]);
@@ -413,10 +430,13 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 		backendButton?.focus();
 	};
 	if (mode() === "inline")
-		registerModal(() => {
-			if (backendDetails()) closeBackendDetails();
-			else props.onClose();
-		});
+		registerModal(
+			() => {
+				if (backendDetails()) closeBackendDetails();
+				else props.onClose();
+			},
+			() => modalRoot,
+		);
 	const [capabilitiesReady, setCapabilitiesReady] = createSignal(false);
 	// What the project's story backend supports; an external adapter declares fewer operations.
 	const [operations, setOperations] = createSignal<Record<string, boolean | StoryEdits>>({});
@@ -449,8 +469,9 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 	const openPlanSource = (source: string) => {
 		if (/^https?:\/\//i.test(source)) handleOpenUrl(source);
 		else {
-			openFileAction(source, props.project);
+			const project = props.project;
 			props.onClose();
+			openFileAction(source, project);
 		}
 	};
 	const fail = (cause: unknown): void => {
@@ -1002,12 +1023,50 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 		),
 	);
 
+	const archivedStoriesToggle = () => (
+		<label class={s.archiveToggle}>
+			<input
+				type="checkbox"
+				checked={archivedStories()}
+				disabled={busy()}
+				onChange={(event) => {
+					setArchivedStories(event.currentTarget.checked);
+					void refresh(planId(), null);
+				}}
+			/>
+			{t("stories.archive.stories", "Archived stories")}
+		</label>
+	);
+	const archivedPlansToggle = () => (
+		<label class={s.planFooter}>
+			<input
+				type="checkbox"
+				checked={archivedPlans()}
+				disabled={busy()}
+				onChange={(event) => {
+					setArchivedPlans(event.currentTarget.checked);
+					setNewPlan(false);
+					void refresh(planId() === ALL_PLANS ? ALL_PLANS : null, null);
+				}}
+			/>
+			{t("stories.archive.plans", "Archived plans")}
+		</label>
+	);
+	const copyStoryId = async (id: string) => {
+		try {
+			await writeClipboard(id);
+		} catch (cause) {
+			setError(String(cause));
+		}
+	};
+
 	return (
 		<div
 			class={mode() === "detached" ? s.detachedHost : d.overlay}
 			onClick={() => mode() === "inline" && props.onClose()}
 		>
 			<div
+				ref={modalRoot}
 				class={s.dialog}
 				data-mobile={props.mobile === true}
 				classList={{ [s.detached]: mode() === "detached" }}
@@ -1066,7 +1125,8 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 										onClick={() => setBackendDetails(!backendDetails())}
 									>
 										<i class={s.backendDot} aria-hidden="true" />
-										{status().label} · {status().availability}
+										{status().label}
+										{props.mobile && status().availability === "available" ? "" : ` · ${status().availability}`}
 									</Button>
 									<Show when={backendDetails()}>
 										<section
@@ -1079,11 +1139,13 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 													{status().label} · {status().provenance} · {status().availability}
 												</p>
 												<p>{status().reason}</p>
-												<p>
-													{status().backend} {status().version}
-												</p>
-												<p>{status().installation}</p>
-												<p>{status().generation}</p>
+												<Show when={status().backend !== "native"}>
+													<p>
+														{status().backend} {status().version}
+													</p>
+													<p>{status().installation}</p>
+													<p>{status().generation}</p>
+												</Show>
 												<Show when={status().error}>
 													<p>{status().error}</p>
 												</Show>
@@ -1109,7 +1171,13 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 													</Button>
 												</Show>
 											</div>
-											<Show when={status().availability === "approval_required" && status().installation}>
+											<Show
+												when={
+													(status().availability === "approval_required" || status().backend === "native") &&
+													status().installation &&
+													status().generation
+												}
+											>
 												<p>
 													{t(
 														"stories.backend.approvalHint",
@@ -1335,10 +1403,12 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 					</section>
 				</Show>
 				<Show when={!editingPlan() && !newStory() && !readFailed()}>
-					<div class={s.storiesBar}>
-						<h3>{t("stories.stories", "Stories")}</h3>
-						<span class={s.count}>{listedStories().length}</span>
-						<span class={s.spacer} />
+					<div class={s.storiesBar} data-story-selected={!!selectedStory()}>
+						<Show when={!props.mobile}>
+							<h3>{t("stories.stories", "Stories")}</h3>
+							<span class={s.count}>{listedStories().length}</span>
+							<span class={s.spacer} />
+						</Show>
 						<Select
 							aria-label={t("stories.filter.status", "Status")}
 							value={storiesUi.visibility()}
@@ -1364,19 +1434,10 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 							<option value="untyped">{storyTypeLabel(undefined)}</option>
 							<For each={STORY_TYPES}>{(kind) => <option value={kind}>{storyTypeLabel(kind)}</option>}</For>
 						</Select>
-						<label class={s.archiveToggle}>
-							<input
-								type="checkbox"
-								checked={archivedStories()}
-								disabled={busy()}
-								onChange={(event) => {
-									setArchivedStories(event.currentTarget.checked);
-									void refresh(planId(), null);
-								}}
-							/>
-							{t("stories.archive.stories", "Archived stories")}
-						</label>
-						<span class={s.separator} />
+						<Show when={!props.mobile}>
+							{archivedStoriesToggle()}
+							<span class={s.separator} />
+						</Show>
 						<SegmentedControl
 							aria-label={t("stories.view.label", "Story view")}
 							value={storiesUi.view()}
@@ -1394,7 +1455,22 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 					>
 						<aside class={s.planColumn} aria-label={t("stories.plans", "Plans")}>
 							<div class={s.columnHeader}>
-								<h3>{t("stories.plans", "Plans")}</h3>
+								<Show when={props.mobile} fallback={<h3>{t("stories.plans", "Plans")}</h3>}>
+									<Select
+										aria-label={t("stories.plans", "Plans")}
+										value={planId() ?? ""}
+										onChange={(event) => void refresh(event.currentTarget.value, null)}
+									>
+										<Show when={!planId()}>
+											<option value="">{t("stories.selectPlan", "Select or create a plan.")}</option>
+										</Show>
+										<option value={ALL_PLANS}>{t("stories.allPlans", "All plans")}</option>
+										<For each={plans()}>{(plan) => <option value={plan.id}>{plan.title}</option>}</For>
+									</Select>
+									<span class={s.count} title={t("stories.stories", "Stories")}>
+										{listedStories().length}
+									</span>
+								</Show>
 								<Button
 									shape="icon"
 									variant="ghost"
@@ -1442,8 +1518,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 											</button>
 										)}
 									</For>
-									<details>
-										<summary>{t("stories.addFromPath", "Add from path or link")}</summary>
+									<Disclosure summary={t("stories.addFromPath", "Add from path or link")}>
 										<form class={s.manualForm} onSubmit={(event) => void createPlan(event)}>
 											<label>
 												{t("stories.planSource", "Plan document or link")}
@@ -1468,49 +1543,39 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 												{t("stories.createPlan", "Create plan")}
 											</Button>
 										</form>
-									</details>
+									</Disclosure>
 								</div>
 							</Show>
 							<Show when={!loading() && plans().length === 0}>
 								<p class={s.empty}>{t("stories.emptyPlans", "Create a plan to begin.")}</p>
 							</Show>
-							<nav class={s.items}>
-								<button
-									data-control-layout="row"
-									type="button"
-									class={s.item}
-									aria-current={planId() === ALL_PLANS ? "true" : undefined}
-									onClick={() => void refresh(ALL_PLANS, null)}
-								>
-									{t("stories.allPlans", "All plans")}
-								</button>
-								<For each={plans()}>
-									{(plan) => (
-										<button
-											data-control-layout="row"
-											type="button"
-											class={s.item}
-											aria-current={planId() === plan.id ? "true" : undefined}
-											onClick={() => void refresh(plan.id, null)}
-										>
-											{plan.title}
-										</button>
-									)}
-								</For>
-							</nav>
-							<label class={s.planFooter}>
-								<input
-									type="checkbox"
-									checked={archivedPlans()}
-									disabled={busy()}
-									onChange={(event) => {
-										setArchivedPlans(event.currentTarget.checked);
-										setNewPlan(false);
-										void refresh(planId() === ALL_PLANS ? ALL_PLANS : null, null);
-									}}
-								/>
-								{t("stories.archive.plans", "Archived plans")}
-							</label>
+							<Show when={!props.mobile}>
+								<nav class={s.items}>
+									<button
+										data-control-layout="row"
+										type="button"
+										class={s.item}
+										aria-current={planId() === ALL_PLANS ? "true" : undefined}
+										onClick={() => void refresh(ALL_PLANS, null)}
+									>
+										{t("stories.allPlans", "All plans")}
+									</button>
+									<For each={plans()}>
+										{(plan) => (
+											<button
+												data-control-layout="row"
+												type="button"
+												class={s.item}
+												aria-current={planId() === plan.id ? "true" : undefined}
+												onClick={() => void refresh(plan.id, null)}
+											>
+												{plan.title}
+											</button>
+										)}
+									</For>
+								</nav>
+							</Show>
+							<Show when={!props.mobile}>{archivedPlansToggle()}</Show>
 						</aside>
 						<section class={s.storyColumn} aria-label={t("stories.stories", "Stories")}>
 							<Show
@@ -1557,20 +1622,13 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 															<span>{story.title}</span>
 															<small>{planTitleFor(story)}</small>
 															<small>
-																{statusLabel(story.status)}
+																{storyTypeLabel(story.storyType)}
 																{story.completedOutside
 																	? ` · ${t("stories.completedOutside", "completed outside TUIC")}`
-																	: ""}{" "}
-																· {storyTypeLabel(story.storyType)}
+																	: ""}
 															</small>
 														</button>
-														<PhaseSelector
-															story={story}
-															choices={phaseChoices().get(story.id)}
-															disabled={busy() || loading() || !!editing() || !can("transitions")}
-															label={t("stories.phase.forStory", "Phase for {title}", { title: story.title })}
-															onMove={moveStory}
-														/>
+														<StatusBadge label={statusLabel(story.status)} variant={STATUS_VARIANT[story.status]} />
 													</div>
 												)}
 											</For>
@@ -1619,7 +1677,9 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 																					setStoryId(id);
 																				}}
 																			>
-																				<small class={s.boardCardId}>{story().id}</small>
+																				<Show when={readableId(story().id)}>
+																					{(id) => <small class={s.boardCardId}>{id()}</small>}
+																				</Show>
 																				<span>{story().title}</span>
 																				<small>{planTitleFor(story())}</small>
 																				<small>
@@ -1637,6 +1697,12 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 										</For>
 									</div>
 								</Show>
+							</Show>
+							<Show when={props.mobile}>
+								<div class={s.mobileArchive}>
+									{archivedStoriesToggle()}
+									{archivedPlansToggle()}
+								</div>
 							</Show>
 						</section>
 						<SplitResizer
@@ -1739,7 +1805,7 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 										<div class={s.detailHeader}>
 											<div>
 												<span class={s.eyebrow}>
-													{t("stories.story", "Story")} {story().id} · P{story().priority} ·{" "}
+													{t("stories.story", "Story")} {readableId(story().id)} · P{story().priority} ·{" "}
 													{storyTypeLabel(story().storyType)}
 												</span>
 												<h3>{story().title}</h3>
@@ -1755,7 +1821,6 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 													}
 												>
 													<Button
-														variant="primary"
 														type="button"
 														disabled={busy() || !canEditStory()}
 														onClick={() => {
@@ -1775,6 +1840,17 @@ export const StoriesDialog: Component<StoriesDialogProps> = (props) => {
 														onMove={moveStory}
 													/>
 												</Show>
+												<PanelToolbar
+													menuLabel={t("sidebar.moreActions", "More actions")}
+													actions={[]}
+													menu={[
+														{
+															id: "copy-id",
+															label: t("stories.copyId", "Copy story ID"),
+															onSelect: () => void copyStoryId(story().id),
+														},
+													]}
+												/>
 											</div>
 										</div>
 										<Show when={editing()} keyed>

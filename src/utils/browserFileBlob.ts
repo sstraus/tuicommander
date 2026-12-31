@@ -1,3 +1,4 @@
+import { clientPlatform } from "../transport/clientPlatform";
 import { getRemoteBaseUrl, withRemoteToken } from "../transportRuntime";
 
 /** Read bounded binary pages from the owning host without decoding them as text. */
@@ -7,7 +8,7 @@ export async function readBrowserFileBlob(
 	connectionId: string | undefined,
 	options: { maxBytes: number; expectedSize?: number; type?: string; signal?: AbortSignal },
 ): Promise<Blob> {
-	const origin = connectionId ? getRemoteBaseUrl(connectionId) : window.location.origin;
+	const origin = connectionId ? getRemoteBaseUrl(connectionId) : clientPlatform().baseUrl();
 	if (!origin) throw new Error("Connection unavailable");
 	const url = new URL("/fs/read", origin);
 	url.searchParams.set("repoPath", root);

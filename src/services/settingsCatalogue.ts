@@ -28,11 +28,54 @@ export function clampToSchema(id: SettingId, value: number): number {
 	const { minimum = Number.NEGATIVE_INFINITY, maximum = Number.POSITIVE_INFINITY } = settingDescriptor(id).schema;
 	return Math.max(minimum, Math.min(maximum, value));
 }
+/** Settings whose texts are better than the generated label and description. */
+const SETTING_TEXTS: Partial<Record<SettingId, { label: () => string; help: () => string }>> = {
+	"app.close_behavior": {
+		label: () => t("settings.catalogue.app.close_behavior.label", "When closing the main window"),
+		help: () =>
+			t(
+				"settings.catalogue.app.close_behavior.help",
+				"Ask, hide the main window, or quit. Explicit Quit still uses quit confirmation.",
+			),
+	},
+	"app.background.tray_icon": {
+		label: () => t("settings.catalogue.app.background.tray_icon.label", "Tray and menu-bar icon"),
+		help: () =>
+			t(
+				"settings.catalogue.app.background.tray_icon.help",
+				"Always, only in background, or never. Without a tray, closing minimizes the window.",
+			),
+	},
+	"agents.hibernate_idle_minutes": {
+		label: () => t("settings.catalogue.agents.hibernate_idle_minutes.label", "Hibernate idle agents after"),
+		help: () =>
+			t(
+				"settings.catalogue.agents.hibernate_idle_minutes.help",
+				"Minutes of awake idle time; zero disables automatic hibernation.",
+			),
+	},
+	"agents.hibernate_scope": {
+		label: () => t("settings.catalogue.agents.hibernate_scope.label", "Hibernate scope"),
+		help: () =>
+			t(
+				"settings.catalogue.agents.hibernate_scope.help",
+				"Only in background or always; watched and working agents remain live.",
+			),
+	},
+	"agents.abandoned_shell_hours": {
+		label: () => t("settings.catalogue.agents.abandoned_shell_hours.label", "Close abandoned shells after (hours)"),
+		help: () =>
+			t(
+				"settings.catalogue.agents.abandoned_shell_hours.help",
+				"Zero disables automatic closure. A fresh process inventory must confirm an idle shell with no children.",
+			),
+	},
+};
 export function settingLabel(id: SettingId | undefined, fallback: string): string {
-	return id ? t(settingDescriptor(id).labelKey, fallback) : fallback;
+	return id ? (SETTING_TEXTS[id]?.label() ?? t(settingDescriptor(id).labelKey, fallback)) : fallback;
 }
 export function settingHint(id: SettingId | undefined, fallback: string | undefined): string | undefined {
-	return id && fallback ? t(settingDescriptor(id).helpKey, fallback) : fallback;
+	return id && fallback ? (SETTING_TEXTS[id]?.help() ?? t(settingDescriptor(id).helpKey, fallback)) : fallback;
 }
 
 /** Preserve human option labels, but take the admissible values from the owner schema. */

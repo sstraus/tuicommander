@@ -7,12 +7,6 @@ use crate::workflows::correction::CorrectionArtifact;
 use rusqlite::{Connection, OptionalExtension};
 
 fn retained(conn: &Connection, run: &str) -> Result<Option<(TriggerIntent, bool)>, String> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='neutral_trigger_intents')",
-        [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if !exists {
-        return Ok(None);
-    }
     conn.query_row(
         "SELECT i.document, r.active_run=i.run_id AND r.pending_receipt IS NULL
         FROM neutral_trigger_intents i JOIN neutral_trigger_resources r

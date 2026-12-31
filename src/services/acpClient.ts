@@ -1,3 +1,4 @@
+import type { AcpChatAgent } from "../agents";
 import type { AcpAnswerSource } from "../types/acp";
 /**
  * Everything the panel does to an ACP connection, in one place.
@@ -17,6 +18,7 @@ import { acpStore } from "../stores/acp";
 import { acpTranscript } from "../stores/acpTranscript";
 import { appLogger } from "../stores/appLogger";
 import type {
+	AcpCompactReceipt,
 	AcpConnectionId,
 	AcpConnectionSettlement,
 	AcpConnectionSnapshot,
@@ -29,12 +31,14 @@ import type {
 	AcpSessionId,
 	AcpStreamFrame,
 	AcpSuggestedReply,
-	EgoCompactResponse,
 } from "../types/acp";
 import { randomUuid } from "../utils/randomId";
 import { type AcpStreamHandle, type AcpStreamOpener, openAcpStream } from "./acpStream";
 
 export interface ChatLaunch {
+	agent?: AcpChatAgent;
+	args?: string[];
+	env?: Record<string, string>;
 	masterPrompt: string;
 	executable: string;
 	profile: string;
@@ -42,6 +46,9 @@ export interface ChatLaunch {
 	peerId: string;
 }
 export interface ChatOpenRequest {
+	agent?: AcpChatAgent;
+	args?: string[];
+	env?: Record<string, string>;
 	sessionId?: string;
 	executable?: string;
 	profile?: string;
@@ -606,7 +613,7 @@ export function createAcpClient(open: AcpStreamOpener = openAcpStream) {
 		},
 
 		async compact(connectionId: AcpConnectionId, sessionId: AcpSessionId) {
-			return invoke<EgoCompactResponse>("acp_session_compact", { connectionId, sessionId, requestId: randomUuid() });
+			return invoke<AcpCompactReceipt>("acp_session_compact", { connectionId, sessionId, requestId: randomUuid() });
 		},
 	};
 }

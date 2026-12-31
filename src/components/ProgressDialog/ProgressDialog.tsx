@@ -9,7 +9,7 @@ import { Button } from "../ui/Button";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { Select } from "../ui/Select";
 import { Switch } from "../ui/Switch";
-import { DiscussionAsk } from "./DiscussionAsk";
+import { DiscussionAsk, type DiscussionSession } from "./DiscussionAsk";
 import { DiscussionThread } from "./DiscussionThread";
 import { KindIcon } from "./KindIcon";
 import s from "./ProgressDialog.module.css";
@@ -24,6 +24,8 @@ export interface ProgressDialogProps {
 	 * would create — so it drops the overlay and keeps the list.
 	 */
 	embedded?: boolean;
+	/** Live session facts from the host shell; desktop uses its terminal store. */
+	sessions?: readonly DiscussionSession[];
 	/** Populated journal projects supplied by the mobile backend. */
 	projects?: string[];
 	projectsError?: string;
@@ -34,7 +36,12 @@ export interface ProgressDialogProps {
  * where the last visit ended, and on-demand older pages.
  */
 export const ProgressDialog: Component<ProgressDialogProps> = (props) => {
-	if (!props.embedded) registerModal(() => void progressStore.close());
+	let modalRoot: HTMLDivElement | undefined;
+	if (!props.embedded)
+		registerModal(
+			() => void progressStore.close(),
+			() => modalRoot,
+		);
 	createEffect(() => {
 		if (!props.embedded || !props.projects?.length) return;
 		if (!props.projects.includes(progressStore.requestedProject() ?? "")) progressStore.open(props.projects[0], null);
@@ -119,7 +126,8 @@ export const ProgressDialog: Component<ProgressDialogProps> = (props) => {
 
 	const body = (
 		<div
-			class={`${s.dialog}${isFlow() ? ` ${s.wide}` : ""}${props.embedded ? ` ${s.embedded}` : ""}`}
+			ref={modalRoot}
+			class={`${s.dialog}${props.embedded ? ` ${s.embedded}` : ""}`}
 			role={props.embedded ? "region" : "dialog"}
 			aria-label="Progress"
 			onClick={(e) => e.stopPropagation()}
@@ -295,15 +303,17 @@ export const ProgressDialog: Component<ProgressDialogProps> = (props) => {
 			</Show>
 
 			<Show when={isFlow()}>
+				<Show when={flowState()?.error}>
+					<p class={s.error}>{flowState()?.error}</p>
+				</Show>
+				<For each={flowState()?.data?.warnings}>{(warning) => <p class={s.error}>{warning}</p>}</For>
 				<Show
 					when={(flowState()?.data?.participants.length ?? 0) > 0}
 					fallback={
 						<p class={s.empty}>
-							{flowState()?.error
-								? flowState()?.error
-								: flowState()?.loading
-									? "Loading…"
-									: "No hand-offs recorded yet. Spawning an agent or sending it a message draws the first arrow."}
+							{flowState()?.loading
+								? "Loading…"
+								: "No hand-offs recorded yet. Spawning an agent or sending it a message draws the first arrow."}
 						</p>
 					}
 				>
@@ -322,7 +332,12 @@ export const ProgressDialog: Component<ProgressDialogProps> = (props) => {
 			</Show>
 
 			<Show when={!allProjects() && !isFlow() && progressStore.selectedPtyId()}>
-				{(ptyId) => <DiscussionAsk sessionId={ptyId()} />}
+				{(ptyId) => (
+					<DiscussionAsk
+						sessionId={ptyId()}
+						sessions={props.sessions ?? Object.values(terminalsStore.state.terminals)}
+					/>
+				)}
 			</Show>
 
 			<div class={s.list} hidden={isFlow() || allProjects()}>
@@ -541,7 +556,7 @@ export const ProgressDialog: Component<ProgressDialogProps> = (props) => {
 	return (
 		<Show when={!props.embedded} fallback={body}>
 			{/* Clicking the backdrop dismisses; the dialog itself stops the event. */}
-			<div class={d.overlay} onClick={() => void progressStore.close()}>
+			<div class={d.overlayTop} onClick={() => void progressStore.close()}>
 				{body}
 			</div>
 		</Show>

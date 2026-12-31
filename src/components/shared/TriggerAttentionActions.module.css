@@ -14,8 +14,47 @@
   color: var(--fg-muted);
 }
 
-.buttons {
-  display: flex;
-  gap: 6px;
-  flex-shrink: 0;
+/* The row reads --dismiss-shown (0 or 1) to make room, so its size never changes.
+   The production build drops rules with `:is(:hover, …)`: keep the two selectors apart. */
+@media (hover: hover) {
+  [data-dismiss-row]:hover { --dismiss-shown: 1; }
 }
+[data-dismiss-row]:has(:focus-visible) { --dismiss-shown: 1; }
+
+.dismiss {
+  position: absolute;
+  top: var(--dismiss-top);
+  right: var(--dismiss-right);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: 14px;
+  color: var(--fg-muted);
+}
+
+.mark {
+  display: flex;
+  opacity: calc(1 - var(--dismiss-shown, 0));
+}
+
+/* Transparent, not hidden: the keyboard reaches it, and a tap on the mark works without a pointer. */
+.word {
+  position: absolute;
+  right: 0;
+  opacity: var(--dismiss-shown, 0);
+}
+
+/* Without a pointer only the mark takes the tap: the text beside it opens the item. */
+@media (hover: none) {
+  .word { clip-path: inset(0 0 0 calc((100% - 28px) * (1 - var(--dismiss-shown, 0)))); }
+}
+
+/* A finger needs 44px at every screen width; the mark lines up with the end of the row.
+   The area reaches into the space above and below, so a row with the mark alone stays low. */
+.touch {
+  --control-icon-height: 44px;
+  flex: none;
+  margin: -4px -12px -4px 0;
+  color: var(--fg-muted);
+}
+.touch button { color: inherit; }

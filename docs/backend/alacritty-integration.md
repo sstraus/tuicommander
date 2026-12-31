@@ -43,6 +43,8 @@ review semantic changes separately from that reflow.
 | `src/term/cell.rs` | `CellExtra.zerowidth: ArrayVec<char, MAX_ZEROWIDTH_CHARS>` (was `Vec<char>`), `push_zerowidth` uses `try_push`, `clear_wide` assigns `ArrayVec::new()`; direct `arrayvec` dep | **Backport of upstream `ede2ac14`** (2026-08-26, master only — 0.26.0 predates it, so this is not yet available from crates.io). The unbounded `Vec` let a single cell absorb combining marks forever (`echo -en a; while true; do echo -en '\xcc\x81'; done`), a memory-exhaustion vector any PTY child can reach. Overflow now drops the character instead of allocating. Bound is 9, upstream's value — no glyph cluster we render needs more, and `zerowidth()` still hands out a `&[char]` so no caller changed. **This row exists to stop the next rebase silently reverting the fix:** delete it only once the version we pin actually contains `ede2ac14`. `arrayvec` was already in the lock via `vte`, so the dep costs no new crate. |
 | `src/term/mod.rs` | `push_keyboard_mode` trims `keyboard_mode_stack` (was `title_stack`) at `KEYBOARD_MODE_STACK_MAX_DEPTH` | **Backport of upstream `54214706`** (2026-10-16, master only; 0.26.0 predates it). TUIC sets `kitty_keyboard: true`, so a program pushing more than 4096 kitty modes grew the stack without a bound and, with an empty title stack, panicked on `remove(0)`. Pinned by `keyboard_mode_stack_overflow_trims_its_own_stack`. |
 | `src/grid/row.rs` | Safe `Row::new` using `iter::repeat_with(T::default).take(columns).collect()` | **Backport of upstream `d692748d`** (2026-08-31, master only; 0.26.0 predates it). Removes the unsafe initializer and its hidden nonzero-column requirement. A zero-column row is now empty. Keep this backport until the pinned upstream release includes it. |
+| `src/grid/mod.rs` | `scroll_up_with` shifts `display_offset` only in the branch that adds history, clamped to `history_size()` | **Backport of upstream `32edde84`** (2026-12-20, master only; 0.26.0 predates it). A scroll inside a region with fixed top lines pushed a scrolled-back viewport past the history, which crashed on the next read. Pinned by `scroll_region_keeps_display_offset_inside_history`. Keep until the pinned release includes it. |
+| `src/term/search.rs` | `skip_fullwidth` advances past a wide-character spacer only when the next cell is one | **Backport of upstream `407c3980`** (2026-12-20, master only). A wide character whose spacer was overwritten made the regex iterator skip the following cell. Pinned by `left_iter_over_replaced_spacer` and `right_iter_over_replaced_spacer`. Keep until the pinned release includes it. |
 | `src/grid/row.rs` | `grow` reserves exactly the requested additional columns; `shrink` returns allocation slack in both the retained row and its nonempty tail | Width changes no longer double row capacity or retain the previous wide allocation after shrinking. The cell values and reflow contract are unchanged. |
 | `src/grid/storage.rs` | `MAX_CACHE_SIZE = 32` (upstream: 1,000) | Bounds spare allocated rows while retaining batched allocation during scrollback growth. At 220 columns and 24 bytes per cell, the spare-cell budget falls from 5,280,000 to 168,960 bytes per grid, before allocator rounding. See the scrollback memory measurement below. |
 | `src/tty/unix.rs` | `ShellUser::from_env` calls `getpwuid_r` only when `USER`/`HOME`/`SHELL` is missing | Upstream resolves the passwd entry unconditionally on every PTY spawn. TUIC spawns many PTYs; the lookup is skipped when the environment already answers. |
@@ -79,6 +81,12 @@ We also patch the `vte` crate (0.15.0) to extend the `Handler` trait:
 | `fn osc7(&mut self, url: &str)` | Current working directory. Routes OSC `7;url` from `osc_dispatch`. |
 | `fn osc7770(&mut self, verb: &str, payload: &str)` | TUIC protocol. Routes OSC `7770;verb=payload` from `osc_dispatch`. |
 | `fn osc7501(&mut self, report: &str, terminator: &str)` | Program Status Protocol. Routes OSC `7501;<report>` (or `?`) with the query's own terminator. |
+
+It also carries one upstream fix that 0.15.0 predates:
+
+| File | Change | Why |
+|------|--------|-----|
+| `src/lib.rs` | `advance_partial_utf8` executes a C1 control instead of printing it | **Backport of upstream `80d98771`** (2026-11-28, master only). A C1 control whose two UTF-8 bytes arrived in separate PTY chunks was printed as a character. Pinned by `partial_utf8_c1_split` and `partial_utf8_c1_sandwich`. Keep until the pinned release includes it. |
 
 ## OSC 7770 — TUIC Protocol
 
@@ -367,3 +375,11 @@ History-anchored scrolling uses `TerminalGrid::screen_origin()` (`total_scrolled
 ### Soft-wrap extraction contract
 
 `TerminalGrid` uses the existing alacritty WRAPLINE flag for text and styled-log extraction. Wrapped rows retain their trailing cells, including a real space in the final column. Non-wrapped rows still trim unused terminal padding. No fork patch is needed: the grid already carries the required boundary. The log wire format exposes this flag as `wrapped` for mobile output.
+
+### Lifecycle writer admission
+
+The terminal grid preserves OSC 7770 `writer` frames as terminal events. The
+shared PTY/HTTP chunk receiver verifies their process instance before lifecycle
+mutation. OSC 133 command-block display remains independent of that admission.
+The canonical envelope and scoped legacy behavior are in
+[Agent state detection](agent-state-detection.md#identified-lifecycle-writer-envelope).

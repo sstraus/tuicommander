@@ -133,12 +133,9 @@ pub(in super::super) fn decode(document: &str, run: &NeutralRun) -> Result<Neutr
                     .get(activity)
                     .ok_or("pinned neutral activity absent")?
                     .clone();
-                let descriptor = run
-                    .closure
-                    .descriptors
-                    .iter()
-                    .find(|descriptor| descriptor.id == instance.descriptor)
-                    .ok_or("pinned neutral descriptor absent")?;
+                let descriptor = publication
+                    .pins
+                    .descriptor(&instance.descriptor, &run.closure.descriptors)?;
                 instance.config = descriptor.config.resolve(&instance.config, "config")?;
                 (descriptor.clone(), instance)
             }

@@ -4,6 +4,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { render } from "solid-js/web";
 import { type PrivateForm, SecretForm, type SecretSubmission } from "./components/SecretForm/SecretForm";
+import { VaultWindow } from "./components/SecretForm/VaultWindow";
+import type { VaultView } from "./types/vault";
 import "./global.css";
 
 const native = "__TAURI_INTERNALS__" in window && !(window as unknown as Record<string, unknown>).__TAURI_SHIM__;
@@ -14,6 +16,18 @@ if (!native) history.replaceState(null, "", `${window.location.pathname}#/secret
 export async function startSecretForm(root: HTMLElement): Promise<void> {
 	try {
 		const form: PrivateForm = native ? await invoke<PrivateForm>("secret_form_bootstrap") : await readForm();
+		if (native && form.vault) {
+			render(
+				() => (
+					<VaultWindow
+						startAdding={form.vault === "add"}
+						change={(change) => invoke<VaultView>("vault_change", { nonce: form.nonce, change })}
+					/>
+				),
+				root,
+			);
+			return;
+		}
 		render(
 			() => (
 				<SecretForm

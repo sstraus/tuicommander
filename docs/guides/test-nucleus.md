@@ -28,6 +28,7 @@ Each entry names a contract, the paths that hold its tests, and the evidence tha
 | Settings search finds every setting | `src/components/SettingsPanel/__tests__/settingsSearchIndex.test.ts` | 1 A catch (stale label) |
 | MCP tool input schemas | `src-tauri/src/mcp_http/mcp_input_contract_snapshot_tests.rs` | 1 A catch (duplicated description) |
 | MCP and launch instruction byte budgets | budget tests in `src-tauri/src/mcp_http`, `src-tauri/src/launch_instructions_tests.rs` | 2 A catches |
+| Shared client code loads without a page or a component, and transport types need no DOM. A store that reads `window` inside a function is not caught yet | `scripts/check-client-core.mjs` | Approved by Boss on 2026-12-30 with the React Native plan. The first run found 34 modules that did not load |
 | No mutating sort on shared arrays | `nativeApis.test.ts` was deleted on 2026-12-05 | 2 A catches before deletion; restoring it is an open decision |
 
 ### N2 Seams: producer/consumer contracts
@@ -42,6 +43,7 @@ contract, written before the code.
 | Backend data shape consumed by stores | `src/stores`, `src/services` with their Rust producers | #105: usage shape changed, consumer filtered the old shape; #21: stream gap ended ACP subscription |
 | Session restore and agent launch | `src-tauri/src/session_resume.rs`, `src-tauri/src/launch_instructions.rs`, `src-tauri/src/pty/injection*` | 2 CONTRACT_BREAK escapes. #138: restored Claude lost hook settings. #6: reconnect attached a second listener |
 | Config and settings save semantics | `src-tauri/src/config.rs`, `src-tauri/src/settings`, `src-tauri/src/db` | 2 CONTRACT_BREAK escapes. #127: an inactive engine replaced the chosen voice. #19: moving a control dropped its `data-setting-id` |
+| Phone contract: the TypeScript types are generated from Rust, and the shared client code replays messages recorded through the real HTTP route and WebSocket | `src-tauri/src/mcp_http/phone_contract_tests.rs`, `src/__tests__/phoneContract.test.ts` | Approved by Boss on 2026-12-30 with the React Native plan. Class of #105 (shape changed), #130 (parameter ignored) and #21 (stream gap) |
 | Persistence round-trip and retention | `src-tauri/src/db`, workflow run ledger | Irreversible (data loss) |
 
 ### N3 Irreversible: destructive operations and boundaries
@@ -51,6 +53,7 @@ contract, written before the code.
 | Worktree merge detection, delete, archive, retention | `src-tauri/crates/tuic-git`, `src-tauri/src/worktree*`, `src-tauri/src/archived_worktrees.rs` | A catch (commit lost in a merge); 7 detectable escapes. #58: squash and rebase merges never passed the delete checklist |
 | Path validation across platforms | `src-tauri/crates/tuic-core/src/path_spelling.rs` (`is_absolute_on_any_platform`) | Irreversible |
 | Outbound requests go through the provider gateway | `src-tauri/src/provider_gateway/bypass_tests.rs` | Repository rule |
+| A bot pushes and merges on GitHub without a question only inside the permission of the Owner | `src-tauri/src/workflows/run/bot_permission.rs`, `src-tauri/src/workflows/run/native_github/{approval,origin}.rs`, `src-tauri/src/workflows/run/bot_permission_tests.rs` | Irreversible (a merge on GitHub). Boss approved this one test on 2026-12-28: "unattended push and merge are refused outside their permission" (story 3761-7935). It includes the merge without an approval on GitHub |
 | Secrets and relay pairing failure paths | `src-tauri/src/secrets`, `src-tauri/src/relay_tunnel` | 4 of 4 relay escapes detectable. #86: pairing stored before the bundle was written. #88: cancelled attach leaked the connection |
 
 ### N4 External input: agent output parsing
@@ -63,6 +66,12 @@ contract, written before the code.
 the code under test (`TUIC_REGENERATE_ORACLES`). External drift in agent output is covered by
 new captures and the release smoke check, not by regenerated goldens.
 
+### N5 Mobile agent-layout text reflow
+
+| Contract | Paths | Evidence |
+|---|---|---|
+| Join wrapped agent prose; keep separate list items and code rows | `src/mobile/utils/logLine.ts` (`reflowDisplayLines`), `src/mobile/utils/logLine.reflow.test.ts` | Boss approved A14 on 2026-12-24: "Mobile text wrap: add one automated test of the reflow function to the test nucleus (it broke on 17 October with no test to notice)". Source: `~/Gits/personal/orchestrator/reports/_all/2026-12-24-open-asks.md`, item A14 |
+
 ## Outside the nucleus
 
 Not written by default. They are deleted when they break on an intended change, and reduced
@@ -72,8 +81,8 @@ by `test-janitor` area by area.
 |---|---|
 | `src/components`, `src/__tests__/components` (render and interaction) | C 33, D 7, A 3; 90.9k lines of churn, 84% followed code |
 | `src/hooks`, `src/__tests__/hooks` | C 11; 1.82 test/prod ratio |
-| `src/mobile` | A 0, C 8, D 2; 10 of 13 escapes need a real device |
-| `src-tauri/src/workflows` (except the run ledger) | A 0, C 5, D 3; 107k lines of churn, 95% followed code |
+| `src/mobile` (except N5 reflow) | A 0, C 8, D 2; 10 of 13 escapes need a real device |
+| `src-tauri/src/workflows` (except the run ledger and the bot permission of N3) | A 0, C 5, D 3; 107k lines of churn, 95% followed code |
 | `src-tauri/src/pty` (except N4 fixtures) | A 0, B 3, C 2; 112k lines of churn |
 | Source-text tests, mock echoes, story/critic/round-named files, `#[ignore]` and env-gated tests | Kill list of `test-janitor` |
 

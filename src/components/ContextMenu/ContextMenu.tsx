@@ -127,11 +127,18 @@ const MenuItem: Component<{
 				</Show>
 			}
 		>
-			<div ref={wrapRef} class={s.itemWrap} onMouseEnter={openSubmenu} onMouseLeave={() => setSubmenuOpen(false)}>
+			{/* The reason of a disabled item needs the CSS bubble: the desktop WebView shows no native title. */}
+			<div
+				ref={wrapRef}
+				class={s.itemWrap}
+				data-tooltip={props.item.disabled ? props.item.title : undefined}
+				onMouseEnter={openSubmenu}
+				onMouseLeave={() => setSubmenuOpen(false)}
+			>
 				<Button
 					variant="ghost"
 					class={cx(s.item, props.item.disabled && s.disabled)}
-					title={props.item.title}
+					title={props.item.disabled ? undefined : props.item.title}
 					aria-label={props.item.labelContent ? props.item.label : undefined}
 					onClick={() => {
 						if (props.item.disabled) return;

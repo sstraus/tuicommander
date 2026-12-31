@@ -14,7 +14,7 @@ struct Bound {
 
 impl Bound {
     fn project(&self) -> PathBuf {
-        tuic_ipc::paths::canonical_path(self.dir.path()).unwrap()
+        tuic_ipc::paths::canonicalize_verbatim(self.dir.path()).unwrap()
     }
 
     /// Rewrites the reference adapter's file, as a writer outside TUIC does.
@@ -29,12 +29,6 @@ impl Bound {
             .unwrap();
         edit(story);
         std::fs::write(&path, db.to_string()).unwrap();
-    }
-
-    fn adapter_story_count(&self) -> usize {
-        let path = self.project().join(".tuic-reference-stories.json");
-        let db: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        db["stories"].as_array().unwrap().len()
     }
 
     fn adapter_status(&self, id: &str) -> Value {
@@ -60,7 +54,7 @@ fn bind_reference(native_plan: Option<&str>) -> Bound {
         config.path().to_path_buf(),
     ));
     let dir = scratch();
-    let project = tuic_ipc::paths::canonical_path(dir.path()).unwrap();
+    let project = tuic_ipc::paths::canonicalize_verbatim(dir.path()).unwrap();
     if let Some(title) = native_plan {
         StoryStore::open()
             .unwrap()
@@ -356,70 +350,4 @@ fn a_claim_on_a_story_completed_outside_tuic_does_not_hold_the_session() {
         json!({"action": "claim", "story_id": second_id, "expected_revision": next["revision"]}),
     );
     assert!(claimed.is_ok(), "{claimed:?}");
-}
-
-fn proposal(title: &str) -> crate::stories::NewStory {
-    crate::stories::NewStory {
-        story_type: None,
-        plan_id: "default".into(),
-        title: title.into(),
-        criteria: vec!["Delivered".into()],
-        priority: 2,
-        origin: crate::stories::StoryOrigin::PlanStep {
-            step: "second".into(),
-        },
-        file_scope: vec!["second.txt".into()],
-    }
-}
-
-#[test]
-fn a_run_story_proposal_is_created_once_in_the_adapter_and_recorded_in_the_ledger() {
-    // RED: a_run_story_proposal_is_created_once_in_the_adapter_and_recorded_in_the_ledger —
-    // catches: a proposal on an external project written to the native store (the adapter
-    // never sees it), a retry after a lost response that creates a second adapter story, a
-    // reused key with another payload accepted, or the plan-step origin and file scope
-    // (which the protocol has no field for) lost on the next read.
-    let bound = bind_reference(None);
-    let project = bound.project();
-    let stories = crate::stories::story_backend_for(project.to_str().unwrap()).unwrap();
-    let first = stories
-        .create_story_once("run-1", "second", proposal("Dependent"))
-        .unwrap();
-    let again = stories
-        .create_story_once("run-1", "second", proposal("Dependent"))
-        .unwrap();
-    assert_eq!(first.id, again.id);
-    assert_eq!(
-        bound.adapter_story_count(),
-        1,
-        "the retry must not create a second adapter story"
-    );
-    assert_eq!(bound.adapter_status(&first.id), json!("pending"));
-    let read = stories.get_story(&first.id).unwrap();
-    assert_eq!(read.origin, proposal("x").origin);
-    assert_eq!(read.file_scope, vec!["second.txt".to_string()]);
-    assert_eq!(
-        stories
-            .existing_story_for_proposal("run-1", "second", &proposal("Dependent"))
-            .unwrap()
-            .map(|s| s.id),
-        Some(first.id.clone())
-    );
-    assert!(
-        stories
-            .existing_story_for_proposal("run-1", "other", &proposal("Dependent"))
-            .unwrap()
-            .is_none()
-    );
-    let reused = stories.create_story_once("run-1", "second", proposal("Changed"));
-    assert!(
-        reused.unwrap_err().contains("different payload"),
-        "reused key must be rejected"
-    );
-    assert_eq!(bound.adapter_story_count(), 1);
-    let native = StoryStore::open().unwrap();
-    assert!(
-        native.get_story(&first.id).is_err(),
-        "the proposal must not exist in the native store"
-    );
 }

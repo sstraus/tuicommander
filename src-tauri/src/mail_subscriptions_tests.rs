@@ -135,6 +135,31 @@ fn workflow_accept_and_wake_duplicate_and_replacement_do_not_wake() {
     assert_eq!(batch["messages"][1]["content"], "stale question");
 }
 
+// Catches: a completion lost when the first attempt commits the journal row but
+// not the inbox copy, and a replayed intent that returns mail already read.
+#[test]
+fn workflow_retry_restores_the_unread_copy_only() {
+    let state = crate::state::tests_support::make_test_app_state();
+    MailSubscriptions::default()
+        .accept_workflow_event(&state.data_dir, "run", 2, "bot", "Workflow completed")
+        .unwrap();
+    let retry = |state: &crate::AppState| {
+        assert_eq!(
+            accept_and_wake_workflow_event(state, "run", 2, "bot", "Workflow completed"),
+            Ok(WorkflowMailWake::WakeUnknown)
+        );
+    };
+    retry(&state);
+    let read = state.observe_agent_inbox("bot", 0, 100).0;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].content, "Workflow completed");
+
+    let mut restarted = crate::state::tests_support::make_test_app_state();
+    restarted.data_dir = state.data_dir.clone();
+    retry(&restarted);
+    assert!(restarted.agent_inbox.get("bot").is_none());
+}
+
 // Catches: reporting a partial write as routed (or inbox-only), and
 // replaying it once the composer is ready again.
 #[cfg(unix)]

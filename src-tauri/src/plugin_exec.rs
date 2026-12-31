@@ -142,33 +142,52 @@ pub(crate) fn resolve_binary(name: &str) -> Option<String> {
     resolve_binary_in(name, search_dirs())
 }
 
+/// Every executable copy of `name` in `search_dirs`, in search order. For a
+/// caller that must choose between installed versions.
+pub(crate) fn installed_copies(name: &str) -> Vec<std::path::PathBuf> {
+    executables_in(name, search_dirs()).collect()
+}
+
 fn resolve_binary_in(
     name: &str,
     dirs: impl IntoIterator<Item = std::path::PathBuf>,
 ) -> Option<String> {
+    executables_in(name, dirs)
+        .next()
+        .map(|candidate| candidate.to_string_lossy().to_string())
+}
+
+fn executables_in(
+    name: &str,
+    dirs: impl IntoIterator<Item = std::path::PathBuf>,
+) -> impl Iterator<Item = std::path::PathBuf> {
     // The manifest contract allows only bare names: a path never resolves.
     let bare = std::path::Path::new(name);
     let mut components = bare.components();
-    if !matches!(
+    let is_bare = matches!(
         (components.next(), components.next()),
         (Some(std::path::Component::Normal(_)), None)
-    ) {
-        return None;
-    }
+    );
     #[cfg(windows)]
-    let file_names: Vec<String> = if bare.extension().is_some() {
+    let file_names: Vec<String> = if !is_bare {
+        Vec::new()
+    } else if bare.extension().is_some() {
         vec![name.to_string()]
     } else {
         vec![format!("{name}.exe"), format!("{name}.cmd")]
     };
     #[cfg(not(windows))]
-    let file_names = [name.to_string()];
+    let file_names: Vec<String> = is_bare.then(|| name.to_string()).into_iter().collect();
 
     dirs.into_iter()
         .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| file_names.iter().map(move |file| dir.join(file)))
-        .find(|candidate| is_executable(candidate))
-        .map(|candidate| candidate.to_string_lossy().to_string())
+        .flat_map(move |dir| {
+            file_names
+                .iter()
+                .map(|file| dir.join(file))
+                .collect::<Vec<_>>()
+        })
+        .filter(|candidate| is_executable(candidate))
 }
 
 /// True for a regular file (after symlinks) that the user may execute.

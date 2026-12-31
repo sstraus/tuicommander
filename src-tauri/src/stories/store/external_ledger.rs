@@ -28,16 +28,6 @@ pub(super) const SCHEMA: &str = "
         actor_json TEXT NOT NULL,
         PRIMARY KEY(adapter_id, story_id, seq)
     );
-    CREATE TABLE IF NOT EXISTS external_story_proposals (
-        adapter_id TEXT NOT NULL,
-        run_id TEXT NOT NULL,
-        proposal_key TEXT NOT NULL,
-        story_id TEXT NOT NULL,
-        input_sha256 TEXT NOT NULL,
-        origin_json TEXT NOT NULL,
-        file_scope_json TEXT NOT NULL,
-        PRIMARY KEY(adapter_id, run_id, proposal_key)
-    );
 ";
 
 /// TUIC-owned state of one external story. The default is "nothing recorded".
@@ -71,105 +61,6 @@ fn sub_state_text(status: Option<StoryStatus>) -> Result<Option<&'static str>, S
 }
 
 impl StoryStore {
-    /// The adapter story that proposal (`run_id`, `proposal_key`) created, if any.
-    /// The same key with another payload is an error, as in the native store.
-    pub fn external_proposal(
-        &self,
-        adapter_id: &str,
-        run_id: &str,
-        proposal_key: &str,
-        input: &NewStory,
-    ) -> Result<Option<String>, String> {
-        validate_text("workflow run id", run_id, 128)?;
-        validate_text("story proposal key", proposal_key, 128)?;
-        let hash = proposal_hash(input)?;
-        let conn = self.connect()?;
-        let prior: Option<(String, String)> = conn
-            .query_row(
-                "SELECT story_id,input_sha256 FROM external_story_proposals
-                 WHERE adapter_id=?1 AND run_id=?2 AND proposal_key=?3",
-                params![adapter_id, run_id, proposal_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| format!("read external story proposal: {e}"))?;
-        match prior {
-            Some((story_id, prior_hash)) if prior_hash == hash => Ok(Some(story_id)),
-            Some(_) => Err("story proposal key was reused with a different payload".into()),
-            None => Ok(None),
-        }
-    }
-
-    /// Records that the adapter created `story_id` for the proposal. The origin and
-    /// file scope are TUIC-only: the protocol has no field for them.
-    pub fn record_external_proposal(
-        &self,
-        adapter_id: &str,
-        run_id: &str,
-        proposal_key: &str,
-        story_id: &str,
-        input: &NewStory,
-    ) -> Result<(), String> {
-        let origin = serde_json::to_string(&input.origin)
-            .map_err(|e| format!("encode proposal origin: {e}"))?;
-        let scope = serde_json::to_string(&input.file_scope)
-            .map_err(|e| format!("encode proposal file scope: {e}"))?;
-        self.connect()?
-            .execute(
-                "INSERT INTO external_story_proposals
-                 (adapter_id,run_id,proposal_key,story_id,input_sha256,origin_json,file_scope_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    adapter_id,
-                    run_id,
-                    proposal_key,
-                    story_id,
-                    proposal_hash(input)?,
-                    origin,
-                    scope
-                ],
-            )
-            .map_err(|e| format!("record external story proposal: {e}"))?;
-        Ok(())
-    }
-
-    /// Origin and file scope of every proposal story of `adapter_id`, by story id.
-    pub fn external_proposal_shapes(
-        &self,
-        adapter_id: &str,
-    ) -> Result<HashMap<String, (StoryOrigin, Vec<String>)>, String> {
-        let conn = self.connect()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT story_id,origin_json,file_scope_json
-                 FROM external_story_proposals WHERE adapter_id=?1",
-            )
-            .map_err(|e| format!("prepare external proposals: {e}"))?;
-        let rows = stmt
-            .query_map([adapter_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| format!("read external proposals: {e}"))?;
-        rows.map(|row| {
-            let (story_id, origin, scope) =
-                row.map_err(|e| format!("read external proposal: {e}"))?;
-            Ok((
-                story_id,
-                (
-                    serde_json::from_str(&origin)
-                        .map_err(|e| format!("decode proposal origin: {e}"))?,
-                    serde_json::from_str(&scope)
-                        .map_err(|e| format!("decode proposal file scope: {e}"))?,
-                ),
-            ))
-        })
-        .collect()
-    }
-
     /// Every recorded execution of `adapter_id`, by story id.
     pub fn external_executions(
         &self,

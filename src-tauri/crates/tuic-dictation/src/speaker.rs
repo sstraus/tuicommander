@@ -261,6 +261,9 @@ struct State {
     /// Transitions recorded under the lock, waiting to be handed to the
     /// observer with the lock released. See [`Shared::notify`].
     changes: Vec<(UtteranceId, Utterance, u64)>,
+    /// A thread is handing changes to the observer. It also hands over what
+    /// others record meanwhile, so nobody else may start.
+    announcing: bool,
     /// What became of each reply, oldest first, capped at [`MAX_TRACKED`].
     tracked: VecDeque<(UtteranceId, Utterance)>,
     /// Handed to the device and not yet known to have finished, in the order
@@ -344,21 +347,32 @@ impl Shared {
     /// speaker's lock for as long as its consumer takes, and one that asked the
     /// speaker anything back would deadlock against itself.
     ///
+    /// One thread announces at a time, because the caller of `say` or `hush` and
+    /// the render thread both get here: each taking its own batch could deliver
+    /// `Queued` after `Rendering`, or `Speaking` after `Interrupted`. A second
+    /// thread returns at once and the first delivers its changes, so an
+    /// interruption never waits for the observer.
+    ///
     /// The drain happens whether or not anybody is watching, so a speaker with
     /// no observer does not accumulate a transition per reply forever.
     fn notify(&self) {
-        let changes = {
-            let mut state = self.state.lock();
-            if state.changes.is_empty() {
-                return;
-            }
-            std::mem::take(&mut state.changes)
-        };
-        self.dispatch(changes);
+        self.announce(&mut self.state.lock());
     }
 
-    /// The other half of [`Shared::notify`], for the one caller that already
-    /// holds the lock and releases it around this.
+    /// [`Shared::notify`] for a caller that already holds the lock. It is
+    /// released around each delivery.
+    fn announce(&self, state: &mut parking_lot::MutexGuard<'_, State>) {
+        if state.announcing {
+            return;
+        }
+        state.announcing = true;
+        while !state.changes.is_empty() {
+            let changes = std::mem::take(&mut state.changes);
+            parking_lot::MutexGuard::unlocked(state, || self.dispatch(changes));
+        }
+        state.announcing = false;
+    }
+
     fn dispatch(&self, changes: Vec<(UtteranceId, Utterance, u64)>) {
         let Some(observer) = self.observer.get() else {
             return;
@@ -417,6 +431,7 @@ impl Speaker {
                 shutdown: false,
                 next_id: 1,
                 changes: Vec::new(),
+                announcing: false,
                 tracked: VecDeque::new(),
                 playing: VecDeque::new(),
                 playing_since: None,
@@ -794,11 +809,10 @@ fn next_reply(shared: &Shared, output: &dyn Output) -> Option<(Reply, SpeechCanc
         // just finished is marked `Finished` on the line above and then this
         // loop goes to sleep; without draining here that transition would wait
         // for the *next* reply, which on the last reply of a conversation never
-        // comes. The lock is released around the dispatch for the same reason
-        // `Shared::notify` exists.
-        if !state.changes.is_empty() {
-            let changes = std::mem::take(&mut state.changes);
-            parking_lot::MutexGuard::unlocked(&mut state, || shared.dispatch(changes));
+        // comes. While another thread announces, it delivers these changes too:
+        // go on instead of spinning here until it is done.
+        if !state.changes.is_empty() && !state.announcing {
+            shared.announce(&mut state);
             // Shutdown or a new reply may have arrived while dispatch released
             // the lock. Its wake has already fired: recheck before sleeping.
             continue;

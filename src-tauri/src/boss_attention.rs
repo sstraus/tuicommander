@@ -37,17 +37,27 @@ pub(crate) struct OptionLabel {
     pub label: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AttentionKind {
+    #[default]
     ManualCheck,
     Bot,
     AcpPermission,
     AcpQuestion,
     Workflow,
+    /// An automation that failed before its agent, bot turn or workflow was launched.
     TriggerError,
+    /// A launched automation run that failed.
+    RunFailed,
+    /// A launched automation run that reached its maximum duration.
+    RunTimedOut,
     LostWorker,
+    /// A story delivery that ended blocked. It asks nothing.
+    DeliveryBlocked,
     QuestionTicket,
+    TerminalQuestion,
+    ProgressQuestion,
     /// A Fabbrica help request (elicitation); see `fabbrica_attention.rs`.
     Help,
     /// A Fabbrica permission question.
@@ -56,7 +66,7 @@ pub(crate) enum AttentionKind {
     OutsideRequest,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttentionItem {
     pub id: String,
@@ -73,6 +83,12 @@ pub(crate) struct AttentionItem {
     pub target: Option<AttentionTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot: Option<BotAttribution>,
+    /// When the source saved the notice, for an item whose target has no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    /// The program of this bot is not installed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_installed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -89,6 +105,16 @@ pub(crate) struct BotAttribution {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum AttentionTarget {
+    Progress {
+        entry_id: i64,
+        since_ms: u64,
+    },
+    Terminal {
+        session_id: String,
+        entry_id: Option<i64>,
+        since_ms: u64,
+        parented: bool,
+    },
     Question {
         ticket: crate::bots::questions::Question,
     },
@@ -103,19 +129,30 @@ pub(crate) enum AttentionTarget {
     Automation {
         automation_id: String,
         run_id: String,
+        started_ms: Option<i64>,
+        /// When the run failed, timed out or began to wait. An older daemon omits it.
+        #[serde(default)]
+        since_ms: i64,
         last_success_ms: Option<i64>,
     },
 }
 
 /// The two transports call this service; SQLite stays off the async executor,
 /// while ACP questions are read from their live owner, not a mounted view.
+/// `local_only` is the read of a remote mirror: it uses only the manual checks,
+/// and a released client rejects the whole reply for one kind that it does not know.
 pub(crate) async fn load(
     state: std::sync::Arc<AppState>,
     local_only: bool,
 ) -> Result<BossAttention, String> {
+    if local_only {
+        return tokio::task::spawn_blocking(manual_checks)
+            .await
+            .map_err(|error| error.to_string());
+    }
     let reader = state.clone();
     let (mut result, bots) = tokio::task::spawn_blocking(move || {
-        let mut result = snapshot(&reader, local_only);
+        let mut result = snapshot(&reader);
         let bots = match crate::bots::list_at(&crate::db::path(crate::db::TUIC_DB), false) {
             Ok(bots) => bots,
             Err(error) => {
@@ -125,12 +162,7 @@ pub(crate) async fn load(
                 Vec::new()
             }
         };
-        match crate::bots::sidebar::rows_at(
-            &crate::db::path(crate::db::TUIC_DB),
-            &reader.acp.chat_snapshots(),
-            &bots,
-            crate::bots::sidebar::workers(&reader),
-        ) {
+        match crate::bots::sidebar::rows(&reader, &bots) {
             Ok(rows) => result.bots = rows,
             Err(error) => result
                 .warnings
@@ -140,22 +172,7 @@ pub(crate) async fn load(
     })
     .await
     .map_err(|error| error.to_string())?;
-    for connection in state.acp.chat_snapshots() {
-        match state
-            .acp
-            .pending_interactions(connection.connection_id)
-            .await
-        {
-            Ok(interactions) => {
-                result
-                    .items
-                    .extend(acp_items(&connection, interactions, &bots));
-            }
-            Err(error) => result
-                .warnings
-                .push(format!("Conversation attention unavailable: {error:?}")),
-        }
-    }
+    add_acp_questions(&mut result, &state, &bots).await;
     for row in &mut result.bots {
         row.needs_you = result
             .items
@@ -175,6 +192,58 @@ pub(crate) async fn load(
     Ok(result)
 }
 
+/// Notice reads exclude story scans, bot rows and automations. A source that
+/// cannot be read is a warning and never silences the others.
+pub(crate) async fn questions(state: std::sync::Arc<AppState>) -> Result<BossAttention, String> {
+    let reader = state.clone();
+    let mut result = tokio::task::spawn_blocking(move || {
+        let mut result = BossAttention::default();
+        match crate::bots::questions::projection_at(&crate::db::path(crate::db::TUIC_DB)) {
+            Ok((pending, _)) => result.items.extend(pending),
+            Err(error) => result.warnings.push(format!("{error:?}")),
+        }
+        add_questions(
+            &mut result,
+            &reader,
+            &crate::mcp_http::session::session_rows_including_remote(&reader),
+        );
+        if let Err(error) =
+            crate::workflows::RunStore::open().and_then(|store| store.add_questions(&mut result))
+        {
+            result.warnings.push(error);
+        }
+        crate::fabbrica_attention::add_to(&mut result, &reader);
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    add_acp_questions(&mut result, &state, &[]).await;
+    Ok(result)
+}
+
+async fn add_acp_questions(
+    result: &mut BossAttention,
+    state: &AppState,
+    bots: &[crate::bots::Bot],
+) {
+    for connection in state.acp.chat_snapshots() {
+        match state
+            .acp
+            .pending_interactions(connection.connection_id)
+            .await
+        {
+            Ok(interactions) => {
+                result
+                    .items
+                    .extend(acp_items(&connection, interactions, bots));
+            }
+            Err(error) => result
+                .warnings
+                .push(format!("Conversation attention unavailable: {error:?}")),
+        }
+    }
+}
+
 fn acp_items(
     connection: &crate::acp::AcpConnectionSnapshot,
     interactions: Vec<crate::acp::AcpPendingInteraction>,
@@ -187,9 +256,17 @@ fn acp_items(
             .attachments
             .iter()
             .find(|a| a.session_id.to_string() == session);
-        let bot = bots
-            .iter()
-            .find(|b| b.definition.current_session_binding.as_deref() == Some(session.as_str()));
+        let bound = |session: &str| {
+            bots.iter()
+                .find(|b| b.definition.current_session_binding.as_deref() == Some(session))
+        };
+        // Another session of a bot's process is a fork of its conversation.
+        let bot = bound(&session).or_else(|| {
+            connection
+                .attachments
+                .iter()
+                .find_map(|a| bound(&a.session_id.to_string()))
+        });
         let (kind, title, detail, options) = match &interaction {
             crate::acp::AcpPendingInteraction::Permission { request, .. } => (
                 AttentionKind::AcpPermission,
@@ -226,9 +303,6 @@ fn acp_items(
             project: attachment
                 .map(|a| a.cwd.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            connection_id: None,
-            plan_id: None,
-            story: None,
             target: Some(AttentionTarget::Acp {
                 connection_id: connection.connection_id,
                 session_id: session,
@@ -238,6 +312,7 @@ fn acp_items(
                 id: b.id.clone(),
                 name: b.definition.name.clone(),
             }),
+            ..Default::default()
         });
     }
     items
@@ -263,23 +338,32 @@ pub(crate) struct BossAttention {
     pub fabbrica: crate::fabbrica_attention::FabbricaView,
 }
 
-/// Project a complete fresh snapshot; never retain decided items in this view.
-pub(crate) fn snapshot(state: &AppState, local_only: bool) -> BossAttention {
-    let rows = crate::mcp_http::session::session_rows_including_remote(state);
-    let projects = crate::config::local_repository_paths();
-    let mut result = BossAttention::default();
-    match crate::bots::questions::projection_at(&crate::db::path(crate::db::TUIC_DB)) {
-        Ok((pending, resolved)) => {
-            result.items.extend(pending);
-            result.resolved = resolved;
+impl BossAttention {
+    /// An interrupted run of a bot joins the bot's unread interruption notice,
+    /// so one quit gives one item. Only interrupted runs carry a bot.
+    pub(crate) fn add_runs(&mut self, runs: Vec<AttentionItem>) {
+        for run in runs {
+            let notice = run.bot.as_ref().and_then(|bot| {
+                let prefix = format!("bot:{}:interrupted:", bot.id);
+                // The notices of a bot are in the order in which they were saved.
+                self.items
+                    .iter_mut()
+                    .rfind(|item| item.id.starts_with(&prefix))
+            });
+            match notice {
+                Some(notice) => notice.detail = format!("{} {}", notice.detail, run.detail),
+                None => self.items.push(run),
+            }
         }
-        Err(error) => result
-            .warnings
-            .push(format!("Question tickets unavailable: {error:?}")),
     }
+}
+
+/// The manual checks of the projects on this machine.
+fn manual_checks() -> BossAttention {
+    let mut result = BossAttention::default();
     match StoryStore::open() {
         Ok(stories) => {
-            for project in projects {
+            for project in crate::config::local_repository_paths() {
                 if let Err(error) = add_project(&mut result, &stories, &project) {
                     result.warnings.push(format!("{project}: {error}"));
                 }
@@ -289,27 +373,62 @@ pub(crate) fn snapshot(state: &AppState, local_only: bool) -> BossAttention {
             .warnings
             .push(format!("Story state unavailable: {error}")),
     }
-    if !local_only {
-        crate::remote_mirror::add_manual_checks(state, &mut result);
+    result.items.sort_by(|a, b| a.id.cmp(&b.id));
+    result
+}
+
+/// Project a complete fresh snapshot; never retain decided items in this view.
+pub(crate) fn snapshot(state: &AppState) -> BossAttention {
+    let rows = crate::mcp_http::session::session_rows_including_remote(state);
+    let mut result = manual_checks();
+    match crate::bots::questions::projection_at(&crate::db::path(crate::db::TUIC_DB)) {
+        Ok((pending, resolved)) => {
+            result.items.extend(pending);
+            result.resolved = resolved;
+        }
+        Err(error) => result
+            .warnings
+            .push(format!("Question tickets unavailable: {error:?}")),
     }
-    match crate::bots::runtime::refusals_at(&crate::db::path(crate::db::TUIC_DB)) {
-        Ok(refusals) => {
-            for (id, name, reason) in refusals {
+    crate::remote_mirror::add_manual_checks(state, &mut result);
+    let bot_path = crate::db::path(crate::db::TUIC_DB);
+    let bot_attention = crate::bots::runtime::refusals_at(&bot_path).and_then(|refusals| {
+        let mut items: Vec<_> = refusals
+            .into_iter()
+            .map(|(id, name, reason)| (format!("bot:{id}"), id, name, reason, None))
+            .collect();
+        let interruptions = match crate::workflows::RunStore::open() {
+            Ok(runs) => crate::bots::history::open_interruptions_at(&bot_path, &runs)?,
+            // The workflow read below reports this error.
+            Err(_) => crate::bots::history::interruptions_at(&bot_path)?,
+        };
+        items.extend(
+            interruptions
+                .into_iter()
+                .map(|(key, id, name, reason, created)| (key, id, name, reason, Some(created))),
+        );
+        Ok(items)
+    });
+    match bot_attention {
+        Ok(items) => {
+            for (attention_id, id, name, reason, since_ms) in items {
+                // An unreadable bot has already failed the read of the refusals.
+                let not_installed = crate::bots::get_at(&bot_path, &id).is_ok_and(|bot| {
+                    crate::bots::problem::missing_program(state, &bot, &reason).is_some()
+                });
                 result.items.push(AttentionItem {
-                    id: format!("bot:{id}"),
+                    id: attention_id,
                     kind: AttentionKind::Bot,
                     title: format!("{name} › Needs you"),
                     detail: reason,
-                    options: vec![],
                     project: String::new(),
-                    connection_id: None,
-                    plan_id: None,
-                    story: None,
-                    target: None,
                     bot: Some(BotAttribution {
                         id: id.clone(),
                         name: name.clone(),
                     }),
+                    since_ms,
+                    not_installed,
+                    ..Default::default()
                 });
             }
         }
@@ -318,20 +437,18 @@ pub(crate) fn snapshot(state: &AppState, local_only: bool) -> BossAttention {
             .push(format!("Bot state unavailable: {error:?}")),
     }
     match crate::workflows::RunStore::open().and_then(|store| store.attention_items()) {
-        Ok(items) => result.items.extend(items),
+        Ok(items) => result.add_runs(items),
         Err(error) => result
             .warnings
             .push(format!("Workflow attention unavailable: {error}")),
     }
-    match crate::automations::store::RunStore::open().and_then(|store| store.attention_failures()) {
+    match crate::automations::definitions::DefinitionStore::new()
+        .load()
+        .and_then(|config| {
+            crate::automations::store::RunStore::open()?.attention_failures(&config.definitions)
+        }) {
         Ok(failures) => {
             for (run, last_success_ms) in failures {
-                // Native questions already have their exact source-owned row.
-                if run.status == crate::automations::run::RunStatus::NeedsYou
-                    && !run.definition.target.is_agent()
-                {
-                    continue;
-                }
                 let bot = match &run.definition.target {
                     crate::automations::model::AutomationTarget::Bot { id } => {
                         crate::bots::get_at(&crate::db::path(crate::db::TUIC_DB), id)
@@ -344,37 +461,18 @@ pub(crate) fn snapshot(state: &AppState, local_only: bool) -> BossAttention {
                     _ => None,
                 };
 
-                result.items.push(AttentionItem {
-                    id: format!("automation:{}", run.definition.id),
-                    kind: AttentionKind::TriggerError,
-                    title: format!(
-                        "{}{} › Trigger failed",
-                        bot.as_ref()
-                            .map(|bot| format!("{} › ", bot.name))
-                            .unwrap_or_default(),
-                        run.definition.name
-                    ),
-                    detail: run.reason.unwrap_or_else(|| format!("{:?}", run.status)),
-                    options: vec![OptionLabel {
-                        id: "retry".into(),
-                        label: "Retry".into(),
-                    }],
-                    project: run.definition.repository,
-                    connection_id: None,
-                    plan_id: None,
-                    story: None,
-                    bot,
-                    target: Some(AttentionTarget::Automation {
-                        automation_id: run.definition.id,
-                        run_id: run.id,
-                        last_success_ms,
-                    }),
-                });
+                result
+                    .items
+                    .push(automation_item(run, last_success_ms, bot));
             }
         }
         Err(error) => result
             .warnings
             .push(format!("Trigger attention unavailable: {error}")),
+    }
+    add_questions(&mut result, state, &rows);
+    if state.config.read().services.push.enabled && state.push_store.is_empty() {
+        result.warnings.push("Push is enabled but no phone is registered. Open the phone app to restore its subscription.".into());
     }
     add_health(&mut result, rows);
     crate::fabbrica_attention::add_to(&mut result, state);
@@ -383,6 +481,45 @@ pub(crate) fn snapshot(state: &AppState, local_only: bool) -> BossAttention {
         .health
         .sort_by(|a, b| (&a.connection_id, &a.session_id).cmp(&(&b.connection_id, &b.session_id)));
     result
+}
+
+pub(crate) fn automation_item(
+    run: crate::automations::run::AutomationRun,
+    last_success_ms: Option<i64>,
+    bot: Option<BotAttribution>,
+) -> AttentionItem {
+    use crate::automations::run::RunStatus;
+    let (kind, outcome) = match run.status {
+        _ if !run.launched() => (AttentionKind::TriggerError, "Trigger failed"),
+        RunStatus::TimedOut => (AttentionKind::RunTimedOut, "Run timed out"),
+        _ => (AttentionKind::RunFailed, "Run failed"),
+    };
+    AttentionItem {
+        id: format!("automation:{}", run.definition.id),
+        kind,
+        title: format!(
+            "{}{} › {outcome}",
+            bot.as_ref()
+                .map(|bot| format!("{} › ", bot.name))
+                .unwrap_or_default(),
+            run.definition.name
+        ),
+        detail: run.reason.unwrap_or_else(|| format!("{:?}", run.status)),
+        options: vec![OptionLabel {
+            id: "retry".into(),
+            label: "Retry".into(),
+        }],
+        project: run.definition.repository,
+        bot,
+        target: Some(AttentionTarget::Automation {
+            automation_id: run.definition.id,
+            run_id: run.id,
+            started_ms: run.started_ms,
+            since_ms: run.finished_ms.unwrap_or(run.updated_ms),
+            last_success_ms,
+        }),
+        ..Default::default()
+    }
 }
 
 pub(crate) fn add_project(
@@ -403,13 +540,10 @@ pub(crate) fn add_project(
                     kind: AttentionKind::ManualCheck,
                     title: story.title.clone(),
                     detail: "Manual checks are waiting.".into(),
-                    options: vec![],
                     project: project.into(),
-                    connection_id: None,
                     plan_id: Some(story.plan_id.clone()),
                     story: Some(context),
-                    target: None,
-                    bot: None,
+                    ..Default::default()
                 });
             }
         }
@@ -417,8 +551,116 @@ pub(crate) fn add_project(
     Ok(())
 }
 
-/// Agent health only. A terminal question is activity, not a waiting item: the
-/// dashboard row and the awaiting-input badge already report it.
+fn add_questions(result: &mut BossAttention, state: &AppState, rows: &[SessionInfo]) {
+    let questions =
+        match crate::progress::ProgressStore::open().and_then(|store| store.open_questions()) {
+            Ok(questions) => questions,
+            Err(error) => {
+                result.warnings.push(error);
+                Vec::new()
+            }
+        };
+    for (entry, author) in &questions {
+        if entry.pty_id.is_none()
+            && author
+                .as_deref()
+                .and_then(|author| state.acp.peer_conversation(author))
+                .is_some()
+        {
+            result.items.push(AttentionItem {
+                id: format!("progress:{}", entry.id),
+                kind: AttentionKind::ProgressQuestion,
+                title: entry.agent_name.clone().unwrap_or_else(|| "AI Chat".into()),
+                detail: entry.text.clone(),
+                project: entry.project.clone(),
+                target: Some(AttentionTarget::Progress {
+                    entry_id: entry.id,
+                    since_ms: entry.created_at_ms,
+                }),
+                ..Default::default()
+            });
+        }
+    }
+    for row in rows {
+        let Some(session) = row.state.as_ref() else {
+            continue;
+        };
+        let name = row
+            .display_name
+            .as_deref()
+            .or(row.alias.as_deref())
+            .unwrap_or("Agent");
+        let mut waits: Vec<_> = questions
+            .iter()
+            .filter(|(_, author)| {
+                author.is_some() && author.as_deref() == row.tuic_session.as_deref()
+            })
+            .map(|(entry, _)| {
+                (
+                    format!("progress:{}", entry.id),
+                    AttentionKind::ProgressQuestion,
+                    entry.text.clone(),
+                    Some(entry.id),
+                    entry.created_at_ms,
+                )
+            })
+            .collect();
+        // The journal owns a yes/no question; its terminal evidence is not a second source.
+        // A plain blocked report has only the declared question of its session.
+        let declared = session.declared_question.as_ref().filter(|_| {
+            !crate::progress::ProgressStore::open()
+                .and_then(|store| store.last_blocked_is_yes_no(&row.session_id))
+                .unwrap_or(false)
+        });
+        if let Some(declared) = declared {
+            waits.push((
+                // The turn that asked: a later turn of the agent is not a new question.
+                format!("declared:{}:{}", row.session_id, declared.turn_epoch),
+                AttentionKind::TerminalQuestion,
+                declared.text.clone(),
+                None,
+                0,
+            ));
+        }
+        if session.dialog_waits() {
+            waits.push((
+                format!(
+                    "terminal:{}:{}:{}",
+                    row.session_id, session.turn_epoch, session.choice_prompt_epoch
+                ),
+                AttentionKind::TerminalQuestion,
+                session
+                    .question_text
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        "Waiting for your answer. Open the terminal to read it.".into()
+                    }),
+                None,
+                0,
+            ));
+        }
+        for (id, kind, detail, entry_id, since_ms) in waits {
+            result.items.push(AttentionItem {
+                id,
+                kind,
+                title: name.into(),
+                detail,
+                project: row.cwd.clone().unwrap_or_default(),
+                connection_id: row.connection_id.clone(),
+                target: Some(AttentionTarget::Terminal {
+                    session_id: row.session_id.clone(),
+                    entry_id,
+                    since_ms,
+                    parented: row.parent_session.is_some(),
+                }),
+                ..Default::default()
+            });
+        }
+    }
+}
+
+/// Agent failures stay separate from the source-owned question items.
 pub(crate) fn add_health(result: &mut BossAttention, rows: Vec<SessionInfo>) {
     for row in rows {
         let stage = row.agent_report.stage.as_deref();

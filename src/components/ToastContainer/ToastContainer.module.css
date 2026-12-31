@@ -1,8 +1,8 @@
 .container {
   position: fixed;
-  top: calc(var(--toolbar-height, 38px) + var(--tab-bar-height, 32px) + 8px);
+  top: calc(var(--toolbar-height, 38px) + var(--tab-bar-height, 32px) + var(--toast-header-inset, 0px) + 8px);
   /* Keep the lower half free for terminal prompts and the focused composer. */
-  max-height: max(0px, calc(50vh - var(--toolbar-height, 38px) - var(--tab-bar-height, 32px) - 16px));
+  max-height: max(0px, calc(50vh - var(--toolbar-height, 38px) - var(--tab-bar-height, 32px) - var(--toast-header-inset, 0px) - 16px));
   overflow: auto;
   overscroll-behavior: contain;
   box-sizing: border-box;
@@ -19,6 +19,18 @@
      must not swallow clicks meant for the controls underneath. Only the cards
      (and the scrollbar wheel path through them) take pointer events. */
   pointer-events: none;
+}
+
+/* The visible bot tab has a header with controls on the right. The stack starts
+   below it: 22px controls, or 44px at touch widths, plus the header padding. */
+:global(body:has([data-toast-placement="below-header"])) .container {
+  --toast-header-inset: 36px;
+}
+
+@media (max-width: 600px) {
+  :global(body:has([data-toast-placement="below-header"])) .container {
+    --toast-header-inset: 56px;
+  }
 }
 
 /* A modal dialog is centred. Its primary controls sit on the right, in the
@@ -52,12 +64,12 @@
 .toast {
   pointer-events: auto;
   flex-shrink: 0;
-  /* Two columns, two rows: the dot and the text share the first row, and the
-     buttons get their own row underneath. Inline buttons took ~190px out of a
+  /* Two rows: the dot, the text and the close button share the first row, and
+     the actions get their own row underneath. Inline buttons took ~190px out of a
      480px toast, so the title wrapped one or two words deep while the buttons
      sat in empty space beside it. */
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
   gap: 4px 8px;
   padding: 10px 14px;
@@ -99,6 +111,20 @@
   flex-direction: column;
   gap: 3px;
   min-width: 0;
+}
+
+/* The negative margins let the hit area reach into the card padding, so the
+   44px touch size does not push the title down. */
+.close {
+  grid-column: 3;
+  display: flex;
+  margin: -4px -8px 0 0;
+}
+
+@media (max-width: 600px) {
+  .close {
+    margin: -10px -14px -10px 0;
+  }
 }
 
 .level[data-level="info"] {
@@ -170,7 +196,7 @@
 /* Second row, under the text, aligned right. Empty when a toast carries no
    action — the row collapses because the span has no content. */
 .actions {
-  grid-column: 2;
+  grid-column: 2 / -1;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -193,6 +219,6 @@
 }
 
 .toast > :global([data-progress-reply="composer"]) {
-  grid-column: 2;
+  grid-column: 2 / -1;
   min-width: 0;
 }

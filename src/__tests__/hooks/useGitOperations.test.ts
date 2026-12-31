@@ -53,7 +53,7 @@ function resetStores() {
 
 function defaultInvoke(cmd: string): Promise<unknown> {
 	if (cmd === "get_home_directory") return Promise.resolve("/test-home");
-	if (cmd === "suspended_session_action") return Promise.resolve({ cmd: "claude --continue", verified: false });
+	if (cmd === "suspended_session_action") return Promise.resolve({ cmd: "claude --resume", verified: false });
 	if (cmd === "load_agents_config") return Promise.resolve({ agents: {} });
 	if (cmd === "run_git_command") return Promise.resolve({ stdout: "", stderr: "" });
 	if (cmd === "check_worktree_dirty") return Promise.resolve(false);
@@ -85,20 +85,6 @@ describe("buildAgentSeed", () => {
 		isWindowsSpy.mockRestore();
 	});
 
-	it("wraps the prompt as a POSIX single-quoted argument to the launch command", async () => {
-		isWindowsSpy.mockReturnValue(false);
-		const seed = await buildAgentSeed("fix the bug");
-		expect(seed.initCommand).toBe(`${seed.launchCommand} 'fix the bug'`);
-		expect(seed.agentType).toBe("claude");
-	});
-
-	it("escapes single quotes in the prompt as '\\''", async () => {
-		isWindowsSpy.mockReturnValue(false);
-		const seed = await buildAgentSeed("hello 'world'");
-		// Each ' becomes '\'' — close quote, escaped quote, reopen quote.
-		expect(seed.initCommand).toBe(`${seed.launchCommand} 'hello '\\''world'\\'''`);
-	});
-
 	it("keeps launchCommand bare (no embedded prompt) so it can be reused for resume", async () => {
 		isWindowsSpy.mockReturnValue(false);
 		const seed = await buildAgentSeed("multi\nline prompt");
@@ -122,7 +108,7 @@ describe("buildAgentSeed", () => {
 		settingsStore.setShell("C:\\Program Files\\Git\\bin\\bash.exe");
 		try {
 			const seed = await buildAgentSeed("fix $(calc)");
-			expect(seed.initCommand).toBe(`${seed.launchCommand} 'fix $(calc)'`);
+			expect(seed.initCommand).toBe("claude -- 'fix $(calc)'");
 			expect(seed.deferredPrompt).toBeUndefined();
 		} finally {
 			settingsStore.setShell(null);
@@ -443,8 +429,8 @@ describe("useGitOperations", () => {
 
 			const branch = repositoriesStore.get("/repo")?.workspaces["feature"];
 			expect(branch?.terminals.length).toBe(2);
-			// savedTerminals should be consumed
-			expect(branch?.savedTerminals?.length).toBe(0);
+			// The live tabs replace their own records, never an empty list
+			expect(branch?.savedTerminals?.map((tab) => tab.name)).toEqual(["Terminal 1", "Agent"]);
 			// First restored terminal should be active
 			expect(terminalsStore.state.activeId).toBe(branch?.terminals[0]);
 		});
@@ -465,7 +451,6 @@ describe("useGitOperations", () => {
 			const branch = repositoriesStore.get("/repo")?.workspaces["feature"];
 			// Plain shell tabs filtered out → fresh terminal spawned
 			expect(branch?.terminals.length).toBe(1);
-			expect(branch?.savedTerminals?.length).toBe(0);
 		});
 
 		it("preserves terminal metadata during lazy restore", async () => {
@@ -570,7 +555,7 @@ describe("useGitOperations", () => {
 			const resumeRpc = vi
 				.spyOn(transport, "rpc")
 				.mockImplementation(async (cmd) =>
-					cmd === "suspended_session_action" ? { cmd: "claude --continue", verified: false } : undefined,
+					cmd === "suspended_session_action" ? { cmd: "claude --resume", verified: false } : undefined,
 				);
 			onTestFinished(() => resumeRpc.mockRestore());
 			repositoriesStore.add({ path: "/repo", displayName: "Repo" });
@@ -591,7 +576,7 @@ describe("useGitOperations", () => {
 			// Resume verification is a deliberate non-blocking second pass
 			// (it asks the backend for launch arguments), so wait for it.
 			await vi.waitFor(() =>
-				expect(terminalsStore.get(branch!.terminals[0])?.pendingResumeCommand).toBe("claude --continue"),
+				expect(terminalsStore.get(branch!.terminals[0])?.pendingResumeCommand).toBe("claude --resume"),
 			);
 		});
 

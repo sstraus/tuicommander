@@ -118,36 +118,35 @@ fn run_story_backend_is_the_one_bound_to_the_project() {
     let f = Fixture::new();
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
-    let project = tuic_ipc::paths::canonical_path(f.context.workspace_path()).unwrap();
+    let project = tuic_ipc::paths::canonicalize_verbatim(f.context.workspace_path()).unwrap();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../scripts/story-adapter-reference/adapter.mjs");
+    let store = config.path().join("external-stories.json");
+    std::fs::write(
+        &store,
+        serde_json::json!({
+            "plans": [{ "id": "default", "title": "Default" }],
+            "stories": [{
+                "id": "s1", "plan_id": "default", "title": "Adapter story",
+                "status": "pending", "priority": 2, "problem": "",
+                "criteria": [{ "text": "Done", "checked": false }],
+                "dependencies": [], "notes": []
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
     std::fs::write(
         config
             .path()
             .join(crate::story_adapter::binding::SETTINGS_FILE),
         serde_json::json!({ project.to_string_lossy():
-            { "command": "node", "args": [script.to_string_lossy()] } })
+            { "command": "node", "args": [script.to_string_lossy(), "--store", store.to_string_lossy()] } })
         .to_string(),
     )
     .unwrap();
-    let external = crate::stories::story_backend_for(project.to_str().unwrap()).unwrap();
-    let story = external
-        .create_story_once(
-            "run-1",
-            "s",
-            NewStory {
-                plan_id: "default".into(),
-                title: "Adapter story".into(),
-                criteria: vec!["Done".into()],
-                priority: 2,
-                story_type: None,
-                origin: StoryOrigin::Native,
-                file_scope: vec![],
-            },
-        )
-        .unwrap();
     let backend = super::native_dispatch::run_story_backend(&f.context).unwrap();
-    assert_eq!(backend.get_story(&story.id).unwrap().title, "Adapter story");
+    assert_eq!(backend.get_story("s1").unwrap().title, "Adapter story");
 }
 
 // Catches an unchecked SubmitReview leaving the run waiting for reconciliation.

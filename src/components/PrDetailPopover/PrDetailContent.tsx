@@ -225,7 +225,8 @@ export const PrDetailContent: Component<PrDetailContentProps> = (props) => {
 	const reviewState = () => {
 		if (isTerminalState()) return null;
 		const label = REVIEW_DECISION_CHIPS[prData()?.review_decision ?? ""];
-		if (!label) return null;
+		// The readiness chip already names the decision; a second chip would repeat it (ui-v3: each fact once).
+		if (!label || label.tone === readiness()) return null;
 		return { label: label.label, cssClass: label.tone };
 	};
 

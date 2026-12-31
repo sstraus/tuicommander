@@ -5,6 +5,26 @@ use serde_json::{Value, json};
 
 use super::mcp_transport_catalogue::native_validation_tool_definitions;
 
+#[path = "mcp_required_fields.rs"]
+mod required_fields;
+pub(super) use required_fields::action_requirements;
+
+/// Requirements from the complete decoder contract, before legacy field-only projection.
+pub(crate) fn action_schema_requirements<T: schemars::JsonSchema>(schema: &Value) -> String {
+    let mut complete = action_schema::<T>();
+    // Generic help is added by the catalogue, not by the decoder enum.
+    if schema["properties"]["action"]["enum"]
+        .as_array()
+        .is_some_and(|actions| actions.iter().any(|action| action == "help"))
+    {
+        complete["oneOf"]
+            .as_array_mut()
+            .expect("tagged action enum")
+            .push(json!({"properties":{"action":{"const":"help"}}}));
+    }
+    required_fields::action_requirements(&complete)
+}
+
 pub(crate) fn action_schema<T: schemars::JsonSchema>() -> Value {
     let generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
     let mut schema =
@@ -136,17 +156,12 @@ pub(crate) fn flat_action_schema<T: schemars::JsonSchema>(
 }
 
 /// Anthropic rejects root combinators. Keep the full contract private and publish
-/// the union of action fields, with conditional requirements in description text.
+/// the union of action fields; tool discovery separately lists required fields per action.
 /// Nested anyOf parameters are supported by the Anthropic JSON Schema API.
 pub(super) fn project_discovery_schema(schema: &mut Value) {
     let object = schema.as_object_mut().expect("native input schema object");
-    if let Some(conditions) = object.remove("allOf") {
-        let description = object.entry("description").or_insert(json!(""));
-        *description = json!(format!(
-            "{} Action-specific requirements (checked by the server before dispatch): {conditions}",
-            description.as_str().unwrap_or_default()
-        ));
-    }
+    // Discovery text carries compact per-action fields, not serialized conditions.
+    object.remove("allOf");
     for keyword in ["oneOf", "anyOf"] {
         let Some(variants) = object.remove(keyword) else {
             continue;
@@ -599,6 +614,29 @@ mod tests {
         );
         let bytes = serde_json::to_vec(&error).unwrap().len();
         assert!(bytes < 4096, "{bytes} bytes: {error}");
+
+        // The captured native request may pass bot approval, but cannot dispatch
+        // create_plan without its source or lose the actionable correction error.
+        let recorded: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/acp/ego-0.5.11-native-story-permission.json"
+        ))
+        .unwrap();
+        let arguments = &recorded["subject"]["toolCall"]["rawInput"]["arguments"];
+        let error = validate("story", arguments).unwrap();
+        assert_eq!(error["code"], "invalid_arguments");
+        assert_eq!(error["effect"], "not_started");
+        assert_eq!(error["repair"], json!({"retry_after_correction":true}));
+        assert!(
+            error["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|violation| {
+                    violation["path"] == ""
+                        && violation["message"].as_str().unwrap().contains("source")
+                }),
+            "{error}"
+        );
     }
 
     /// Catches: agent task actions accept a missing or non-string task handle before dispatch.

@@ -5,20 +5,9 @@
 use super::*;
 use std::time::Instant;
 use tempfile::TempDir;
-use tuic_ipc::paths::CanonicalPath as _;
 
 fn scratch() -> TempDir {
     TempDir::new_in(crate::test_support::test_temp_root()).unwrap()
-}
-
-fn reference_backend(root: &Path) -> ExternalBackend {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../scripts/story-adapter-reference/adapter.mjs");
-    let command = AdapterCommand {
-        program: "node".into(),
-        args: vec![script.to_string_lossy().into_owned()],
-    };
-    ExternalBackend::new(command, root)
 }
 
 fn node_script(source: &str, args: &[&str]) -> AdapterCommand {
@@ -28,127 +17,6 @@ fn node_script(source: &str, args: &[&str]) -> AdapterCommand {
         program: "node".into(),
         args: all,
     }
-}
-
-#[test]
-fn reference_adapter_round_trip_conforms_to_protocol() {
-    // Catches: a stale expected_version write accepted instead of Conflict,
-    // a backend rule answer not mapped to Refused, an unknown id not mapped to
-    // NotFound, a watch path that is not the file the adapter writes, or
-    // `changes` missing a write made after the cursor.
-    let dir = scratch();
-    let backend = reference_backend(dir.path());
-
-    let info = backend.info().unwrap();
-    assert_eq!(info.protocol, PROTOCOL_VERSION);
-    assert_eq!(info.adapter.id, "tuic-reference");
-    assert!(info.supports("apply") && info.supports("set_status"));
-    assert!(!info.supports("delete_story"));
-    let store = dir.path().join(".tuic-reference-stories.json");
-    assert_eq!(info.watch_paths.len(), 1);
-
-    let Changes::RescanRequired { cursor: baseline } = backend.changes(None).unwrap() else {
-        panic!("a missing cursor must ask for a rescan");
-    };
-
-    let created = backend
-        .create_story(&NewExternalStory {
-            title: "Fix login".into(),
-            criteria: vec!["first".into(), "second".into()],
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(created.status, "pending");
-    assert_eq!(backend.get_story(&created.id).unwrap(), created);
-    assert_eq!(
-        info.watch_paths[0].canonical_path().unwrap(),
-        store.canonical_path().unwrap()
-    );
-
-    let checked = backend
-        .apply(
-            &created.id,
-            &created.version,
-            &ApplyOp::CheckCriterion { index: 0 },
-        )
-        .unwrap();
-    assert!(checked.criteria[0].checked);
-    assert_ne!(checked.version, created.version);
-
-    let stale = backend.apply(
-        &created.id,
-        &created.version,
-        &ApplyOp::SetFields {
-            title: Some("overwrite".into()),
-            problem: None,
-            priority: None,
-        },
-    );
-    assert_eq!(stale, Err(AdapterError::Conflict));
-    assert_eq!(backend.get_story(&created.id).unwrap().title, "Fix login");
-
-    let refused = backend.apply(
-        &created.id,
-        &checked.version,
-        &ApplyOp::SetStatus {
-            status: "complete".into(),
-        },
-    );
-    assert!(
-        matches!(refused, Err(AdapterError::Refused(_))),
-        "{refused:?}"
-    );
-
-    let noted = backend.append_note(&created.id, "started").unwrap();
-    assert_eq!(noted.notes.last().unwrap().text, "started");
-
-    let Changes::Changed { ids, cursor } = backend.changes(Some(&baseline)).unwrap() else {
-        panic!("a current cursor must return changes");
-    };
-    assert_eq!(ids, vec![created.id.clone()]);
-    assert_eq!(
-        backend.changes(Some(&cursor)).unwrap(),
-        Changes::Changed {
-            ids: vec![],
-            cursor: cursor.clone()
-        }
-    );
-
-    assert!(matches!(
-        backend.get_story("missing"),
-        Err(AdapterError::NotFound(_))
-    ));
-    backend.shutdown();
-}
-
-#[test]
-fn restarted_adapter_turns_an_old_cursor_into_a_rescan() {
-    // Catches: after a crash and restart TUIC passes its old cursor to the new
-    // process and trusts the delta, missing changes made while it was down.
-    let dir = scratch();
-    let backend = reference_backend(dir.path());
-    let Changes::RescanRequired { cursor } = backend.changes(None).unwrap() else {
-        panic!("baseline must ask for a rescan");
-    };
-    assert!(matches!(
-        backend.changes(Some(&cursor)).unwrap(),
-        Changes::Changed { .. }
-    ));
-
-    backend.kill_adapter_for_test();
-    let after_crash = backend.changes(Some(&cursor));
-    assert!(
-        matches!(after_crash, Err(AdapterError::Unavailable(_))),
-        "{after_crash:?}"
-    );
-    assert!(
-        matches!(
-            backend.changes(Some(&cursor)).unwrap(),
-            Changes::RescanRequired { .. }
-        ),
-        "a cursor from before the restart must not yield a delta"
-    );
-    backend.shutdown();
 }
 
 #[test]

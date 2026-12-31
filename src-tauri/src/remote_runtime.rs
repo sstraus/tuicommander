@@ -865,7 +865,7 @@ async fn response_error(mut response: reqwest::Response, base_url: &str) -> Stri
         let text = String::from_utf8_lossy(&prefix);
         if text.to_ascii_lowercase().contains("untrusted host") {
             return format!(
-                "{host} rejected this name ({UNTRUSTED_HOST_REFUSAL}) — automatic retries stopped. An outdated daemon may cause this refusal; install the current tuic-remote and restart the service. If it persists, check the daemon's trusted names, then reconnect."
+                "{host} rejected this name ({UNTRUSTED_HOST_REFUSAL}) — automatic retries stopped. An older version may cause this refusal; update TUICommander on that machine and restart it. If it persists, check that Tailscale is running there and that this is its own Tailscale name, then reconnect."
             );
         }
         return format!("Access denied by {host} (HTTP 403) — check permissions");
@@ -4859,11 +4859,17 @@ mod tests {
         teardown(&state, &id);
         refusal.assert_async().await;
         assert!(
-            error.contains("outdated daemon may cause this refusal"),
+            error.contains("older version may cause this refusal"),
             "{error}"
         );
         assert!(
-            error.contains("install the current tuic-remote and restart the service"),
+            error.contains("update TUICommander on that machine and restart it"),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "check that Tailscale is running there and that this is its own Tailscale name"
+            ),
             "{error}"
         );
         assert!(snapshot.build.is_none());
@@ -4942,9 +4948,9 @@ mod tests {
 
         health.assert_async().await;
         refusal.assert_async().await;
-        assert!(error.contains("outdated daemon"), "{error}");
+        assert!(error.contains("older version"), "{error}");
         assert!(
-            error.contains("install the current tuic-remote and restart the service"),
+            error.contains("update TUICommander on that machine and restart it"),
             "{error}"
         );
         assert_eq!(

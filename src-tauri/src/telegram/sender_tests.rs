@@ -2,9 +2,9 @@ use super::tests::{FakeServer, PEER, outbound_tests, setup};
 use super::{mail::Update, tool::Input};
 use serde_json::{Value, json};
 
-const SENDER: &str = "33333333-3333-4333-8333-333333333333";
+pub(super) const SENDER: &str = "33333333-3333-4333-8333-333333333333";
 
-async fn add_sender(runtime: &super::runtime::Runtime) {
+pub(super) async fn add_sender(runtime: &super::runtime::Runtime) {
     let result = crate::mcp_http::mcp_transport::local_peer_call_with_message_id(
         &runtime.state,
         &json!({"action":"register","tuic_session":SENDER,"name":"coordinator"}),
@@ -624,7 +624,7 @@ async fn unavailable_named_reply_uses_chat_or_names_the_target_when_nobody_liste
             assert_eq!(body["text"], "ship it");
             assert!(runtime.registration.is_none());
         } else {
-            assert!(notice.contains("No agent is listening"), "{notice}");
+            assert!(notice.contains("Your message is kept"), "{notice}");
             assert!(runtime.requests.is_empty());
         }
     }

@@ -1,5 +1,14 @@
 import type { AcpAnswerSource } from "../../types/acp";
 import type { MessageAction, MessageReactions } from "../../types/messageActions";
+import { createChatQueue } from "../shared/chatQueue";
+import {
+	awaitsPromptAdmission,
+	canRetireChatReceipt,
+	chatUserIdentity,
+	createChatReceiptProjection,
+	settleChatReceipt,
+} from "../shared/chatReceipts";
+import { compactFailure, offersCompact } from "../shared/compactCommand";
 /**
  * One ego for the whole app, with one ACP session per open chat tab.
  *
@@ -217,7 +226,7 @@ export function createAcpChat(
 		idempotencyKey: string;
 		steerTurnId?: string;
 	};
-	// Presentation receipts are not an actor queue. Dismissing one never changes the agent request.
+	// Queued payloads remain on receipts until one dispatch claims them.
 	type SendingPrompt = Omit<PromptSubmission, "id" | "session"> & {
 		localId: number;
 		id: AcpConnectionId | null;
@@ -228,6 +237,7 @@ export function createAcpChat(
 		unconfirmed?: boolean;
 		correction: boolean;
 		acceptedDuringTurn?: boolean;
+		queued?: boolean;
 		failed: boolean;
 		failure?: string;
 	};
@@ -784,68 +794,14 @@ export function createAcpChat(
 		if (prompt) setSending((pending) => pending.filter((item) => item !== prompt));
 	}
 
-	function userIdentity(entry: AcpTranscriptEntry): string {
-		return entry.messageId ? `message:${entry.messageId}` : `row:${entry.id}`;
-	}
-
-	function awaitsAdmission(prompt: SendingPrompt): boolean {
-		return !!prompt.dispatch && !prompt.failed && !prompt.unconfirmed && !prompt.messageId;
-	}
-
-	// SendingPrompt objects are replaced on receipt changes. Reuse an unchanged
-	// row when only the transcript advances so Solid preserves its disclosure and focus.
-	const receiptRows = new WeakMap<SendingPrompt, AcpTranscriptEntry>();
-
+	const receiptEntries = createChatReceiptProjection();
 	function conversationEntries(session: AcpSessionId | null): AcpTranscriptEntry[] {
-		const recorded = session ? acpTranscript.entries(session) : [];
-		const local = sending().filter((prompt) => prompt.session === session);
-		const waiting = local.filter(awaitsAdmission);
-		const known = new Set(local.flatMap((prompt) => (prompt.messageId ? [prompt.messageId] : [])));
-		// An echo has no submission key. Delay only newly seen user rows while they
-		// might be ours; the actual transcript is untouched and releases on timeout.
-		const visible = waiting.length
-			? recorded.filter(
-					(entry) =>
-						entry.kind !== "user" ||
-						(entry.messageId && known.has(entry.messageId)) ||
-						waiting.every((prompt) => prompt.priorUsers?.has(userIdentity(entry))),
-				)
-			: recorded;
-		const committed = new Set(
-			recorded.flatMap((entry) => (entry.kind === "user" && entry.messageId ? [entry.messageId] : [])),
+		return receiptEntries(
+			session ? acpTranscript.entries(session) : [],
+			sending().filter((prompt) => prompt.session === session),
+			(id) => void retrySending(id),
+			dismissUnconfirmed,
 		);
-		const rows: AcpTranscriptEntry[] = [];
-		for (const prompt of local) {
-			if (prompt.messageId && committed.has(prompt.messageId)) continue;
-			let row = receiptRows.get(prompt);
-			if (!row) {
-				row = {
-					id: `submission-${prompt.idempotencyKey}`,
-					kind: "user",
-					text: prompt.text || (prompt.files.length && !prompt.images.length ? "Attachment" : ""),
-					images: prompt.images.map(({ mimeType, data }) => ({ mimeType, data })),
-					messageId: prompt.messageId,
-					acceptedDuringTurn: prompt.acceptedDuringTurn,
-					delivery: {
-						correction: prompt.correction,
-						state: prompt.messageId
-							? "confirmed"
-							: prompt.failed
-								? "failed"
-								: prompt.unconfirmed
-									? "uncertain"
-									: "sending",
-						failure: prompt.failure,
-						files: prompt.files.map((file) => file.name),
-						retry: () => void retrySending(prompt.localId),
-						dismiss: () => dismissUnconfirmed(prompt.localId),
-					},
-				};
-				receiptRows.set(prompt, row);
-			}
-			rows.push(row);
-		}
-		return [...visible, ...rows];
 	}
 
 	// The replayed/live user message now owns the row. Keep the receipt only until
@@ -855,11 +811,14 @@ export function createAcpChat(
 		const recorded = local.filter(
 			(prompt) =>
 				prompt.session &&
-				prompt.messageId &&
-				!local.some((other) => other.session === prompt.session && awaitsAdmission(other)) &&
-				acpTranscript
-					.entries(prompt.session)
-					.some((entry) => entry.kind === "user" && entry.messageId === prompt.messageId),
+				canRetireChatReceipt(
+					prompt,
+					local.filter((other) => other.session === prompt.session),
+					(messageId) =>
+						acpTranscript
+							.entries(prompt.session!)
+							.some((entry) => entry.kind === "user" && entry.messageId === messageId),
+				),
 		);
 		if (recorded.length) setSending((pending) => pending.filter((prompt) => !recorded.includes(prompt)));
 	});
@@ -991,7 +950,7 @@ export function createAcpChat(
 	async function performCompact(): Promise<boolean> {
 		const current = pair();
 		if (!current) return false;
-		if (connection()?.capabilities?.egoCompactVersion == null) {
+		if (!offersCompact(connection()?.capabilities, attachment()?.availableCommands)) {
 			setError("This agent cannot compact conversations.");
 			return false;
 		}
@@ -1006,8 +965,11 @@ export function createAcpChat(
 				isCurrent,
 			);
 			if (!compacted || !isCurrent()) return false;
-			if (compacted.publication.kind === "not_published") {
-				setError(`Compaction was not published: ${compacted.publication.diagnostic}`);
+			// The compaction is now a turn of the agent; its card in the transcript tells the result.
+			if (compacted.route === "command") return true;
+			const failure = compactFailure(compacted);
+			if (failure) {
+				setError(failure);
 				return false;
 			}
 			// ACP v2: the session keeps its id and continues in the compacted successor.
@@ -1020,6 +982,15 @@ export function createAcpChat(
 			setCompactingSource(null);
 		}
 	}
+
+	// The same error the resume request returns when it fails at once.
+	onCleanup(
+		acpStore.onResumeFailed((id, session, failure) => {
+			if (connectionId() !== id || sessionId() !== session) return;
+			appLogger.error("ai-chat", "resuming the turn failed", failure);
+			setError(describe(failure));
+		}),
+	);
 
 	// The dispatch reply names the turn that was running when the request went
 	// out. Only the agent's answer for this exact submission proves admission.
@@ -1038,25 +1009,24 @@ export function createAcpChat(
 						clearTimeout(confirmationTimers.get(prompt.dispatch));
 						confirmationTimers.delete(prompt.dispatch);
 					}
-					return event.kind === "promptAccepted"
-						? {
-								...prompt,
-								messageId: event.messageId,
-								acceptedDuringTurn: event.duringTurn,
-								failed: false,
-								failure: undefined,
-								unconfirmed: false,
-								dispatch: undefined,
-							}
-						: // The SDK also uses JSON-RPC Internal Error for a lost reply. That is
-							// not evidence the agent rejected the correction before insertion.
-							prompt.correction && (event.code == null || event.code === -32603)
-							? { ...prompt, unconfirmed: true, failure: event.message }
-							: { ...prompt, failed: true, failure: event.message };
+					return settleChatReceipt(prompt, event);
 				}),
 			);
 		}),
 	);
+
+	const promptOwner = (prompt: SendingPrompt) => {
+		const session = prompt.session;
+		if (!session) return null;
+		const id = acpStore
+			.connectionIds()
+			.find((id) => acpStore.connection(id)?.state === "ready" && !!acpStore.attachment(id, session));
+		return id ? { id, session } : null;
+	};
+	const promptAttachment = (prompt: SendingPrompt) => {
+		const owner = promptOwner(prompt);
+		return owner ? acpStore.attachment(owner.id, owner.session) : undefined;
+	};
 
 	async function deliver(prompt: SendingPrompt): Promise<void> {
 		const request = selection;
@@ -1071,27 +1041,25 @@ export function createAcpChat(
 		};
 		update({ id: prompt.id, failed: false, failure: undefined, unconfirmed: false });
 		try {
-			if (compacting() && compaction) {
+			const selectedOwner = () => (sessionId() ?? aiChatTabs.active(TABS)) === prompt.session;
+			if (selectedOwner() && compacting() && compaction) {
 				if (!(await compaction)) return;
 				Object.assign(
 					prompt,
 					sending().find((item) => item.localId === prompt.localId),
 				);
-				if ((sessionId() ?? aiChatTabs.active(TABS)) !== prompt.session) return;
 			}
-			if (failedSession) {
+			if (selectedOwner() && failedSession) {
 				await selectSession(failedSession);
 				if (failedSession) return;
 			}
-			// Attachment may replace both the connection and the source session. Adopt
-			// only this receipt's current owner, never an unrelated selected tab.
 			Object.assign(
 				prompt,
 				sending().find((item) => item.localId === prompt.localId),
 			);
-			if ((sessionId() ?? aiChatTabs.active(TABS)) !== prompt.session) return;
-			let current = pair();
-			if (!current) {
+			let current = promptOwner(prompt);
+			// Only an explicit send to the selected owner may restore a missing attachment.
+			if (!current && selectedOwner()) {
 				const started = await start();
 				current = started ? { id: started.connectionId, session: started.sessionId } : null;
 			}
@@ -1099,7 +1067,7 @@ export function createAcpChat(
 				prompt,
 				sending().find((item) => item.localId === prompt.localId),
 			);
-			if (!current || current.session !== prompt.session || sessionId() !== prompt.session) return;
+			if (!current || current.session !== prompt.session) return;
 			const dispatch = Symbol();
 			update({
 				...current,
@@ -1108,7 +1076,7 @@ export function createAcpChat(
 					acpTranscript
 						.entries(current.session)
 						.filter((entry) => entry.kind === "user")
-						.map(userIdentity),
+						.map(chatUserIdentity),
 				),
 			});
 			if (connectionId() === current.id && sessionId() === current.session) setError(null);
@@ -1118,7 +1086,7 @@ export function createAcpChat(
 					confirmationTimers.delete(dispatch);
 					setSending((pending) =>
 						pending.map((item) =>
-							item.dispatch === dispatch && awaitsAdmission(item) ? { ...item, unconfirmed: true } : item,
+							item.dispatch === dispatch && awaitsPromptAdmission(item) ? { ...item, unconfirmed: true } : item,
 						),
 					);
 				}, PROMPT_CONFIRMATION_TIMEOUT_MS),
@@ -1179,6 +1147,39 @@ export function createAcpChat(
 			}
 		}
 	}
+
+	const submissions = createChatQueue<SendingPrompt>({
+		local: sendingPrompts,
+		all: sending,
+		owner: (prompt) => prompt.session ?? "",
+		update: (id, patch) => setSending((all) => all.map((item) => (item.localId === id ? { ...item, ...patch } : item))),
+		remove: (ids) => setSending((all) => all.filter((item) => !ids.includes(item.localId))),
+		busy: (prompt) => {
+			const state = promptAttachment(prompt)?.state;
+			return state === "prompting" || state === "cancelling";
+		},
+		blocked: (prompt) => {
+			const owner = promptOwner(prompt);
+			const state = owner ? acpStore.attachment(owner.id, owner.session)?.state : undefined;
+			return (
+				(owner ? !acpStore.isStreaming(owner.id) : connecting()) ||
+				state === "paused" ||
+				state === "pause_pending" ||
+				compactingSource()?.session === prompt.session
+			);
+		},
+		canSteer: canSteerTurn,
+		idle: (prompt) => promptAttachment(prompt)?.state === "idle",
+		deliver: async (prompt, steer) => {
+			const delivery = {
+				...prompt,
+				correction: steer,
+				steerTurnId: steer ? promptAttachment(prompt)?.activeTurn?.turnId : undefined,
+			};
+			setSending((all) => all.map((item) => (item.localId === prompt.localId ? delivery : item)));
+			await deliver(delivery);
+		},
+	});
 
 	return {
 		messageActions: {
@@ -1255,6 +1256,7 @@ export function createAcpChat(
 		},
 		canSteer: canSteerTurn,
 		canSteerTurn,
+		queue: submissions.queue,
 		compacting,
 		sendingPrompts,
 		retrySending,
@@ -1404,6 +1406,7 @@ export function createAcpChat(
 			await stopChatVoice(tab);
 			const { active, closed } = aiChatTabs.close(TABS, tab);
 			if (!closed) return;
+			setSending((all) => all.filter((prompt) => prompt.session !== tab || !prompt.queued));
 			const pending = sending().filter((prompt) => prompt.session === tab && prompt.dispatch && !prompt.failed);
 			const owner = acpStore.connectionIds().find((id) => {
 				const attached = acpStore.attachment(id, tab);
@@ -1444,6 +1447,7 @@ export function createAcpChat(
 			text: string,
 			images: Extract<AcpContentBlock, { type: "image" }>[] = [],
 			files: { name: string; path: string }[] = [],
+			steer = false,
 		): Promise<void> {
 			if (!text.trim() && images.length === 0 && files.length === 0) return;
 			const prompt: SendingPrompt = {
@@ -1455,12 +1459,11 @@ export function createAcpChat(
 				images: [...images],
 				files: [...files],
 				repo: operatingRepo(),
-				correction: canSteerTurn(),
-				steerTurnId: canSteerTurn() ? attachment()?.activeTurn?.turnId : undefined,
+				correction: steer,
 				failed: false,
 			};
 			setSending((pending) => [...pending, prompt]);
-			await deliver(prompt);
+			await submissions.submit(prompt, steer);
 		},
 
 		suggestedReply(offerId: string) {

@@ -1,0 +1,126 @@
+{
+  "source": {
+    "program": "grok",
+    "version": "1.0.121",
+    "protocolVersion": 1,
+    "evidence": "Actual cycle-14 wire messages recorded on 2026-12-29 in acp-grok-noargs.jsonl and acp-grok-args.jsonl. Paths and session IDs normalized. Initialize retains protocol and capabilities; successful session response retains sessionId only. Host, account and unrelated model/config metadata omitted."
+  },
+  "initialize": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "loadSession": true,
+      "promptCapabilities": {
+        "image": true,
+        "audio": false,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true
+      },
+      "sessionCapabilities": {
+        "list": {},
+        "resume": {},
+        "close": {}
+      },
+      "auth": {},
+      "_meta": {
+        "x.ai/fs_notify": true,
+        "x.ai/hooks": {
+          "blockingEvents": [
+            "pre_tool_use",
+            "stop",
+            "subagent_stop"
+          ],
+          "decisions": [
+            "deny",
+            "block"
+          ],
+          "stopSignals": [
+            "continue",
+            "stopReason",
+            "additionalContext"
+          ]
+        },
+        "x.ai/capabilities": {
+          "toolOverrides": {
+            "x_keyword_search": true,
+            "x_semantic_search": true,
+            "x_user_search": false,
+            "x_thread_fetch": false
+          }
+        }
+      }
+    }
+  },
+  "withoutArgs": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "session/new",
+      "params": {
+        "cwd": "/probe/work",
+        "mcpServers": [
+          {
+            "type": "stdio",
+            "name": "probe",
+            "command": "/probe/recsrv.py",
+            "env": [
+              {
+                "name": "BAD",
+                "value": "0"
+              },
+              {
+                "name": "LOGF",
+                "value": "/probe/mcp.jsonl"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "error": {
+        "code": -32602,
+        "message": "Invalid params",
+        "data": "data did not match any variant of untagged enum McpServer at line 1 column 327"
+      }
+    }
+  },
+  "withArgs": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "session/new",
+      "params": {
+        "cwd": "/probe/work",
+        "mcpServers": [
+          {
+            "name": "probe",
+            "command": "/probe/recsrv.py",
+            "args": [],
+            "env": [
+              {
+                "name": "BAD",
+                "value": "0"
+              },
+              {
+                "name": "LOGF",
+                "value": "/probe/mcp.jsonl"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "response": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "sessionId": "session"
+      }
+    }
+  }
+}

@@ -36,6 +36,35 @@ process, including executables found on PATH that can be symlinks to the app.
 You do not need to set this variable globally or launch TUICommander from a
 terminal. The parent process environment does not change.
 
+With Remote Access enabled, the desktop app rechecks Tailscale every 30 seconds,
+using the same refresh loop as the headless server. If Tailscale starts later or
+its initial status check exceeds the 500 ms startup limit, the next successful
+refresh updates the trusted Tailscale hostname and enables HTTPS when a
+certificate can be provisioned. A refresh timeout keeps the last known state.
+You do not need to restart TUICommander. Authentication, listening addresses and
+remote-access defaults do not change; headless manual/off TLS settings still apply.
+
+When `tuic-remote` binds to a specific Tailscale IP, it uses the local backend
+whose `Self.TailscaleIPs` contains that exact address. On macOS it checks the
+default backend and, if needed, the existing `/var/run/tailscaled.socket` backend.
+This supports a machine where the default backend needs login but the socket
+backend owns the listening address. Startup and the 30-second refresh use the
+same selection. Other bind addresses keep the default-backend behavior.
+
+The desktop app listens on every interface, so it uses the same rule with the
+addresses assigned to the machine: a backend that is running and has one of them
+gives the trusted name, and the default backend has priority. If neither backend
+has an assigned address, the answer of the default backend stays in use. Only one
+name is trusted at a time. The name of the second backend works over HTTP only,
+because certificates come from the default backend.
+
+The Host check still accepts only the detected backend's exact name and short
+name, in addition to the existing local names and addresses. It does not accept
+foreign names, wildcard tailnet names or aliases just because they resolve to
+the listener. There is no trusted-name setting to edit. For this two-backend
+case, update the daemon or the desktop app to a release with this fix; no Tailscale or connection
+setting change is required.
+
 The **Tailscale HTTPS** status reports **HTTPS active** only while the server
 has loaded a certificate and its TLS listener is running. Tailscale's HTTPS
 capability alone is not enough. If it says **Running (HTTPS unavailable)**,
@@ -135,13 +164,15 @@ TUICommander includes a phone-optimized interface for monitoring agents from you
 
 Opening `/` also offers the form login. iPad Safari selects the touch interface, including when it requests the desktop website with a Mac user agent. Desktop browsers keep the full interface. In that interface, **Add Repository** browses folders on the computer running TUICommander, starting at its home directory; it does not browse the device opening Safari.
 
-At widths of 768 px or more, tap **Markdown** in the session top bar to open a desktop Markdown tab from the same repository. On phones, open **More session actions → Markdown** instead. The list refreshes in place when desktop tabs change; ordinary session polls do not reset it. Each absolute file path appears once; files in different worktrees stay separate.
+At widths of 768 px or more, tap **Markdown** in the session top bar to open a desktop Markdown tab from the same repository. On phones, open **More session actions → Markdown** instead. The list refreshes in place when desktop tabs change; ordinary session polls do not reset it. Each absolute file path appears once; files in different worktrees stay separate. The second line shows the folder, not the filename; repository-root files have no second line. Tap × to close a tab on the desktop and every client without deleting the file. If the same file has several desktop tabs, × closes them together only after all pass the desktop check. Closing a background document does not switch the active desktop view. The desktop refuses to close a document with a live edit, unsent comments or changes, and the phone shows the reason beside that row and scrolls it into view. If the desktop window is unloaded, the phone asks you to show it first. A document in a detached desktop window must be closed there.
 
 The session actions menu scrolls within the available session area. Scroll down to reach **Copy session ID** and **Terminate session**. Claude/Codex account usage names the provider, plan and quota window, with the percentage used and reset time in your device’s local timezone. The desktop usage cards use the same descriptions.
 
 After you tick Markdown checkboxes, save source edits, or add block comments, use **Agent** and **Send** to request changes. The session you opened Files from is selected when available; you can choose another agent in the same repository. A transient toast says whether the request was delivered now or queued for the agent’s next idle window. Commented blocks use the same amber highlight as desktop Markdown. Failed requests keep the changes available to send again.
 
 In **Sessions → New session**, the Agent picker lists installed CLI agents from the shared registry, including ego. Git and direct API entries are excluded. The first installed agent is selected. Creation stays disabled while detection runs or when no agents are installed; detection failures show an error instead of a fallback list.
+
+When the keyboard is open in a session, the connection panel yields space to the session header, key bar and composer, including a multiline draft. Scroll the connection panel to reach its existing retry control if the keyboard leaves little room.
 
 ### Add to Home Screen
 
@@ -177,6 +208,31 @@ prompts and selection lists keep their option rows and interaction footer. Edit 
 per version; an ellipsis marks a truncated excerpt. A failed tool card describes
 a proposed edit, not a successful file change.
 
+
+For an agent session, CLI and Chat keep your text on the phone until you tap **Send**.
+Typing while the first session state is loading or the connection is recovering does not
+write a partial command into the agent. In CLI and Chat message boxes, Enter adds a
+line at the cursor; tap **Send** to submit the full message. Plain shell sessions
+mirror single-line edits, but clear that native draft when the text becomes multiline
+and keep all lines on the phone until Send. Newlines in a draft do not execute shell
+commands. With a shell draft open, keybar Enter and Ctrl+Enter also insert a line.
+Tab and history arrows explicitly transfer the draft before navigating, then leave native
+input unknown until it is submitted or cleared. Slash filters and menu selections replace
+the full command with a host revision check; ordinary arguments stay on the phone. Plain
+key-bar Enter uses Send. Ctrl+Enter retains the agent's newline or steering intent; native
+dialogs and plain shells keep their keys.
+
+Send transfers the complete agent text in one request. If no response arrives within ten
+seconds, the text stays in the field and Send becomes available again. Retry the unchanged
+draft to reuse its request identity, also after a phone-page reload. The host retains the
+last 128 identities for each live terminal; this retry window does not survive a host restart.
+Only local text and retry identity are saved on the phone, never a native ownership baseline.
+Reloads and uncertain requests read the host. A known host draft fills an empty phone
+composer; conflicting nonempty phone text is kept without changing the host. Every native
+replacement checks the host write revision, including after an empty → submit → empty cycle.
+After native completion/history, bracketed paste or an untracked modified key, Send refuses
+rather than guessing from screen text. Submit or clear the native input first. Mid-cursor
+and multiline native editors also refuse replacement; local multiline drafts still send.
 
 In a terminal, a down-arrow appears to the right of **Send** while CLI or Chat
 output is scrolled back. Tap it to return to the latest output. It does not send
@@ -321,9 +377,10 @@ Hold Send with a finger or mouse, then select **Queue** to hold your current age
 - **Sessions list** — See all running agents with status (idle, busy, question, rate-limited, error). Tap the Working, Idle and Awaiting counters to filter by one or more states. Tap an active counter again to clear it; no active counters shows every session. Counts always include all sessions. A zero-count state shows an empty result. State filters combine with the search field and the Default/Recent sort menu.
 - **Return to latest output** — Scroll back in a session’s CLI or Chat output to show the down-arrow at the right end of the key bar, above Send. Tap it to return to the bottom without sending terminal input. It hides when you reach the bottom, including by manual scrolling.
 - **Question cards** — Single-choice, multiple-choice and free-text cards use the selected theme and open above the terminal key bar, leaving its keys available. Native ego selectors open automatically; use the header question action to hide or reopen them. If a typed reply requires an option selection, the question controls reopen and the draft stays editable. Free-text cards still open on request.
-- **Session detail** — Opening an ego free-text question card preserves your unsent answer. Send submits the complete answer through the guarded human-reply path, whether the card is open or closed; a refused reply keeps the draft. Live output streaming, quick-reply chips (Yes/No/Enter/Ctrl-C), text input. The terminal keybar Ctrl button opens Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter. A choice sends once and closes; tap outside or press Escape to dismiss. Ctrl+C and Ctrl+D use danger colours. Ctrl+Enter is agent-aware: it submits in Claude Code, steers a busy turn in ego, and inserts a newline in Codex, OpenCode, Goose, Grok and pi. Other agents use documented or conservative fallback keys; ordinary Enter remains the submit key.
+- **Session detail** — Opening an ego free-text question card preserves your unsent answer. Send submits the complete answer through the guarded human-reply path, whether the card is open or closed; a refused reply keeps the draft. Live output streaming, quick-reply chips (Yes/No/Enter/Ctrl-C), text input. The terminal keybar Ctrl button opens Ctrl+C, Ctrl+B, Ctrl+D and Ctrl+Enter. A choice sends once and closes; tap outside or press Escape to dismiss. Ctrl+C and Ctrl+D use danger colours. With a visible free-text agent draft, plain Enter uses Send. Ctrl+Enter retains its native agent-aware intent: it submits in Claude Code, steers a busy turn in ego, and inserts a newline in Codex, OpenCode, Goose, Grok and pi. Other agents use documented or conservative fallback keys; ordinary Enter remains the submit key.
+- **Native composer changes** — Phone slash filters, selections and closing the menu use a host revision check with the complete command, not saved native ownership. Reloads and uncertain requests read the host. A known host draft appears only when the phone composer is empty; a different nonempty phone draft is kept without changing the host. After native Tab/history, a bracketed paste or an untracked modified key, the host cannot safely reconstruct the editor and Send refuses instead of guessing from the screen. Submit or clear the native input first (the existing Ctrl+C key can clear it). Mid-cursor and multiline native editors also refuse replacement; this includes Codex navigation. Ordinary local multiline drafts still send as a whole.
 - **Files** — Browse a configured repository, view `.md` files as rendered Markdown or other text as plain text, and tap Edit to change and save source files up to 1 MB
-- **Needs you** — Tap the count to see session questions, workflow approvals, manual checks and Fabbrica requests. Each row is tappable and shows its project. Open a session question or approval directly. A manual check opens the same story detail as desktop, including its exact acceptance criteria and check/QA actions. Fabbrica requests open their console; outside requests also offer Accept and Decline.
+- **Needs you** — Tap the label in the top bar to open a sheet with session questions, workflow approvals, failures, manual checks and Fabbrica requests. Questions come first, the oldest on top. The label is filled while a question waits and has an outline when only failures or checks wait. Tap outside the sheet or its close button to close it; it also closes after the last answer. **To read** and **Activity** are at its end. Each row is tappable and shows its project. Open a session question or approval directly. A manual check opens the same story detail as desktop, including its exact acceptance criteria and check/QA actions. Fabbrica requests open their console; outside requests also offer Accept and Decline. Tap the × of a failed run or a blocked delivery to dismiss it.
 - **Activity feed** — Chronological event feed grouped by time
 - **Progress** — Select a project with journal entries to read its recent reports
 - **Remote sessions** — Open live output and close a session on its connected owning machine from the same phone page
@@ -332,7 +389,7 @@ Hold Send with a finger or mouse, then select **Queue** to hold your current age
 ### Tips
 
 - Pull down on the sessions list to refresh
-- Needs you is available from the main mobile tabs, not just Sessions. In a terminal, use its existing question controls.
+- The Needs you label is in the top bar of every main mobile tab and in the header of a bot conversation. In a terminal, use its existing question controls.
 - Sound notifications can be toggled in the mobile Settings tab
 
 ## SSH Tunnel Management
@@ -1015,7 +1072,7 @@ TLS listener rather than the presence of certificate configuration.
 
 **Beta** — the core HTTP/WebSocket API is stable, but the standalone daemon is new and may have rough edges. Report issues on GitHub.
 
-Remote host cards name DNS, refused connections, timeout, TLS, and authentication failures. A 403 Untrusted Host explains that the daemon rejected the host name, including when the response arrives in multiple HTTP chunks. This refusal stops automatic connection retries and removes the retry delay. An outdated daemon is a possible cause: install the current `tuic-remote` and restart its service, then press **Connect**. If the refusal persists, check the daemon’s trusted names. The card shows the last known `tuic-remote` version and warns when its semantic version is older than this client, including while reconnecting or in an error state. Connected daemons also retain the selected-asset SHA-256 update check. Version information comes from a successful `/health.build` response. The recorded older daemon returns only plain `Untrusted Host` on 403, with no version. If `/health` is refused before any successful observation, the version is unknown and the message describes an outdated daemon as a possible cause, not a confirmed diagnosis. No alternative Host or IP probe bypasses the refusal. The last health observation is held only in runtime memory; explicit disconnect, deletion or an app restart discards it. The cause remains visible until that attempt. Unchanged failure states produce no additional warnings. When a short name cannot resolve, a matching running Tailscale peer supplies its advertised full DNS name. Retryable failures show the automatic retry delay; active attempts clear the previous failure.
+Remote host cards name DNS, refused connections, timeout, TLS, and authentication failures. A 403 Untrusted Host explains that the other machine rejected the host name, including when the response arrives in multiple HTTP chunks. This refusal stops automatic connection retries and removes the retry delay. An older version is a possible cause: update TUICommander on that machine (the desktop app or `tuic-remote`), restart it, then press **Connect**. If the refusal persists, check that Tailscale is running on that machine and that this is its own Tailscale name. The card shows the last known `tuic-remote` version and warns when its semantic version is older than this client, including while reconnecting or in an error state. Connected daemons also retain the selected-asset SHA-256 update check. Version information comes from a successful `/health.build` response. The recorded older daemon returns only plain `Untrusted Host` on 403, with no version. If `/health` is refused before any successful observation, the version is unknown and the message describes an older version as a possible cause, not a confirmed diagnosis. No alternative Host or IP probe bypasses the refusal. The last health observation is held only in runtime memory; explicit disconnect, deletion or an app restart discards it. The cause remains visible until that attempt. Unchanged failure states produce no additional warnings. When a short name cannot resolve, a matching running Tailscale peer supplies its advertised full DNS name. Retryable failures show the automatic retry delay; active attempts clear the previous failure.
 
 ## Troubleshooting
 
@@ -1113,6 +1170,6 @@ credential owner to infer the result of remote authentication.
 
 ### Remote session closure
 
-MCP `session action=close` accepts a remote `connection_id` or connection-qualified session reference. The host resolves aliases on the owning daemon and sends authenticated `DELETE /sessions/{id}`. The caller's own PTY remains protected from self-close, and non-loopback MCP callers cannot invoke destructive close actions. A disconnected connection reports an error; it never falls back to a local session. HTTP DELETE and local MCP close use the same teardown, session-closed events and retained output tombstone. Repeating a close of a retained tombstone succeeds. Explicit close remains user-directed and is not limited to abandoned shells.
+MCP `session action=close` accepts a remote `connection_id` or connection-qualified session reference. The host resolves aliases on the owning daemon and sends authenticated `DELETE /sessions/{id}`. The caller's own PTY remains protected from self-close, and non-loopback MCP callers cannot invoke destructive close actions. A disconnected connection reports an error; it never falls back to a local session. HTTP DELETE and local MCP close use the same teardown, session-closed events and retained output tombstone. Repeating a close of a retained tombstone succeeds. Both also close a suspended session on the daemon that owns it, by stable `tuic_session`, old PTY id or alias: its saved record is deleted, as `forget` does, so later mail cannot resume it. A reference that matches no live, exited or suspended session returns `Session not found`. Explicit close remains user-directed and is not limited to abandoned shells.
 
 MCP `repo action=list` on the desktop reads each repository of a remote connection from its daemon: branch, status and the worktree inventory come from the remote host, not from a local path of the same name. When the daemon is disconnected, the row shows `status: "unavailable"` and `remote_error`.

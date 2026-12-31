@@ -8,7 +8,7 @@ pub(super) fn descriptor() -> ActivityDescriptor {
         id: DescriptorId {
             namespace: "inbox".into(),
             name: "approval".into(),
-            version: 1,
+            version: 2,
         },
         purpose: "Request an exact local approval in the workflow inbox".into(),
         handler: HandlerRef {

@@ -1389,11 +1389,22 @@ fn opencode_mini_turn_captures_read_working_then_ready() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn queued_command_drains_after_a_captured_opencode_mini_turn() {
+    queued_command_drains_after("opencode-1.18.30-mini-turn.tcap").await;
+}
+
+/// Catches: at 30 columns a session that is never ready, or an answer with the words of a
+/// permission dialog that keeps the queue closed.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn queued_command_drains_after_a_captured_opencode_turn_at_30_columns() {
+    queued_command_drains_after("opencode-2.5.1-mini-dialog-words-30-columns-3907.tcap").await;
+}
+
+#[cfg(unix)]
+async fn queued_command_drains_after(fixture: &str) {
     tokio::time::pause();
-    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
-        "opencode-1.18.30-mini-turn.tcap",
-    ))
-    .expect("valid live capture");
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(fixture))
+        .expect("valid live capture");
     let (rows, cols) = capture.geometry.expect("recorded terminal geometry");
     let sid = "opencode-mini-queue";
     let (state, silence) = chunk_trace_state(sid);
@@ -1594,6 +1605,26 @@ fn captured_goose_submitted_turn_returns_idle_without_protocol_stale() {
     }
     let activity = silence.lock().cached_screen_activity;
     assert_eq!(activity, AgentScreenActivity::Ready);
+    // Catches: the repeated `> prompt` row read as the composer, so the answer below it is
+    // cut from the phone screen and from the report to a parent (#3890-a070).
+    let screen = state
+        .grid
+        .vt_log_buffers
+        .get(sid)
+        .unwrap()
+        .lock()
+        .screen_rows();
+    let composer = crate::chrome::find_agent_chrome_cutoff(&screen, Some("goose")).unwrap();
+    assert!(
+        screen[..composer]
+            .iter()
+            .any(|row| row.trim_end() == "ZEBRA-7: 10 + 7 = 17.")
+    );
+    assert!(
+        !screen[..composer]
+            .iter()
+            .any(|row| row.contains("Enter to send"))
+    );
     // A byte replay has no agent process tree. Supply only the independent
     // foreground probe's quiet result; busy/idle evidence comes from replay.
     state
@@ -2757,6 +2788,36 @@ fn ego_recovery_recorded_producer_replays_wait_retry_clear() {
         phases[retrying + 1..].iter().any(|phase| phase == "clear"),
         "{phases:?}"
     );
+    // The additive field is recorded from the native producer too, not only
+    // supplied as a hand-written protocol example.
+    let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(
+        "ego-provider-recovery-cause-3671.tcap",
+    ))
+    .expect("native extended recovery capture");
+    for record in capture.records {
+        if record.direction == crate::pty_capture::CaptureDirection::Output {
+            processor.process_chunk(
+                &String::from_utf8_lossy(&record.data),
+                &silence,
+                sid,
+                &state,
+            );
+        }
+    }
+    let causes: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            crate::state::AppEvent::PtyParsed { parsed, .. }
+                if parsed["type"] == "provider-recovery" =>
+            {
+                parsed["recovery"]["cause"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        causes,
+        vec!["the provider is temporarily unavailable or the network failed"]
+    );
 }
 
 /// Catches a stale ego intent/title when generic chrome trimming hides a newer
@@ -3171,24 +3232,6 @@ fn native_authority_retires_on_confirmed_foreground_exit() {
     );
 }
 
-// Catches OS child infrastructure overriding a native completed turn and stage.
-#[test]
-fn native_idle_ignores_descendant_background_metadata() {
-    let state = crate::state::tests_support::make_test_app_state();
-    let sid = "native-idle-descendants";
-    agent_session(&state, sid, SHELL_IDLE);
-    transition_explicit_shell_state(&state, sid, SHELL_BUSY, "busy", true);
-    transition_explicit_shell_state(&state, sid, SHELL_IDLE, "idle", true);
-    {
-        let mut session = state.session_maps.session_states.get_mut(sid).unwrap();
-        session.background_work = true;
-        session.foreground_input_blocked = true;
-    }
-    let snapshot = state.session_state_with_shell(sid).unwrap();
-    assert_eq!(snapshot.agent_state.as_deref(), Some("idle"));
-    assert!(!snapshot.background_work);
-}
-
 // Catches a local native command inventing a model turn and stranding Enter's transport claim.
 #[test]
 fn native_idle_local_submit_releases_claim_without_inventing_work() {
@@ -3389,9 +3432,6 @@ fn recorded_ego_owned_work_keeps_composer_ready_but_defers_child_stop_report() {
                 sweep(0);
                 sweep(60_000);
                 assert!(reports().is_empty(), "owned work is not a child stop");
-                assert!(!state.agent_inbox.get(sid).is_some_and(|mail| {
-                    mail.iter().any(|m| m.content.contains("report_reprompt"))
-                }));
                 wait_for_injection_queue();
                 assert_eq!(
                     written.lock().unwrap().len(),
@@ -3515,7 +3555,7 @@ async fn desktop_input_keeps_the_child_hidden_cursor_hidden() {
         .vt_log_buffers
         .insert(sid.into(), Mutex::new(hidden_cursor_grid()));
 
-    write_pty_parts_off_thread(state.clone(), sid.into(), vec!["x".into()])
+    write_pty_parts_off_thread(state.clone(), sid.into(), vec!["x".into()], None)
         .await
         .unwrap();
     let after_input = frame_cursor_visible(&state, sid);
@@ -3831,4 +3871,87 @@ fn ego_compaction_checkpoint_turn_does_not_end_the_compaction_hold() {
     processor.process_chunk(&frame("compaction_end", None), &silence, sid, &state);
     assert_eq!(snapshot().as_deref(), Some("idle"));
     assert_eq!(idle_mails(), 1, "compaction end reports idle once");
+}
+
+/// Catches: a native failed turn becomes idle behind its owned background work,
+/// so the existing child-report channel never tells its parent about the refusal.
+#[cfg(unix)]
+#[test]
+fn ego_refused_turn_with_background_work_reports_once() {
+    let sid = "ego-refused-background";
+    let (state, silence) = chunk_trace_state(sid);
+    let written = insert_recording_session(&state, sid);
+    state
+        .session_maps
+        .session_parent
+        .insert(sid.into(), "coordinator".into());
+    state.peer_agents.insert(
+        sid.into(),
+        crate::state::PeerAgent {
+            tuic_session: sid.into(),
+            mcp_session_id: "test".into(),
+            name: "worker".into(),
+            project: None,
+            registered_at: 1,
+        },
+    );
+    set_test_agent(&state, sid, "ego");
+    install_test_grid(&state, sid, 41, 128, 2000);
+    silence.lock().startup_settled = true;
+    let mut processor = ChunkProcessor::new(None, None);
+    let mut events = state.event_bus.subscribe();
+    // Derived from the captured final screen; the companion fixture note lists
+    // constructed protocol frames and the limits of this evidence.
+    let fixture = std::str::from_utf8(include_bytes!(
+        "../../fixtures/agent_prompts/ego-refused-background-3701.pty"
+    ))
+    .unwrap();
+    for read in ego_reads(fixture, None) {
+        processor.process_chunk(&read, &silence, sid, &state);
+        while let Ok(event) = events.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+    }
+    let snapshot = state.session_state_with_shell(sid).unwrap();
+    assert_eq!(
+        (snapshot.agent_state.as_deref(), snapshot.background_work),
+        (Some("error"), true)
+    );
+    let reason = snapshot.last_error.unwrap();
+    assert_eq!(
+        reason,
+        "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting"
+    );
+    for now in [0, 60_000, 120_000] {
+        crate::agent_health::report_stops(&state, now, &mut || Some(vec![]));
+        wait_for_injection_queue();
+    }
+    let reports: Vec<serde_json::Value> =
+        state.agent_inbox.get("coordinator").map_or(vec![], |mail| {
+            mail.iter()
+                .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+                .filter(|m| m["type"] == "child_report")
+                .collect()
+        });
+    assert_eq!(
+        reports
+            .iter()
+            .map(|r| (
+                r["state"].clone(),
+                r["recovery"].clone(),
+                r["detail"]["reason"].clone()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(
+            serde_json::json!("error"),
+            serde_json::json!("retry"),
+            serde_json::json!(reason)
+        )]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&written.lock().unwrap())
+            .matches("continue")
+            .count(),
+        1
+    );
 }

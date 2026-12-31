@@ -1,4 +1,5 @@
-import { type Component, For, type JSX, Show } from "solid-js";
+import { type Component, createEffect, For, type JSX, Show } from "solid-js";
+import { registerModal } from "../../stores/modalStack";
 import { cx } from "../../utils";
 import { Button } from "../ui/Button";
 import { Select } from "../ui/Select";
@@ -43,6 +44,11 @@ export interface SettingsShellProps {
 
 /** Shared shell for settings panels: overlay → panel → header → (nav | content) */
 export const SettingsShell: Component<SettingsShellProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
+	createEffect(() => {
+		// Escape belongs to the fields here; it never closes the settings.
+		if (props.visible) registerModal(undefined, () => modalRoot);
+	});
 	const hasRepoHeader = () => !!props.icon || !!props.subtitle;
 	const navWidth = () => props.navWidth ?? NAV_DEFAULT_WIDTH;
 
@@ -74,7 +80,7 @@ export const SettingsShell: Component<SettingsShellProps> = (props) => {
 	return (
 		<Show when={props.visible}>
 			<div class={s.overlay} onClick={props.onClose}>
-				<div class={s.panel} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={s.panel} onClick={(e) => e.stopPropagation()}>
 					{/* Header */}
 					<div class={cx(s.header, hasRepoHeader() && s.headerRepo)}>
 						<Show when={hasRepoHeader()} fallback={<h2>{props.title}</h2>}>

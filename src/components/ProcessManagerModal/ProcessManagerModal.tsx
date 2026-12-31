@@ -29,6 +29,7 @@ interface ProcessManagerModalProps {
 }
 
 export const ProcessManagerModal: Component<ProcessManagerModalProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [processes, setProcesses] = createSignal<ProcessStats[]>([]);
 	const [sortKey, setSortKey] = createSignal<SortKey>("mem");
 	const [sortAsc, setSortAsc] = createSignal(false);
@@ -54,7 +55,7 @@ export const ProcessManagerModal: Component<ProcessManagerModalProps> = (props) 
 
 	// Escape-to-close is handled centrally (stores/modalStack): registering routes
 	// Escape to props.onClose AND stops it reaching the terminal underneath.
-	registerModal(props.onClose);
+	registerModal(props.onClose, () => modalRoot);
 
 	function handleSort(key: SortKey): void {
 		if (sortKey() === key) {
@@ -105,7 +106,12 @@ export const ProcessManagerModal: Component<ProcessManagerModalProps> = (props) 
 
 	return (
 		<div class={d.overlay} onClick={props.onClose}>
-			<div class={d.popover} style={{ width: "620px", "max-width": "90vw" }} onClick={(e) => e.stopPropagation()}>
+			<div
+				ref={modalRoot}
+				class={d.popover}
+				style={{ width: "620px", "max-width": "90vw" }}
+				onClick={(e) => e.stopPropagation()}
+			>
 				<div class={d.header}>
 					<div class={d.headerText}>
 						<h4>Process Manager</h4>

@@ -10,11 +10,7 @@ fn macos_unlinked_foreground_image_keeps_current_identity() {
         for name in ["codex", "zsh", "ordinary"] {
             let state = Arc::new(crate::state::tests_support::make_test_app_state());
             let sid = "unlinked-foreground-image";
-            let probe = if role == SpawnRootRole::Shell {
-                ForegroundIdentityProbe::shell_root(state.clone(), sid, name)
-            } else {
-                ForegroundIdentityProbe::new(state.clone(), sid, name)
-            };
+            let probe = ForegroundIdentityProbe::disposable(state.clone(), sid, name, role);
             let pid = state
                 .session_maps
                 .sessions
@@ -479,6 +475,23 @@ fn daemons_started_with_the_agent_are_not_background_work() {
         has_meaningful_descendant(10, &spawned_by_a_turn),
         "work must stay visible under a name the startup window also sees"
     );
+
+    // Story 3609: a tool shell a turn started 57 s after the agent is work,
+    // inside the window too (Claude run_in_background, Codex `bash -lc`).
+    for (shell, command) in [
+        (
+            "zsh",
+            "/bin/zsh -c source /Users/boss/.claude/shell-snapshots/snapshot-zsh.sh && eval 'make agent-test'",
+        ),
+        ("bash", "/bin/bash -lc 'make agent-test'"),
+    ] {
+        let mut first_minute = processes.clone();
+        first_minute.push(aged_process(22, 10, shell, command, agent_age - 57));
+        assert!(
+            has_meaningful_descendant(10, &first_minute),
+            "a first-minute tool shell must not read as plumbing: {command}"
+        );
+    }
 
     // One second past the window is already work.
     let mut just_outside = processes;

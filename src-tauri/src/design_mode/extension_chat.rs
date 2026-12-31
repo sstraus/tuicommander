@@ -117,11 +117,12 @@ fn agent_state(state: &AppState, session: &str) -> Value {
     let Some(s) = state.session_maps.session_states.get(session) else {
         return Value::Null;
     };
+    let declared = s.declared_question.as_ref().map(|question| &question.text);
     json!({
         "agentState": s.agent_state,
         "shellState": s.shell_state,
-        "awaitingInput": s.awaiting_input,
-        "questionText": s.question_text,
+        "awaitingInput": s.awaiting_input || declared.is_some(),
+        "questionText": s.question_text.as_ref().or(declared),
         "questionCard": s.question_card,
         "choicePrompt": s.choice_prompt,
     })

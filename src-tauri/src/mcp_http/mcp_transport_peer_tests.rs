@@ -2085,9 +2085,14 @@ fn repairing_an_identity_does_not_resurrect_a_released_blocked_hold() {
             delivered_via_channel: false,
         },
     );
-    assert!(state.blocked_children.contains("blocked-child"));
+    assert!(
+        state
+            .child_obligations
+            .get("blocked-child")
+            .is_some_and(|o| o.status == crate::agent_health::Owed::Blocked)
+    );
     // The parent answered through the terminal.
-    state.blocked_children.remove("blocked-child");
+    state.open_child_obligation("blocked-child", "parent-answer");
 
     handle_messaging(
         &state,
@@ -2104,7 +2109,12 @@ fn repairing_an_identity_does_not_resurrect_a_released_blocked_hold() {
             .is_some_and(|inbox| inbox.iter().any(|m| m.id == "msg-blocked")),
         "the old mail must still be carried over"
     );
-    assert!(!state.blocked_children.contains("blocked-child"));
+    assert!(
+        !state
+            .child_obligations
+            .get("blocked-child")
+            .is_some_and(|o| o.status == crate::agent_health::Owed::Blocked)
+    );
 }
 
 /// A caller that reconnects and registers a NEW uuid arrives with no implicit
@@ -2396,6 +2406,296 @@ fn send_reaches_a_repaired_peer_through_its_terminal() {
         sent["recipient_state"]["shell_state"], "idle",
         "recipient_state is only reported for a real managed PTY: {sent}"
     );
+}
+
+// N2 ACP mail seam: active waits and idle wakes share the workflow inbox copy.
+#[tokio::test]
+async fn workflow_completion_reaches_active_acp_wait() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "workflow-bot", "mcp-workflow-wait");
+    let _journal = state.acp.test_peer_journal(TEST_UUID_A);
+    let waiting_state = state.clone();
+    let mut waiter = tokio::spawn(async move {
+        handle_agent_wait(
+            &waiting_state,
+            &serde_json::json!({"action":"wait","timeout_ms":30_000}),
+            Some("mcp-workflow-wait"),
+        )
+        .await
+    });
+    // Setup has its own bound; the delivery deadline starts after the wait owns mail.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !state.has_active_agent_waiter(TEST_UUID_A) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ACP wait registration");
+    assert_eq!(
+        crate::mail_subscriptions::accept_and_wake_workflow_event(
+            &state,
+            "active-wait-run",
+            31,
+            TEST_UUID_A,
+            "Workflow completed (delivered)",
+        ),
+        Ok(crate::mail_subscriptions::WorkflowMailWake::InboxOnly)
+    );
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), &mut waiter).await;
+    if response.is_err() {
+        waiter.abort();
+    }
+    let response = response
+        .expect("journal-only completion returns before the wait timeout")
+        .unwrap();
+    assert_eq!(response["met"], true);
+    assert_eq!(response["timed_out"], false);
+    assert_eq!(response["new_messages"], 1);
+    assert_eq!(
+        response["messages"][0]["id"],
+        "tuic-workflow-active-wait-run:31"
+    );
+    assert_eq!(
+        response["messages"][0]["content"],
+        "Workflow completed (delivered)"
+    );
+    assert_eq!(response["next_since"], response["messages"][0]["timestamp"]);
+    assert_eq!(state.agent_inbox.get(TEST_UUID_A).unwrap().len(), 1);
+    let again = handle_agent_wait(
+        &state,
+        &serde_json::json!({"action":"wait","timeout_ms":20}),
+        Some("mcp-workflow-wait"),
+    )
+    .await;
+    assert_eq!(
+        again,
+        serde_json::json!({"met":false,"timed_out":true,"new_messages":0,
+        "next_since":response["next_since"]})
+    );
+    assert_eq!(
+        handle_messaging(
+            &state,
+            &serde_json::json!({"action":"inbox"}),
+            Some("mcp-workflow-wait")
+        )["count"],
+        0
+    );
+    // An accepted wake is not a read: its next turn must still receive the body.
+    crate::mail_subscriptions::accept_and_wake_workflow_event(
+        &state,
+        "active-wait-run",
+        32,
+        TEST_UUID_A,
+        "Next completion",
+    )
+    .unwrap();
+    let after_wake = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"inbox","limit":1}),
+        Some("mcp-workflow-wait"),
+    );
+    assert_eq!(after_wake["messages"][0]["content"], "Next completion");
+    assert_eq!(after_wake["count"], 1);
+    assert_eq!(
+        handle_messaging(
+            &state,
+            &serde_json::json!({"action":"inbox"}),
+            Some("mcp-workflow-wait")
+        )["count"],
+        0
+    );
+    // Byte pages must not consume a durable body before the complete snapshot.
+    let long_body = "completion ".repeat(300);
+    crate::mail_subscriptions::accept_and_wake_workflow_event(
+        &state,
+        "active-wait-run",
+        33,
+        TEST_UUID_A,
+        &long_body,
+    )
+    .unwrap();
+    let mut page = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"inbox","byte_budget":1024}),
+        Some("mcp-workflow-wait"),
+    );
+    assert!(page["continuation"].is_string());
+    let since = state
+        .agent_read_cursor
+        .get(TEST_UUID_A)
+        .map_or(0, |cursor| *cursor);
+    let snapshot = state.read_agent_inbox(TEST_UUID_A, since, 100, false);
+    assert_eq!(snapshot.0.len(), 1, "a partial byte page is not a read");
+    crate::mail_subscriptions::accept_and_wake_workflow_event(
+        &state,
+        "active-wait-run",
+        34,
+        TEST_UUID_A,
+        "Later completion",
+    )
+    .unwrap();
+    let mut text = page["chunk"].as_str().unwrap().to_owned();
+    for _ in 0..20 {
+        let Some(continuation) = page["continuation"].as_str() else {
+            break;
+        };
+        page = handle_messaging(
+            &state,
+            &serde_json::json!({"action":"inbox","byte_budget":1024,"continuation":continuation}),
+            Some("mcp-workflow-wait"),
+        );
+        text.push_str(page["chunk"].as_str().unwrap());
+    }
+    assert_eq!(page["continuation"], serde_json::Value::Null);
+    let reconstructed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(reconstructed["messages"][0]["content"], long_body);
+    let last = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"inbox"}),
+        Some("mcp-workflow-wait"),
+    );
+    assert_eq!(last["count"], 1);
+    assert_eq!(last["messages"][0]["content"], "Later completion");
+}
+
+/// Catches: workflow mail reaches a replacement identity during repair.
+#[test]
+fn repaired_identity_receives_ordinary_mail_not_workflow_mail() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "old", "mcp-repair-workflow");
+    state.push_agent_inbox(TEST_UUID_A, acp_mail("ordinary-1", "child", "RESULT task"));
+    crate::mail_subscriptions::accept_and_wake_workflow_event(
+        &state,
+        "repair-run",
+        1,
+        TEST_UUID_A,
+        "Workflow done",
+    )
+    .unwrap();
+    assert_eq!(
+        retire_repaired_phantom_identity(&state, TEST_UUID_A, TEST_UUID_B),
+        super::super::mcp_transport_peer::IdentityHandoff::Migrated { messages: 1 }
+    );
+    let messages = state.read_agent_inbox(TEST_UUID_B, 0, 100, false).0;
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ordinary-1"]
+    );
+    let journal = crate::db::open(&state.data_dir.join(crate::db::MAIL_DB)).unwrap();
+    let rows: Vec<(String, String)> = journal
+        .prepare("SELECT recipient,kind FROM mail_events WHERE id='tuic-workflow-repair-run:1'")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, vec![(TEST_UUID_A.to_owned(), "workflow".to_owned())]);
+    assert_eq!(
+        journal
+            .query_row(
+                "SELECT recipient FROM workflow_mail_receipts WHERE run_id='repair-run'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        TEST_UUID_A
+    );
+}
+
+fn acp_mail(id: &str, from_name: &str, content: &str) -> crate::state::AgentMessage {
+    crate::state::AgentMessage {
+        id: id.into(),
+        from_tuic_session: TEST_UUID_B.into(),
+        from_name: from_name.into(),
+        content: content.into(),
+        timestamp: 1_000,
+        report: None,
+        delivered_via_channel: false,
+    }
+}
+
+/// N2 ACP mail seam. Catches: the first start of a build with the durable ACP
+/// reader hands a chat all the peer mail that it already read in the old build.
+#[test]
+fn acp_inbox_does_not_replay_peer_mail_of_an_older_build() {
+    let state = test_state();
+    {
+        // The layout and rows that the previous build left on disk.
+        let journal =
+            crate::db::open(&state.data_dir.join(crate::db::MAIL_DB)).expect("open old journal");
+        journal
+            .execute_batch(
+                "CREATE TABLE mail_heads(recipient TEXT PRIMARY KEY, head INTEGER NOT NULL);
+                 CREATE TABLE mail_events(
+                     recipient TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL,
+                     kind TEXT NOT NULL, body TEXT NOT NULL,
+                     PRIMARY KEY(recipient,seq), UNIQUE(recipient,id));",
+            )
+            .unwrap();
+        let body = serde_json::to_string(&acp_mail("old-1", "child", "RESULT old task")).unwrap();
+        journal
+            .execute("INSERT INTO mail_heads VALUES(?1,1)", [TEST_UUID_A])
+            .unwrap();
+        journal
+            .execute(
+                "INSERT INTO mail_events VALUES(?1,1,'old-1','mail',?2)",
+                [TEST_UUID_A, body.as_str()],
+            )
+            .unwrap();
+    }
+    register_peer(&state, TEST_UUID_A, "chat", "mcp-old-mail");
+    let _journal = state.acp.test_peer_journal(TEST_UUID_A);
+    let inbox = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"inbox"}),
+        Some("mcp-old-mail"),
+    );
+    assert_eq!(inbox["messages"], serde_json::json!([]), "{inbox}");
+}
+
+/// N2 ACP mail seam. Catches: an ACP parent reads every superseded lifecycle
+/// notice of a child, which pushes its RESULT off the first page.
+#[test]
+fn acp_inbox_returns_only_the_latest_lifecycle_notice_of_a_child() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "chat", "mcp-lifecycle");
+    let _journal = state.acp.test_peer_journal(TEST_UUID_A);
+    let idle = r#"{"type":"state_change","state":"idle"}"#;
+    let exited = r#"{"type":"state_change","state":"exited","exit_code":0}"#;
+    state.push_agent_inbox(TEST_UUID_A, acp_mail("tuic-auto-1", "tuic", idle));
+    state.push_agent_inbox(TEST_UUID_A, acp_mail("tuic-auto-2", "tuic", exited));
+    let inbox = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"inbox"}),
+        Some("mcp-lifecycle"),
+    );
+    assert_eq!(inbox["count"], 1, "{inbox}");
+    assert_eq!(inbox["messages"][0]["content"], exited);
+}
+
+/// N2 ACP mail seam. Catches: an urgent message that already started the turn
+/// is returned again by the first agent wait of that turn, so it is done twice.
+#[tokio::test]
+async fn acp_wait_does_not_repeat_a_message_delivered_as_the_turn_prompt() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "chat", "mcp-urgent");
+    let _journal = state.acp.test_peer_journal(TEST_UUID_A);
+    state.push_agent_inbox(TEST_UUID_A, acp_mail("urgent-1", "owner", "Change course"));
+    assert_eq!(
+        state.assign_agent_delivery(TEST_UUID_A, "urgent-1", true),
+        crate::state::AgentDeliveryAssignment::Terminal
+    );
+    state.mark_terminal_delivery_dispatched(TEST_UUID_A, "urgent-1");
+    let reply = handle_agent_wait(
+        &state,
+        &serde_json::json!({"action":"wait","timeout_ms":20}),
+        Some("mcp-urgent"),
+    )
+    .await;
+    assert_eq!(reply["met"], false, "{reply}");
 }
 
 #[tokio::test]
@@ -6586,13 +6886,20 @@ impl std::io::Write for InterruptProbeWriter {
 }
 
 /// Catches payload typed before idle, or an interrupt request that never sends Esc.
+/// Also catches a declared question that refuses urgent mail like a dialog, or that the
+/// mail of a peer closes.
 #[cfg(unix)]
 #[test]
 fn interrupt_mail_sends_escape_before_payload_and_waits_for_idle() {
-    for (agent_type, urgency) in ["claude", "ego"]
-        .into_iter()
-        .flat_map(|agent| ["urgent", "interrupt"].map(|urgency| (agent, urgency)))
-    {
+    // The declared question of the recipient, and if the sender is its parent.
+    for (agent_type, urgency, declared, from_parent) in [
+        ("claude", "urgent", false, false),
+        ("claude", "interrupt", false, false),
+        ("ego", "urgent", false, false),
+        ("ego", "interrupt", false, false),
+        ("claude", "urgent", true, false),
+        ("claude", "urgent", true, true),
+    ] {
         let state = test_state();
         register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
         register_peer(&state, TEST_UUID_B, "recipient", "mcp-recipient");
@@ -6603,6 +6910,22 @@ fn interrupt_mail_sends_escape_before_payload_and_waits_for_idle() {
             .get_mut(TEST_UUID_B)
             .unwrap()
             .agent_type = Some(agent_type.into());
+        if from_parent {
+            state
+                .session_maps
+                .session_parent
+                .insert(TEST_UUID_B.into(), TEST_UUID_A.into());
+        }
+        let mut events = state.event_bus.subscribe();
+        if declared {
+            state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+                session_id: TEST_UUID_B.into(),
+                parsed: serde_json::json!({"type": "question", "confident": true,
+                    "source": "progress-blocked", "prompt_text": "Which scope?"})
+                .into(),
+            });
+            crate::state::tests_support::apply_replay_event(&state, &events.try_recv().unwrap());
+        }
         let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (writes, input) = std::sync::mpsc::channel();
         crate::test_support::insert_session_with_writer(
@@ -6669,7 +6992,53 @@ fn interrupt_mail_sends_escape_before_payload_and_waits_for_idle() {
             state.agent_inbox.get(TEST_UUID_B).unwrap()[0].content,
             "STOP the old task\nAnswer with ACK-2113"
         );
+        while let Ok(event) = events.try_recv() {
+            crate::state::tests_support::apply_replay_event(&state, &event);
+        }
+        assert_eq!(
+            state
+                .session_state_with_shell(TEST_UUID_B)
+                .unwrap()
+                .question_text,
+            (declared && !from_parent).then(|| "Which scope?".to_owned()),
+            "from the parent: {from_parent}"
+        );
     }
+}
+
+/// Catches urgent mail pressing Esc into an unconfident native question.
+#[cfg(unix)]
+#[test]
+fn interrupt_mail_leaves_an_unconfident_native_question_untouched() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "sender", "mcp-sender");
+    register_peer(&state, TEST_UUID_B, "recipient", "mcp-recipient");
+    crate::test_support::agent_session(&state, TEST_UUID_B, crate::pty::SHELL_BUSY);
+    {
+        let mut session = state
+            .session_maps
+            .session_states
+            .get_mut(TEST_UUID_B)
+            .unwrap();
+        session.agent_type = Some("claude".into());
+        session.awaiting_input = true;
+        session.question_text = Some("Continue?".into());
+        session.question_confident = false;
+    }
+    let bytes = crate::test_support::insert_recording_session(&state, TEST_UUID_B);
+    let sent = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"send","to":TEST_UUID_B,"message":"change course","urgency":"urgent"}),
+        Some("mcp-sender"),
+    );
+    assert_eq!(
+        serde_json::json!([
+            sent["interrupt_delivered"],
+            sent["interrupt_fallback_reason"],
+            *bytes.lock().unwrap()
+        ]),
+        serde_json::json!([false, "recipient_not_ready", []])
+    );
 }
 
 /// Catches Esc dismissing an approval, clearing a draft, or reaching an unknown CLI.
@@ -6935,16 +7304,147 @@ fn stale_peer_recovery_logs_at_info() {
 
 const COORDINATOR_OTHER_PEER: &str = "550e8400-e29b-41d4-a716-446655440a03";
 
+// Catches: a same-cwd caller cannot discover or mail a coordinator registered without path.
+#[cfg(unix)]
+#[tokio::test]
+async fn coordinator_registration_infers_bound_pty_path_for_unrelated_callers() {
+    use serde_json::{Value, json};
+
+    async fn initialize(state: &Arc<AppState>, terminal: Option<&str>) -> String {
+        let mut headers = HeaderMap::new();
+        if let Some(terminal) = terminal {
+            headers.insert(TUIC_SESSION_HEADER, terminal.parse().unwrap());
+        }
+        let response = mcp_post(
+            State(Arc::clone(state)),
+            CallerAuthority::from("127.0.0.1:1".parse::<SocketAddr>().unwrap()),
+            headers,
+            Json(
+                json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+                    "protocolVersion":"2025-06-18",
+                    "clientInfo":{"name":"tuic-bridge", "version":"test"}
+                }}),
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        response.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .into()
+    }
+
+    async fn agent(state: &Arc<AppState>, session: &str, args: Value) -> Value {
+        let result = handle_mcp_tool_call(
+            state,
+            "127.0.0.1:1".parse().unwrap(),
+            "agent",
+            &args,
+            Some(session),
+        )
+        .await;
+        assert!(result.get("error").is_none(), "{result}");
+        result
+    }
+
+    let state = test_state();
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let cwd = root.path().to_str().unwrap();
+    insert_managed_test_session(&state, TEST_UUID_A, cwd);
+    let coordinator = initialize(&state, Some(TEST_UUID_A)).await;
+    agent(
+        &state,
+        &coordinator,
+        json!({"action":"register", "orchestrator":true}),
+    )
+    .await;
+    let worker = initialize(&state, None).await;
+    agent(
+        &state,
+        &worker,
+        json!({"action":"register", "tuic_session":TEST_UUID_B, "path":cwd}),
+    )
+    .await;
+    let peers = agent(
+        &state,
+        &worker,
+        json!({"action":"list_peers", "path":cwd, "to":TEST_UUID_A, "connection_id":"local"}),
+    )
+    .await;
+    assert_eq!(peers["peers"][0]["path"], cwd, "{peers}");
+    agent(
+        &state,
+        &worker,
+        json!({"action":"send", "to":"orchestrator", "message":"same-cwd result"}),
+    )
+    .await;
+    let inbox = agent(&state, &coordinator, json!({"action":"inbox"})).await;
+    assert_eq!(
+        inbox["messages"][0]["content"], "same-cwd result",
+        "{inbox}"
+    );
+
+    // Explicit metadata overrides the inferred cwd and survives a pathless repeat registration.
+    let explicit = root
+        .path()
+        .join("explicit-project")
+        .to_string_lossy()
+        .into_owned();
+    agent(
+        &state,
+        &coordinator,
+        json!({"action":"register", "path":explicit}),
+    )
+    .await;
+    agent(&state, &coordinator, json!({"action":"register"})).await;
+    let peers = agent(
+        &state,
+        &worker,
+        json!({"action":"list_peers", "to":TEST_UUID_A, "connection_id":"local"}),
+    )
+    .await;
+    assert_eq!(peers["peers"][0]["path"], explicit, "{peers}");
+
+    // A replacement role starts with no project metadata, not the retired role's path.
+    agent(
+        &state,
+        &coordinator,
+        json!({"action":"register", "orchestrator":false}),
+    )
+    .await;
+    insert_managed_test_session(&state, COORDINATOR_OTHER_PEER, cwd);
+    let replacement = initialize(&state, Some(COORDINATOR_OTHER_PEER)).await;
+    agent(
+        &state,
+        &replacement,
+        json!({"action":"register", "orchestrator":true}),
+    )
+    .await;
+    agent(
+        &state,
+        &worker,
+        json!({"action":"send", "to":"orchestrator", "message":"replacement result"}),
+    )
+    .await;
+    let inbox = agent(&state, &replacement, json!({"action":"inbox"})).await;
+    assert_eq!(
+        inbox["messages"][0]["content"], "replacement result",
+        "{inbox}"
+    );
+}
+
 /// Catches: a role address falls through to a display name instead of the role mailbox.
 #[test]
 fn coordinator_address_delivers_to_registered_role_without_discovery() {
     let state = test_state();
     register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    state.peer_agents.get_mut(TEST_UUID_A).unwrap().project = Some("/repo/a".into());
     register_peer(&state, COORDINATOR_OTHER_PEER, "orchestrator", "mcp-decoy");
     let registered = handle_messaging(
         &state,
         &serde_json::json!({"action":"register", "tuic_session":TEST_UUID_B,
-            "name":"mailory", "orchestrator":true}),
+            "name":"mailory", "orchestrator":true, "path":"/repo/a"}),
         Some("mcp-coordinator"),
     );
     assert_eq!(registered["orchestrator"], true, "{registered}");
@@ -7019,6 +7519,7 @@ fn parent_address_refuses_callers_without_a_parent() {
 fn coordinator_address_refuses_missing_roles() {
     let state = test_state();
     register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    state.peer_agents.get_mut(TEST_UUID_A).unwrap().project = Some("/repo/a".into());
     register_peer(&state, TEST_UUID_B, "orchestrator", "mcp-decoy");
     let result = handle_messaging(
         &state,
@@ -7040,6 +7541,7 @@ fn coordinator_address_refuses_missing_roles() {
 fn coordinator_address_refuses_ambiguous_roles() {
     let state = test_state();
     register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    state.peer_agents.get_mut(TEST_UUID_A).unwrap().project = Some("/repo/a".into());
     let send = || {
         handle_messaging(
             &state,
@@ -7054,7 +7556,7 @@ fn coordinator_address_refuses_ambiguous_roles() {
         handle_messaging(
             &state,
             &serde_json::json!({"action":"register", "tuic_session":id,
-            "name":"coordinator", "orchestrator":true}),
+            "name":"coordinator", "orchestrator":true, "path":"/repo/a"}),
             Some(mcp),
         );
     }
@@ -7143,10 +7645,11 @@ fn coordinator_address_scopes_fallback_to_the_callers_project() {
 async fn coordinator_address_replay_uses_one_discovery_and_one_send() {
     let state = test_state();
     register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    state.peer_agents.get_mut(TEST_UUID_A).unwrap().project = Some("/repo/a".into());
     handle_messaging(
         &state,
         &serde_json::json!({"action":"register", "tuic_session":TEST_UUID_B,
-        "name":"mailory", "orchestrator":true}),
+        "name":"mailory", "orchestrator":true, "path":"/repo/a"}),
         Some("mcp-coordinator"),
     );
     let discovery = handle_search_tools(&state, &serde_json::json!({"query":"select:agent"}));
@@ -7248,7 +7751,7 @@ async fn mail_to_an_idle_child_that_starts_no_turn_tells_the_parent_within_20s()
     // (story 3016) may follow for the obligation this mail opened.
     let obligation = state.child_obligations.get(TEST_UUID_B).unwrap();
     assert_eq!(obligation.opened_by, sent["message_id"].as_str().unwrap());
-    assert!(obligation.closed);
+    assert_eq!(obligation.status, crate::agent_health::Owed::Settled);
 }
 
 /// Catches: a child that read the mail before the deadline reported as a
@@ -7349,4 +7852,418 @@ async fn contextual_progress_reply_reaches_author_after_terminal_rebinding() {
         "a recorded PTY is presentation, not author identity: {result:?}"
     );
     assert_eq!(received.as_deref(), Some("Reply to the same author"));
+}
+
+/// Catches: exact path comparison refuses a tab in a linked worktree of the
+/// coordinator's own repository.
+#[cfg(unix)]
+#[test]
+fn coordinator_address_reaches_the_project_role_from_a_linked_worktree() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(root.path().join("config"));
+    let repo = root.path().join("repo");
+    let worktree = root.path().join("repo__wt").join("feature");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    crate::config::replace_repositories_for_test(serde_json::json!({"repos": {
+        repo.to_str().unwrap(): {"workspaces": {
+            "main": {"worktreePath": repo, "isMain": true},
+            "feature": {"worktreePath": worktree, "kind": "worktree"}
+        }}
+    }}))
+    .unwrap();
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    insert_managed_test_session(&state, TEST_UUID_A, worktree.to_str().unwrap());
+    handle_messaging(
+        &state,
+        &serde_json::json!({"action":"register", "tuic_session":TEST_UUID_B,
+            "orchestrator":true, "path":repo}),
+        Some("mcp-coordinator"),
+    );
+    let sent = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"send", "to":"orchestrator", "message":"worktree result"}),
+        Some("mcp-worker"),
+    );
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_eq!(
+        state.agent_inbox.get(TEST_UUID_B).unwrap()[0].content,
+        "worktree result"
+    );
+}
+
+fn save_coordinator_tab(agent_type: serde_json::Value, suspended: bool) {
+    crate::config::replace_repositories_for_test(serde_json::json!({"repos": {"/repo/a": {
+        "workspaces": {"main": {"savedTerminals": [{
+            "tuicSession": TEST_UUID_B, "agentType": agent_type, "suspended": suspended,
+            "orchestrator": {"name": "coordinator", "project": "/repo/a"}
+        }]}}
+    }}}))
+    .unwrap();
+}
+
+fn send_from_project_a(state: &Arc<AppState>) -> serde_json::Value {
+    register_peer(state, TEST_UUID_A, "worker", "mcp-worker");
+    state.peer_agents.get_mut(TEST_UUID_A).unwrap().project = Some("/repo/a".into());
+    handle_messaging(
+        state,
+        &serde_json::json!({"action":"send", "to":"orchestrator", "message":"result"}),
+        Some("mcp-worker"),
+    )
+}
+
+/// Catches: closing a restored suspended coordinator tab leaves its role in
+/// memory, so later role mail is accepted into a mailbox without a reader.
+#[tokio::test]
+async fn closing_a_restored_suspended_coordinator_tab_retires_its_role() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    save_coordinator_tab(serde_json::json!("claude"), true);
+    let state = test_state();
+    crate::mcp_http::suspended_routes::dispatch(
+        Arc::clone(&state),
+        serde_json::json!({"action":"forget", "tuicSession":TEST_UUID_B}),
+    )
+    .await
+    .unwrap();
+    let sent = send_from_project_a(&state);
+    assert!(
+        sent["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("No registered orchestrator")),
+        "{sent}"
+    );
+}
+
+/// Catches: startup restores the role of a plain shell tab that the frontend
+/// never reopens, so role mail is accepted into a mailbox without a reader.
+#[test]
+fn a_saved_shell_tab_that_is_not_reopened_restores_no_role() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    save_coordinator_tab(serde_json::Value::Null, false);
+    let state = test_state();
+    let sent = send_from_project_a(&state);
+    assert!(
+        sent["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("No registered orchestrator")),
+        "{sent}"
+    );
+}
+
+/// Catches: a pathless sender selects another project's role or sees false ambiguity.
+#[test]
+fn coordinator_address_uses_terminal_project_or_refuses() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    insert_managed_test_session(&state, TEST_UUID_A, "/repo/a");
+    for (id, mcp, path) in [
+        (TEST_UUID_B, "mcp-local", "/repo/a"),
+        (COORDINATOR_OTHER_PEER, "mcp-other", "/repo/b"),
+    ] {
+        let registered = handle_messaging(
+            &state,
+            &serde_json::json!({
+                "action":"register", "tuic_session":id, "path":path, "orchestrator":true
+            }),
+            Some(mcp),
+        );
+        assert_eq!(registered["orchestrator"], true, "{registered}");
+    }
+    let send = || {
+        handle_messaging(
+            &state,
+            &serde_json::json!({
+                "action":"send", "to":"orchestrator", "message":"local result"
+            }),
+            Some("mcp-worker"),
+        )
+    };
+    let sent = send();
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_eq!(
+        state.agent_inbox.get(TEST_UUID_B).unwrap()[0].content,
+        "local result"
+    );
+    assert!(state.agent_inbox.get(COORDINATOR_OTHER_PEER).is_none());
+
+    state
+        .session_maps
+        .sessions
+        .get(TEST_UUID_A)
+        .unwrap()
+        .lock()
+        .initial_cwd = Some("/repo/c".into());
+    assert_eq!(
+        send()["error"],
+        "No registered orchestrator for this caller's project; coordinators in other projects cannot receive this mail"
+    );
+    state
+        .session_maps
+        .sessions
+        .get(TEST_UUID_A)
+        .unwrap()
+        .lock()
+        .initial_cwd = None;
+    assert_eq!(
+        send()["error"],
+        "Cannot resolve sender project for orchestrator: no registered path or terminal directory"
+    );
+    state.orchestrator_peers.remove(TEST_UUID_B);
+    assert_eq!(
+        send()["error"],
+        "Cannot resolve sender project for orchestrator: no registered path or terminal directory"
+    );
+}
+
+/// Catches: the tab identity survives a restart but its coordinator role is lost.
+#[test]
+fn coordinator_role_survives_saved_tab_restart() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(root.path().to_path_buf());
+    let state = test_state();
+    let registered = handle_messaging(
+        &state,
+        &serde_json::json!({
+            "action":"register", "tuic_session":TEST_UUID_B, "name":"coordinator",
+            "path":"/repo/a", "orchestrator":true
+        }),
+        Some("mcp-coordinator"),
+    );
+    assert_eq!(registered["orchestrator"], true);
+    let snapshot = serde_json::json!({"path":"/repo/a", "workspaces":{"main":{
+        "savedTerminals":[
+            {"tuicSession":TEST_UUID_B, "name":"coordinator", "cwd":"/repo/a", "agentType":"ego"},
+            {"tuicSession":COORDINATOR_OTHER_PEER, "name":"ordinary", "cwd":"/repo/a"}
+        ]
+    }}});
+    crate::config::save_and_announce_repositories(
+        &state,
+        serde_json::json!({
+            "mutationVersion":1, "repos":[{"id":"/repo/a", "before":null, "after":snapshot}]
+        }),
+    )
+    .unwrap();
+    drop(state);
+    let restarted = test_state();
+    assert!(restarted.orchestrator_peers.contains(TEST_UUID_B));
+    assert!(
+        !restarted
+            .orchestrator_peers
+            .contains(COORDINATOR_OTHER_PEER)
+    );
+    register_peer(&restarted, TEST_UUID_A, "worker", "mcp-worker");
+    restarted.peer_agents.get_mut(TEST_UUID_A).unwrap().project = Some("/repo/a".into());
+    let sent = handle_messaging(
+        &restarted,
+        &serde_json::json!({
+            "action":"send", "to":"orchestrator", "message":"after restart"
+        }),
+        Some("mcp-worker"),
+    );
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_eq!(
+        restarted.agent_inbox.get(TEST_UUID_B).unwrap()[0].content,
+        "after restart"
+    );
+    // A role-only registration must persist even when unchanged snapshots skip IPC.
+    let removed = handle_messaging(
+        &restarted,
+        &serde_json::json!({
+            "action":"register", "tuic_session":TEST_UUID_B, "orchestrator":false
+        }),
+        Some("mcp-coordinator"),
+    );
+    assert_eq!(removed["orchestrator"], false, "{removed}");
+    drop(restarted);
+    let revoked = test_state();
+    assert!(!revoked.orchestrator_peers.contains(TEST_UUID_B));
+    let declared = handle_messaging(
+        &revoked,
+        &serde_json::json!({
+            "action":"register", "tuic_session":TEST_UUID_B, "name":"coordinator",
+            "path":"/repo/a", "orchestrator":true
+        }),
+        Some("mcp-coordinator"),
+    );
+    assert_eq!(declared["orchestrator"], true, "{declared}");
+    drop(revoked);
+    let restarted = test_state();
+    assert!(restarted.orchestrator_peers.contains(TEST_UUID_B));
+    // The frontend snapshot omits backend-owned metadata. It must not cause a CAS conflict.
+    let closed = serde_json::json!({"path":"/repo/a", "workspaces":{"main":{"savedTerminals":[]}}});
+    crate::config::save_and_announce_repositories(
+        &restarted,
+        serde_json::json!({
+            "mutationVersion":1, "repos":[{"id":"/repo/a", "before":snapshot, "after":closed}]
+        }),
+    )
+    .unwrap();
+    drop(restarted);
+    let after_close = test_state();
+    assert!(!after_close.orchestrator_peers.contains(TEST_UUID_B));
+}
+
+/// Catches: replacing a coordinator leaves its old saved tab role active after restart.
+#[test]
+fn replacing_a_coordinator_clears_the_superseded_saved_role() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    save_coordinator_tab(serde_json::json!("claude"), true);
+    let state = test_state();
+    let registered = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"register", "tuic_session":TEST_UUID_A,
+            "path":"/repo/a", "orchestrator":true, "replaces":TEST_UUID_B}),
+        Some("mcp-replacement"),
+    );
+    assert_eq!(registered["orchestrator"], true, "{registered}");
+    drop(state);
+    let restarted = test_state();
+    let sent = send_from_project_a(&restarted);
+    assert!(
+        sent["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("No registered orchestrator")),
+        "{sent}"
+    );
+}
+
+/// Catches: OSC 7 changes route a worker to the coordinator of its temporary cwd.
+#[test]
+fn coordinator_address_uses_the_terminal_initial_project_after_cd() {
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    insert_managed_test_session(&state, TEST_UUID_A, "/repo/b");
+    state
+        .session_maps
+        .sessions
+        .get(TEST_UUID_A)
+        .unwrap()
+        .lock()
+        .initial_cwd = Some("/repo/a".into());
+    for (id, mcp, path) in [
+        (TEST_UUID_B, "mcp-local", "/repo/a"),
+        (COORDINATOR_OTHER_PEER, "mcp-other", "/repo/b"),
+    ] {
+        let registered = handle_messaging(
+            &state,
+            &serde_json::json!({"action":"register", "tuic_session":id, "path":path, "orchestrator":true}),
+            Some(mcp),
+        );
+        assert_eq!(registered["orchestrator"], true, "{registered}");
+    }
+    let sent = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"send", "to":"orchestrator", "message":"initial project result"}),
+        Some("mcp-worker"),
+    );
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_eq!(
+        state
+            .agent_inbox
+            .get(TEST_UUID_B)
+            .map(|mail| mail[0].content.clone()),
+        Some("initial project result".into())
+    );
+    assert!(state.agent_inbox.get(COORDINATOR_OTHER_PEER).is_none());
+}
+
+/// Catches: restarting drops managed ancestry and routes cross-project children by cwd.
+#[test]
+fn a_saved_cross_project_child_keeps_its_coordinator_after_restart() {
+    let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(config.path().to_path_buf());
+    let state = test_state();
+    let registered = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"register", "tuic_session":TEST_UUID_B,
+            "path":"/repo/a", "orchestrator":true}),
+        Some("mcp-coordinator"),
+    );
+    assert_eq!(registered["orchestrator"], true, "{registered}");
+    register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    insert_managed_test_session(&state, TEST_UUID_A, "/repo/b");
+    state
+        .session_maps
+        .session_parent
+        .insert(TEST_UUID_A.into(), TEST_UUID_B.into());
+    let snapshot = serde_json::json!({"workspaces":{"main":{"savedTerminals":[
+        {"tuicSession":TEST_UUID_B, "agentType":"ego"},
+        {"tuicSession":TEST_UUID_A, "agentType":"ego"}
+    ]}}});
+    crate::config::save_and_announce_repositories(
+        &state,
+        serde_json::json!({
+            "mutationVersion":1, "repos":[{"id":"/repo/b", "before":null, "after":snapshot}]
+        }),
+    )
+    .unwrap();
+    drop(state);
+    let restarted = test_state();
+    register_peer(&restarted, TEST_UUID_A, "worker", "mcp-worker");
+    restarted.peer_agents.get_mut(TEST_UUID_A).unwrap().project = Some("/repo/b".into());
+    let sent = handle_messaging(
+        &restarted,
+        &serde_json::json!({"action":"send", "to":"orchestrator", "message":"cross-project result"}),
+        Some("mcp-worker"),
+    );
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_eq!(
+        restarted.agent_inbox.get(TEST_UUID_B).unwrap()[0].content,
+        "cross-project result"
+    );
+}
+
+/// Catches: project normalization delivers nested-repository mail to its outer owner.
+#[test]
+fn coordinator_address_keeps_nested_repository_subdirectories_separate() {
+    let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _guard = crate::config::set_config_dir_override(root.path().join("config"));
+    let outer = root.path().join("outer");
+    let inner = outer.join("inner");
+    let worker = inner.join("src");
+    let coordinator = inner.join("tools");
+    std::fs::create_dir_all(&worker).unwrap();
+    std::fs::create_dir_all(&coordinator).unwrap();
+    crate::config::replace_repositories_for_test(serde_json::json!({"repos":{
+        outer.to_str().unwrap():{"workspaces":{"main":{"worktreePath":outer,"isMain":true}}},
+        inner.to_str().unwrap():{"workspaces":{"main":{"worktreePath":inner,"isMain":true}}}
+    }}))
+    .unwrap();
+    let state = test_state();
+    register_peer(&state, TEST_UUID_A, "worker", "mcp-worker");
+    insert_managed_test_session(&state, TEST_UUID_A, worker.to_str().unwrap());
+    let registered = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"register", "tuic_session":TEST_UUID_B,
+            "path":outer, "orchestrator":true}),
+        Some("mcp-outer"),
+    );
+    assert_eq!(registered["orchestrator"], true, "{registered}");
+    let send = || {
+        handle_messaging(
+            &state,
+            &serde_json::json!({"action":"send", "to":"orchestrator", "message":"nested result"}),
+            Some("mcp-worker"),
+        )
+    };
+    assert!(send().get("error").is_some());
+    assert!(state.agent_inbox.get(TEST_UUID_B).is_none());
+    let registered = handle_messaging(
+        &state,
+        &serde_json::json!({"action":"register", "tuic_session":COORDINATOR_OTHER_PEER,
+            "path":coordinator, "orchestrator":true}),
+        Some("mcp-inner"),
+    );
+    assert_eq!(registered["orchestrator"], true, "{registered}");
+    let sent = send();
+    assert!(sent.get("error").is_none(), "{sent}");
+    assert_eq!(
+        state.agent_inbox.get(COORDINATOR_OTHER_PEER).unwrap()[0].content,
+        "nested result"
+    );
+    assert!(state.agent_inbox.get(TEST_UUID_B).is_none());
 }

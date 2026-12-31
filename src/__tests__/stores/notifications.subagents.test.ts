@@ -56,15 +56,6 @@ describe("subagent notification policy", () => {
 		expect(notificationManager.play).toHaveBeenCalledTimes(3);
 	});
 
-	// Catches: the saved toggle is ignored for non-completion sounds or question reminders.
-	it("restores child sounds and native notices when the existing toggle is off", async () => {
-		const { child } = addFamily();
-		notificationsStore.setSilenceRemoteCompletions(false);
-		await notificationsStore.playQuestionReminder(child);
-		await vi.waitFor(() => expect(showNativeNotice).toHaveBeenCalledOnce());
-		expect(notificationManager.play).toHaveBeenCalledWith("question");
-	});
-
 	// Catches: enabling silence while OS permission is pending still sends the queued notice.
 	it("withdraws a pending native notice when the child becomes silenced", async () => {
 		const { child } = addFamily();

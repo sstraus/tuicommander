@@ -197,9 +197,13 @@ export interface SessionState {
 export interface SavedTerminal {
 	/** Presentation identity for reconnecting pane layouts after WebView recreation. */
 	frontendId?: string;
-	/** Live backend PTY at snapshot time, used only for same-process reconnect. */
+	/** Backend PTY the agent fields were read from: finds the tab on a same-process
+	 *  reconnect, and tells an agent that ended from one that was never resumed. */
 	sessionId?: string | null;
 	name: string;
+	/** Who set the name: a user or spawn name is not replaced by the title of the resumed agent. */
+	nameIsCustom?: boolean;
+	nameFromSpawn?: boolean;
 	cwd: string | null;
 	fontSize: number;
 	agentType: import("../agents").AgentType | null;
@@ -207,6 +211,8 @@ export interface SavedTerminal {
 	agentSessionId?: string | null;
 	/** Stable tab UUID — injected as TUIC_SESSION env var, persists across restarts */
 	tuicSession?: string | null;
+	/** Backend-owned parent identity for restored tab display; ignored on client saves. */
+	readonly parentTuicSession?: string | null;
 	/** Run-config command used to launch (e.g. "c"), ensures resume uses the same binary */
 	agentLaunchCommand?: string | null;
 	/** Terminal alias (e.g. `tu-3`) — the address other agents already hold, so a

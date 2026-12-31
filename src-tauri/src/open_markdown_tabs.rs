@@ -1,4 +1,6 @@
 //! Desktop file-tab metadata shared with the mobile menu. No document contents or disk persistence.
+pub(crate) mod close;
+
 use crate::{AppState, state::AppEvent};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ pub(crate) struct OpenMarkdownTab {
     pub id: String,
     pub title: String,
     pub relative_path: String,
+    pub folder: Option<String>,
     pub absolute_path: String,
     pub fs_root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,6 +71,18 @@ fn select_tabs(
     cwd: &str,
     config: &serde_json::Value,
 ) -> Result<Vec<OpenMarkdownTab>, String> {
+    let mut seen = std::collections::HashSet::new();
+    Ok(project_tabs(tabs, cwd, config)?
+        .into_iter()
+        .filter(|tab| seen.insert(normalized(&tab.absolute_path)))
+        .collect())
+}
+
+fn project_tabs(
+    tabs: &[DesktopMarkdownTab],
+    cwd: &str,
+    config: &serde_json::Value,
+) -> Result<Vec<OpenMarkdownTab>, String> {
     let roots = roots(config);
     let owner = roots
         .iter()
@@ -75,7 +90,6 @@ fn select_tabs(
         .max_by_key(|(_, root)| normalized(root).len())
         .map(|(repo, _)| repo)
         .ok_or("No registered repository contains this session directory")?;
-    let mut seen = std::collections::HashSet::new();
     Ok(tabs
         .iter()
         .filter_map(|tab| {
@@ -114,13 +128,29 @@ fn select_tabs(
             Some(OpenMarkdownTab {
                 id: tab.id.clone(),
                 title: relative.rsplit('/').next()?.to_owned(),
+                folder: if in_registered_root {
+                    relative
+                        .rsplit_once('/')
+                        .map(|(folder, _)| folder.to_owned())
+                } else {
+                    let folder = root.replace('\\', "/");
+                    Some(
+                        dirs::home_dir()
+                            .and_then(|home| {
+                                let home = home.to_string_lossy().replace('\\', "/");
+                                folder
+                                    .strip_prefix(&format!("{home}/"))
+                                    .map(|suffix| format!("~/{suffix}"))
+                            })
+                            .unwrap_or(folder),
+                    )
+                },
                 relative_path: relative,
                 absolute_path: absolute.clone(),
                 fs_root: root,
                 opener_tuic_session: tab.opener_tuic_session.clone(),
             })
         })
-        .filter(|tab| seen.insert(normalized(&tab.absolute_path)))
         .collect())
 }
 

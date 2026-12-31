@@ -53,17 +53,23 @@ impl AppSettingsStore {
             ),
         ] {
             if value.is_empty() {
-                if exists && secret.is_none() {
+                if !cfg!(debug_assertions) && exists && secret.is_none() {
                     return Err(Error::new("app", "secret_unreadable"));
                 }
                 *value = secret.unwrap_or_default();
             }
         }
         // Match the vault-presence flags written by config_for_disk even on first save.
-        config.services.auth.session_token_exists = !config.services.auth.session_token.is_empty();
-        config.services.relay.token_exists = Some(!config.services.relay.token.is_empty());
-        config.services.push.vapid_private_key_exists =
-            !config.services.push.vapid_private_key.is_empty();
+        config.services.auth.session_token_exists = (cfg!(debug_assertions)
+            && config.services.auth.session_token_exists)
+            || !config.services.auth.session_token.is_empty();
+        config.services.relay.token_exists = Some(
+            (cfg!(debug_assertions) && config.services.relay.token_exists.unwrap_or(false))
+                || !config.services.relay.token.is_empty(),
+        );
+        config.services.push.vapid_private_key_exists = (cfg!(debug_assertions)
+            && config.services.push.vapid_private_key_exists)
+            || !config.services.push.vapid_private_key.is_empty();
         Ok(config)
     }
 }
@@ -83,6 +89,37 @@ impl Store for AppSettingsStore {
             .acquire_file_lock()
             .map_err(|_| Error::new("app", "store_failed"))?;
         serde_json::to_value(self.latest(&file)?).map_err(|_| Error::new("app", "store_failed"))
+    }
+
+    #[cfg(debug_assertions)]
+    fn validate_read_paths(&self, paths: &[String]) -> Result<(), Failure> {
+        let secrets: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                let marker = match path.as_str() {
+                    "/services/auth/session_token" => "/services/auth/session_token_exists",
+                    "/services/relay/token" => "/services/relay/token_exists",
+                    "/services/push/vapid_private_key" => "/services/push/vapid_private_key_exists",
+                    _ => return None,
+                };
+                Some((path, marker))
+            })
+            .collect();
+        if secrets.is_empty() {
+            return Ok(());
+        }
+        let latest = self.read()?;
+        for (path, marker) in secrets {
+            if latest.pointer(marker).and_then(serde_json::Value::as_bool) == Some(true)
+                && latest
+                    .pointer(path)
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                return Err(Error::new("app", "secret_unreadable"));
+            }
+        }
+        Ok(())
     }
 
     async fn refresh_choices(

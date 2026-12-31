@@ -19,6 +19,20 @@ export interface AgentInput {
 	unseen: boolean;
 	/** Time of the last completion receipt seen in this window. */
 	deliveredAt: number | null;
+	/** Only in the Agents tab: the sidebar row would remount on each change of a task it does not show. */
+	details?: AgentDetails;
+}
+
+/** What the Agents tab shows on a row and the sidebar does not. */
+export interface AgentDetails {
+	/** "shell" for a terminal without an agent. */
+	agentType: string;
+	task: string | null;
+	subTasks: number;
+	lastError: string | null;
+	lastPrompt: string | null;
+	/** Folder name, shown when no repository owns the session. */
+	folder: string | null;
 }
 
 export type PrReason = "conflict" | "ci-failed" | "changes-requested" | "review-required" | "ready" | "external";
@@ -45,11 +59,15 @@ export interface WaitingInput {
 		| "outside-request"
 		| "native"
 		| "trigger"
+		| "run-failed"
+		| "run-timed-out"
 		| "question"
 		| "bot"
 		| "lost-worker";
 	title: string;
 	detail: string;
+	repoPath?: string;
+	repoName?: string;
 	since: number | null;
 }
 
@@ -59,7 +77,7 @@ export interface AgentRow {
 	/** PRs on this agent's branch: shown under the agent, never in Needs you. */
 	prs: PrInput[];
 	children: AgentRow[];
-	/** Coordinator of a worker lifted into Needs you, shown as "orc-1 ›". */
+	/** Coordinator of a worker that is not under it: lifted into Needs you, or nested too deep. Shown as "orc-1 ›". */
 	parentName: string | null;
 	/** Workers of this coordinator that are in Needs you, shown as "1 in Needs you ↑". */
 	waitingWorkers: number;
@@ -95,6 +113,15 @@ export interface AgentsOverview {
 		/** Active agents (workers included) by state, for the summary of a folded block. */
 		activeStates: { blocked: number; working: number; idle: number };
 	};
+}
+
+/** The Agents tab: every session once, workers under their coordinator or bot in any state. */
+export interface AgentsTree {
+	/** Workers by bot ID. */
+	botWorkers: Record<string, AgentRow[]>;
+	agents: AgentRow[];
+	shells: AgentRow[];
+	counts: { total: number; working: number; agents: number };
 }
 
 const RANK: Record<AgentRowState, number> = {
@@ -135,6 +162,24 @@ function compareRows(a: AgentRow, b: AgentRow): number {
 function groupKey(row: AgentRow): AgentRow {
 	return [row, ...row.children].sort(compareRows)[0];
 }
+
+const newRow = (agent: AgentInput, now: number, prs: PrInput[] = []): AgentRow => ({
+	agent,
+	state: agentRowState(agent, now),
+	prs,
+	children: [],
+	parentName: null,
+	waitingWorkers: 0,
+});
+
+/** Order the workers. A coordinator's own completion does not mean its group is leaving. */
+function settleGroup(row: AgentRow): void {
+	row.children.sort(compareRows);
+	const hasUnfinishedWorkers = row.waitingWorkers > 0 || row.children.some((child) => child.state !== "delivered");
+	if (row.state === "delivered" && hasUnfinishedWorkers) row.state = "idle";
+}
+
+const byGroup = (a: AgentRow, b: AgentRow) => compareRows(groupKey(a), groupKey(b));
 
 const prKey = (repoPath: string, branch: string) => `${repoPath}\n${branch}`;
 
@@ -199,14 +244,7 @@ export function buildAgentsOverview(
 		const key = agent.repoPath && agent.branch ? prKey(agent.repoPath, agent.branch) : null;
 		const own = key ? (prsByBranch.get(key) ?? []) : [];
 		if (key && own.length) claimed.add(key);
-		rows.set(agent.id, {
-			agent,
-			state: agentRowState(agent, now),
-			prs: own,
-			children: [],
-			parentName: null,
-			waitingWorkers: 0,
-		});
+		rows.set(agent.id, newRow(agent, now, own));
 	}
 
 	// Question and error agents leave the tree for Needs you, so a long group can never scroll them
@@ -238,16 +276,13 @@ export function buildAgentsOverview(
 	const active: AgentRow[] = [];
 	const delivered: AgentRow[] = [];
 	for (const row of roots) {
-		row.children.sort(compareRows);
-		// A coordinator's own completion does not mean its group is leaving.
-		const hasUnfinishedWorkers = row.waitingWorkers > 0 || row.children.some((child) => child.state !== "delivered");
-		if (row.state === "delivered" && hasUnfinishedWorkers) row.state = "idle";
+		settleGroup(row);
 		if (row.state === "delivered") delivered.push(row);
 		else if (row.state === "idle" && row.agent.unseen && row.children.length === 0 && row.waitingWorkers === 0)
 			reports.push({ type: "report", row });
 		else active.push(row);
 	}
-	active.sort((a, b) => compareRows(groupKey(a), groupKey(b)));
+	active.sort(byGroup);
 	delivered.sort((a, b) => (b.agent.deliveredAt ?? 0) - (a.agent.deliveredAt ?? 0));
 
 	const unclaimedPrs = prs.filter((pr) => !claimed.has(prKey(pr.repoPath, pr.branch)));
@@ -283,6 +318,54 @@ export function buildAgentsOverview(
 				idle: activeRows.filter((row) => row.state !== "blocked" && row.state !== "stalled" && row.state !== "working")
 					.length,
 			},
+		},
+	};
+}
+
+/**
+ * Project the same rows as one tree: a waiting or blocked worker stays under its coordinator.
+ * An input whose agent type is "shell" goes to the terminals.
+ */
+export function buildAgentsTree(
+	sessions: AgentInput[],
+	now: number,
+	parentIdOf: (id: string) => string | undefined,
+): AgentsTree {
+	const rows = new Map(sessions.map((session) => [session.id, newRow(session, now)]));
+	const isShell = (row: AgentRow) => row.agent.details?.agentType === "shell";
+	const parentOf = (row: AgentRow) => {
+		const parent = rows.get(parentIdOf(row.agent.id) ?? "");
+		return parent && !isShell(parent) ? parent : undefined;
+	};
+	const agents: AgentRow[] = [];
+	const shells: AgentRow[] = [];
+	const botWorkers: Record<string, AgentRow[]> = {};
+	for (const row of rows.values()) {
+		const parent = parentOf(row);
+		if (row.agent.botId) {
+			botWorkers[row.agent.botId] ??= [];
+			botWorkers[row.agent.botId].push(row);
+		} else if (isShell(row)) shells.push(row);
+		// One level of nesting, as in the sidebar.
+		else if (parent && !parent.agent.botId && !parentOf(parent)) parent.children.push(row);
+		else {
+			row.parentName = parent?.agent.name ?? null;
+			agents.push(row);
+		}
+	}
+	for (const row of agents) settleGroup(row);
+	agents.sort(byGroup);
+	shells.sort((a, b) => a.agent.name.localeCompare(b.agent.name));
+	for (const workers of Object.values(botWorkers)) workers.sort(compareRows);
+	const all = [...rows.values()];
+	return {
+		botWorkers,
+		agents,
+		shells,
+		counts: {
+			total: all.length,
+			working: all.filter((row) => row.state === "working").length,
+			agents: agents.reduce((count, row) => count + 1 + row.children.length, 0),
 		},
 	};
 }

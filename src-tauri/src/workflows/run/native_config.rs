@@ -29,7 +29,7 @@ impl InstalledFamilies {
         descriptor: ActivityDescriptor,
         binding: FamilyBinding,
     ) -> Result<(), String> {
-        self.catalog.register(descriptor.clone())?;
+        crate::workflows::native_catalog::register_builtin(&mut self.catalog, descriptor.clone())?;
         if self.bindings.insert(descriptor.handler, binding).is_some() {
             return Err("installed family handler collision".into());
         }

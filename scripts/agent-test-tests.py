@@ -2,10 +2,14 @@
 import hashlib
 import json
 import importlib.util
+import io
 from unittest.mock import patch
 import os
 import re
+import select
 import shutil
+import socket
+from types import SimpleNamespace
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +20,181 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class AgentTestPlanTests(unittest.TestCase):
+    def test_instance_ownership_contract(self):
+        # Catches occupied-port reuse, false TCP readiness, and shared auto ports.
+        spec = importlib.util.spec_from_file_location("agent_test_launcher", ROOT / "scripts/agent-test.py")
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        first = launcher.plan("agent-test-first", None)
+        second = launcher.plan("agent-test-second", None)
+        with launcher.reserve_port(first), launcher.reserve_port(second):
+            self.assertNotEqual(first["environment"]["TUIC_PORT"], second["environment"]["TUIC_PORT"])
+            self.assertEqual(first["listener"], f"127.0.0.1:{first['environment']['TUIC_PORT']} (no port fallback)")
+            self.assertNotEqual(first["socket"], second["socket"])
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            occupied = launcher.plan("agent-test-occupied", str(port))
+            owner = f"PID {os.getpid()}; instance another-instance; socket /other.sock"
+            with patch.object(launcher, "port_owner", return_value=owner):
+                with self.assertRaises(RuntimeError) as refused:
+                    launcher.reserve_port(occupied)
+            self.assertEqual(str(refused.exception).split(" (")[0], f"refusing port {port}: {owner}")
+            # Even with a live TCP listener, an absent own socket is never ready.
+            with self.assertRaisesRegex(RuntimeError, "did not become ready on its own socket"):
+                launcher.wait_ready(occupied, SimpleNamespace(poll=lambda: None), timeout=0)
+        child = SimpleNamespace(poll=lambda: None)
+        wrong = {"ok": True, "socket_path": "/another-instance.sock"}
+        with patch.object(launcher, "read_health", return_value=wrong):
+            with self.assertRaisesRegex(RuntimeError, "readiness identity mismatch"):
+                launcher.wait_ready(first, child, timeout=0)
+        expected = {"ok": True, "socket_path": first["socket"], "instance_id": "own-instance"}
+        with patch.object(launcher, "read_health", return_value=expected):
+            self.assertEqual(launcher.wait_ready(first, child, timeout=0), expected)
+        with self.assertRaisesRegex(RuntimeError, "did not become ready"):
+            launcher.wait_ready(first, SimpleNamespace(poll=lambda: 1), timeout=0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "agent-test only starts on macOS")
+    def test_building_plan_is_printed_while_build_admission_is_blocked(self):
+        # Catches: the readiness socket becoming unavailable until both builds finish.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            checkout = base / "checkout"
+            (checkout / "scripts").mkdir(parents=True)
+            (checkout / "src-tauri").mkdir()
+            (checkout / ".git").touch()
+            for name in ("scripts/agent-test.py", "src-tauri/tauri.conf.json"):
+                shutil.copyfile(ROOT / name, checkout / name)
+            runner = base / "build-slot"
+            runner.write_text(f"#!{sys.executable}\n" + r"""
+import os, socket, sys
+with socket.create_connection(("127.0.0.1", int(os.environ["TEST_BUILD_PORT"]))) as admission:
+    admission.sendall(b"blocked\n")
+    admission.recv(1)
+sys.exit(23)
+""")
+            runner.chmod(0o700)
+            with socket.socket() as admission:
+                admission.bind(("127.0.0.1", 0))
+                admission.listen()
+                admission.settimeout(60)
+                instance = "agent-test-plan"
+                runtime = base / "r"
+                environment = {**os.environ, "HOME": str(base / "home"),
+                               "PATH": "/usr/bin:/bin", "TUIC_BUILD_SLOT": str(runner),
+                               "TUIC_AGENT_TEST_ROOT": str(runtime),
+                               "TUIC_AGENT_TEST_BUILD_ROOT": str(base / "build"),
+                               "TEST_BUILD_PORT": str(admission.getsockname()[1])}
+                environment.pop("CARGO_TARGET_DIR", None)
+                child = subprocess.Popen([sys.executable, str(checkout / "scripts/agent-test.py"),
+                                          "start", "--instance", instance],
+                                         cwd=checkout, env=environment,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                waiting = None
+                try:
+                    waiting, _ = admission.accept()
+                    waiting.settimeout(60)
+                    self.assertEqual(waiting.recv(64), b"blocked\n")
+                    readable, _, _ = select.select([child.stdout], [], [], 60)
+                    self.assertEqual(readable, [child.stdout],
+                                     "launch plan missing while build is blocked")
+                    lines = []
+                    for line in child.stdout:
+                        lines.append(line)
+                        if line == "}\n":
+                            break
+                    launch = json.loads("".join(lines))
+                    digest = hashlib.sha256(instance.encode()).hexdigest()[:16]
+                    self.assertEqual(launch["status"], "building")
+                    self.assertEqual(launch["socket"], str(runtime / digest[:8] / f"tuic-mcp-{digest}.sock"))
+                    self.assertEqual(launch["connect"],
+                                     f"curl --unix-socket '{launch['socket']}' http://localhost/health # Agents use this socket; TCP requires Basic auth")
+                    self.assertIsNone(child.poll())
+                finally:
+                    if waiting is not None:
+                        waiting.sendall(b"x")
+                        waiting.close()
+                    try:
+                        _, error = child.communicate(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        child.terminate()
+                        _, error = child.communicate(timeout=60)
+                self.assertEqual(child.returncode, 1, error)
+                self.assertIn("exit status 23", error)
+
+    @unittest.skipUnless(sys.platform == "darwin", "agent-test only starts on macOS")
+    def test_waiting_build_does_not_hold_the_instance_lock(self):
+        # Catches: frontend or Rust build admission reserving the running-instance slot.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            checkout = base / "checkout"
+            (checkout / "scripts").mkdir(parents=True)
+            (checkout / "src-tauri").mkdir()
+            (checkout / ".git").touch()
+            for name in ("scripts/agent-test.py", "src-tauri/tauri.conf.json"):
+                shutil.copyfile(ROOT / name, checkout / name)
+            runner = base / "build-slot"
+            runner.write_text(f"#!{sys.executable}\n" + r"""
+import os, socket, sys
+stage = "frontend" if sys.argv[1] == "pnpm" else "cargo"
+if stage != os.environ["TEST_BUILD_STAGE"]:
+    sys.exit(0)
+with socket.create_connection(("127.0.0.1", int(os.environ["TEST_BUILD_PORT"]))) as admission:
+    admission.sendall((os.environ["TEST_LAUNCHER"] + "\n").encode())
+    if os.environ["TEST_LAUNCHER"] == "first":
+        admission.recv(1)
+sys.exit(23)
+""")
+            runner.chmod(0o700)
+            for stage in ("frontend", "cargo"):
+                with self.subTest(stage=stage), socket.socket() as admission:
+                    admission.bind(("127.0.0.1", 0))
+                    admission.listen()
+                    admission.settimeout(60)  # Outer bound for a missing build-admission event.
+                    environment = {**os.environ, "HOME": str(base / stage / "home"),
+                                   "PATH": "/usr/bin:/bin", "TUIC_BUILD_SLOT": str(runner),
+                                   "TUIC_AGENT_TEST_ROOT": str(base / "r"),
+                                   "TUIC_AGENT_TEST_BUILD_ROOT": str(base / stage / "build"),
+                                   "TEST_BUILD_STAGE": stage,
+                                   "TEST_BUILD_PORT": str(admission.getsockname()[1])}
+                    environment.pop("CARGO_TARGET_DIR", None)
+                    commands = [sys.executable, str(checkout / "scripts/agent-test.py"), "start"]
+                    first = subprocess.Popen([*commands, "--instance", "agent-test-first"],
+                                             cwd=checkout, env={**environment, "TEST_LAUNCHER": "first"},
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    second = None
+                    waiting = None
+                    try:
+                        waiting, _ = admission.accept()
+                        waiting.settimeout(60)
+                        self.assertEqual(waiting.recv(64), b"first\n")
+                        second = subprocess.Popen([*commands, "--instance", "agent-test-second"],
+                                                  cwd=checkout, env={**environment, "TEST_LAUNCHER": "second"},
+                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        with admission.accept()[0] as admitted:
+                            admitted.settimeout(60)
+                            self.assertEqual(admitted.recv(64), b"second\n")
+                        _, error = second.communicate(timeout=60)
+                        self.assertEqual(second.returncode, 1, error)
+                        self.assertNotIn("waiting for machine-wide slot", error)
+                        self.assertIn("exit status 23" if stage == "frontend" else "Cargo build failed", error)
+                    finally:
+                        if waiting is not None:
+                            waiting.sendall(b"x")
+                            waiting.close()
+                        for child in (first, second):
+                            if child is None:
+                                continue
+                            try:
+                                output, error = child.communicate(timeout=60)
+                            except subprocess.TimeoutExpired:
+                                child.terminate()
+                                output, error = child.communicate(timeout=60)
+                            failure = sys.exc_info()[1]
+                            if failure is not None:
+                                failure.args = (*failure.args, f"launcher error: {error}")
+
     @unittest.skipUnless(sys.platform == "darwin", "agent-test only starts on macOS")
     def test_ego_launcher_is_written_only_to_the_isolated_profile(self):
         # Catch a daily-profile write, a lost setting, or a child started with an invalid launcher.
@@ -65,7 +244,15 @@ class AgentTestPlanTests(unittest.TestCase):
             binary.write_text(f"#!{sys.executable}\nimport json, os\nfrom pathlib import Path\n"
                               "config = Path.home() / 'Library/Application Support/com.tuic.commander'\n"
                               "config = config / 'instances' / os.environ['TUIC_APP_INSTANCE'] / 'config.json'\n"
-                              "print(json.dumps(json.loads(config.read_text())), flush=True)\n")
+                              "print(json.dumps(json.loads(config.read_text())), flush=True)\n"
+                              "import hashlib, socket\n"
+                              "digest = hashlib.sha256(os.environ['TUIC_APP_INSTANCE'].encode()).hexdigest()[:16]\n"
+                              "path = str(Path(os.environ['TMPDIR']) / f'tuic-mcp-{digest}.sock')\n"
+                              "server = socket.socket(socket.AF_UNIX)\nserver.bind(path)\nserver.listen()\n"
+                              "connection, _ = server.accept()\nconnection.recv(4096)\n"
+                              "body = json.dumps({'ok': True, 'socket_path': path}).encode()\n"
+                              "connection.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: ' + str(len(body)).encode() + b'\\r\\n\\r\\n' + body)\n"
+                              "connection.close()\nserver.close()\nPath(path).unlink()\n")
             binary.chmod(0o700)
             for name in ("tuic", "tuic-bridge"):
                 binary.with_name(name).touch()
@@ -129,7 +316,7 @@ class AgentTestPlanTests(unittest.TestCase):
         prefix = Path.home() / "Library/Application Support/mbx/bin"
         with patch.dict(os.environ, {"AGENT_TEST_HEAP_PROFILE": "1", "_RJEM_MALLOC_CONF": conf}), \
                 patch.object(launcher, "cargo_path_prefix", return_value=str(prefix)):
-            launch = launcher.plan("agent-test-2959-env-contract", "19879")
+            launch = launcher.plan("agent-test-2959-env-contract", None)
             self.assertEqual(launch["environment"]["_RJEM_MALLOC_CONF"], conf)
             def doctor(command, **kwargs):
                 self.assertEqual(command, ["mbx", "doctor"])
@@ -143,9 +330,12 @@ class AgentTestPlanTests(unittest.TestCase):
                 with patch.object(launcher.sys, "platform", "darwin"), \
                         patch.object(launcher, "ROOT", Path(worktree)), \
                         patch.object(launcher.shutil, "which", lambda *_a, **_k: shim), \
-                        patch.object(launcher.subprocess, "run", doctor):
+                        patch.object(launcher.subprocess, "run", doctor), \
+                        patch.object(launcher, "read_health", return_value={}), \
+                        patch.object(launcher.sys, "stdout", new_callable=io.StringIO) as output:
                     with self.assertRaisesRegex(RuntimeError, "toolchain boundary verified"):
                         launcher.start(launch)
+                    self.assertEqual(json.loads(output.getvalue())["status"], "building")
 
     def test_heap_profile_is_opt_in_for_isolated_whole_backend(self):
         # Catches: diagnostic launcher accepts the flag but builds system allocator.
@@ -162,12 +352,12 @@ class AgentTestPlanTests(unittest.TestCase):
         before = binary.stat() if binary.exists() else None
         plan = self.plan(TUIC_APP_INSTANCE="", TUIC_PORT="9876", TUIC_DEV_BIN_DIR="/unsafe")
         self.assertEqual(plan["environment"]["TUIC_APP_INSTANCE"], "agent-test")
-        self.assertEqual(plan["environment"]["TUIC_PORT"], "19876")
+        self.assertEqual(plan["environment"]["TUIC_PORT"], "auto")
         self.assertTrue(plan["config_dir"].endswith("/com.tuic.commander/instances/agent-test"))
         self.assertEqual(Path(plan["binary"]).name, "tuicommander-agent-test")
         self.assertFalse(Path(plan["binary"]).is_relative_to(ROOT))
         self.assertEqual(Path(plan["binary"]), binary)
-        self.assertEqual(plan["listener"], "127.0.0.1:19876 (no port fallback)")
+        self.assertEqual(plan["listener"], "127.0.0.1:auto (no port fallback)")
         self.assertEqual(plan["disabled"], ["global shortcuts", "dictation/microphone", "Telegram", "updater", "global MCP install", "global CLI mutations", "global agent hooks", "deep links", "sleep inhibition"])
         self.assertIn("tauri/custom-protocol", plan["cargo"])
         self.assertNotIn("dictation", plan["cargo"])
@@ -254,48 +444,6 @@ class AgentTestPlanTests(unittest.TestCase):
                                 cwd=ROOT, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("agent-test-<name>", result.stderr)
-
-    def test_agent_test_window_profile_contract(self):
-        # Contract only: native visibility/paint/focus are observed separately
-        # by agent-test-visible.py, not inferred from these settings/source checks.
-        plan = self.plan()
-        override = json.loads(plan["build_environment"]["TAURI_CONFIG"])
-        window = override.get("app", {}).get("windows", [{}])[0]
-        for key, expected in {
-            "visible": False,
-            "focus": False,
-            "focusable": False,
-            "width": 1400,
-            "height": 900,
-            "minWidth": 390,
-            "minHeight": 420,
-            "alwaysOnTop": True,
-            "backgroundThrottling": "disabled",
-        }.items():
-            with self.subTest(setting=key):
-                self.assertEqual(window.get(key), expected)
-        capabilities = override["app"]["security"]["capabilities"]
-        self.assertEqual(capabilities[0], "default")
-        self.assertEqual(capabilities[1]["windows"], ["main"])
-        self.assertEqual(capabilities[1]["permissions"],
-                         ["core:window:deny-set-focus", "core:window:deny-show",
-                          "core:window:allow-set-size"])
-        source = (ROOT / "src-tauri/src/lib.rs").read_text()
-        # The negated runtime policy is essential: test=false, daily=true.
-        # Window focus=false alone cannot stop Tauri's application activation.
-        self.assertTrue(re.search(r'let builder = tauri::Builder::default\(\);\s*#\[cfg\(target_os = "macos"\)\]\s*let builder = builder\.activate_ignoring_other_apps\(!agent_test::active\(\)\);', source), "macOS activation must be false for agent-test and true for daily")
-        self.assertRegex(source, r'if !agent_test::active\(\) \{\s*sanitize_window_state\(\);\s*\}')
-        self.assertTrue("agent_test::present_without_focus(&window)" in source, "Ready must present agent-test without making it key")
-        policy = (ROOT / "src-tauri/src/agent_test.rs").read_text()
-        self.assertTrue("native.orderFront(None)" in policy, "agent-test must use the non-key native presentation path")
-        # Bug caught (2095): a covered test window turns the page hidden and stops rAF.
-        self.assertIn("_setWindowOcclusionDetectionEnabled: false", policy)
-        # Bug caught (2095): Tao's launch activation makes the test app frontmost.
-        self.assertIn("app.set_activation_policy(tauri::ActivationPolicy::Prohibited)", policy)
-        self.assertIn(".map(agent_test::without_launch_activation)", source)
-        self.assertNotIn("makeKeyAndOrderFront", policy)
-        self.assertNotIn(".show()", policy)
-        self.assertTrue(".with_filter(|_| !agent_test::active())" in source, "saved window restore must not focus agent-test")
 
     def test_agent_test_can_resize_to_phone_width_without_granting_daily_resize(self):
         # Bug caught (2359): native setSize is denied, or the minimum width

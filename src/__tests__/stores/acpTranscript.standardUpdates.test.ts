@@ -190,6 +190,35 @@ describe("acpTranscript: compaction in the same session", () => {
 	});
 });
 
+describe("acpTranscript: the end of a compaction turn", () => {
+	// The frames of a `/compact` on codex-acp 2.16.1.
+	const turn = (prompt: string, status: string) => {
+		const at = (event: unknown) => acpTranscript.applyFrame({ ...update({}), event } as AcpStreamFrame);
+		at({ kind: "turnStarted" });
+		apply(
+			{ sessionUpdate: "user_message_chunk", messageId: `p-${prompt}`, content: text(prompt) },
+			{ sessionUpdate: "compaction_update", compactionId: `c-${prompt}`, status: "in_progress" },
+			{ sessionUpdate: "compaction_update", compactionId: `c-${prompt}`, status },
+		);
+		at({ kind: "turnSettled", stopReason: "end_turn", usage: null });
+		return entries()
+			.slice(1)
+			.map((entry) =>
+				entry.kind === "settled" ? entry.stopReason : entry.kind === "notice" ? entry.text : entry.kind,
+			);
+	};
+
+	// catches: a success that reads like a failure, and a real silence that is hidden with it.
+	it.each([
+		["/compact", "completed", ["Conversation compacted"]],
+		["/compact keep the plan", "completed", ["Conversation compacted"]],
+		["/compact", "failed", ["Compaction failed", "empty"]],
+		["Plan the release", "completed", ["Conversation compacted", "empty"]],
+	])("%s, %s", (prompt, status, shown) => {
+		expect(turn(prompt, status)).toEqual(shown);
+	});
+});
+
 describe("acpTranscript: agent_message upsert", () => {
 	const agents = () => entries().filter((entry) => entry.kind === "agent");
 

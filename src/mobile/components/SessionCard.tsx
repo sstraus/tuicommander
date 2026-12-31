@@ -1,9 +1,8 @@
-import { Show } from "solid-js";
+import { Match, Show, Switch } from "solid-js";
 import { AGENT_DISPLAY, type AgentType } from "../../agents";
 import { AgentIcon } from "../../components/ui/AgentIcon";
 import { Button } from "../../components/ui/Button";
 import { SubAgentIcon } from "../../components/ui/SubAgentIcon";
-import { displayTask } from "../../utils/displayTask";
 import type { SessionInfo } from "../useSessions";
 import { isKnownAgentType } from "../utils/sessionKind";
 import { useDebouncedStatus } from "../utils/useDebouncedStatus";
@@ -20,6 +19,8 @@ interface SessionCardProps {
 	lastInGroup?: boolean;
 	/** Parent label for the sub-agent marker; set when the session was spawned by another agent. */
 	spawnedBy?: string;
+	/** Color set for the repository that owns a path; undefined keeps the default text color. */
+	repoTextColor?: (path: string | null) => string | undefined;
 	onSelect: (sessionId: string) => void;
 	onKill?: (sessionId: string) => void;
 }
@@ -63,7 +64,6 @@ function TerminalIcon() {
 export function SessionCard(props: SessionCardProps) {
 	const status = props.status ?? useDebouncedStatus(() => props.session);
 	const agentType = () => props.session.state?.agent_type;
-	const task = () => displayTask(props.session.state?.current_task, agentType());
 	const agentColor = () => {
 		const t = agentType();
 		if (isKnownAgentType(t)) return AGENT_DISPLAY[t].color;
@@ -104,88 +104,61 @@ export function SessionCard(props: SessionCardProps) {
 						</Show>
 					</div>
 					<div class={styles.meta}>
-						<span class={styles.project}>{projectName(props.session.cwd)}</span>
+						<span class={styles.project} style={{ color: props.repoTextColor?.(props.session.cwd) }}>
+							{projectName(props.session.cwd)}
+						</span>
 						<Show when={props.session.worktree_branch}>
 							<span class={styles.branch}>{props.session.worktree_branch}</span>
 						</Show>
 					</div>
-					<Show when={props.session.state?.abandoned_since_ms}>
-						{(since) => (
-							<div class={styles.subRow} data-testid="abandoned-marker">
-								Abandoned · idle since {formatTime(since())}
-							</div>
-						)}
-					</Show>
-					<Show when={props.session.state?.question_text}>
-						<div class={styles.snippet}>{props.session.state!.question_text}</div>
-					</Show>
-
-					{/* Intent or last prompt sub-row */}
-					<Show
-						when={props.session.state?.agent_intent}
-						fallback={
-							<Show when={props.session.state?.last_prompt}>
-								<div class={styles.subRow} data-testid="prompt-row">
-									<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-										<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-									</svg>
-									<span class={styles.subRowText}>{props.session.state!.last_prompt}</span>
-								</div>
-							</Show>
-						}
-					>
-						<div class={styles.subRow} data-testid="intent-row">
-							<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-								<circle cx="12" cy="12" r="10" />
-								<line x1="22" y1="12" x2="18" y2="12" />
-								<line x1="6" y1="12" x2="2" y2="12" />
-								<line x1="12" y1="6" x2="12" y2="2" />
-								<line x1="12" y1="22" x2="12" y2="18" />
-							</svg>
-							<span class={styles.subRowText}>{props.session.state!.agent_intent}</span>
-						</div>
-					</Show>
-
-					{/* Current task sub-row. `displayTask` drops a bare spinner verb
-				    rather than repeating the Working badge. */}
-					<Show when={task()}>
-						<div class={styles.subRow} data-testid="task-row">
-							<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-								<circle cx="12" cy="12" r="3" />
-								<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-							</svg>
-							<span class={styles.subRowText}>{task()}</span>
-						</div>
-					</Show>
-
-					{/* Newest live native tool, from verified hook metadata. */}
-					<Show when={props.session.state?.current_tool}>
-						<div class={styles.subRow} data-testid="tool-row">
-							<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-								<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
-							</svg>
-							<span class={styles.subRowText}>{props.session.state!.current_tool}</span>
-						</div>
-					</Show>
-
-					{/* Progress is its own signal (OSC 9;4), independent of the task text. */}
-					<Show when={props.session.state?.progress != null}>
-						<div class={styles.subRow} data-testid="progress-row">
-							<div class={styles.progressBar} data-testid="progress-bar">
-								<div
-									class={styles.progressFill}
-									style={{ transform: `scaleX(${props.session.state!.progress! / 100})` }}
-								/>
-							</div>
-						</div>
-					</Show>
-
-					{/* Usage limit */}
-					<Show when={props.session.state?.usage_limit_pct != null}>
-						<span class={styles.usageLabel} data-testid="usage-label">
-							{props.session.state!.usage_limit_pct}% used
-						</span>
-					</Show>
+					{/* One third line, always there, so the list does not move when a question or an intent arrives. */}
+					<div class={styles.subRow}>
+						<Switch>
+							<Match when={props.session.state?.abandoned_since_ms}>
+								{(since) => (
+									<span class={styles.subRowText} data-testid="abandoned-marker">
+										Abandoned · idle since {formatTime(since())}
+									</span>
+								)}
+							</Match>
+							<Match when={props.session.state?.question_text}>
+								{(question) => <span class={styles.subRowText}>{question()}</span>}
+							</Match>
+							<Match when={props.session.state?.agent_intent}>
+								{(intent) => (
+									<>
+										<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+											<circle cx="12" cy="12" r="10" />
+											<line x1="22" y1="12" x2="18" y2="12" />
+											<line x1="6" y1="12" x2="2" y2="12" />
+											<line x1="12" y1="6" x2="12" y2="2" />
+											<line x1="12" y1="22" x2="12" y2="18" />
+										</svg>
+										<span class={styles.subRowText} data-testid="intent-row">
+											{intent()}
+										</span>
+									</>
+								)}
+							</Match>
+							<Match when={props.session.state?.last_prompt}>
+								{(prompt) => (
+									<>
+										<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+											<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+										</svg>
+										<span class={styles.subRowText} data-testid="prompt-row">
+											{prompt()}
+										</span>
+									</>
+								)}
+							</Match>
+						</Switch>
+						<Show when={props.session.state?.usage_limit_pct != null}>
+							<span class={styles.usageLabel} data-testid="usage-label">
+								{props.session.state!.usage_limit_pct}% used
+							</span>
+						</Show>
+					</div>
 				</div>
 			</button>
 
@@ -209,6 +182,13 @@ export function SessionCard(props: SessionCardProps) {
 					</Button>
 				</Show>
 			</div>
+
+			{/* Progress (OSC 9;4) lies on the card edge, so it never changes the card height. */}
+			<Show when={props.session.state?.progress != null}>
+				<div class={styles.progressBar} data-testid="progress-bar">
+					<div class={styles.progressFill} style={{ transform: `scaleX(${props.session.state!.progress! / 100})` }} />
+				</div>
+			</Show>
 		</div>
 	);
 }

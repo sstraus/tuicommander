@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 
 /// Real model runs this suite may spend in total, counted across processes.
-pub(super) const MODEL_BUDGET: u32 = 3;
+pub(super) const MODEL_BUDGET: u32 = 4;
 
 pub(super) struct Live {
     test: &'static str,

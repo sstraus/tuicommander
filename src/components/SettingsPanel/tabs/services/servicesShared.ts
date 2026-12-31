@@ -15,7 +15,8 @@ export interface ServerConfig {
 
 export interface AuthConfig {
 	username: string;
-	password_hash: string;
+	/** Absent over HTTP: `GET /config` removes it. */
+	password_hash?: string;
 	session_token_duration_secs: number;
 	session_token_exists?: boolean;
 	lan_auth_bypass: boolean;

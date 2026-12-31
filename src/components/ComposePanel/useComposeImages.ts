@@ -77,6 +77,7 @@ export function useComposeImages(editorView: Accessor<EditorView | undefined>, i
 		}),
 		EditorView.domEventHandlers({
 			paste: (event, view) => {
+				if (!isOpen()) return false;
 				const saved = savePastedImage(event, getNoteId);
 				if (!event.defaultPrevented) return false;
 				insertions = insertions.then(() =>
@@ -89,6 +90,7 @@ export function useComposeImages(editorView: Accessor<EditorView | undefined>, i
 				return true;
 			},
 			dragover: (event) => {
+				if (!isOpen()) return false;
 				if (!event.dataTransfer?.types.includes("Files")) return false;
 				event.preventDefault();
 				event.stopPropagation();
@@ -96,6 +98,7 @@ export function useComposeImages(editorView: Accessor<EditorView | undefined>, i
 				return true;
 			},
 			drop: (event, view) => {
+				if (!isOpen()) return false;
 				const files = Array.from(event.dataTransfer?.files ?? []);
 				if (!files.length) return false;
 				event.preventDefault();

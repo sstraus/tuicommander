@@ -62,11 +62,32 @@ pub(super) fn describe_lifecycle_payload(
             payload["capability"].as_str().unwrap_or("required"),
         );
     }
+    if payload["type"] == "child_question" {
+        let question = payload["question"]
+            .as_str()
+            .unwrap_or("Inspect the child terminal")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        return format!(
+            "child agent {child} asks: {question} — read the child_question mail; keep this attempt open"
+        );
+    }
     if payload.get("type").and_then(|t| t.as_str()) == Some("child_report") {
-        if let Some(step @ ("reprompt" | "retry")) = payload["recovery"].as_str() {
+        if payload["state"] == "recovering" && payload["recovery"] == "continuing" {
             return format!(
-                "child agent {child} stopped without a report ({}); TUIC took one automatic {step}, and reports a second stop",
+                "child agent {child} has been in provider recovery for five minutes; retries continue — read the child_report mail for the start and provider error"
+            );
+        }
+        if payload["recovery"] == "reprompt" {
+            return format!(
+                "child agent {child} stopped without a report ({}); TUIC took one automatic reprompt, and reports a second stop",
                 payload["state"].as_str().unwrap_or("stopped"),
+            );
+        }
+        if payload["state"] == "not_started" {
+            return format!(
+                "child agent {child} started no turn for its last typed input; TUIC does not type it again, so check the child"
             );
         }
         return format!(
@@ -98,15 +119,7 @@ pub(super) fn describe_lifecycle_payload(
             ),
         };
     }
-    if payload["state"] == "recovering" {
-        let recovery = &payload["provider_recovery"];
-        return format!(
-            "child agent {child} is waiting for provider recovery (phase {}, attempt {}, next_attempt_ms {}) — force retry with session action=force_retry",
-            recovery["phase"], recovery["attempt"], recovery["next_attempt_ms"]
-        );
-    }
-    if payload["state"] == "error" {
-        // One composer line: flatten the agent's message and bound it.
+    if payload["type"] == "state_change" && payload["state"] == "error" {
         let flat = payload["error"]
             .as_str()
             .unwrap_or("no message")
@@ -118,7 +131,7 @@ pub(super) fn describe_lifecycle_payload(
         } else {
             flat
         };
-        return format!("child agent {child} refused its turn (error): {message}");
+        return format!("child agent {child} ended its turn with an error: {message}");
     }
     let state_desc = payload
         .get("state")
@@ -173,9 +186,27 @@ pub(super) fn turn_end_payload(state: &AppState, session_id: &str) -> serde_json
     }
 }
 
-/// Enqueue the authoritative parent lifecycle message without touching the
-/// parent's PTY lifecycle lock. BUSY→IDLE and completed paths call this while
-/// holding the child's SilenceState transaction lock.
+/// Raw state edges stay in the inbox when a stop/question report owns their
+/// notice. The automatic retry of a refused turn stays there too: only the
+/// refusal that ends the task is typed. Select from the recorded edge, not the
+/// child's later task status.
+fn is_parent_notice(payload: &serde_json::Value) -> bool {
+    match (payload["type"].as_str(), payload["state"].as_str()) {
+        (
+            Some("state_change"),
+            Some("idle" | "completed" | "awaiting_input" | "recovering" | "recovery-ended"),
+        ) => false,
+        (Some("state_change"), Some("error")) => payload["obligation_open"] != true,
+        (Some("state_change"), Some("exited")) => {
+            payload["exit_reason"] != "idle_close" && payload["dead_report"] != true
+        }
+        (Some("child_report"), Some("error")) => payload["recovery"] != "retry",
+        _ => true,
+    }
+}
+
+/// Store lifecycle mail without taking the parent's PTY lifecycle lock.
+/// Turn-end paths call this while holding the child's SilenceState transaction.
 pub(super) fn enqueue_state_change_to_parent(
     state: &AppState,
     session_id: &str,
@@ -186,8 +217,24 @@ pub(super) fn enqueue_state_change_to_parent(
         .session_parent
         .get(session_id)
         .map(|e| e.value().clone())?;
+    enqueue_state_change(state, parent_id, session_id, payload)
+}
+
+/// For a caller that holds the parent itself: a suspended child has no parent link.
+pub(super) fn enqueue_state_change(
+    state: &AppState,
+    parent_id: String,
+    session_id: &str,
+    mut payload: serde_json::Value,
+) -> Option<ParentLifecycleDispatch> {
     if parent_id == session_id {
         return None;
+    }
+    if payload["type"] == "state_change" && payload["state"] == "error" {
+        let peer = crate::mcp_http::session::live_tuic_sessions_by_pty(state)
+            .remove(session_id)
+            .unwrap_or_else(|| session_id.into());
+        payload["obligation_open"] = crate::agent_health::obligation_open(state, &peer).into();
     }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -211,9 +258,7 @@ pub(super) fn enqueue_state_change_to_parent(
     // too. Left out of that story's scope deliberately — it needs its own repro,
     // since the parent id here comes from session_parent rather than a caller.
     let message_timestamp = state.push_agent_inbox(&parent_id, msg);
-    // Routine idle is observable by inbox readers and active waiters. Typing
-    // it into a parent PTY can start a model turn with no task update to act on.
-    if payload["type"] == "state_change" && payload["state"] == "idle" {
+    if !is_parent_notice(&payload) {
         return None;
     }
     let framed = format!(
@@ -227,7 +272,13 @@ pub(super) fn enqueue_state_change_to_parent(
         framed,
         child: crate::state::NoticeChild {
             session: session_id.to_string(),
-            ends: matches!(payload["state"].as_str(), Some("closed" | "exited")),
+            ends: matches!(
+                payload["state"].as_str(),
+                Some("closed" | "exited" | "dead")
+            ),
+            question: (payload["type"] == "child_question")
+                .then(|| payload["question_id"].as_str().map(str::to_owned))
+                .flatten(),
         },
     };
     // Role selection and ownership are deliberately deferred together until
@@ -287,65 +338,27 @@ pub(crate) fn push_state_change_to_parent(
     }
 }
 
-/// Nudge one stalled worker through its own inbox and terminal. Never stops
-/// the PTY: only an explicit parent decision does (story 2748).
-pub(crate) fn nudge_stalled_pty(state: &Arc<AppState>, session_id: &str, peer: &str, delay: u64) {
+/// Nudge one stalled worker through its terminal. Never stops the PTY: only an
+/// explicit parent decision does (story 2748).
+pub(crate) fn nudge_stalled_pty(state: &Arc<AppState>, session_id: &str, delay: u64) {
     let minutes = delay / 60_000;
     nudge_pty(
         state,
         session_id,
-        peer,
-        serde_json::json!({
-            "type": "stall_nudge", "session_id": session_id, "threshold_ms": delay,
-        }),
-        &format!(
+        format!(
             "[TUIC] No output or report for {minutes} min. Send your parent a progress, BLOCKED or RESULT report."
         ),
     );
 }
 
-/// Put one TUIC notice in a worker's inbox and type `framed` into its terminal
-/// when the composer is free (queued until then).
-pub(crate) fn nudge_pty(
-    state: &Arc<AppState>,
-    session_id: &str,
-    peer: &str,
-    payload: serde_json::Value,
-    framed: &str,
-) {
-    let message_id = format!(
-        "{}{}-{session_id}-{}",
-        crate::state::LIFECYCLE_MSG_ID_PREFIX,
-        payload["type"]
-            .as_str()
-            .unwrap_or("nudge")
-            .replace('_', "-"),
-        uuid::Uuid::new_v4()
-    );
-    let framed = framed.to_owned();
-    state.push_agent_inbox(
-        peer,
-        crate::state::AgentMessage {
-            id: message_id.clone(),
-            from_tuic_session: session_id.to_string(),
-            from_name: "tuic".to_string(),
-            content: serde_json::to_string(&payload).unwrap_or_default(),
-            timestamp: now_epoch_ms(),
-            report: None,
-            delivered_via_channel: false,
-        },
-    );
-    if state.assign_agent_delivery(peer, &message_id, true)
-        != crate::state::AgentDeliveryAssignment::Terminal
-    {
-        return;
-    }
+/// Type one TUIC notice into a worker's terminal when the composer is free
+/// (queued until then). The line is the whole notice: an inbox copy would stay
+/// unread and hold a finished child open (story 3770).
+pub(crate) fn nudge_pty(state: &Arc<AppState>, session_id: &str, framed: String) {
     let state = Arc::clone(state);
     let session_id = session_id.to_string();
-    let peer = peer.to_string();
     spawn_injection_job(move || {
-        let outcome = deliver_notice_to_managed_pty(&state, &session_id, &framed);
-        settle_terminal_delivery(&state, &peer, &message_id, outcome);
+        deliver_notice_to_managed_pty(&state, &session_id, &framed);
     });
 }
 
@@ -495,6 +508,11 @@ fn short_session(session_id: &str) -> &str {
 /// Required" titles) still block injection so a peer message never answers a
 /// real approval prompt.
 pub(super) fn idle_is_confirmed(state: &AppState, session_id: &str) -> bool {
+    if codex_start_is_unreported(state, session_id)
+        || super::first_turn::dialog_holds_prompt(state, session_id)
+    {
+        return false;
+    }
     let confirmed = state
         .session_maps
         .silence_states
@@ -520,12 +538,51 @@ pub(super) fn idle_is_confirmed(state: &AppState, session_id: &str) -> bool {
 /// would reach whatever program is running rather than the shell.
 const CODEX_AUTOMATIC_PENDING: &str = "codex_verified_thread_unavailable";
 
-fn is_codex_session(state: &AppState, session_id: &str) -> bool {
+pub(crate) fn is_codex_session(state: &AppState, session_id: &str) -> bool {
     state
         .session_maps
         .session_states
         .get(session_id)
         .is_some_and(|session| session.agent_type.as_deref() == Some("codex"))
+}
+
+/// A spawned Codex draws its composer before it reads input: one capture shows
+/// the composer 11.5 s before `OSC 7501 state=idle`, its first state report
+/// (`codex-0.169-stop-hook-continuation-3160.tcap`). While the first prompt of a
+/// version that reports waits, only a report proves readiness. The delivery
+/// warning of the watchdog (`notified`) ends the wait if the report never comes.
+fn codex_start_is_unreported(state: &AppState, session_id: &str) -> bool {
+    let waiting = state
+        .pending_initial_prompts
+        .get(session_id)
+        .is_some_and(|pending| !pending.notified);
+    waiting && codex_has_not_reported(state, session_id)
+}
+
+/// Whether a Codex that reports its state has sent no report yet.
+pub(super) fn codex_has_not_reported(state: &AppState, session_id: &str) -> bool {
+    is_codex_session(state, session_id)
+        && state
+            .session_maps
+            .silence_states
+            .get(session_id)
+            .is_some_and(|silence| !silence.lock().native_state_received())
+        && state
+            .grid
+            .vt_log_buffers
+            .get(session_id)
+            .is_some_and(|vt| vt.lock().with_screen_rows(codex_banner_reports_start))
+}
+
+/// Whether the start banner names a Codex that reports its state. The captures of
+/// 0.156.1 to 0.162.1 hold no `OSC 7501` report; those of 0.163.0 and later do. A
+/// Codex without a report or a readable banner keeps the ready composer as proof.
+pub(super) fn codex_banner_reports_start(rows: &[String]) -> bool {
+    const FIRST_REPORTING: semver::Version = semver::Version::new(0, 163, 0);
+    rows.iter()
+        .filter_map(|row| row.split_once("OpenAI Codex (v")?.1.split_once(')'))
+        .filter_map(|(version, _)| semver::Version::parse(version).ok())
+        .any(|version| version >= FIRST_REPORTING)
 }
 
 /// The inbox owns notices; the existing queue and runner receipt own completions.
@@ -545,7 +602,7 @@ fn has_drainable_queued_input(state: &AppState, session_id: &str) -> bool {
         .is_some_and(|queue| {
             queue
                 .iter()
-                .any(|entry| !is_codex_automatic_entry(codex, entry))
+                .any(|entry| queued_entry_hold_reason(state, session_id, codex, entry).is_none())
         })
 }
 
@@ -583,14 +640,14 @@ fn human_reply_waiting(state: &AppState, session_id: &str) -> bool {
         .is_some_and(|session| session.awaiting_input)
 }
 
-/// A progress report asks for another conversational turn, not native keys.
-/// The accumulator preserves native dialog ownership against later reports.
+/// The agent declared a question with a progress report. It asks for another
+/// conversational turn and owns no native keys, so it closes no delivery gate.
 fn waiting_on_progress_report(state: &AppState, session_id: &str) -> bool {
     state
         .session_maps
-        .silence_states
+        .session_states
         .get(session_id)
-        .is_some_and(|silence| silence.lock().awaiting_source() == Some("progress-blocked"))
+        .is_some_and(|session| session.declared_question.is_some())
 }
 
 /// Native controls which make an automated submit unsafe. A prose question or
@@ -618,11 +675,7 @@ pub(crate) fn agent_submission_prompt_kind(
     if choice_kind.is_some() {
         return choice_kind;
     }
-    (confident && !waiting_on_progress_report(state, session_id)).then_some(if ego {
-        "free_text"
-    } else {
-        "question"
-    })
+    confident.then_some(if ego { "free_text" } else { "question" })
 }
 
 /// The agent refused its last turn (OSC 7770 `state=error`): every automated
@@ -664,16 +717,13 @@ fn submission_ready(
         .get(session_id)
         .map(|a| a.load(std::sync::atomic::Ordering::Relaxed) == SHELL_IDLE)
         .unwrap_or(false);
-    // A direct or queued user command answers a progress-tool wait, not a native dialog.
-    // Read the source from ranked evidence, never infer ownership from a screen.
-    let progress_reply = user_command && waiting_on_progress_report(state, session_id);
     let blocked_on_question = state
         .session_maps
         .session_states
         .get(session_id)
-        .is_some_and(|session| {
-            session.choice_prompt.is_some() || (session.question_confident && !progress_reply)
-        });
+        .is_some_and(|session| session.choice_prompt.is_some() || session.question_confident)
+        || super::startup_dialog::managed_answer_in_progress(state, session_id)
+        || super::first_turn::screen_refuses_input(state, session_id);
     // A native question may keep its shell BUSY. Human answers are not idle
     // work: the awaiting flag itself grants this one explicit input path.
     let answering_question = human_reply && human_reply_waiting(state, session_id);
@@ -684,12 +734,13 @@ fn submission_ready(
             .get(session_id)
             .is_some_and(|silence| silence.lock().injection_delivery_uncertain)
         && (human_reply || !blocked_on_question)
+        && !opencode_dialog_is_open(state, session_id)
         && !has_partial_user_input(state, session_id)
 }
 
 /// True while the user has characters sitting in the composer. Injecting then
 /// would splice our text into what they are typing.
-pub(super) fn has_partial_user_input(state: &AppState, session_id: &str) -> bool {
+pub(crate) fn has_partial_user_input(state: &AppState, session_id: &str) -> bool {
     let tracked_draft = state
         .session_maps
         .input_buffers
@@ -999,9 +1050,11 @@ pub(crate) fn queued_submission_blocker(
     let queue = state.pending_injections.get(session_id)?;
     let Some(head) = queue
         .iter()
-        .find(|entry| !is_codex_automatic_entry(codex, entry))
+        .find(|entry| queued_entry_hold_reason(state, session_id, codex, entry).is_none())
     else {
-        return (!queue.is_empty()).then_some(CODEX_AUTOMATIC_PENDING);
+        return queue
+            .front()
+            .and_then(|entry| queued_entry_hold_reason(state, session_id, codex, entry));
     };
     let user_command = matches!(head, crate::state::PendingInjection::UserCommand { .. });
     drop(queue);
@@ -1040,6 +1093,22 @@ fn truncate_chars(text: &str, max: usize) -> String {
     format!("{}…", text.chars().take(max).collect::<String>())
 }
 
+/// Whether an OpenCode dialog owns the keys. It has no `choice_prompt`, and its Enter
+/// confirms the selected option, which starts at `Allow once`: a typed "no" would
+/// approve the request. The live screen also covers a question that the TUIC plugin
+/// reported, and a dialog that shows no wait because its text is not readable.
+pub(super) fn opencode_dialog_is_open(state: &AppState, session_id: &str) -> bool {
+    let opencode = state
+        .session_maps
+        .session_states
+        .get(session_id)
+        .is_some_and(|session| session.agent_type.as_deref() == Some("opencode"));
+    opencode
+        && state.grid.vt_log_buffers.get(session_id).is_some_and(|vt| {
+            crate::output_parser::opencode_dialog_owns_keys(&vt.lock().screen_rows())
+        })
+}
+
 fn agent_composer_rejection(
     state: &AppState,
     session_id: &str,
@@ -1055,18 +1124,12 @@ fn agent_composer_rejection(
     if has_partial_user_input(state, session_id) {
         return Some(("partial_composer", "partial"));
     }
-    if human_reply
-        && state
-            .session_maps
-            .session_states
-            .get(session_id)
-            .is_some_and(|session| session.choice_prompt.is_some())
-    {
+    if human_reply && super::dialog_answer::typed_reply_would_select(state, session_id) {
         return Some(("selection_required", "empty"));
     }
     if !human_reply
         && (agent_submission_prompt_kind(state, session_id).is_some()
-            || (!user_command && waiting_on_progress_report(state, session_id)))
+            || opencode_dialog_is_open(state, session_id))
     {
         return Some(("awaiting_input", "empty"));
     }
@@ -1133,7 +1196,9 @@ pub(crate) fn agent_submission_rejection_detail(
 /// Describe why a terminal could not receive an inbox wake; never drains a queue.
 pub(crate) fn agent_mail_wake_detail(state: &AppState, session_id: &str) -> String {
     if is_codex_session(state, session_id) {
-        return "Pending in the Codex inbox: no verified thread delivery. Read with agent action=inbox or wait.".into();
+        return format!(
+            "The Codex recipient was NOT told about this mail: it stays unread in its inbox and starts no turn. To make it act, call session action=submit session_id={session_id} with input that tells it to read agent action=inbox."
+        );
     }
     let reason = agent_composer_rejection(state, session_id, false, false)
         .map(|(reason, _)| agent_submission_rejection_detail(state, session_id, reason))
@@ -1153,7 +1218,15 @@ pub(super) fn agent_submission_rejection(
     }
     // An agent's submit is an automated wake. A queued Compose command shares
     // its flags in the composer checks above, so the refusal gate sits here.
-    if !human_reply && agent_refused_turn(state, session_id) {
+    // After a lost connection an explicit submit is the way to continue. Queued
+    // wakes stay parked: each idle edge would type them again while it is down.
+    if !human_reply
+        && state
+            .session_maps
+            .session_states
+            .get(session_id)
+            .is_some_and(|session| session.failure_repeats())
+    {
         return Some(("agent_error", "empty"));
     }
     // Readiness is checked BEFORE the queue, and the order is the fix. An agent
@@ -1166,12 +1239,12 @@ pub(super) fn agent_submission_rejection(
     // cannot drain until the answer clears the question, and must not prevent
     // that answer from reaching the composer. A direct answer to a progress-tool
     // wait has the same priority over parked automated entries.
-    // The same holds for automated entries parked behind a refused turn.
+    // The same holds for automated entries parked behind a failed turn.
     if !(waiting_on_progress_report(state, session_id)
+        || agent_refused_turn(state, session_id)
         || (human_reply
             && (human_reply_waiting(state, session_id)
-                || blocked_on_confident_question(state, session_id)
-                || agent_refused_turn(state, session_id))))
+                || blocked_on_confident_question(state, session_id))))
     {
         // The agent IS ready, so anything still parked can be typed right now.
         // Level-triggered: the BUSY→IDLE edge that normally drains this queue may
@@ -1192,6 +1265,96 @@ pub(super) fn agent_submission_rejection(
     None
 }
 
+/// The line that an agent gets when its turn ended in an outage and something waits
+/// for it: unread mail, or a notice that the failed turn holds. `None` while nothing
+/// waits or the composer cannot take a line.
+pub(crate) fn outage_wake(state: &AppState, session_id: &str) -> Option<&'static str> {
+    let failed = state
+        .session_maps
+        .session_states
+        .get(session_id)
+        .is_some_and(|session| session.failed_in_outage());
+    if !failed || is_codex_session(state, session_id) {
+        return None;
+    }
+    let recipient = state
+        .peer_identity_for_live_pty(session_id)
+        .unwrap_or_else(|| session_id.to_owned());
+    let read = state
+        .agent_read_cursor
+        .get(&recipient)
+        .map_or(0, |cursor| *cursor);
+    let unread: Vec<_> = state.agent_inbox.get(&recipient).map_or(vec![], |inbox| {
+        inbox
+            .iter()
+            .filter(|message| message.timestamp > read)
+            .cloned()
+            .collect()
+    });
+    let mail_waits = unread.iter().any(|message| {
+        let routine = message
+            .id
+            .starts_with(crate::state::LIFECYCLE_MSG_ID_PREFIX)
+            && serde_json::from_str(&message.content)
+                .is_ok_and(|payload| !is_parent_notice(&payload));
+        !routine && crate::agent_health::mail_is_current(state, message)
+    });
+    let text = if mail_waits {
+        PEER_MAIL_WAKE
+    } else if state
+        .pending_injections
+        .get(session_id)
+        .is_some_and(|queue| queue.iter().any(|entry| entry.text() != PEER_MAIL_WAKE))
+    {
+        // The held notice follows at the end of this turn.
+        crate::agent_health::RETRY_INPUT
+    } else {
+        return None;
+    };
+    agent_submission_rejection(state, session_id, false)
+        .is_none()
+        .then_some(text)
+}
+
+/// Type the wake of [`outage_wake`].
+pub(crate) fn type_outage_wake(state: &Arc<AppState>, session_id: &str) {
+    type_recovery_line(state, session_id, || outage_wake(state, session_id));
+}
+
+/// Type one line that restarts a failed turn. `line` runs under the input transaction,
+/// so a second owner that is due at the same time sees what the first one did. The write
+/// takes the path of an explicit submit, which refuses a draft, a dialog and a composer
+/// that is not ready.
+///
+/// True when nothing was written because a dialog or a turn holds the composer for now:
+/// the caller can try again. A draft is not such a case, because the user has taken over.
+pub(crate) fn type_recovery_line(
+    state: &Arc<AppState>,
+    session_id: &str,
+    line: impl FnOnce() -> Option<&'static str>,
+) -> bool {
+    let transaction = state.input_transaction(session_id);
+    let _input = transaction.lock();
+    let Some(text) = line() else {
+        return false;
+    };
+    match write_agent_submission_to_pty(state, session_id, text) {
+        AgentSubmissionWrite::Complete { .. } => {
+            tracing::info!(session_id, text, "Recovery line typed");
+            crate::pty::record_automatic_line(state, session_id, text.into(), -1);
+            false
+        }
+        AgentSubmissionWrite::Rejected { reason, .. } => {
+            tracing::debug!(session_id, text, reason, "Recovery line not typed");
+            matches!(reason, "awaiting_input" | "agent_not_ready" | "claim_lost")
+        }
+        AgentSubmissionWrite::Failed(error) | AgentSubmissionWrite::Uncertain(error) => {
+            tracing::warn!(session_id, text, error, "Recovery line not confirmed");
+            false
+        }
+    }
+}
+
 /// Atomically submit automated idle input without discarding a user draft.
 pub(crate) fn send_agent_input_if_empty_blocking(
     state: &Arc<AppState>,
@@ -1205,7 +1368,10 @@ pub(crate) fn send_agent_input_if_empty_blocking(
             .session_maps
             .session_states
             .get(session_id)
-            .is_some_and(|session| session.awaiting_input)
+            .is_some_and(|session| {
+                // A keepalive is not an explicit submit: it waits for a failed turn too.
+                session.awaiting_input || session.declared_question.is_some() || session.agent_error
+            })
     {
         return Ok(false);
     }
@@ -1277,6 +1443,15 @@ fn write_submission_to_pty(
         };
     };
 
+    let question = human_reply
+        .then(|| {
+            state
+                .session_maps
+                .session_states
+                .get(session_id)
+                .and_then(|session| session.declared_question.clone())
+        })
+        .flatten();
     let (outcome, acknowledgement_offset) =
         write_agent_command_with_boundary(state, session_id, text);
     match outcome {
@@ -1287,6 +1462,9 @@ fn write_submission_to_pty(
             // the turn through InputLineBuffer exactly once.
             if let Some(silence) = state.session_maps.silence_states.get(session_id) {
                 silence.lock().commit_injection_claim(claim.token);
+            }
+            if human_reply {
+                state.settle_declared_question(session_id, question.as_ref());
             }
             AgentSubmissionWrite::Complete {
                 acknowledgement_offset,
@@ -1334,7 +1512,7 @@ pub(crate) fn prefill_agent_input(
 
 /// Keep Ctrl-U separate from the paste. Separate flushes alone do not
 /// guarantee separate reads in the agent.
-pub(super) fn injection_clear_gap() -> std::time::Duration {
+pub(crate) fn injection_clear_gap() -> std::time::Duration {
     std::time::Duration::from_millis(SUBMIT_TABLE.clear_gap_ms)
 }
 
@@ -1639,6 +1817,8 @@ fn write_command_with_origin(
     submit_key: &[u8],
     origin: Option<&str>,
 ) -> (InjectionOutcome, u64) {
+    let transaction = state.input_transaction(session_id);
+    let _input = transaction.lock();
     let agent_type = state
         .session_maps
         .session_states
@@ -1671,6 +1851,15 @@ fn write_command_with_origin(
             InjectionOutcome::NotStarted("Automatic completion retained after stop".into()),
             0,
         );
+    }
+    {
+        let mut revision = state
+            .session_maps
+            .composer_revisions
+            .entry(session_id.into())
+            .or_insert((0, true));
+        revision.0 += 1;
+        revision.1 = false;
     }
     state.retire_turn_interrupt(session_id);
     // Ctrl-U first, alone: see `injection_payload`. It types nothing, so a
@@ -1731,6 +1920,14 @@ fn write_command_with_origin(
         );
     }
 
+    if submit_key == b"\r" {
+        if let Some(buffer) = state.session_maps.input_buffers.get(session_id) {
+            buffer.lock().feed("\x15");
+        }
+        if let Some(mut revision) = state.session_maps.composer_revisions.get_mut(session_id) {
+            revision.1 = true;
+        }
+    }
     (InjectionOutcome::Submitted, acknowledgement_offset)
 }
 
@@ -1744,6 +1941,7 @@ fn submit_and_confirm(
     session_id: &str,
     text: &str,
     origin: Option<&str>,
+    question: Option<&crate::state::DeclaredQuestion>,
 ) -> (InjectionOutcome, &'static str) {
     let initial_screen = agent_submission_ack_kind(state, session_id);
     let legacy_write = state
@@ -1756,8 +1954,17 @@ fn submit_and_confirm(
                 SubmitConfirmation::LegacyWrite
             )
         });
-    let (write_outcome, acknowledgement_offset) =
-        write_command_with_origin(state, session_id, text, b"\r", origin);
+    let (write_outcome, acknowledgement_offset) = {
+        let transaction = state.input_transaction(session_id);
+        let _input = transaction.lock();
+        if !declared_question_is_current(state, session_id, question) {
+            return (
+                InjectionOutcome::NotStarted("question_changed".into()),
+                "none",
+            );
+        }
+        write_command_with_origin(state, session_id, text, b"\r", origin)
+    };
     let mut enter_retry = "none";
     let outcome = if write_outcome == InjectionOutcome::Submitted
         && !legacy_write
@@ -1792,6 +1999,10 @@ pub(super) fn commit_injection_claim(state: &AppState, session_id: &str, claim: 
         .map(|silence| silence.lock().commit_injection_claim(claim.token))
         .unwrap_or(false);
     if committed {
+        // The next native prompt is TUIC's, not the user's.
+        if let Some(mut session) = state.session_maps.session_states.get_mut(session_id) {
+            session.unread_submit_at = None;
+        }
         note_submitted_input(state, session_id);
     }
 }
@@ -1872,8 +2083,8 @@ fn reserve_steer<'a>(
 /// must end well before it and let the caller read the delivery path (#2906-1916).
 const STEER_IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// All PTY steer callers cancel the active turn, then submit the full text.
-/// Never infer idle from Esc, and never fall back to Enter on a busy composer.
+/// Steer a working ego with its negotiated Ctrl+Enter action. Other sessions
+/// cancel, confirm idle, then submit; never send bare Enter to a busy composer.
 pub(crate) fn deliver_interrupting_mail(
     state: &AppState,
     session_id: &str,
@@ -1888,7 +2099,7 @@ pub(crate) fn deliver_interrupting_mail(
         }
         reserve_steer(state, session_id)?
     };
-    deliver_reserved_steer(&reservation, text, false)
+    deliver_reserved_steer(&reservation, text, false, None)
 }
 
 /// `user_command` marks the user's own queued text, which may reach an agent
@@ -1897,18 +2108,64 @@ fn deliver_reserved_steer(
     reservation: &SteerReservation<'_>,
     text: &str,
     user_command: bool,
+    question: Option<&crate::state::DeclaredQuestion>,
 ) -> Result<(), &'static str> {
     let SteerReservation { state, session_id } = *reservation;
     let transaction = state.input_transaction(session_id);
     {
         let _input = transaction.lock();
         interrupt_mail_safety(state, session_id)?;
+        if !declared_question_is_current(state, session_id, question) {
+            return Err("question_changed");
+        }
         if !submission_ready(state, session_id, false, user_command) {
             if state
                 .session_state_with_shell(session_id)
-                .is_none_or(|session| session.agent_state.as_deref() != Some("working"))
+                .is_none_or(|session| match session.agent_state.as_deref() {
+                    Some("working") => false,
+                    // A declared question is published over the turn that still runs.
+                    Some("awaiting_input") => {
+                        session.declared_question.is_none()
+                            || session.shell_state.as_deref() != Some("busy")
+                    }
+                    _ => true,
+                })
             {
                 return Err("recipient_not_ready");
+            }
+            let ego_busy_steer = state
+                .session_maps
+                .session_states
+                .get(session_id)
+                .is_some_and(|session| session.agent_type.as_deref() == Some("ego"))
+                && state
+                    .grid
+                    .vt_log_buffers
+                    .get(session_id)
+                    .is_some_and(|vt| vt.lock().is_keyboard_disambiguation_enabled());
+            if ego_busy_steer {
+                let Some(claim) = claim_composer_for_human_input(state, session_id) else {
+                    return Err("composer_in_flight");
+                };
+                // ego negotiates Kitty disambiguation and decodes CSI 13;5u as
+                // Ctrl+Enter: admit the payload and steer, rather than user-stop.
+                // Requires ego to submit nonempty idle Ctrl+Enter too: the
+                // turn can finish during the write gap. Older ego leaves a
+                // newline in that race. Never append CR: it can answer a modal.
+                let outcome =
+                    write_agent_command_with_submit_key(state, session_id, text, b"\x1b[13;5u").0;
+                return match apply_claimed_injection_outcome(
+                    state,
+                    session_id,
+                    text,
+                    claim,
+                    outcome,
+                    ClaimedInjectionKind::Message,
+                ) {
+                    InjectionOutcome::Submitted => Ok(()),
+                    InjectionOutcome::NotStarted(_) => Err("write_not_started"),
+                    InjectionOutcome::Uncertain(_) => Err("write_uncertain"),
+                };
             }
             let already_interrupted = state
                 .session_maps
@@ -1929,6 +2186,9 @@ fn deliver_reserved_steer(
             // Serialize with it instead of misreporting a lost force request.
             let _input = transaction.lock();
             interrupt_mail_safety(state, session_id)?;
+            if !declared_question_is_current(state, session_id, question) {
+                return Err("question_changed");
+            }
             if let Some(claim) = claim_ready_composer(state, session_id, false, user_command) {
                 return match run_claimed_injection(
                     state,
@@ -2063,6 +2323,9 @@ pub(super) fn summarize_lifecycle_group(
                 return None;
             }
             let payload = serde_json::from_str::<serde_json::Value>(&message.content).ok()?;
+            if !is_parent_notice(&payload) {
+                continue;
+            }
             if payload["type"] == "child_report" {
                 return None;
             }
@@ -2098,6 +2361,11 @@ pub(crate) fn managed_mail_wake_allowed(state: &AppState, session_id: &str) -> b
     }
     let lifecycle_allows = match session.agent_state.as_deref() {
         Some("idle" | "completed") => true,
+        // A declared question stays open for days if nobody answers: its owner
+        // must still hear its children. A native dialog keeps the composer.
+        Some("awaiting_input") => {
+            waiting_on_progress_report(state, session_id) && should_inject_now(state, session_id)
+        }
         Some("working") => {
             session.background_work
                 && !session.has_pending_background_probe()
@@ -2111,12 +2379,17 @@ pub(crate) fn managed_mail_wake_allowed(state: &AppState, session_id: &str) -> b
 }
 
 fn owner_command_at_queue_head(state: &AppState, session_id: &str) -> bool {
+    let codex = is_codex_session(state, session_id);
     state
         .pending_injections
         .get(session_id)
         .is_some_and(|queue| {
             matches!(
-                queue.iter().find(|entry| !entry.held_for_codex()),
+                queue
+                    .iter()
+                    .find(
+                        |entry| queued_entry_hold_reason(state, session_id, codex, entry).is_none()
+                    ),
                 Some(crate::state::PendingInjection::UserCommand { .. })
             )
         })
@@ -2393,7 +2666,8 @@ pub(crate) enum PtyDelivery {
 /// Type a server-authored notice into a recipient's terminal, waking it. Injects
 /// immediately when the recipient is an idle agent; otherwise queues it to flush
 /// on the recipient's next BUSY→IDLE transition. No-op for non-agent sessions.
-/// The caller has already buffered the authoritative copy in the inbox.
+/// Mail wakes and lifecycle notices have an authoritative copy in an inbox; a
+/// `nudge_pty` line has none, so dropping it loses it.
 ///
 /// `framed` is a notice, never a peer payload: the payload-free `PEER_MAIL_WAKE`
 /// or a child lifecycle summary. Peer `send` content stays in the inbox — see
@@ -2417,7 +2691,9 @@ pub(crate) fn deliver_notice_to_pty(
 fn child_notice_is_current(state: &AppState, entry: &crate::state::PendingInjection) -> bool {
     entry.notice_child().is_none_or(|child| {
         child.ends
-            || (state.session_maps.sessions.contains_key(&child.session)
+            || (child.question.as_deref().is_none_or(|question| {
+                crate::agent_health::question_is_current(state, &child.session, question)
+            }) && state.session_maps.sessions.contains_key(&child.session)
                 && !state.session_maps.exit_codes.contains_key(&child.session)
                 && !state.session_maps.exit_reasons.contains_key(&child.session))
     })
@@ -2707,6 +2983,8 @@ pub(super) fn retry_enter_for_retained_composer(
     text: &str,
     initial_screen: &'static str,
 ) -> bool {
+    let transaction = state.input_transaction(session_id);
+    let _input = transaction.lock();
     if !composer_retains_text(state, session_id, text) {
         return false;
     }
@@ -2721,10 +2999,22 @@ pub(super) fn retry_enter_for_retained_composer(
         .unwrap_or(0);
     {
         let mut writer = writer.lock();
+        {
+            let mut revision = state
+                .session_maps
+                .composer_revisions
+                .entry(session_id.into())
+                .or_insert((0, true));
+            revision.0 += 1;
+            revision.1 = false;
+        }
         state.retire_turn_interrupt(session_id);
         if write_all_with_progress(writer.as_mut(), b"\r", 0).is_err() || writer.flush().is_err() {
             return false;
         }
+    }
+    if let Some(mut revision) = state.session_maps.composer_revisions.get_mut(session_id) {
+        revision.1 = true;
     }
     wait_for_queued_submission(state, session_id, offset, initial_screen)
 }
@@ -2876,6 +3166,24 @@ pub(crate) fn mail_wake_failure_reason(state: &AppState, session_id: &str) -> &'
     "no_turn_started"
 }
 
+/// The other background completions that wait with `head`, in queue order. One model
+/// turn reads them all; one turn for each delays the last by the length of the queue.
+/// Empty unless `head` is a completion itself. The origin decides, never the text, so a
+/// command of a person stays in the queue, in its order.
+fn take_waiting_completions(
+    queue: &mut std::collections::VecDeque<crate::state::PendingInjection>,
+    head: &crate::state::PendingInjection,
+) -> Vec<crate::state::PendingInjection> {
+    let Some(origin) = head.automatic_origin() else {
+        return Vec::new();
+    };
+    let (joined, rest): (Vec<_>, Vec<_>) = queue
+        .drain(..)
+        .partition(|entry| entry.automatic_origin() == Some(origin) && !entry.held_for_codex());
+    queue.extend(rest);
+    joined
+}
+
 /// Drain and inject any messages queued for a session that can receive them now.
 /// Self-guarded by `should_inject_now`: skips (leaves queued) unless the session
 /// is an idle agent not blocked on a confident question, so a peer message never
@@ -2907,13 +3215,26 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
     // Recheck under the existing input transaction: arrival-time admission
     // cannot authorize delivery after Escape or a later explicit turn.
     // A notice parked while its child lived is stale once the child ended.
-    if let Some(mut queue) = state.pending_injections.get_mut(session_id) {
-        queue.retain(|entry| {
-            child_notice_is_current(state, entry)
-                && entry
-                    .automatic_origin()
-                    .is_none_or(|origin| automatic_completion_is_current(state, session_id, origin))
-        });
+    // Child snapshots read this map too; validate without a queue shard guard.
+    let queued = state
+        .pending_injections
+        .get(session_id)
+        .map(|queue| queue.clone())
+        .unwrap_or_default();
+    let stale: std::collections::HashSet<_> = queued
+        .iter()
+        .filter(|entry| {
+            !child_notice_is_current(state, entry)
+                || entry.automatic_origin().is_some_and(|origin| {
+                    !automatic_completion_is_current(state, session_id, origin)
+                })
+        })
+        .map(|entry| entry.id())
+        .collect();
+    if !stale.is_empty()
+        && let Some(mut queue) = state.pending_injections.get_mut(session_id)
+    {
+        queue.retain(|entry| !stale.contains(&entry.id()));
     }
     let queued_before = queued_command_count(state, session_id);
     let snapshot = state.session_state_with_shell(session_id);
@@ -2942,9 +3263,9 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
                 matches!(entry, crate::state::PendingInjection::UserCommand { .. })
             };
             let eligible = || {
-                queue
-                    .iter()
-                    .filter(|entry| !is_codex_automatic_entry(codex, entry))
+                queue.iter().filter(|entry| {
+                    queued_entry_hold_reason(state, session_id, codex, entry).is_none()
+                })
             };
             let head = if refused {
                 eligible().find(is_user).or_else(|| eligible().next())
@@ -2993,16 +3314,19 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
         .get_mut(session_id)
         .and_then(|mut queue| {
             let index = queue.iter().position(|entry| entry.id() == head_id)?;
-            (!is_codex_automatic_entry(codex, &queue[index])
+            (queued_entry_hold_reason(state, session_id, codex, &queue[index]).is_none()
                 && (refused
-                    || queue
-                        .iter()
-                        .take(index)
-                        .all(|entry| is_codex_automatic_entry(codex, entry))))
-            .then(|| queue.remove(index))
+                    || queue.iter().take(index).all(|entry| {
+                        queued_entry_hold_reason(state, session_id, codex, entry).is_some()
+                    })))
+            .then(|| {
+                let head = queue.remove(index)?;
+                let joined = take_waiting_completions(&mut queue, &head);
+                Some((head, joined))
+            })
             .flatten()
         });
-    let Some(mut injection) = pending else {
+    let Some((mut injection, mut joined)) = pending else {
         rollback_injection_claim(state, session_id, claim);
         tracing::info!(
             session_id,
@@ -3018,31 +3342,40 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
         return;
     };
     drop(input);
+    let joined_completions = joined.len();
+    let text = std::iter::once(&injection)
+        .chain(&joined)
+        .map(|entry| entry.text())
+        .collect::<Vec<_>>()
+        .join("\n");
     let (outcome, enter_retry) = submit_and_confirm(
         state,
         session_id,
-        injection.text(),
+        &text,
         injection.automatic_origin(),
+        injection.held_question(),
     );
     if matches!(&outcome, InjectionOutcome::NotStarted(reason) if reason == CODEX_AUTOMATIC_PENDING)
     {
         injection.hold_completion_for_codex();
+        for entry in &mut joined {
+            entry.hold_completion_for_codex();
+        }
     }
     let outcome = apply_claimed_injection_outcome(
         state,
         session_id,
-        injection.text(),
+        &text,
         claim,
         outcome,
         ClaimedInjectionKind::Message,
     );
-    if queued_user_command && matches!(outcome, InjectionOutcome::Submitted) {
-        // Retract only the progress-owned wait. If a native dialog replaced it
-        // during delivery, the accumulator preserves that dialog's evidence.
-        state.emit_pty_event(crate::state::AppEvent::PtyParsed {
-            session_id: session_id.to_string(),
-            parsed: serde_json::json!({"type": "progress-superseded"}).into(),
-        });
+    // The end of a `tuic bg` job uses the same queue, but it is not an answer.
+    if queued_user_command
+        && injection.automatic_origin().is_none()
+        && matches!(outcome, InjectionOutcome::Submitted)
+    {
+        state.settle_declared_question(session_id, injection.declared_question());
     }
     let (typed, submitted, enter_separate) = match outcome {
         InjectionOutcome::Submitted => ("yes", true, "sent"),
@@ -3054,6 +3387,9 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
             .automatic_origin()
             .is_none_or(|origin| automatic_completion_is_current(state, session_id, origin))
     {
+        for entry in joined.into_iter().rev() {
+            requeue_injection_front(state, session_id, entry);
+        }
         requeue_injection_front(state, session_id, injection);
     }
     if let InjectionOutcome::Uncertain(ref reason) = outcome {
@@ -3073,6 +3409,7 @@ pub(crate) fn flush_pending_injections_blocking(state: &AppState, session_id: &s
         submitted,
         enter_separate,
         enter_retry,
+        joined_completions,
         "queue delivery attempt"
     );
 }
@@ -3121,6 +3458,40 @@ pub(crate) fn send_now_mode(agent_type: Option<&str>) -> Option<SendNowMode> {
     }
 }
 
+fn declared_question_is_current(
+    state: &AppState,
+    session_id: &str,
+    expected: Option<&crate::state::DeclaredQuestion>,
+) -> bool {
+    expected.is_none_or(|expected| {
+        state
+            .session_maps
+            .session_states
+            .get(session_id)
+            .is_some_and(|session| {
+                session
+                    .declared_question
+                    .as_ref()
+                    .is_none_or(|question| question.id == expected.id)
+            })
+    })
+}
+
+fn queued_entry_hold_reason(
+    state: &AppState,
+    session_id: &str,
+    codex: bool,
+    entry: &crate::state::PendingInjection,
+) -> Option<&'static str> {
+    if is_codex_automatic_entry(codex, entry) {
+        Some(CODEX_AUTOMATIC_PENDING)
+    } else if !declared_question_is_current(state, session_id, entry.held_question()) {
+        Some("question_changed")
+    } else {
+        None
+    }
+}
+
 /// Everything still parked, in delivery order.
 pub(crate) fn list_queued_commands(state: &AppState, session_id: &str) -> Vec<QueuedCommand> {
     let send_now = send_now_mode(
@@ -3139,7 +3510,8 @@ pub(crate) fn list_queued_commands(state: &AppState, session_id: &str) -> Vec<Qu
             queue
                 .iter()
                 .map(|entry| {
-                    let held = is_codex_automatic_entry(codex, entry);
+                    let held_reason = queued_entry_hold_reason(state, session_id, codex, entry);
+                    let held = held_reason.is_some();
                     QueuedCommand {
                         id: entry.id(),
                         text: entry.text().to_string(),
@@ -3149,7 +3521,7 @@ pub(crate) fn list_queued_commands(state: &AppState, session_id: &str) -> Vec<Qu
                             entry.kind()
                         },
                         send_now: if held { None } else { send_now },
-                        held_reason: held.then_some(CODEX_AUTOMATIC_PENDING),
+                        held_reason,
                     }
                 })
                 .collect()
@@ -3188,12 +3560,12 @@ pub(crate) fn send_queued_command_now(
             queue
                 .iter()
                 .find(|entry| entry.id() == id)
-                .map(|entry| is_codex_automatic_entry(codex, entry))
+                .map(|entry| queued_entry_hold_reason(state, session_id, codex, entry))
         });
         match held {
             None => return Ok(false),
-            Some(true) => return Err(CODEX_AUTOMATIC_PENDING.into()),
-            Some(false) => {}
+            Some(Some(reason)) => return Err(reason.into()),
+            Some(None) => {}
         }
         let reservation = reserve_steer(state, session_id).map_err(str::to_string)?;
         let Some(entry) = take_queued_command(state, session_id, id) else {
@@ -3202,8 +3574,18 @@ pub(crate) fn send_queued_command_now(
         (reservation, entry)
     };
     let user_command = matches!(entry, crate::state::PendingInjection::UserCommand { .. });
-    match deliver_reserved_steer(&reservation, entry.text(), user_command) {
-        Ok(()) => Ok(true),
+    match deliver_reserved_steer(
+        &reservation,
+        entry.text(),
+        user_command,
+        entry.held_question(),
+    ) {
+        Ok(()) => {
+            if user_command && entry.automatic_origin().is_none() {
+                state.settle_declared_question(session_id, entry.declared_question());
+            }
+            Ok(true)
+        }
         Err("write_uncertain") => Err(format!(
             "Steer delivery is uncertain. Check the CLI before retrying. Prompt: {}",
             entry.text()
@@ -3244,7 +3626,8 @@ pub(crate) struct EnqueuedCommand {
 /// `deliver_notice_to_pty`: injecting ahead of any accepted peer message or
 /// Compose command would reorder delivery. `flush_pending_injections_blocking` pops one
 /// typed entry and leaves the session BUSY, so the shared queue drains one item
-/// per idle transition and stays FIFO across both producers.
+/// per idle transition and stays FIFO across both producers. Background completions
+/// are the exception: see `take_waiting_completions`.
 ///
 /// Agent sessions only (see `session_is_agent`). Keyed retries are recognized
 /// atomically with append; keys remain recent after the FIFO drains.
@@ -3254,7 +3637,17 @@ pub(crate) fn enqueue_user_command(
     text: &str,
     idempotency_key: Option<&str>,
 ) -> Result<EnqueuedCommand, String> {
-    enqueue_command_with_origin(state, session_id, text, idempotency_key, None)
+    enqueue_command_with_origin(state, session_id, text, idempotency_key, None, false)
+}
+
+/// Only an explicit answer may wait for its original question instead of a new one.
+pub(crate) fn enqueue_declared_reply(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+    idempotency_key: Option<&str>,
+) -> Result<EnqueuedCommand, String> {
+    enqueue_command_with_origin(state, session_id, text, idempotency_key, None, true)
 }
 
 pub(crate) fn enqueue_automatic_completion(
@@ -3267,7 +3660,14 @@ pub(crate) fn enqueue_automatic_completion(
     if origin.is_empty() || origin.len() > 128 {
         return Err("Invalid automatic completion origin".into());
     }
-    enqueue_command_with_origin(state, session_id, text, idempotency_key, Some(origin))
+    enqueue_command_with_origin(
+        state,
+        session_id,
+        text,
+        idempotency_key,
+        Some(origin),
+        false,
+    )
 }
 
 fn automatic_completion_is_current(state: &AppState, session_id: &str, origin: &str) -> bool {
@@ -3284,6 +3684,7 @@ fn enqueue_command_with_origin(
     text: &str,
     idempotency_key: Option<&str>,
     origin: Option<&str>,
+    hold_for_question: bool,
 ) -> Result<EnqueuedCommand, String> {
     if origin.is_some_and(|origin| !automatic_completion_is_current(state, session_id, origin)) {
         return Ok(EnqueuedCommand {
@@ -3311,6 +3712,16 @@ fn enqueue_command_with_origin(
         Some(origin) => crate::state::PendingInjection::automatic_completion(text, origin),
         None => crate::state::PendingInjection::user_command(text),
     };
+    if origin.is_none() {
+        command.bind_declared_question(
+            state
+                .session_maps
+                .session_states
+                .get(session_id)
+                .and_then(|session| session.declared_question.clone()),
+            hold_for_question,
+        );
+    }
     if origin.is_some() && is_codex_session(state, session_id) {
         command.hold_completion_for_codex();
     }
@@ -3321,7 +3732,17 @@ fn enqueue_command_with_origin(
             .recent_queue_keys
             .entry(session_id.to_string())
             .or_default();
-        if keys.iter().any(|recent| recent == key) {
+        if let Some(recent) = keys.iter().find(|recent| recent.key == key) {
+            if let Some(reply) = &recent.reply
+                && reply["submitted"] != true
+            {
+                return Err(reply["detail"]
+                    .as_str()
+                    .unwrap_or(
+                        "The previous send is still being checked. Retry with the same draft.",
+                    )
+                    .to_owned());
+            }
             return Ok(EnqueuedCommand {
                 retained: false,
                 accepted: true,
@@ -3339,7 +3760,10 @@ fn enqueue_command_with_origin(
         if keys.len() == 128 {
             keys.pop_front();
         }
-        keys.push_back(key.to_string());
+        keys.push_back(crate::state::CommandAcceptance {
+            key: key.to_string(),
+            reply: None,
+        });
         drop(keys);
         flush_pending_injections_blocking(state, session_id);
         let still_parked = state
@@ -3372,8 +3796,23 @@ pub(crate) fn enqueue_owned_draft(
     session_id: &str,
     text: &str,
     expected_draft: &str,
+    idempotency_key: Option<&str>,
 ) -> Result<EnqueuedCommand, String> {
-    if text.trim().is_empty() || text != expected_draft.trim() {
+    let transaction = state.input_transaction(session_id);
+    let _input = transaction.lock();
+    if let Some(key) = idempotency_key {
+        if key.is_empty() || key.len() > 128 {
+            return Err("Invalid idempotency key".into());
+        }
+        if state
+            .recent_queue_keys
+            .get(session_id)
+            .is_some_and(|keys| keys.iter().any(|recent| recent.key == key))
+        {
+            return enqueue_user_command(state, session_id, text, Some(key));
+        }
+    }
+    if text.trim().is_empty() || (idempotency_key.is_none() && text != expected_draft.trim()) {
         return Err("Draft does not match queued text".into());
     }
     if !state.session_maps.sessions.contains_key(session_id) {
@@ -3391,7 +3830,6 @@ pub(crate) fn enqueue_owned_draft(
     if input.content() != expected_draft {
         return Err("Composer draft changed".into());
     }
-    // DEFERRED (2026-10-11) — another producer can race this transfer; the phone disables edits during Queue.
     state
         .write_pty_parts(session_id, &[b"\x15"])
         .map_err(|error| format!("Queue state uncertain, check the session: {error}"))?;
@@ -3400,7 +3838,7 @@ pub(crate) fn enqueue_owned_draft(
     // Release the DashMap guard before the ready gate reads input_buffers.
     drop(input_entry);
     crate::pty_capture::record_input(session_id, b"\x15");
-    enqueue_user_command(state, session_id, text, None)
+    enqueue_user_command(state, session_id, text, idempotency_key)
         .map_err(|error| format!("Queue state uncertain, check the session: {error}"))
 }
 
@@ -3441,8 +3879,8 @@ fn append_and_flush(
 /// parking it until idle measured a median 103 s, max 594 s).
 ///
 /// Two holds remain, and they are the reason this is not a raw write: a
-/// confident question (speech must never answer a permission dialog) and a
-/// draft in the composer. A held turn stays with the caller. The write itself
+/// confident question or a dialog on the live screen (speech must never answer
+/// a permission dialog) and a draft in the composer. A held turn stays with the caller. The write itself
 /// is the framed path every injection uses (Ctrl-U, text, a separate Enter).
 #[cfg(feature = "dictation")]
 pub(crate) fn write_voice_turn(
@@ -3460,7 +3898,9 @@ pub(crate) fn write_voice_turn(
             "Session not found".to_string()
         });
     }
-    if blocked_on_confident_question(state, session_id) {
+    if blocked_on_confident_question(state, session_id)
+        || super::dialog_answer::typed_reply_would_select(state, session_id)
+    {
         return Ok(VoiceWrite::Held(VoiceHold::Question));
     }
     if has_partial_user_input(state, session_id) {
@@ -3483,7 +3923,12 @@ pub(crate) fn write_voice_turn(
             claim,
             ClaimedInjectionKind::Message,
         ) {
-            InjectionOutcome::Submitted | InjectionOutcome::Uncertain(_) => VoiceWrite::Written,
+            InjectionOutcome::Submitted | InjectionOutcome::Uncertain(_) => {
+                // The user speaks: the turn answers what the agent asked.
+                crate::progress::answer_from_terminal(state, session_id, text);
+                state.answer_declared_question(session_id);
+                VoiceWrite::Written
+            }
             InjectionOutcome::NotStarted(_) => VoiceWrite::Held(VoiceHold::WriteNotStarted),
         },
     )
@@ -3540,8 +3985,17 @@ pub(super) async fn write_pty_parts_off_thread(
     state: Arc<AppState>,
     session_id: String,
     parts: Vec<String>,
+    expected_choice_signature: Option<String>,
 ) -> Result<(), String> {
-    run_bounded_pty_input(move || write_pty_parts_blocking(&state, &session_id, &parts)).await
+    run_bounded_pty_input(move || {
+        write_pty_parts_blocking(
+            &state,
+            &session_id,
+            &parts,
+            expected_choice_signature.as_deref(),
+        )
+    })
+    .await
 }
 
 #[cfg(feature = "desktop")]
@@ -3549,12 +4003,16 @@ fn write_pty_parts_blocking(
     state: &Arc<AppState>,
     session_id: &str,
     parts: &[String],
+    expected_choice_signature: Option<&str>,
 ) -> Result<(), String> {
     // Match HTTP input: wake under the visibility lock even if focusing the tab
     // did not produce another visibility transition after it entered standby.
     crate::background_mode::hidden::record_remote_activity(state, session_id);
     let transaction = state.input_transaction(session_id);
     let _input = transaction.lock();
+    let signed = expected_choice_signature.is_some();
+    let arrows = super::dialog_answer::live_selection_answer(state, session_id, parts, signed)?;
+    let parts = arrows.as_deref().unwrap_or(parts);
     // Keystroke delivery to the PTY: run on the high QoS band so the write (and
     // thus the echo round-trip) isn't starved by a saturating build. Scoped, not
     // a bare raise: this thread comes from the shared blocking pool and goes back
@@ -3579,7 +4037,7 @@ fn write_pty_parts_blocking(
     let byte_parts: Vec<&[u8]> = parts.iter().map(|part| part.as_bytes()).collect();
     let t0 = std::time::Instant::now();
     stamp_input_ms(state, session_id);
-    state.write_pty_parts(session_id, &byte_parts)?;
+    state.write_pty_parts_expected(session_id, &byte_parts, expected_choice_signature)?;
     let total_ms = t0.elapsed().as_millis();
     if total_ms > 100 {
         tracing::warn!(session_id = %session_id, total_ms = %total_ms,
@@ -3598,19 +4056,30 @@ fn write_pty_parts_blocking(
                 capture_geometry,
             );
         }
-        apply_desktop_input_bookkeeping(state, session_id, data);
+        apply_desktop_input_bookkeeping(
+            state,
+            session_id,
+            data,
+            expected_choice_signature.is_some(),
+        );
     }
 
     Ok(())
 }
 
 #[cfg(feature = "desktop")]
-fn apply_desktop_input_bookkeeping(state: &Arc<AppState>, session_id: &str, data: &str) {
+fn apply_desktop_input_bookkeeping(
+    state: &Arc<AppState>,
+    session_id: &str,
+    data: &str,
+    native_choice: bool,
+) {
     // Stamp last-input time so the grid ticker can throttle frame sends while
     // the user types under CPU saturation (keeps the WebView thread free for
     // keystroke dispatch + echo).
     record_input_ms(state, session_id);
-    crate::state::resolve_choice_prompt_input(state, session_id, data);
+    let line_input =
+        crate::state::choice_input_for_line_buffer(state, session_id, data, native_choice);
 
     // Feed input through the line buffer to reconstruct user-typed lines.
     // Release both the inner mutex and DashMap entry guard before callbacks
@@ -3624,7 +4093,7 @@ fn apply_desktop_input_bookkeeping(state: &Arc<AppState>, session_id: &str, data
             .entry(session_id.to_string())
             .or_insert_with(|| parking_lot::Mutex::new(InputLineBuffer::new()));
         let mut buf = input_entry.lock();
-        let actions = buf.feed(data);
+        let actions = buf.feed(line_input);
         // Two bits, not the line: `content()` here collected the whole typed
         // line into a fresh String on every keystroke, to be dropped below.
         (actions, buf.is_empty(), buf.starts_with('/'))
@@ -3637,6 +4106,7 @@ fn apply_desktop_input_bookkeeping(state: &Arc<AppState>, session_id: &str, data
                 // Keystroke-reconstructed: no grid context, so no prompt row
                 // (line = -1). The OSC 7770 busy path supplies an absolute
                 // scrollbar marker when available.
+                crate::progress::answer_from_terminal(state, session_id, &content);
                 record_submitted_line(state, session_id, content, -1);
             }
             InputAction::Interrupt => {

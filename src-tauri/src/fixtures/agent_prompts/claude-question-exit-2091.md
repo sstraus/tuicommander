@@ -4,7 +4,7 @@
 - Backend commit: `8f168401f1f06cac1fa4f699406a7d0b3ed62701` (main-based, includes 2089).
 - Geometry: 41 rows, 128 columns, recorded in TCAP v2.
 - Capture: `claude-question-exit-2091.tcap`.
-- SHA-256: `4190f910515bdd0b5f949b5d2860ed125fe0aabccf65061b65666f57984bb9a8`.
+- SHA-256: `43efa2045be5a0a407161894a78b2ccfb472add93225072f7a82c7333bd2e66b`. The shell user and host are replaced with an example address of the same length.
 - Session: `9601eb67-8d26-47a1-8ecb-df12c41c447b`.
 
 Claude used its existing login and opened a real AskUserQuestion with Yes/No options. SIGTERM was sent only to the recorded Claude PID 66937 started for this check. Claude printed its resume message and returned to zsh. The repository's `sendCommand` then submitted `printf 'POST_EXIT_2091\n'`.

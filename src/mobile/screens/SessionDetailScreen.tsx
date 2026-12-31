@@ -5,10 +5,11 @@ import { AgentIcon } from "../../components/ui/AgentIcon";
 import { appLogger } from "../../stores/appLogger";
 import type { ChatViewWake } from "../../stores/chatView";
 import { toastsStore } from "../../stores/toasts";
+import { workflowApprovals } from "../../stores/workflowApprovals";
 import { owningConnectionFor, rpc } from "../../transport";
 import { getRemoteBaseUrl } from "../../transportRuntime";
 import { writeClipboard } from "../../utils/clipboard";
-import { isWorkingActivity, toSessionActivity } from "../../utils/terminalVisualState";
+import { isWorkingActivity } from "../../utils/terminalVisualState";
 import { CommandInput } from "../components/CommandInput";
 import { CommandWidget } from "../components/CommandWidget";
 import { IdeasOverlay } from "../components/IdeasOverlay";
@@ -16,7 +17,7 @@ import { MobileJumpBottom } from "../components/MobileJumpBottom";
 import { createOpenMarkdownTabs, OpenMarkdownMenu } from "../components/OpenMarkdownMenu";
 import { OutputView } from "../components/OutputView";
 import { QueuedPrompts } from "../components/QueuedPrompts";
-import { SessionHeaderOverlay, type SessionHeaderPanel } from "../components/SessionHeaderOverlay";
+import { hasSessionDetails, SessionHeaderOverlay, type SessionHeaderPanel } from "../components/SessionHeaderOverlay";
 import { SessionUsageBlock } from "../components/SessionUsageBlock";
 import { SuggestChips } from "../components/SuggestChips";
 import type { ComposerInputKey } from "../components/syncGuards";
@@ -24,8 +25,8 @@ import { TerminalKeybar } from "../components/TerminalKeybar";
 import { useSessionChatView } from "../components/useSessionChatView";
 import { getAgentCommands } from "../config/agentCommands";
 import { useMobileVoice } from "../useMobileVoice";
-import type { ChoicePrompt, SessionInfo, SessionState } from "../useSessions";
-import { SESSION_STATUS_LABELS } from "../utils/deriveStatus";
+import type { SessionInfo, SessionState } from "../useSessions";
+import { phonePresentation, SESSION_STATUS_LABELS } from "../utils/deriveStatus";
 import { formatRetryCountdown } from "../utils/formatRetryCountdown";
 import { detectOutputLinks } from "../utils/outputLinks";
 import { isKnownAgentType } from "../utils/sessionKind";
@@ -109,6 +110,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 
 	const [headerPanel, setHeaderPanel] = createSignal<SessionHeaderPanel | null>(null);
 	const agentType = () => sessionState()?.agent_type;
+	const presentation = () => phonePresentation(sessionState());
 	const [inputPrefill, setInputPrefill] = createSignal<{ text: string; seq: number }>();
 	const chat = useSessionChatView({
 		sessionId: () => props.session.session_id,
@@ -125,8 +127,8 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 			if (!link?.candidate || !props.onOpenFileLink) return false;
 			props.onOpenFileLink(link.candidate, link.line);
 		},
-		busy: () => isWorkingActivity(toSessionActivity(sessionState()?.activity)),
-		awaitingInput: () => !!sessionState()?.awaiting_input || !!sessionState()?.last_error,
+		busy: () => isWorkingActivity(presentation().activity),
+		awaitingInput: () => !!presentation().awaitingInput || !!sessionState()?.last_error,
 		activityRevision: () => `${sessionState()?.shell_state}:${sessionState()?.last_activity_ms}`,
 	});
 	// CLI report choices submit directly. In Chat, only transcript replies are
@@ -151,7 +153,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 			props.hostUnavailable ||
 			!ptyReady() ||
 			!current ||
-			current.awaiting_input ||
+			phonePresentation(current).awaitingInput ||
 			current.choice_prompt
 		) {
 			return false;
@@ -233,65 +235,49 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 	// Ideas overlay toggle
 	const [ideasOpen, setIdeasOpen] = createSignal(false);
 
-	// A native ego selector the parser could not read still reports its options in
-	// question_card; offer them as the same Up/Down + Enter selector.
-	const egoChoicePrompt = (): ChoicePrompt | undefined => {
-		const state = sessionState();
-		if (state?.choice_prompt || state?.agent_type !== "ego") return state?.choice_prompt;
-		const question = state.question_card?.kind === "questions" ? state.question_card.questions[0] : undefined;
-		if (!question || state.question_card?.questions.length !== 1 || question.multi_select || !question.options.length) {
-			return undefined;
-		}
-		return {
-			title: question.question,
-			options: question.options.map((option, index) => ({
-				key: String(index + 1),
-				label: option.label,
-				hint: option.description,
-				highlighted: index === 0,
-				destructive: false,
-			})),
-			selection_mode: "navigate-enter",
-			dismiss_key: "cancel",
-		};
-	};
+	const egoChoicePrompt = () => sessionState()?.choice_prompt ?? sessionState()?.phone_choice_prompt;
 	const [openingQuestion, setOpeningQuestion] = createSignal(false);
 	const [codexQuestionOpen, setCodexQuestionOpen] = createSignal(false);
 	const [egoQuestionOpen, setEgoQuestionOpen] = createSignal(false);
 	let visibleEgoQuestion: string | undefined;
 	createEffect(() => {
 		const state = sessionState();
-		const prompt = state?.agent_type === "ego" && state.awaiting_input ? egoChoicePrompt() : undefined;
+		const prompt = state?.agent_type === "ego" && presentation().awaitingInput ? egoChoicePrompt() : undefined;
 		// Highlight changes and identical polling snapshots must not undo a manual
-		// close. A new native selector, including one already waiting on entry, opens.
+		// close. A new native question, including one already waiting on entry, opens.
 		const signature = prompt
 			? JSON.stringify([
 					props.session.session_id,
+					prompt.dialog_id,
 					prompt.title,
 					prompt.options.map((option) => [option.key, option.label]),
 				])
-			: undefined;
+			: presentation().awaitingInput && state?.question_takes_text
+				? JSON.stringify([props.session.session_id, state.question_text])
+				: undefined;
 		if (signature && signature !== visibleEgoQuestion) setEgoQuestionOpen(true);
 		visibleEgoQuestion = signature;
-		if (!state?.awaiting_input) {
+		if (!presentation().awaitingInput) {
 			setCodexQuestionOpen(false);
 			setEgoQuestionOpen(false);
 		}
 	});
 	const egoQuestionWaiting = () =>
 		sessionState()?.agent_type === "ego" &&
-		sessionState()?.awaiting_input &&
+		presentation().awaitingInput &&
 		(!!egoChoicePrompt() || (!!sessionState()?.question_confident && !!sessionState()?.question_text)) &&
 		props.sessionExists;
 	const codexQuestionWaiting = () =>
 		sessionState()?.agent_type === "codex" &&
-		sessionState()?.awaiting_input &&
+		presentation().awaitingInput &&
 		sessionState()?.question_confident &&
 		!sessionState()?.choice_prompt &&
 		props.sessionExists;
 
 	async function openCodexQuestion() {
-		if (openingQuestion()) return;
+		// A startup dialog is already open. Marking it as an opened question would
+		// make the composer type into it instead of sending a checked reply.
+		if (openingQuestion() || sessionState()?.startup_dialog) return;
 		setOpeningQuestion(true);
 		try {
 			await rpc("write_pty", { sessionId: props.session.session_id, data: "\x1b[1;2D" });
@@ -320,6 +306,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 
 	// Registered by CommandInput so TerminalKeybar can trigger slash mode
 	let insertComposerText: ((text: string) => void) | undefined;
+	let submitComposer: ((intent?: "ctrl") => boolean) | undefined;
 	let requestComposerInputKey: ((key: ComposerInputKey) => void) | undefined;
 
 	// Live countdown for rate limit retry_after_ms
@@ -385,6 +372,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 					type="button"
 					class={styles.headerInfo}
 					aria-label={props.session.display_name || agentType() || "Terminal"}
+					disabled={!hasSessionDetails(sessionState())}
 					onClick={() => setHeaderPanel("details")}
 				>
 					<span class={styles.agentName}>{props.session.display_name || agentType() || "Terminal"}</span>
@@ -494,7 +482,11 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 					variant="ghost"
 					type="button"
 					class={styles.headerAction}
-					aria-label="More session actions"
+					aria-label={
+						workflowApprovals.pending().length > 0
+							? `More session actions, workflow approvals: ${workflowApprovals.pending().length}`
+							: "More session actions"
+					}
 					aria-expanded={moreOpen()}
 					onClick={() => {
 						setMarkdownOpen(false);
@@ -506,10 +498,25 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 						<circle cx="12" cy="12" r="1.8" />
 						<circle cx="12" cy="19" r="1.8" />
 					</svg>
+					<Show when={workflowApprovals.pending().length > 0}>
+						<span class={styles.taskCount}>{workflowApprovals.pending().length}</span>
+					</Show>
 				</Button>
 			</header>
 			<Show when={moreOpen()}>
 				<div class={`${styles.overflow} ${styles.sessionMenu}`} role="region" aria-label="Session actions">
+					<Show when={workflowApprovals.pending().length > 0}>
+						<Button
+							variant="ghost"
+							type="button"
+							onClick={() => {
+								setMoreOpen(false);
+								workflowApprovals.open(workflowApprovals.pending()[0]?.id);
+							}}
+						>
+							Workflow approvals <span>{workflowApprovals.pending().length}</span>
+						</Button>
+					</Show>
 					<Show when={voice.available()}>
 						<Button
 							variant="ghost"
@@ -683,6 +690,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 					sessionId={props.session.session_id}
 					items={sessionState()!.suggested_actions!}
 					agentType={sessionState()?.agent_type as string | null | undefined}
+					awaitingInput={presentation().awaitingInput}
 				/>
 			</Show>
 			<Show when={!chat.active() && props.sessionExists && props.session.session_id} keyed>
@@ -696,20 +704,30 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 				)}
 			</Show>
 			<div class={styles.controls}>
+				<Show when={voice.notice()}>
+					{(text) => (
+						<div class={styles.voiceNotice} role="status">
+							{text()}
+						</div>
+					)}
+				</Show>
 				<TerminalKeybar
 					sessionId={props.session.session_id}
 					agentType={sessionState()?.agent_type as string | null | undefined}
-					awaitingInput={sessionState()?.awaiting_input && !showSuggestions()}
+					awaitingInput={presentation().awaitingInput && !showSuggestions()}
 					choicePromptOpen={!!sessionState()?.choice_prompt}
-					questionConfident={sessionState()?.question_confident}
+					takesText={sessionState()?.question_takes_text}
+					choicePrompt={egoChoicePrompt()}
 					sessionExists={props.sessionExists}
 					onCommandWidgetOpen={() => setCommandWidgetOpen(true)}
 					onSlashRequest={() => insertComposerText?.("/")}
 					onInputKeyRequest={(key) => requestComposerInputKey?.(key)}
+					onSubmitRequest={(intent) => submitComposer?.(intent) ?? false}
 				/>
 				<CommandInput
 					chatMode={chat.active()}
-					busy={isWorkingActivity(toSessionActivity(sessionState()?.activity))}
+					stateKnown={sessionState() != null}
+					busy={isWorkingActivity(presentation().activity)}
 					onQueued={(sessionId) => {
 						if (sessionId === props.session.session_id) setQueueRevision((value) => value + 1);
 					}}
@@ -717,18 +735,23 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 					onBrowserDictating={setBrowserDictating}
 					sessionId={props.session.session_id}
 					managedSession={!!sessionState()?.agent_type}
-					awaitingInput={sessionState()?.awaiting_input}
+					awaitingInput={presentation().awaitingInput}
+					replyToQuestion={presentation().needsYou}
 					sessionExists={props.sessionExists}
 					prefillValue={inputPrefill()}
 					ptyInputLine={ptyInputLine()}
 					agentType={sessionState()?.agent_type ?? null}
 					slashItems={sessionState()?.slash_menu_items}
-					choicePrompt={agentType() === "ego" && !egoQuestionOpen() ? undefined : egoChoicePrompt()}
+					choicePrompt={egoChoicePrompt()}
+					choicePromptVisible={agentType() !== "ego" || egoQuestionOpen()}
 					questionText={egoQuestionOpen() && !egoChoicePrompt() ? sessionState()?.question_text : undefined}
 					codexQuestionOpen={codexQuestionOpen()}
 					onSelectionRequired={revealRequiredSelection}
 					onRegisterInsertText={(fn) => {
 						insertComposerText = fn;
+					}}
+					onRegisterSubmit={(fn) => {
+						submitComposer = fn;
 					}}
 					onRegisterInputKey={(fn) => {
 						requestComposerInputKey = fn;
@@ -739,6 +762,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 				<CommandWidget
 					sessionId={props.session.session_id}
 					agentType={sessionState()?.agent_type as string | null | undefined}
+					awaitingInput={presentation().awaitingInput}
 					onDismiss={() => setCommandWidgetOpen(false)}
 				/>
 			</Show>
@@ -747,6 +771,7 @@ export function SessionDetailScreen(props: SessionDetailScreenProps) {
 					sessionId={props.session.session_id}
 					repoPath={props.session.cwd}
 					agentType={agentType()}
+					awaitingInput={presentation().awaitingInput}
 					microphoneBlocked={voice.recording() || browserDictating()}
 					onDismiss={() => setIdeasOpen(false)}
 				/>

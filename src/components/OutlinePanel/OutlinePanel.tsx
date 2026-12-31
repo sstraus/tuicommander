@@ -1,8 +1,9 @@
-import { type Component, createResource, For, Show } from "solid-js";
+import { type Component, createEffect, createResource, createSignal, For, onCleanup, Show } from "solid-js";
 import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
 import { editorTabsStore } from "../../stores/editorTabs";
 import { cx } from "../../utils";
+import { writeClipboard } from "../../utils/clipboard";
 import { openFileAction } from "../../utils/filePreview";
 import p from "../shared/panel.module.css";
 import { Button } from "../ui/Button";
@@ -54,6 +55,61 @@ export function nestLevel(sym: OutlineSymbol): number {
 	return sym.scopeContext?.startsWith("ClassMember") ? 1 : 0;
 }
 
+const INIT_COMMAND = "mdkb init";
+const INDEX_CHECK_MS = 3000;
+/** A new index without symbols for this file after one minute of reads is a normal empty outline. */
+const INDEX_READS = 20;
+
+async function readOutline(file: { repoPath: string; filePath: string }): Promise<OutlineSymbol[]> {
+	try {
+		return await invoke<OutlineSymbol[]>("mdkb_outline", { repoPath: file.repoPath, filePath: file.filePath });
+	} catch (e) {
+		appLogger.debug("outline", "mdkb_outline failed", { error: String(e) });
+		return [];
+	}
+}
+
+/** mdkb is installed, but the project has no index yet. TUIC never creates one by itself. */
+async function needsIndex(repoPath: string): Promise<boolean> {
+	if (!repoPath) return false;
+	try {
+		const status = await invoke<{ available: boolean; hasStore: boolean | null }>("mdkb_status", { repoPath });
+		return status.available && status.hasStore === false;
+	} catch (e) {
+		appLogger.debug("outline", "mdkb_status failed", { error: String(e) });
+		return false;
+	}
+}
+
+const IndexHint: Component = () => {
+	const [copied, setCopied] = createSignal(false);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	onCleanup(() => clearTimeout(timer));
+	const copy = async () => {
+		try {
+			await writeClipboard(INIT_COMMAND);
+			setCopied(true);
+			clearTimeout(timer);
+			timer = setTimeout(() => setCopied(false), 1500);
+		} catch (e) {
+			appLogger.error("outline", "Copy failed", e);
+		}
+	};
+	return (
+		<div class={s.empty}>
+			<div class={s.indexHint}>
+				<span>The outline needs an mdkb index: run this in the project folder.</span>
+				<span class={s.command}>
+					<code>{INIT_COMMAND}</code>
+					<Button size="compact" onClick={() => void copy()}>
+						{copied() ? "Copied" : "Copy"}
+					</Button>
+				</span>
+			</div>
+		</div>
+	);
+};
+
 export const OutlinePanel: Component<OutlinePanelProps> = (props) => {
 	const activeFile = () => {
 		const tab = editorTabsStore.getActive();
@@ -63,17 +119,37 @@ export const OutlinePanel: Component<OutlinePanelProps> = (props) => {
 
 	const resourceSource = () => (props.visible ? activeFile() : null);
 
-	const [symbols] = createResource(resourceSource, async (file) => {
-		if (!file) return [];
-		try {
-			return await invoke<OutlineSymbol[]>("mdkb_outline", {
-				repoPath: file.repoPath,
-				filePath: file.filePath,
-			});
-		} catch (e) {
-			appLogger.debug("outline", "mdkb_outline failed", { error: String(e) });
-			return [];
-		}
+	const [outline, { mutate }] = createResource(resourceSource, async (file) => {
+		const symbols = await readOutline(file);
+		return { symbols, indexMissing: symbols.length === 0 && (await needsIndex(file.repoPath)) };
+	});
+	const symbols = () => outline()?.symbols;
+
+	// The repo watcher ignores `.mdkb`, so `mdkb init` raises no revision: ask while the hint is
+	// visible. The store exists before its symbols do; the hint stays until they arrive.
+	createEffect(() => {
+		const file = resourceSource();
+		if (!file || !outline()?.indexMissing) return;
+		let timer: ReturnType<typeof setTimeout>;
+		let stopped = false;
+		let reads = 0;
+		const check = async () => {
+			if (!(await needsIndex(file.repoPath))) {
+				const found = await readOutline(file);
+				reads += 1;
+				if (stopped) return;
+				if (found.length > 0 || reads >= INDEX_READS) {
+					mutate({ symbols: found, indexMissing: false });
+					return;
+				}
+			}
+			if (!stopped) timer = setTimeout(check, INDEX_CHECK_MS);
+		};
+		timer = setTimeout(check, INDEX_CHECK_MS);
+		onCleanup(() => {
+			stopped = true;
+			clearTimeout(timer);
+		});
 	});
 
 	const handleClick = (sym: OutlineSymbol) => {
@@ -97,10 +173,19 @@ export const OutlinePanel: Component<OutlinePanelProps> = (props) => {
 					</Button>
 				</div>
 			</div>
-			<Show when={!symbols.loading} fallback={<div class={s.empty}>Loading symbols...</div>}>
+			<Show when={!outline.loading} fallback={<div class={s.empty}>Loading symbols...</div>}>
 				<Show
 					when={symbols()?.length}
-					fallback={<div class={s.empty}>{activeFile() ? "No symbols found" : "Open a file to see its outline"}</div>}
+					fallback={
+						<Show
+							when={activeFile() && outline()?.indexMissing}
+							fallback={
+								<div class={s.empty}>{activeFile() ? "No symbols found" : "Open a file to see its outline"}</div>
+							}
+						>
+							<IndexHint />
+						</Show>
+					}
 				>
 					<div class={s.symbolList}>
 						<For each={symbols()}>

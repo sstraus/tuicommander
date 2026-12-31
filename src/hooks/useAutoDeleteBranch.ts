@@ -134,6 +134,7 @@ export function useAutoDeleteBranch(deps: AutoDeleteDeps) {
 				okLabel: "Delete",
 				cancelLabel: "Keep",
 				kind: "warning",
+				defaultButton: "none",
 			});
 			if (!confirmed) {
 				await invoke("workspace_cleanup_keep", { repoPath, workspaceId: id, kept: true });

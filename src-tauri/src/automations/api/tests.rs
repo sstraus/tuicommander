@@ -113,9 +113,18 @@ fn per_id_api_edits_preserve_other_definitions_and_deleted_history() {
         "Review repository"
     );
     let items = call(&definitions, runs, json!({"action":"list"})).unwrap();
-    assert_eq!(items[0]["next_run_ms"], Value::Null);
-    assert_eq!(items[0]["last_status"], "reserved");
-    assert_eq!(items[1]["next_run_ms"], 1791622800000_i64);
+    let rows = items.as_array().unwrap();
+    let paused = rows
+        .iter()
+        .find(|row| row["definition"]["id"] == "a")
+        .unwrap();
+    let unchanged = rows
+        .iter()
+        .find(|row| row["definition"]["id"] == "b")
+        .unwrap();
+    assert_eq!(paused["next_run_ms"], Value::Null);
+    assert_eq!(paused["last_status"], "reserved");
+    assert_eq!(unchanged["next_run_ms"], 1791622800000_i64);
     call(&definitions, runs, json!({"action":"delete","id":"a"})).unwrap();
     let history = call(
         &definitions,
@@ -667,70 +676,176 @@ fn shared_api_persists_close_on_finish_and_defaults_to_false() {
     }
 }
 
-// Catches: skipped/successful runs or old/future failures becoming alerts, a ten-run
-// page hiding failures, and creation time hiding a long-running failure completed today.
+// Catches transport rows losing health priority, plain causes, or deleted-definition repair safety.
 #[test]
-fn activity_alerts_use_finished_24h_window_without_history_page_or_output() {
+fn automation_health_and_repairs_are_shared_api_projections() {
     let (_dir, definitions, owner) = setup();
     let runs = owner.store();
-    let definition = serde_json::from_value(definition("alerts")).unwrap();
-    let now_ms = now().timestamp_millis();
-    let cutoff = now_ms - 86_400_000;
-    let mut expected = Vec::new();
-    for (index, (status, finished, actionable)) in [
-        (RunStatus::Failed, cutoff - 1, false),
-        (RunStatus::Failed, cutoff, true),
-        (RunStatus::TimedOut, now_ms, true),
-        (RunStatus::Failed, now_ms + 1, false),
-        (RunStatus::Completed, now_ms, false),
-        (RunStatus::SkippedOverlap, now_ms, false),
-        (RunStatus::SkippedPrecheck, now_ms, false),
-        (RunStatus::Interrupted, now_ms, false),
-        (RunStatus::Unknown, now_ms, false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (id, status, enabled) in [
+        ("healthy", RunStatus::Completed, true),
+        ("paused", RunStatus::Completed, false),
+        ("overdue", RunStatus::SkippedMissed, true),
+        ("failed", RunStatus::Failed, true),
+        ("timeout", RunStatus::TimedOut, true),
+    ] {
+        let mut input = definition(id);
+        input["enabled"] = json!(enabled);
+        call(
+            &definitions,
+            runs,
+            json!({"action":"create","definition":input}),
+        )
+        .unwrap();
         let run = runs
-            .reserve(&definition, RunTrigger::Manual, cutoff - 100 - index as i64)
+            .reserve(
+                &definitions.get(id).unwrap(),
+                RunTrigger::Manual,
+                now().timestamp_millis(),
+            )
             .unwrap()
             .unwrap();
         runs.transition(
             &run.id,
             status,
-            RunDetails {
-                stdout: Some("not an alert payload".repeat(5000)),
-                ..Default::default()
-            },
-            finished,
+            RunDetails::default(),
+            now().timestamp_millis(),
         )
         .unwrap();
-        if actionable {
-            expected.push(run.id);
-        }
     }
-    for index in 0..12 {
+    let listed = call(&definitions, runs, json!({"action":"list"})).unwrap();
+    let rows = listed.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["health"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["attention", "attention", "overdue", "healthy", "paused"]
+    );
+    let timeout = rows
+        .iter()
+        .find(|row| row["definition"]["id"] == "timeout")
+        .unwrap();
+    assert_eq!(timeout["recent_statuses"], json!(["timed_out"]));
+    assert_eq!(
+        timeout["last_run"]["presentation"],
+        json!({"cause":"The run exceeded its maximum duration.","fix":"duration","definition_available":true})
+    );
+    let run_id = timeout["last_run"]["id"].as_str().unwrap();
+    let whole = call(&definitions, runs, json!({"action":"run","id":run_id})).unwrap();
+    let page = call(
+        &definitions,
+        runs,
+        json!({"action":"list_runs","id":"timeout","limit":20}),
+    )
+    .unwrap();
+    assert_eq!(whole["presentation"], page[0]["presentation"]);
+    assert_eq!(whole["cause_code"], "duration");
+    assert_eq!(whole["cause_code"], page[0]["cause_code"]);
+    call(
+        &definitions,
+        runs,
+        json!({"action":"delete","id":"timeout"}),
+    )
+    .unwrap();
+    let deleted = call(&definitions, runs, json!({"action":"run","id":run_id})).unwrap();
+    assert_eq!(
+        deleted["presentation"],
+        json!({"cause":"The run exceeded its maximum duration.","fix":null,"definition_available":false})
+    );
+}
+
+// Catches a missing saved profile offering a generic retry instead of the exact profile selector.
+#[test]
+fn automation_missing_profile_repairs_target_the_current_definition() {
+    let (_dir, definitions, owner) = setup();
+    let runs = owner.store();
+    let mut input = definition("missing-profile");
+    input["run_config"] = json!("Gone profile");
+    call(
+        &definitions,
+        runs,
+        json!({"action":"create","definition":input}),
+    )
+    .unwrap();
+    let run = runs
+        .reserve(
+            &definitions.get("missing-profile").unwrap(),
+            RunTrigger::Manual,
+            now().timestamp_millis(),
+        )
+        .unwrap()
+        .unwrap();
+    runs.transition(
+        &run.id,
+        RunStatus::Failed,
+        RunDetails {
+            cause_code: Some(crate::automations::run::RunCause::RunConfig),
+            ..Default::default()
+        },
+        now().timestamp_millis(),
+    )
+    .unwrap();
+    let profiles = crate::config::AgentsConfig::default();
+    let reply = execute_stored_configured(
+        &definitions,
+        runs,
+        AutomationAction::Run { id: run.id },
+        now(),
+        Caller::Client,
+        Some(&profiles),
+    )
+    .unwrap();
+    assert_eq!(
+        reply["presentation"],
+        json!({"cause":"The run could not start because its saved run configuration was unavailable. Review the configuration before retrying.","fix":"run_config","definition_available":true})
+    );
+}
+
+// Catches a free-text error or changed profile settings overriding the persisted repair field.
+#[test]
+fn automation_repair_codes_round_trip_without_parsing_reason_text() {
+    use crate::automations::run::RunCause;
+    let (_dir, definitions, owner) = setup();
+    let runs = owner.store();
+    for (id, code, target) in [
+        ("config", RunCause::RunConfig, "run_config"),
+        ("repo", RunCause::Repository, "repository"),
+        ("schedule", RunCause::Schedule, "schedule"),
+        ("precheck", RunCause::Precheck, "precheck"),
+        ("duration", RunCause::Duration, "duration"),
+    ] {
+        call(
+            &definitions,
+            runs,
+            json!({"action":"create","definition":definition(id)}),
+        )
+        .unwrap();
+        let saved = definitions.get(id).unwrap();
         let run = runs
-            .reserve(&definition, RunTrigger::Manual, now_ms - 20 + index)
+            .reserve(&saved, RunTrigger::Manual, now().timestamp_millis())
             .unwrap()
             .unwrap();
-        runs.transition(&run.id, RunStatus::Failed, RunDetails::default(), now_ms)
-            .unwrap();
-        expected.push(run.id);
+        runs.transition(
+            &run.id,
+            RunStatus::Failed,
+            RunDetails {
+                cause_code: Some(code),
+                reason: Some("A completely unrelated message mentioning a missing profile".into()),
+                ..Default::default()
+            },
+            now().timestamp_millis(),
+        )
+        .unwrap();
+        assert_eq!(runs.get(&run.id).unwrap().cause_code, Some(code));
+        let whole = call(&definitions, runs, json!({"action":"run","id":run.id})).unwrap();
+        let history = call(
+            &definitions,
+            runs,
+            json!({"action":"list_runs","id":id,"limit":20}),
+        )
+        .unwrap();
+        assert_eq!(whole["cause_code"], target);
+        assert_eq!(history[0]["cause_code"], whole["cause_code"]);
+        assert_eq!(whole["presentation"]["fix"], target);
+        assert_eq!(history[0]["presentation"], whole["presentation"]);
     }
-    let alerts = call(&definitions, runs, json!({"action":"activity_alerts"})).unwrap();
-    let mut actual: Vec<_> = alerts
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            assert_eq!(row["name"], "Review");
-            assert!(row.get("stdout").is_none());
-            assert!(row.get("definition").is_none());
-            row["id"].as_str().unwrap().to_owned()
-        })
-        .collect();
-    actual.sort();
-    expected.sort();
-    assert_eq!(actual, expected);
 }

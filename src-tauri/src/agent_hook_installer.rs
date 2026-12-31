@@ -489,6 +489,37 @@ mod tests {
         assert_eq!(count_tuic(&v), map.len(), "all our hooks added");
     }
 
+    // Catches: an older install stays current or loses user hooks when the batch hook is added.
+    #[test]
+    fn install_upgrades_claude_batch_hook_without_duplicates() {
+        let dir = TempDir::new_in(crate::test_support::test_temp_root()).unwrap();
+        let path = dir.path().join("settings.json");
+        write(&path, &user_hook_file());
+        let current = crate::agent_hook::claude_hook_map();
+        let previous: Vec<_> = current
+            .iter()
+            .filter(|(event, _, _)| *event != "PostToolBatch")
+            .cloned()
+            .collect();
+        install(&path, &previous, None).unwrap();
+        assert_eq!(install_state(&path, &current, None), InstallState::Outdated);
+        install(&path, &current, None).unwrap();
+        let once = read(&path);
+        install(&path, &current, None).unwrap();
+        let twice = read(&path);
+        assert_eq!(twice, once);
+        assert_eq!(
+            install_state(&path, &current, None),
+            InstallState::Installed
+        );
+        assert_eq!(twice["hooks"]["PostToolBatch"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            twice["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "wiz-guard.sh"
+        );
+        assert_eq!(twice["otherKey"], 42);
+    }
+
     #[test]
     fn install_twice_equals_once() {
         let dir = TempDir::new().unwrap();

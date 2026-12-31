@@ -102,60 +102,6 @@ describe("terminalsStore.update() — batch() when shellState changes", () => {
 	});
 });
 
-// ─── repositories.removeTerminalFromWorkspace() ─────────────────────────────
-
-describe("repositoriesStore.removeTerminalFromWorkspace() — batch() coalescing", () => {
-	let store: typeof import("../../stores/repositories").repositoriesStore;
-	let dispose: () => void;
-
-	beforeEach(async () => {
-		vi.resetModules();
-		localStorage.clear();
-		mockInvoke.mockReset().mockResolvedValue(undefined);
-		store = (await import("../../stores/repositories")).repositoriesStore;
-	});
-
-	afterEach(() => {
-		dispose?.();
-		store._testCancelPendingSave();
-	});
-
-	it("coalesces terminals filter + savedTerminals clear into one notification", async () => {
-		let notificationCount = 0;
-
-		createRoot((d) => {
-			dispose = d;
-			store.add({ path: "/repo", displayName: "test" });
-			store.setWorkspace("/repo", "main", {
-				savedTerminals: [{ name: "T1", cwd: "/repo", fontSize: 14, agentType: null }],
-			});
-			store.addTerminalToWorkspace("/repo", "main", "term-1");
-
-			createEffect(() => {
-				// Track both fields changed by removeTerminalFromWorkspace when last terminal removed:
-				// 1. terminals array (filtered)
-				// 2. savedTerminals array (cleared)
-				void store.get("/repo")?.workspaces["main"]?.terminals?.length;
-				void store.get("/repo")?.workspaces["main"]?.savedTerminals?.length;
-				notificationCount++;
-			});
-		});
-
-		await flushEffects();
-		notificationCount = 0;
-
-		// Removing the last terminal triggers:
-		//   setState(terminals filter)    — removes terminal from list
-		//   setState(savedTerminals = []) — clears stale saved list
-		store.removeTerminalFromWorkspace("/repo", "main", "term-1");
-
-		await flushEffects();
-
-		// With batch(): 1 notification for both state changes
-		expect(notificationCount).toBe(1);
-	});
-});
-
 // ─── uiStore.resetLayout() ────────────────────────────────────────────────
 
 describe("uiStore.resetLayout() — batch() coalescing", () => {

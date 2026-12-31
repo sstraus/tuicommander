@@ -10,6 +10,11 @@ import s from "./WorkItemPreview.module.css";
 import { isNewSince } from "./workItemVisit";
 
 type PreviewResult = { detail: WorkItemDetail } | { unavailable: true } | { error: string };
+type PreviewLoad = {
+	target: string;
+	value: PreviewResult;
+	resolved?: { reference: WorkItemRef; provider: WorkItemProvider };
+};
 
 export interface WorkItemPreview {
 	result: () => PreviewResult | undefined;
@@ -28,34 +33,42 @@ export interface WorkItemPreview {
  *  that the Tasks detail uses. Nothing is fetched until a section asks for it. */
 export function createWorkItemPreview(url: () => string | undefined): WorkItemPreview {
 	const [wanted, setWanted] = createSignal(false);
-	let resolved: { reference: WorkItemRef; provider: WorkItemProvider } | null = null;
 	const [result, { mutate, refetch }] = createResource(
 		() => (wanted() && url()) || null,
-		async (target): Promise<PreviewResult> => {
+		async (target): Promise<PreviewLoad> => {
 			try {
 				const signal = new AbortController().signal;
-				resolved = await resolveWorkItem(target, signal);
-				if (!resolved) return { unavailable: true };
-				return { detail: await resolved.provider.detail(resolved.reference, signal) };
+				const resolved = await resolveWorkItem(target, signal);
+				if (!resolved) return { target, value: { unavailable: true } };
+				const detail = await resolved.provider.detail(resolved.reference, signal);
+				return { target, value: { detail }, resolved };
 			} catch (cause) {
-				return { error: cause instanceof Error ? cause.message : String(cause) };
+				return { target, value: { error: cause instanceof Error ? cause.message : String(cause) } };
 			}
 		},
 	);
+	const current = () => {
+		const loaded = result();
+		return loaded?.target === url() ? loaded : undefined;
+	};
 	const detail = () => {
-		const value = result();
+		const value = current()?.value;
 		return value && "detail" in value ? value.detail : undefined;
 	};
 	return {
-		result: () => result(),
+		result: () => current()?.value,
 		loading: () => result.loading,
 		load: () => setWanted(true),
 		reload: () => void refetch(),
 		offers: (kind) => detail()?.actions.some((action) => action.kind === kind && action.enabled) ?? false,
 		act: async (action) => {
-			if (!resolved) throw new Error(t("preview.unavailable", "Connect GitHub in Tasks to read it here."));
-			const reply = await resolved.provider.act(resolved.reference, action, new AbortController().signal);
-			if (reply.kind === "item") mutate({ detail: reply.value });
+			const loaded = current();
+			if (!loaded?.resolved) throw new Error(t("preview.unavailable", "Connect GitHub in Tasks to read it here."));
+			const { provider, reference } = loaded.resolved;
+			const reply = await provider.act(reference, action, new AbortController().signal);
+			const selected = current();
+			if (reply.kind === "item" && selected?.target === loaded.target)
+				mutate({ ...selected, value: { detail: reply.value } });
 		},
 	};
 }

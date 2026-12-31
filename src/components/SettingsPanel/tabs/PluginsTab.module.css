@@ -306,3 +306,7 @@
 .emptyState { padding: 16px 0; }
 
 .docsLink { margin-bottom: 16px; }
+
+.viewSwitch {
+  margin-bottom: 12px;
+}

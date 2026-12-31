@@ -16,6 +16,7 @@ import { handleOpenUrl } from "../../../utils/openUrl";
 import { ConfirmDialog } from "../../ConfirmDialog";
 import { InstallWorkItemPlugin } from "../../Tasks/setup/InstallWorkItemPlugin";
 import { Button } from "../../ui/Button";
+import { Disclosure } from "../../ui/Disclosure";
 import { SegmentedControl } from "../../ui/SegmentedControl";
 import { Switch } from "../../ui/Switch";
 import { ContextualHelp } from "../ContextualHelp";
@@ -199,8 +200,8 @@ const PluginRow: Component<{ plugin: PluginState; onClose?: () => void; onOpenSe
 								?
 							</Button>
 						</Show>
-						<details>
-							<summary class={s.testBtn}>Manage plugin</summary>{" "}
+						<Disclosure summaryClass={s.testBtn} summary="Manage plugin">
+							{" "}
 							<label class={s.toggle}>
 								<Switch
 									role="checkbox"
@@ -228,7 +229,7 @@ const PluginRow: Component<{ plugin: PluginState; onClose?: () => void; onOpenSe
 							>
 								{uninstalling() ? "..." : "Uninstall"}
 							</Button>
-						</details>
+						</Disclosure>
 					</div>
 					<Show when={dashboardRegistry.get(props.plugin.id)}>
 						{(entry) => (
@@ -453,6 +454,7 @@ export const PluginsTab: Component<{
 			</div>
 
 			<SegmentedControl
+				class={ps.viewSwitch}
 				aria-label="Plugin manager"
 				options={[
 					{ id: "installed", label: "Installed" },

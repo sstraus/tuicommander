@@ -40,6 +40,7 @@ pub(super) fn owns(effect: &NeutralEffect) -> bool {
 
 pub(super) struct Request {
     pub profile: String,
+    pub runtime: Option<super::native_runtime::WorkflowRuntime>,
     pub workspace_id: String,
     pub prompt: String,
     pub name: String,
@@ -73,8 +74,25 @@ impl Request {
         else {
             return Err("worker requires a workspace reference".into());
         };
+        let runtime = inputs
+            .get("runtime")
+            .map(|value| {
+                serde_json::from_value::<super::native_runtime::WorkflowRuntime>(value.clone())
+                    .map_err(|error| format!("invalid worker runtime: {error}"))
+            })
+            .transpose()?;
+        let profile = if let Some(runtime) = &runtime {
+            runtime.validate()?;
+            if inputs.contains_key("run_config") {
+                return Err("worker requires either runtime or run_config, not both".into());
+            }
+            String::new()
+        } else {
+            string("run_config", 256)?
+        };
         Ok(Self {
-            profile: string("run_config", 256)?,
+            profile,
+            runtime,
             workspace_id: id,
             prompt: string("prompt", 60 * 1024)?,
             name: if inputs.contains_key("name") {
@@ -125,7 +143,10 @@ pub(super) fn prepare(invocation: &NeutralInvocation) -> Result<EffectPreparatio
     if invocation.descriptor.handler.name == STOP_HANDLER {
         target_attempt(&invocation.inputs)?;
     } else {
-        Request::parse(&invocation.inputs)?;
+        let request = Request::parse(&invocation.inputs)?;
+        if let Some(runtime) = &request.runtime {
+            runtime.refuse_worker_start()?;
+        }
     }
     // The effect owns this launch and never writes the workspace itself. The
     // managed launcher applies the same profile and capability policy as automation.
@@ -145,7 +166,15 @@ pub(super) enum Action {
     Cancel,
 }
 
-fn completed(outcome: &str, receipt: Value, stopped: bool) -> EffectObservation {
+fn completed(
+    descriptor: &crate::workflows::catalog::ActivityDescriptor,
+    outcome: &str,
+    receipt: Value,
+    stopped: bool,
+) -> EffectObservation {
+    if !descriptor.outcomes.contains(outcome) {
+        return failed(format!("worker ended with {outcome}: {receipt}"), stopped);
+    }
     EffectObservation {
         outcome: EffectOutcome::Completed {
             result: NeutralResult::Completed {
@@ -174,7 +203,7 @@ pub(super) async fn stop_attempt(
 ) -> Result<EffectObservation, String> {
     let attempt = target_attempt(&invocation.inputs)?;
     match launch::stop_worker(state, &invocation.fence.run, attempt).await? {
-        Some(receipt) => Ok(completed("stopped", receipt, true)),
+        Some(receipt) => Ok(completed(&invocation.descriptor, "stopped", receipt, true)),
         None => Ok(failed("unknown workflow worker attempt in this run", true)),
     }
 }
@@ -196,7 +225,8 @@ pub(super) async fn release_workspace(
         match effect.invocation.descriptor.handler.name.as_str() {
             STOP_HANDLER => {} // The operation only stops a worker already in this ledger.
             HANDLER => workers.push(&effect.key.digest),
-            _ if effect.settled() => {}
+            // A mutation resolution carries its own stop proof.
+            _ if effect.resources_released() => {}
             _ => {
                 return Err(
                     "workflow effect is not settled and stopped for workspace release".into(),
@@ -217,9 +247,20 @@ pub(super) async fn release_workspace(
     )
 }
 
-/// A worker absent from live inventory holds nothing to stop: inside one process a
-/// session leaves it only through kill or close, and a TUIC restart ends its PTY.
-async fn stop(state: &Arc<AppState>, receipt: &launch::WorkerReceipt) -> Result<(), String> {
+/// PTY teardown follows its existing live owner. ACP always uses the attempt journal:
+/// missing attachment inventory is not proof that its supervised process stopped.
+async fn stop(
+    state: &Arc<AppState>,
+    receipt: &launch::WorkerReceipt,
+    run: &str,
+    attempt: &str,
+) -> Result<(), String> {
+    if receipt.acp {
+        launch::stop_worker(state, run, attempt)
+            .await?
+            .ok_or("worker ACP stop proof absent")?;
+        return Ok(());
+    }
     if !receipt.live {
         return Ok(());
     }
@@ -241,6 +282,7 @@ pub(super) async fn observe(
     let cancel = matches!(action, Action::Cancel);
     let Some(receipt) = launch::worker_receipt(state, attempt, now, cancel).await? else {
         return Ok(completed(
+            &effect.invocation.descriptor,
             "lost",
             json!({"attempt": attempt, "diagnostic": if cancel {
                 "workflow worker abandoned before a launch receipt was recorded"
@@ -268,7 +310,12 @@ pub(super) async fn observe(
             let (commit, tree) = super::check::staged_artifact(Path::new(&request.workspace_id))?;
             receipt["artifact"] = json!({"commit":commit, "tree":tree});
         }
-        Ok::<_, String>(completed(outcome, receipt, stopped))
+        Ok::<_, String>(completed(
+            &effect.invocation.descriptor,
+            outcome,
+            receipt,
+            stopped,
+        ))
     };
     if cancel {
         if request.stop_on_report {
@@ -276,7 +323,7 @@ pub(super) async fn observe(
                 .await?
                 .ok_or("worker process-exit proof absent")?;
         } else {
-            stop(state, &receipt).await?;
+            stop(state, &receipt, &effect.key.fence.run, attempt).await?;
         }
         if let Some(EffectObservation {
             outcome: EffectOutcome::Completed { result },
@@ -303,7 +350,7 @@ pub(super) async fn observe(
             outcome: EffectOutcome::Completed {
                 result: result.clone(),
             },
-            stopped: !receipt.live,
+            stopped: receipt.stop_proven(),
         });
     }
     if let Some(report) = &receipt.report {
@@ -313,7 +360,7 @@ pub(super) async fn observe(
                 .await?
                 .ok_or("worker process-exit proof absent")?;
         }
-        return report_outcome(report, request.stop_on_report || !receipt.live);
+        return report_outcome(report, request.stop_on_report || receipt.stop_proven());
     }
     if receipt.not_started {
         launch::worker_receipt(state, attempt, now, true).await?;
@@ -330,8 +377,24 @@ pub(super) async fn observe(
         .is_some_and(|ms| expired(ms, request.idle_ms))
     {
         Some(match receipt.attention.as_deref() {
-            Some("awaiting_input") => "needs_input",
-            Some("error") => "agent_error",
+            Some("awaiting_input")
+                if effect
+                    .invocation
+                    .descriptor
+                    .outcomes
+                    .contains("needs_input") =>
+            {
+                "needs_input"
+            }
+            Some("error")
+                if effect
+                    .invocation
+                    .descriptor
+                    .outcomes
+                    .contains("agent_error") =>
+            {
+                "agent_error"
+            }
             _ => "idle_without_report",
         })
     } else if expired(receipt.started_ms, request.overall_ms) {
@@ -349,19 +412,29 @@ pub(super) async fn observe(
                     .await?
                     .ok_or("worker process-exit proof absent")?;
             }
-            return report_outcome(report, request.stop_on_report || !sealed.live);
+            return report_outcome(report, request.stop_on_report || sealed.stop_proven());
         }
         if request.stop_on_report {
             launch::stop_worker(state, &effect.key.fence.run, attempt)
                 .await?
                 .ok_or("worker process-exit proof absent")?;
         } else {
-            stop(state, &sealed).await?;
+            stop(state, &sealed, &effect.key.fence.run, attempt).await?;
         }
-        return Ok(completed(outcome, output(None), true));
+        return Ok(completed(
+            &effect.invocation.descriptor,
+            outcome,
+            output(None),
+            true,
+        ));
     }
     if !receipt.live {
-        return Ok(completed("lost", output(None), true));
+        return Ok(completed(
+            &effect.invocation.descriptor,
+            "lost",
+            output(None),
+            receipt.stop_proven(),
+        ));
     }
     Ok(EffectObservation {
         stopped: false,

@@ -1,5 +1,22 @@
-// Pure helper kept apart from activitySnapshot: that module imports the terminals
-// store, which would drag it (and settings, tabManager, paneLayout) into the mobile bundle.
+import type { SessionActivity } from "./terminalVisualState";
+
+// Pure helpers, shared with the mobile bundle: import no store here.
+
+/** Map the backend activity value to the status badge. */
+export function terminalStatusLabel(
+	activity: SessionActivity | null | undefined,
+	classNames: { error: string; waiting: string; working: string; background: string; idle: string },
+): { label: string; className: string } {
+	if (activity === "error") return { label: "Error", className: classNames.error };
+	if (activity === "question") return { label: "Waiting for input", className: classNames.waiting };
+	if (activity === "stalled") return { label: "Stalled", className: classNames.waiting };
+	if (activity === "background") return { label: "Background", className: classNames.background };
+	if (activity === "busy") return { label: "Working", className: classNames.working };
+	if (activity === "completed") return { label: "Completed", className: classNames.idle };
+	if (activity === "idle") return { label: "Idle", className: classNames.idle };
+	return { label: "—", className: classNames.idle };
+}
+
 /** Every label `terminalStatusLabel` can produce, lowercased. */
 const STATUS_LABELS = new Set(["rate limited", "error", "waiting for input", "working", "completed", "idle"]);
 

@@ -196,30 +196,36 @@ pub(super) const AGENT_STARTUP_WINDOW_SECS: u64 = 60;
 /// per-tool knowledge. When either age is missing this returns false, leaving
 /// the name list as the sole rule — which is exactly the Windows behaviour, and
 /// errs toward reporting work rather than hiding it.
+///
+/// A shell handed a command (`zsh -c …`) is never plumbing, whatever its age:
+/// agents run every tool command that way (Claude `/bin/zsh -c source …`,
+/// Codex `bash -lc …`), while integration daemons are executed directly. Without
+/// this, a background command a turn starts in the agent's first minute reads as
+/// plumbing for its whole life, and a managed child that ends its turn to wait on
+/// it gets a false `ended_without_result` (story 3609: Claude run_in_background
+/// 57 s after launch). Per-session pid memory cannot fix that case: the task
+/// prompt is in argv, so the first turn runs from launch and no moment exists
+/// where the daemons are up and turn work is not.
 // DEFERRED (2026-08-23) — a daemon that dies and respawns mid-session escapes
 // this window and is then counted as work for the rest of the session. Measured
 // once over the live 14-session instance: 1 session, whose
 // `codex-code-mode-host` had restarted 2494s after its agent. The remaining 13
-// were classified correctly, against 14 wrong before the window existed. Fixing
-// it needs per-session memory of pids already judged plumbing, which is state
-// this pure function does not have — do not reach for a wider window instead,
-// that is the same name-list mistake measured in seconds.
+// were classified correctly, against 14 wrong before the window existed. Do not
+// reach for a wider window, that is the same name-list mistake measured in
+// seconds.
 //
-// DEFERRED (2026-08-25) — the mirror blind spot: real work spawned inside the
-// agent's own first 60s is classified as plumbing, and the difference of two
-// ages is constant, so the misclassification lasts that process's whole life.
-// It bites a fast first turn that declares completion while a build it started
-// keeps running — the session then reads idle. Do NOT "fix" it by skipping the
-// window while the agent is young: every integration daemon comes up in the
-// first 18s, so that trades this narrow false-idle for a guaranteed
-// false-working minute on every session ever opened. Same per-session pid
-// memory as above is the real fix.
+// DEFERRED (2026-12-20) — what remains of the first-minute blind spot: work a
+// turn starts in the first 60s WITHOUT a shell (a direct exec) still reads as
+// plumbing, and an MCP server configured as `sh -c …` reads as work. Neither
+// was seen live: on 2026-12-20 every shell child of every running agent was a
+// tool shell, and no daemon was launched through one.
 fn started_with_agent(descendant: &ProcessTreeEntry, agent_age_seconds: Option<u64>) -> bool {
     let (Some(agent_age), Some(descendant_age)) = (agent_age_seconds, descendant.age_seconds)
     else {
         return false;
     };
     agent_age.saturating_sub(descendant_age) <= AGENT_STARTUP_WINDOW_SECS
+        && !is_shell_running_command(descendant)
 }
 
 pub(super) fn agent_process_root(
@@ -373,11 +379,20 @@ pub(super) fn is_prompt_shell_process(process: &ProcessTreeEntry) -> bool {
     if process.argv_unknown {
         return false;
     }
-    !process
-        .command
-        .split_whitespace()
-        .skip(1)
-        .any(|argument| argument == "-c")
+    !is_shell_running_command(process)
+}
+
+/// Whether this is a shell that was handed a command (`-c`, alone or in a
+/// clustered option such as `-lc`) rather than one waiting at a prompt.
+fn is_shell_running_command(process: &ProcessTreeEntry) -> bool {
+    let name = process.name.to_ascii_lowercase();
+    let name = normalized_process_name(&name).trim_start_matches('-');
+    PROMPT_SHELL_NAMES.contains(&name)
+        && process.command.split_whitespace().skip(1).any(|argument| {
+            argument
+                .strip_prefix('-')
+                .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
+        })
 }
 
 /// Whether the PTY's foreground process group is nothing but shells.
@@ -967,6 +982,7 @@ pub(super) fn set_background_work_for_epoch_with_hook<F: FnOnce()>(
                     silence_state.completion_turn_epoch = 0;
                 }
             }
+            None if first_turn::pending_locked(state, session_id, &silence_state) => {}
             None => {
                 parent_dispatch = enqueue_state_change_to_parent(
                     state,
@@ -1249,23 +1265,44 @@ pub(super) fn process_snapshot_due(
 
 /// The live `›` composer row of a Codex screen.
 pub(super) fn find_codex_prompt_row(rows: &[String]) -> Option<usize> {
-    const CODEX_PROMPT_WINDOW: usize = 4;
+    // Codex 0.180.0 wraps a long status line, so its footer has no fixed height
+    // (#3869-8477). The limit keeps the search near the bottom of the screen.
+    const MAX_FOOTER_ROWS: usize = 8;
 
-    let index = find_live_prompt_row(rows, CODEX_PROMPT_WINDOW, |row| {
-        let t = row.trim_start();
-        matches!(t.chars().next(), Some('\u{203A}' | '\u{00BB}'))
-            && !t.starts_with("\u{203A}\u{203A}")
-    })?;
     let content_end = rows
         .iter()
         .rposition(|row| !row.trim().is_empty())
         .map_or(0, |last| last + 1);
-    // The fourth row only holds the composer when Codex's layout follows it: a blank
-    // row, then the footer. Output rows below a `›` mean it is a history row.
-    if index + CODEX_PROMPT_WINDOW == content_end && !rows[index + 1].trim().is_empty() {
-        return None;
-    }
-    Some(index)
+    let footer_rows = rows[..content_end]
+        .iter()
+        .rev()
+        .take(MAX_FOOTER_ROWS)
+        .take_while(|row| !row.trim().is_empty())
+        .count();
+    // The composer, a blank row and the footer.
+    let window = (footer_rows + 2).max(4);
+    let index = find_live_prompt_row(rows, window, |row| {
+        let t = row.trim_start();
+        matches!(t.chars().next(), Some('\u{203A}' | '\u{00BB}'))
+            && !t.starts_with("\u{203A}\u{203A}")
+    })?;
+    // From the fourth row up, a `›` is the composer only when Codex's layout follows
+    // it: a blank row, then the footer. Output rows below a `›` mean it is a history
+    // row, so a footer of more than two rows must also be one block of indented rows.
+    let layout_follows = match &rows[index + 1..content_end] {
+        [] | [_] | [_, _] => true,
+        [blank, _, _] => blank.trim().is_empty(),
+        [blank, footer @ ..] => {
+            let footer_block = blank.trim().is_empty()
+                && footer
+                    .iter()
+                    .all(|row| row.starts_with("  ") && !row.trim().is_empty());
+            // A framed input box is proof enough, whatever stands below it.
+            footer_block
+                || crate::chrome::find_input_box_prompt_row(&rows[..content_end]) == Some(index)
+        }
+    };
+    layout_follows.then_some(index)
 }
 
 /// Inspect Codex's live prompt neighborhood on the UNFILTERED screen.
@@ -1280,6 +1317,10 @@ pub(super) fn find_codex_prompt_row(rows: &[String]) -> Option<usize> {
 pub(super) fn detect_codex_screen_activity(rows: &[String]) -> AgentScreenActivity {
     const PROMPT_NEIGHBORHOOD: usize = 6;
 
+    // The `›` of a startup dialog marks an option, not the composer.
+    if claude_hooks::confirmation_footer(rows).is_some() {
+        return AgentScreenActivity::Unknown;
+    }
     let Some(prompt_idx) = find_codex_prompt_row(rows) else {
         return AgentScreenActivity::Unknown;
     };
@@ -1306,9 +1347,9 @@ pub(super) fn detect_codex_screen_activity(rows: &[String]) -> AgentScreenActivi
 /// The rendered viewport includes transcript history, so a whole-screen search
 /// can mistake an old submitted prompt or markdown quote for the live composer.
 /// Prefer the structurally detected input box (including tall custom HUDs); if
-/// no box can be identified, accept only the final `window` non-padding rows: Codex 0.159
-/// draws the composer, a blank row and a two-line footer below it, so Codex passes
-/// a window of four; every other agent passes three.
+/// no box can be identified, accept only the final `window` non-padding rows: Codex
+/// draws the composer, a blank row and a footer of variable height, so its window
+/// follows the footer; every other agent passes three.
 fn find_live_prompt_row<F>(rows: &[String], window: usize, is_prompt: F) -> Option<usize>
 where
     F: Fn(&str) -> bool,
@@ -1608,6 +1649,58 @@ fn detect_opencode_screen_activity_at(
     }
 }
 
+/// The idle composer of the OpenCode 2.5.1 mini interface, recorded at 80 columns in
+/// `opencode-2.5.1-mini-spawn-3872.tcap` and `opencode-2.5.1-mini-permission-3872.tcap`:
+///
+/// ```text
+/// ┃ Ask anything, / for commands, @ for context…
+///
+/// Build · m1 · Fake · ctrl+p menu
+/// ```
+///
+/// A running turn puts `esc interrupt` or `esc stop` first in the same row; the caller
+/// checks that before. The glyph of the turn stands before every such hint, so a row that
+/// does not start with a letter or digit is not Ready, also with an unknown hint. The
+/// composer row and the blank row prove that the last row is not tool output. A draft in
+/// the composer stays Ready, as for Codex.
+///
+/// OpenCode leaves the menu hint out when it does not fit, one column below the full row
+/// (recorded from 10 to 56 columns with two model names, see
+/// `opencode-2.5.1-mini-dialog-words-30-columns-3907.md`).
+/// Without `columns` a row without the hint can be half painted, so it proves nothing.
+/// A row cut with `…` stays unread: it can hide `Default model`.
+///
+/// DEFERRED (2026-12-28) — `Default model` stands there until the model is loaded, so it
+/// is not Ready. No recording shows whether it stays without a configured model.
+fn is_opencode_menu_composer(rows: &[String], columns: Option<usize>) -> bool {
+    const MENU_HINT: &str = " \u{00B7} ctrl+p menu";
+
+    let Some(status) = rows.iter().rposition(|row| !row.trim().is_empty()) else {
+        return false;
+    };
+    let [.., composer, gap] = &rows[..status] else {
+        return false;
+    };
+    let row = rows[status].trim_end();
+    let hint_does_not_fit = columns
+        .is_some_and(|columns| row.chars().count() + MENU_HINT.chars().count() > columns)
+        && !row.contains('…');
+    let shown = match row.strip_suffix(MENU_HINT) {
+        Some(shown) => shown,
+        None if hint_does_not_fit => row,
+        None => return false,
+    };
+    let parts: Vec<&str> = shown.split(" \u{00B7} ").collect();
+    let [_agent, model @ ..] = parts.as_slice() else {
+        return false;
+    };
+    composer.starts_with('\u{2503}')
+        && gap.trim().is_empty()
+        && row.starts_with(char::is_alphanumeric)
+        && !model.is_empty()
+        && !model.contains(&"Default model")
+}
+
 /// OpenCode's `--mini` interface, which `agent_hook_launch` adds to every launch,
 /// has no composer frame. Its only fixed element is a status row at the bottom,
 /// captured live on 1.18.30 (replayed from the fixtures, and re-observed in tmux at
@@ -1634,11 +1727,15 @@ fn detect_opencode_screen_activity_at(
 /// Widen only from a live capture of the form. Below 46 columns OpenCode paints no
 /// status row at all, so screen evidence cannot release the queue there: it drains
 /// only once the pane is widened.
+///
+/// 2.5.1 paints another status row, see `is_opencode_menu_composer`.
 fn detect_opencode_mini_screen_activity(
     rows: &[String],
     columns: Option<usize>,
 ) -> AgentScreenActivity {
-    const INTERRUPT_HINT: &str = "esc interrupt";
+    // 2.5.1 writes the short form where the long one does not fit, also next to
+    // `ctrl+p menu` (`opencode-2.5.1-mini-44-columns-3910.tcap`).
+    const INTERRUPT_HINTS: [&str; 2] = ["esc interrupt", "esc stop"];
     const BAR_GLYPHS: [char; 2] = ['\u{2B1D}', '\u{25A0}'];
     const BARE_LABELS: [&str; 2] = ["BUILD", "PLAN"];
     // Narrowest width at which OpenCode 1.18.30 paints the status row: ` BUILD` shows from
@@ -1651,8 +1748,11 @@ fn detect_opencode_mini_screen_activity(
     };
     // A running turn is recognised before the label gate: the hint and the bar are
     // distinctive, and an agent name with a dot or space must not read Unknown mid-turn.
-    if status.contains(INTERRUPT_HINT) || status.contains(BAR_GLYPHS) {
+    if INTERRUPT_HINTS.iter().any(|hint| status.contains(hint)) || status.contains(BAR_GLYPHS) {
         return AgentScreenActivity::Working;
+    }
+    if is_opencode_menu_composer(rows, columns) {
+        return AgentScreenActivity::Ready;
     }
     if columns.is_some_and(|columns| columns < MIN_STATUS_ROW_COLUMNS) {
         return AgentScreenActivity::Unknown;
@@ -2197,6 +2297,10 @@ pub(super) fn apply_foreground_agent_observation(
                 entry.background_probe_after_generation = None;
                 entry.background_probe_satisfied_turn_epoch = None;
                 entry.agent_error = false;
+                entry.agent_error_transient = false;
+                entry.turn_failure = None;
+                entry.subagent_running = false;
+                entry.declared_question = None;
                 entry.last_error = None;
                 // A confirmed shell return ends the agent's question lifetime,
                 // including confident dialogs that screen absence cannot clear.
@@ -2339,12 +2443,15 @@ pub(crate) fn windows_console_host(program: &str) -> bool {
 }
 
 // A console host can be either a sibling or a child of the foreground process.
+// The walk stops at an agent: its only child is a tool it runs (a hidden
+// console helper, a shell command), never the process to resume.
 #[cfg(any(windows, test))]
 fn windows_foreground_leaf<'a>(
     root: u32,
     processes: impl Iterator<Item = (u32, u32, &'a str)>,
 ) -> Option<u32> {
     let mut children = std::collections::HashMap::new();
+    let mut agents = std::collections::HashSet::new();
     for (pid, parent, name) in processes {
         if !windows_console_host(name) {
             children
@@ -2352,10 +2459,17 @@ fn windows_foreground_leaf<'a>(
                 .and_modify(|only| *only = None)
                 .or_insert(Some(pid));
         }
+        // Same spelling as `process_name_from_pid` hands to `classify_agent`.
+        if classify_agent(name.strip_suffix(".exe").unwrap_or(name)).is_some() {
+            agents.insert(pid);
+        }
     }
     let mut pid = root;
     // A reused PID can make a parent chain cyclic. Never persist that snapshot.
     for _ in 0..=children.len() {
+        if agents.contains(&pid) {
+            return Some(pid);
+        }
         match children.get(&pid) {
             Some(Some(child)) => pid = *child,
             _ => return Some(pid),
@@ -2376,6 +2490,42 @@ fn windows_console_helpers_do_not_replace_the_agent() {
     assert_eq!(
         windows_foreground_leaf(1, rows.into_iter().chain([(5, 1, "other.exe")])),
         Some(1)
+    );
+}
+
+#[test]
+fn windows_leaf_stops_at_the_agent_over_its_only_child() {
+    // Recorded on the mini x64 guest in interactive session 1, tuic-remote at
+    // 5b4a5418f3 (story 3585): Win32_Process rows under tuic-remote PID 5224 while
+    // the agent ran one hidden console child (cmd) or one same-console child (pwsh).
+    let cmd_hidden_child = [
+        (8600, 5224, "conhost.exe"),
+        (6444, 5224, "conhost.exe"),
+        (6616, 5224, "cmd.exe"),
+        (1612, 6616, "claude.exe"),
+        (7888, 1612, "PING.EXE"),
+        (7772, 7888, "conhost.exe"),
+    ];
+    assert_eq!(
+        windows_foreground_leaf(6616, cmd_hidden_child.into_iter()),
+        Some(1612)
+    );
+    let pwsh_same_console_child = [
+        (8600, 5224, "conhost.exe"),
+        (10140, 5224, "conhost.exe"),
+        (9948, 5224, "pwsh.exe"),
+        (9884, 9948, "claude.exe"),
+        (9512, 9884, "PING.EXE"),
+    ];
+    assert_eq!(
+        windows_foreground_leaf(9948, pwsh_same_console_child.into_iter()),
+        Some(9884)
+    );
+    // A non-agent command still resolves to its deepest single descendant.
+    let shell_command = [(6616, 5224, "cmd.exe"), (7888, 6616, "PING.EXE")];
+    assert_eq!(
+        windows_foreground_leaf(6616, shell_command.into_iter()),
+        Some(7888)
     );
 }
 
@@ -2540,7 +2690,7 @@ pub(crate) fn process_parent_map() -> Option<std::collections::HashMap<u32, Vec<
 ///
 /// `seen` guards the walk: the table comes from the OS, and a self-parented row
 /// would otherwise spin forever inside a stats refresh.
-pub(super) fn descendants_from_parent_map(
+pub(crate) fn descendants_from_parent_map(
     parent_map: &std::collections::HashMap<u32, Vec<u32>>,
     root: u32,
 ) -> Vec<u32> {

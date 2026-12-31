@@ -185,8 +185,7 @@ impl<T: Transport> Gateway<T> {
             }
             Admission::Network | Admission::Conditional => {
                 let host = req.url.host_str().unwrap_or_default();
-                if core.failures.host_wait(host).is_some() {
-                    let err = GatewayError::Transport("host is backing off".into());
+                if let Some(err) = core.host_backoff_error(host) {
                     return self.fallback(req, route, cached.as_deref(), err);
                 }
                 match self.fly_with_retry(req, route).await {

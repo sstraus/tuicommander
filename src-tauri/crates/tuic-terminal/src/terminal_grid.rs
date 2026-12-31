@@ -196,6 +196,17 @@ impl EventListener for TermEventCollector {
             // provenance: a report busy cannot reopen a hook-closed turn.
             Event::ProgramStatus { report, line } => {
                 if let Some(state) = crate::program_status::root_state(&report) {
+                    // The cause goes first: the state ends the turn, and that
+                    // edge already tells the parent why. It goes out empty too,
+                    // so that an earlier transient cause does not cover this error.
+                    if state == "error" {
+                        let message = crate::program_status::error_message(&report);
+                        self.events.lock().push(TermEvent::Tuic {
+                            verb: "program-error".to_string(),
+                            payload: message.to_string(),
+                            line,
+                        });
+                    }
                     self.events.lock().push(TermEvent::Tuic {
                         verb: "program-status".to_string(),
                         payload: state.to_string(),
@@ -1075,6 +1086,11 @@ impl TerminalGrid {
     /// Whether the alternate screen buffer is currently active.
     pub fn is_alternate_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Whether the app negotiated Kitty's disambiguated key encoding.
+    pub fn is_keyboard_disambiguation_enabled(&self) -> bool {
+        self.term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES)
     }
 
     /// Whether the app enabled DEC mouse reporting (click / drag / motion).
@@ -7644,7 +7660,7 @@ mod tests {
         // Exact sequence from raw PTY capture (simplified):
         // Reset + clear + draw prompt
         let prompt = b"\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b[39m\x1b[0m\x1b[49m\
-            \x1b[40m\x1b[39m stefano.straus@DGQT92CJFP \
+            \x1b[40m\x1b[39m demo.engineer@example.com \
             \x1b[44m\x1b[30m\x1b[30m ~/Gits/LS/gh-metrics \
             \x1b[43m\x1b[34m\x1b[30m\xee\x82\xb0 POC-00001/fix-production-errors \xc2\xb1 \
             \x1b[49m\x1b[33m\xee\x82\xb0\x1b[39m ";
@@ -7652,7 +7668,7 @@ mod tests {
 
         // zsh re-renders: \r\r\e[A then redraws the prompt
         let redraw = b"\r\r\x1b[A\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b[39m\x1b[0m\x1b[49m\
-            \x1b[40m\x1b[39m stefano.straus@DGQT92CJFP \
+            \x1b[40m\x1b[39m demo.engineer@example.com \
             \x1b[44m\x1b[30m\x1b[30m ~/Gits/LS/gh-metrics \
             \x1b[43m\x1b[34m\x1b[30m\xee\x82\xb0 POC-00001/fix-production-errors \xc2\xb1 \
             \x1b[49m\x1b[33m\xee\x82\xb0\x1b[39m ";
@@ -7661,7 +7677,7 @@ mod tests {
         assert_ne!(buf, [] as [u8; 0]);
 
         // The prompt is ~82 chars. At 60 cols, it wraps.
-        // Find 'P' of "POC-00001" in the git segment (skip past "DGQT92CJFP" at col ~25)
+        // Find 'P' of "POC-00001" in the git segment (skip past the user and host, which end at col ~25)
         let mut git_row0_col = None;
         let mut git_row1_col = None;
         for col in 30..60u16 {
@@ -7732,7 +7748,7 @@ mod tests {
         let mut grid = TerminalGrid::new(10, 80, 100);
         grid.reflow_history = true;
 
-        let prompt = b"\x1b[0m\x1b[J\x1b[40m\x1b[39m stefano.straus@DGQT92CJFP \
+        let prompt = b"\x1b[0m\x1b[J\x1b[40m\x1b[39m demo.engineer@example.com \
             \x1b[44m\x1b[30m\xee\x82\xb0\x1b[30m ~/Gits/LS/gh-metrics \
             \x1b[43m\x1b[34m\xee\x82\xb0\x1b[30m POC-00001/fix-production-errors \xc2\xb1 \
             \x1b[49m\x1b[33m\xee\x82\xb0\x1b[39m ";
@@ -7744,7 +7760,7 @@ mod tests {
         let _ = grid.serialize_dirty_rows(); // drain resize frame
 
         // zsh SIGWINCH: re-renders prompt at 60 cols (\r\e[A\e[J + prompt)
-        let redraw = b"\r\x1b[0m\x1b[J\x1b[40m\x1b[39m stefano.straus@DGQT92CJFP \
+        let redraw = b"\r\x1b[0m\x1b[J\x1b[40m\x1b[39m demo.engineer@example.com \
             \x1b[44m\x1b[30m\xee\x82\xb0\x1b[30m ~/Gits/LS/gh-metrics \
             \x1b[43m\x1b[34m\xee\x82\xb0\x1b[30m POC-00001/fix-production-errors \xc2\xb1 \
             \x1b[49m\x1b[33m\xee\x82\xb0\x1b[39m ";

@@ -26,7 +26,7 @@ pub(super) enum AgentAction {
         #[schemars(extend("oneOf" = [{"type":"object","properties":{"existing_path":{"type":"string"}},"required":["existing_path"],"additionalProperties":false},{"type":"object","properties":{"repo_path":{"type":"string"},"branch":{"type":"string"},"base_ref":{"type":["string","null"]}},"required":["repo_path","branch"],"additionalProperties":false}]))]
         workspace: Option<serde_json::Map<String, serde_json::Value>>,
         /// launch: spawn options; cwd/name/keep_open belong to the transaction, not here.
-        #[schemars(extend("properties" = {"work_item":{"type":"object","properties":{"source":{"type":"string","enum":["story","plan","issue","pr","request"]},"id":{"type":"string"}},"required":["source","id"],"additionalProperties":false},"engagement_note":{"type":"string","maxLength":4000},"prompt":{"type":"string","description":"Task prompt for the agent"},"pty_description":{"type":["string","null"],"description":"Short task description shown above the terminal"},"model":{"type":"string","description":"Structured model flag; preserved when args is also set"},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected"},"print_mode":{"type":"boolean","description":"false (default): visible tab, observable via inbox; true: headless, no tab"},"output_format":{"type":"string","description":"Output format, e.g. 'json'"},"agent_type":{"type":"string","description":"Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"},"binary_path":{"type":"string","description":"Override agent binary path"},"args":{"type":"array","items":{"type":"string"},"description":"Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen."},"rows":{"type":"integer","description":"Terminal rows","minimum":1,"maximum":500},"cols":{"type":"integer","description":"Terminal cols","minimum":1,"maximum":500}}, "anyOf" = [{"required":["prompt"]},{"required":["work_item"]}], "not" = {"anyOf":[{"required":["action"]},{"required":["name"]},{"required":["keep_open"]},{"required":["cwd"]},{"required":["parent_session_id"]},{"required":["idempotency_key"]}]}))]
+        #[schemars(extend("properties" = {"work_item":{"type":"object","properties":{"source":{"type":"string","enum":["story","plan","issue","pr","request"]},"id":{"type":"string"}},"required":["source","id"],"additionalProperties":false},"engagement_note":{"type":"string","maxLength":4000},"prompt":{"type":"string"},"pty_description":{"type":["string","null"],"description":"Short task description shown above the terminal"},"model":{"type":"string","description":"Structured model flag; preserved when args is also set"},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Child env overrides after run-config env; TUIC_SESSION/TUIC_PARENT stay protected"},"print_mode":{"type":"boolean","description":"false (default): visible tab, observable via inbox; true: headless, no tab"},"output_format":{"type":"string"},"agent_type":{"type":"string","description":"Saved run config name (checked first) or agent binary (claude, codex, ...); case-insensitive"},"binary_path":{"type":"string"},"args":{"type":"array","items":{"type":"string"},"description":"Extra CLI args after structured flags and agent defaults; scrollback follows per-agent prevent_alt_screen."},"rows":{"type":"integer","minimum":1,"maximum":500},"cols":{"type":"integer","minimum":1,"maximum":500}}, "anyOf" = [{"properties":{"prompt":{}},"required":["prompt"]},{"properties":{"work_item":{}},"required":["work_item"]}], "propertyNames" = {"not":{"enum":["action","name","keep_open","cwd","parent_session_id","idempotency_key"]}}))]
         spawn: Option<serde_json::Map<String, serde_json::Value>>,
     },
     Spawn {
@@ -83,6 +83,13 @@ pub(super) enum AgentAction {
         #[schemars(extend("uniqueItems" = true, "items" = {"type":"string","enum":["operator"]}))]
         capabilities: Option<Vec<String>>,
     },
+    /// Cached complete account inventory; no provider request.
+    Quotas {},
+    /// Refresh one real source from quotas, respecting single-flight, auth and cooldown.
+    QuotaRefresh {
+        #[schemars(with = "serde_json::Value", extend("type" = "object", "properties" = {"owner":{"type":"string"},"provider":{"type":"string"},"credential":{"type":"string"},"profile":{"type":["string","null"]},"connection":{"type":["string","null"]}}, "required" = ["owner","provider","credential"]))]
+        key: crate::provider_quota::SubscriptionKey,
+    },
     ListRunConfigs {},
     Register {
         /// register: stable UUID; managed PTYs auto-bind. Headerless: omit for MCP-scoped UUID.
@@ -107,7 +114,7 @@ pub(super) enum AgentAction {
         compact: Option<bool>,
     },
     Send {
-        /// Optional report; message required. waiting needs wait_for; question only waiting/boss; ready=waiting_on_review; progress never overrides stage. work_item={source:story|plan|issue|pr|request,id} identifies crew work.
+        /// Optional report; message required. work_item={source:story|plan|issue|pr|request,id} identifies crew work.
         #[schemars(extend("properties" = {"work_item":{"type":"object","additionalProperties":false,"required":["source","id"],"properties":{"source":{"type":"string","enum":["story","plan","issue","pr","request"]},"id":{"type":"string"}}},"state":{"type":"string","enum":["ready","waiting","blocked","failed","dropped","progress"]},"artifacts":{"type":"array","maxItems":64,"items":{"type":"string","minLength":1,"maxLength":4096}},"wait_for":{"type":"string","enum":["boss","review","dependency"]},"question":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},"options":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["id","label"],"properties":{"id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1}}}},"recommended_option_id":{"type":"string"}}}}, "required" = ["state"], "additionalProperties" = false))]
         report: Option<serde_json::Map<String, serde_json::Value>>,
         /// action=send: normal (default), urgent or interrupt. The send description holds delivery behavior and receipt fields.
@@ -218,9 +225,13 @@ pub(super) enum AgentAction {
         /// Task handle returned by agent spawn (required for task_get/task_cancel).
         task_id: String,
     },
-    /// Post a plain non-blocking question from the bound bot. Returns immediately; the answer arrives by normal mail. No action authorization is created.
+    /// Ask with question, or settle your own ticket with id and answer after a chat reply. Returns immediately; settling sends no mail and preserves an existing answer. No action authorization is created.
     Question {
-        question: String,
+        question: Option<String>,
+        #[serde(default)]
+        options: Vec<String>,
+        id: Option<String>,
+        answer: Option<String>,
     },
     Help {},
 }

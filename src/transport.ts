@@ -10,6 +10,7 @@ export { isTauri } from "./transport/environment";
 export { buildHttpUrl, HttpRpcError, owningConnectionFor, rpc } from "./transport/http";
 export { subscribeEvents, subscribePty } from "./transport/ipc";
 export { type LimitError, parseLimitError } from "./transport/limitError";
+export { readHostVersion, readLogWindow } from "./transport/phoneHost";
 export type {
 	FilterMode,
 	HttpMapping,

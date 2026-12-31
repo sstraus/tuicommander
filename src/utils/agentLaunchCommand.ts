@@ -7,7 +7,7 @@ import { escapePosixShellArg } from "./shell";
 /** Longest prompt put on a launch command line; longer ones are typed into the running agent instead. */
 export const ARGV_PROMPT_MAX_CHARS = 16_384;
 
-/** First line of the brief Start Work passes as a launch argument. Resume must not replay it (agentSession.ts, agent_session.rs). */
+/** First line of the brief Start Work passes as a launch argument. Resume must not replay it (session_resume.rs). */
 export const SEED_BRIEF_OPEN = '<untrusted-content source="work item">';
 
 /** Prefix an agent launch command with its run-config env, quoted for the shell that runs it. */

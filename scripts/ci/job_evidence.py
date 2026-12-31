@@ -97,7 +97,17 @@ def restore(name, key, workflows, destinations, stage, args):
         result = api(f"{prefix}/artifacts?name={name}&per_page=100&page={page}")
         for artifact in matching_artifacts(result, name):
             try:
-                run = api(f"{prefix}/runs/{artifact['workflow_run']['id']}")
+                run_id = artifact["workflow_run"]["id"]
+                run = api(f"{prefix}/runs/{run_id}")
+                # During a rerun the run endpoint describes the active attempt,
+                # not the completed attempt that produced the passing marker.
+                # Keep the same provenance checks, but query that historical
+                # attempt for this run instead of treating its outputs as cold.
+                if (str(run_id) == os.environ.get("GITHUB_RUN_ID")
+                        and run.get("status") != "completed"):
+                    attempt = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
+                    if attempt > 1:
+                        run = api(f"{prefix}/runs/{run_id}/attempts/{attempt - 1}")
                 if not trusted_run(run, repository, workflows):
                     continue
                 # The artifact name is a lookup hint, not proof of its inputs.

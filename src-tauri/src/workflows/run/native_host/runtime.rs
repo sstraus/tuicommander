@@ -93,20 +93,7 @@ impl NeutralHost for NativeHost {
     }
     fn registry(&self) -> HostRegistry<'_> {
         let mut registry = HostRegistry::default();
-        for (name, _) in crate::workflows::native_catalog::OPERATIONS {
-            let id = crate::workflows::catalog::DescriptorId {
-                namespace: "native".into(),
-                name: (*name).into(),
-                version: 1,
-            };
-            if let Some(descriptor) = self.catalog.get(&id) {
-                registry.handlers.insert(descriptor.handler.clone(), self);
-            }
-        }
-        for descriptor in self.catalog.descriptors().filter(|d| {
-            d.handler.name.starts_with("native.correction.")
-                || (d.handler.name == "native.story.cohort.created" && d.handler.version == 2)
-        }) {
+        for descriptor in self.catalog.descriptors() {
             registry.handlers.insert(descriptor.handler.clone(), self);
         }
         Self::reusable(&mut registry, self);
@@ -121,7 +108,6 @@ impl NeutralHost for NativeHost {
         registry
     }
     fn prepare(&self, invocation: &NeutralInvocation) -> Result<EffectPreparation, String> {
-        Self::require_current_outcomes(&invocation.publication, &invocation.descriptor)?;
         if !self.native(&invocation.descriptor) {
             if families::subflow_target(&invocation.descriptor) {
                 return Ok(EffectPreparation {
@@ -301,7 +287,7 @@ impl NeutralHost for NativeHost {
                 && !covered
                 && !bound
                     .as_ref()
-                    .map(|b| b.context.standing_covered(&b.store, invocation))
+                    .map(|b| Self::unasked(b, invocation))
                     .transpose()?
                     .unwrap_or(false)
             {
@@ -370,15 +356,40 @@ impl NeutralHost for NativeHost {
             if families::script_target(&effect.invocation.descriptor) {
                 let instance_socket = self.instance_socket();
                 return Box::pin(async move {
-                    let (bound, _) = prepared?;
+                    let (bound, state) = prepared?;
                     let adapter = Self::script_for(&bound, instance_socket)?;
+                    let checkout = match super::super::delivery_checkout::workspace(
+                        &state,
+                        &bound.store,
+                        &effect,
+                    )
+                    .await
+                    {
+                        Ok(checkout) => checkout,
+                        // The script did not start, so the step failed without effect.
+                        Err(diagnostic) => {
+                            return Ok(super::super::neutral_script::not_started(diagnostic));
+                        }
+                    };
                     tokio::task::spawn_blocking(move || {
                         bound
                             .context
                             .current(Some(crate::agent_capabilities::Capability::Operator))?;
-                        Ok(adapter
-                            .invoke(&effect, bound.context.workspace_path())
-                            .effect)
+                        let workspace = checkout
+                            .as_deref()
+                            .unwrap_or(bound.context.workspace_path());
+                        if let Some(refused) =
+                            super::super::delivery_merge::refusal(&bound.store, &effect)?
+                        {
+                            return Ok(refused);
+                        }
+                        let observation = adapter.invoke(&effect, workspace).effect;
+                        Ok(super::super::delivery_merge::conclude(
+                            &bound.store,
+                            &adapter,
+                            &effect,
+                            observation,
+                        ))
                     })
                     .await
                     .map_err(|e| format!("script worker ownership uncertain: {e}"))?
@@ -515,10 +526,26 @@ impl NeutralHost for NativeHost {
             return self.issue_observe(effect, false);
         }
         if families::script_target(&effect.invocation.descriptor) {
-            let adapter = self
-                .binding(&effect.invocation)
-                .and_then(|b| self.script(&b));
-            return Box::pin(async move { Ok(adapter?.reconcile(&effect)) });
+            let bound = self.binding(&effect.invocation);
+            // Nobody waits for the checkout any more, so its script never starts.
+            if let Ok(bound) = &bound
+                && super::super::delivery_checkout::creating(&bound.store, &effect)
+            {
+                return Box::pin(async {
+                    Ok(super::super::neutral_script::not_started(
+                        super::super::delivery_checkout::INTERRUPTED.into(),
+                    ))
+                });
+            }
+            let adapter = bound.and_then(|b| Ok((self.script(&b)?, b)));
+            return Box::pin(async move {
+                let (adapter, bound) = adapter?;
+                let unknown = adapter.reconcile(&effect);
+                Ok(
+                    super::super::delivery_merge::recover(&bound.store, adapter, effect, unknown)
+                        .await,
+                )
+            });
         }
         if !self.native(&effect.invocation.descriptor)
             && !super::super::native_agent::is_model(&effect.invocation.descriptor.handler.name)
@@ -565,10 +592,27 @@ impl NeutralHost for NativeHost {
             return self.cancel_model(effect);
         }
         if families::script_target(&effect.invocation.descriptor) {
-            let adapter = self
-                .binding(&effect.invocation)
-                .and_then(|b| self.script(&b));
-            return Box::pin(async move { Ok(adapter?.cancel(&effect)) });
+            let bound = self.binding(&effect.invocation);
+            // The runtime aborted the step before this call, so a script that
+            // still waited for its checkout never starts.
+            if let Ok(bound) = &bound
+                && super::super::delivery_checkout::creating(&bound.store, &effect)
+            {
+                return Box::pin(async {
+                    Ok(super::super::neutral_script::not_started(
+                        "cancelled before the delivery checkout was ready".into(),
+                    ))
+                });
+            }
+            let adapter = bound.and_then(|b| Ok((self.script(&b)?, b)));
+            return Box::pin(async move {
+                let (adapter, bound) = adapter?;
+                let unknown = adapter.cancel(&effect);
+                Ok(
+                    super::super::delivery_merge::recover(&bound.store, adapter, effect, unknown)
+                        .await,
+                )
+            });
         }
         if !self.native(&effect.invocation.descriptor)
             && !super::super::native_agent::is_model(&effect.invocation.descriptor.handler.name)

@@ -10,6 +10,7 @@ import { diffTabsStore } from "../stores/diffTabs";
 import { editorTabsStore } from "../stores/editorTabs";
 import { errorLogStore } from "../stores/errorLog";
 import { globalWorkspaceStore } from "../stores/globalWorkspace";
+import { openInboxTab, setInboxTab } from "../stores/inboxTab";
 import { mcpPopupStore } from "../stores/mcpPopup";
 import { mdTabsStore } from "../stores/mdTabs";
 import { promptLibraryStore, type SavedPrompt } from "../stores/promptLibrary";
@@ -169,7 +170,7 @@ export function useAppShortcutHandlers(options: AppShortcutHandlerOptions): Shor
 			terminalsStore.getActive()?.ref?.openSearch();
 		},
 		toggleCommandPalette: commandPaletteStore.toggle,
-		toggleActivityDashboard: () => togglePanel("activity"),
+		toggleAgentsTab: () => openInboxTab("agents", true),
 		toggleWorktreeManager: worktreeManagerStore.toggle,
 		toggleBranchSwitcher: branchSwitcherStore.toggle,
 		toggleErrorLog: errorLogStore.toggle,
@@ -240,10 +241,15 @@ export function useAppShortcutHandlers(options: AppShortcutHandlerOptions): Shor
 		openTasks: mdTabsStore.addTasks,
 		openBrowser: () => mdTabsStore.addBrowser("", repositoriesStore.state.activeRepoPath ?? undefined),
 		toggleComposePanel: () => terminalsStore.getActive()?.ref?.toggleCompose(),
-		detachActivityDashboard: () => {
+		detachAgentsTab: () => {
 			if (!isTauri()) return;
-			detachPanel("activity").catch((error) =>
-				appLogger.error("app", "Failed to detach Activity Dashboard", { error: String(error) }),
+			if (uiStore.isDetached("inbox")) {
+				openInboxTab("agents");
+				return;
+			}
+			setInboxTab("agents");
+			detachPanel("inbox").catch((error) =>
+				appLogger.error("app", "Failed to open Agents in a separate window", { error: String(error) }),
 			);
 		},
 		toggleProcessManager: () => options.setShowProcessManager((visible) => !visible),

@@ -12,6 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(super) mod files;
 mod instances;
 
+#[cfg(feature = "desktop")]
+pub(crate) use instances::claim_instance_lock;
+
 const DAY_MS: i64 = 86_400_000;
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -33,10 +36,13 @@ pub(crate) struct InUse {
     pub bridge_revision: Option<String>,
 }
 
-/// Hold this instance's liveness lock, then run the cleanup now and every day.
+/// Run cleanup now and every day. Desktop boot already owns its liveness lock.
 pub(crate) fn start(state: &Arc<crate::AppState>) {
     let dir = state.data_dir.clone();
-    instances::hold_instance_lock(&dir);
+    #[cfg(not(feature = "desktop"))]
+    if !crate::app_instance::current_app_instance().is_default() {
+        instances::hold_instance_lock(&dir);
+    }
     let state = Arc::downgrade(state);
     let spawned = std::thread::Builder::new()
         .name("db-retention".into())
@@ -118,7 +124,7 @@ pub(crate) fn run(
     now_ms: i64,
     in_use: &InUse,
 ) -> Vec<(&'static str, usize)> {
-    let rules: [(&'static str, &'static str, u32, Rule); 9] = [
+    let rules: [(&'static str, &'static str, u32, Rule); 10] = [
         (
             "progress",
             super::PROGRESS_DB,
@@ -133,6 +139,12 @@ pub(crate) fn run(
         ),
         ("mail", super::MAIL_DB, config.mail_days, mail),
         ("bots", super::TUIC_DB, 30, crate::bots::expire),
+        (
+            "vault_uses",
+            super::TUIC_DB,
+            crate::secrets::vault_uses::RETENTION_DAYS,
+            crate::secrets::vault_uses::expire,
+        ),
         (
             "tunnel_audit",
             super::TUNNEL_AUDIT_DB,
@@ -290,8 +302,12 @@ fn automation_runs(path: &Path, cutoff: i64) -> Result<usize, String> {
 }
 
 /// Every row of a dead recipient: no mail since the cutoff and nothing left
-/// unacknowledged by any of its subscriptions.
+/// unacknowledged by any of its subscriptions. Opened with the mail schema first:
+/// the cleanup can run before the store creates `workflow_reads`.
 fn mail(path: &Path, cutoff: i64) -> Result<usize, String> {
+    drop(crate::mail_subscriptions::open(
+        path.parent().ok_or("mail database has no directory")?,
+    )?);
     in_transaction(path, |tx| {
         let dead: Vec<String> = tx
             .prepare(
@@ -312,6 +328,10 @@ fn mail(path: &Path, cutoff: i64) -> Result<usize, String> {
                 )?;
             }
         }
+        count += tx.execute(
+            "DELETE FROM workflow_reads WHERE recipient NOT IN (SELECT recipient FROM mail_heads)",
+            [],
+        )?;
         Ok(count)
     })
 }

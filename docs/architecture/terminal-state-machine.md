@@ -32,7 +32,7 @@ Rust-side per-session state:
 | `active_sub_tasks` | `AppState.session_states` | Sub-agent count per session |
 | `shell_states` | `AppState.shell_states` | `DashMap<String, AtomicU8>`: 0=null/unobserved, 1=busy, 2=idle. Null is omitted on the wire and produces agent lifecycle `starting`; transitions use `compare_exchange` to prevent duplicate events when reader thread and silence timer race. |
 | `last_output_ms` | `AppState.last_output_ms` | Epoch ms of last **real** output (not chrome-only). Stamped only when `!chrome_only`. |
-| `SessionState.background_work` | `AppState.session_states` | Meaningful live agent descendant; persistent integration-helper subtrees are excluded, by name and by having started within 60s of the agent. Keeps task lifecycle working without changing terminal readiness. |
+| `SessionState.background_work` | `AppState.session_states` | Meaningful live agent descendant; persistent integration-helper subtrees are excluded, by name and by having started within 60s of the agent. Keeps task lifecycle working without changing terminal readiness; with native turn hooks the agent state stays idle and the flag is published beside it. Beside an idle or completed turn, only ego shows activity `background`. |
 
 The Activity Dashboard uses an effective state rather than raw `shellState`: rate
 limit/error/input take precedence; a ready composer is shown as `Idle` even when
@@ -48,6 +48,47 @@ its session and lifecycle fields; a transport failure leaves the existing state
 untouched. The raw busy debounce is not a dashboard working signal, so a fresh
 `completed` snapshot cannot remain working-styled or working-ordered; lifecycle
 `idle` does so only when there is no newer live shell activity.
+
+## Native ego foreground ownership
+
+Once an ego terminal has delivered its first native `turn_start` or
+`compaction_start`, native turn frames own foreground busy/idle: `turn_start`
+opens work, and a matching `turn_end` closes both ordinary turns and turns with
+owned background work. Anonymous coarse `state=idle` and `state=prompt` frames
+cannot change that shell state; nested commands can write the same frames into
+the root terminal. Coarse busy and idle still describe owned-work metadata.
+`session_start` identifies the session without taking foreground ownership:
+the startup composer still reaches idle through its coarse frame. Before native
+ownership, the existing coarse lifecycle path is unchanged.
+
+The producer's `turn_end.data.reason == "ContextOverflow"` is the exception to
+closing foreground work: ego suppresses its own coarse idle for that reason.
+TUIC keeps busy across the gap before `compaction_start`; the existing
+compaction scope holds work until `compaction_end`. If compaction is unavailable,
+the ready composer's coarse `state=error` closes foreground activity and the
+root shows error, not working. A coarse error during an open native turn keeps
+its refusal metadata but cannot close that turn. Process exit remains its own
+terminal boundary and does not require a final native frame.
+
+The OS-bound terminal writer owns lifecycle admission for waiting as well as
+busy/idle. Once that verified process emits its first identified envelope,
+only its envelopes reach the state, native modal, session-binding, tool, error
+and recovery receivers. An intentionally nested agent cannot replace the
+owner, even with its own native session start. Native modal IDs still correlate
+opens and closes inside the admitted stream; coarse awaiting and clears from
+that same writer keep their existing meaning. Anonymous shell markers keep
+command-block display data but cannot clear the owner's modal or lifecycle.
+The wire contract and scoped legacy rule are in
+[Agent state detection](../backend/agent-state-detection.md#identified-lifecycle-writer-envelope).
+
+An ego without the envelope keeps the old behavior, including the anonymous
+interval before the first verified owner envelope. This includes the existing
+nested-frame exposure; upgrading TUIC alone does not remove that exposure.
+Generated hooks and extensions remain on the anonymous legacy path when their
+agent owns the terminal; this change adds producer identity to ego, not to those
+adapters. Once ego establishes its identified path, those nested anonymous
+receipts have no lifecycle authority. Screen/process evidence remains available
+independently of lifecycle receipts.
 
 ## 1. Tab Indicator — Visual Priority
 

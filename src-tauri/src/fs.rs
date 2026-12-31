@@ -70,18 +70,7 @@ pub(crate) fn long_form(path: &std::path::Path) -> std::path::PathBuf {
 /// internal or external command`. Nothing that must run should depend on what
 /// the host put in `PATH`.
 #[cfg(any(windows, test))]
-pub(crate) fn system32_exe(exe: &str) -> String {
-    if cfg!(windows) {
-        // No quoting: `SystemRoot` holds no spaces, and a quoted first token
-        // makes `cmd /C` apply its own quote-stripping rule to the whole line.
-        format!(
-            "{}\\System32\\{exe}",
-            std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string())
-        )
-    } else {
-        exe.to_string()
-    }
-}
+pub(crate) use tuic_ipc::process::system32_exe;
 
 /// Windows reports `Modify(Any)` for existing directory metadata as well as
 /// for file content. Event-driven file caches must not treat that notification
@@ -2239,8 +2228,8 @@ pub fn resolve_terminal_path(cwd: String, candidate: String) -> Option<ResolvedF
         return None;
     }
 
-    // Canonicalize to resolve symlinks and verify existence
-    match absolute.canonicalize_verbatim() {
+    // Frontend repo ownership compares this path with ordinary repository paths.
+    match absolute.canonical_path() {
         Ok(canonical) => Some(ResolvedFilePath {
             absolute_path: canonical.to_string_lossy().to_string(),
             is_directory: canonical.is_dir(),
@@ -4919,6 +4908,46 @@ mod tests {
         assert_eq!(
             resolve_terminal_paths("/tmp".to_string(), Vec::new()).await,
             Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn terminal_path_spelling_matches_repository_paths_for_fresh_and_stored_inputs() {
+        let root = crate::test_support::test_temp_root()
+            .canonical_path()
+            .unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let file = dir.path().join("marker.txt");
+        fs::write(&file, "marker").unwrap();
+        let expected = Some(ResolvedFilePath {
+            absolute_path: file.to_string_lossy().into_owned(),
+            is_directory: false,
+        });
+        for cwd in [
+            dir.path().to_string_lossy().into_owned(),
+            dir.path()
+                .canonicalize_verbatim()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            for candidate in [
+                "marker.txt".to_owned(),
+                file.to_string_lossy().into_owned(),
+                file.canonicalize_verbatim()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ] {
+                assert_eq!(resolve_terminal_path(cwd.clone(), candidate), expected);
+            }
+        }
+        assert_eq!(
+            resolve_terminal_path(
+                dir.path().to_string_lossy().into_owned(),
+                "missing.txt".into()
+            ),
+            None
         );
     }
 

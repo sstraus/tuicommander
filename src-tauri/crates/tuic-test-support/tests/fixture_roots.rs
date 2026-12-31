@@ -9,13 +9,22 @@
 fn non_temporary_fixture_root_is_outside_every_repository() {
     let root = tuic_test_support::non_temporary_fixture_root();
     let probe = tempfile::tempdir_in(&root).unwrap();
-    let output = tuic_ipc::process::background_command("git")
+    let mut git = tuic_ipc::process::background_command("git");
+    // The process constructor already clears these; the probe must not depend on it.
+    for key in tuic_test_support::GIT_LOCATION_OVERRIDES {
+        git.env_remove(key);
+    }
+    let output = git
         .arg("-C")
         .arg(probe.path())
         .args(["rev-parse", "--show-toplevel"])
         // The test process fences git at the scratch root's parent, which would stop
         // discovery before it reached an enclosing checkout and make this pass vacuously.
         .env_remove("GIT_CEILING_DIRECTORIES")
+        // Cross-filesystem discovery would change what git finds; a translated message
+        // would not match the assertion below.
+        .env_remove("GIT_DISCOVERY_ACROSS_FILESYSTEM")
+        .env("LC_ALL", "C")
         .output()
         .unwrap();
     // Any other failure (git missing, a bad -C path) must not pass for "no repository".

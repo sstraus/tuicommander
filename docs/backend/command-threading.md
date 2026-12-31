@@ -2,7 +2,7 @@
 
 ## Bot CRUD
 
-`create_bot`, `get_bot`, `list_bots`, `update_bot` and `delete_bot` are async. IPC and HTTP share these functions; each dispatches SQLite work through `tokio::task::spawn_blocking`, never the desktop main thread.
+`bot_contract`, `create_bot`, `get_bot`, `list_bots`, `update_bot` and `delete_bot` are async. IPC and HTTP share these functions; each dispatches SQLite work through `tokio::task::spawn_blocking`, never the desktop main thread. New-bot default working-folder creation runs in that same blocking operation; the record commits only after its folder is created.
 
 ## Session Chat Send now
 
@@ -467,6 +467,12 @@ Plugin `plugin_file_size` and `plugin_read_file_range` are async IPC/HTTP comman
 ## Provider quota commands
 
 `get_provider_quotas`, `get_session_quota_binding`, and `refresh_provider_quota` are async Tauri commands. The first two read registry state; refresh awaits the registry's single-flight read and policy. The matching HTTP routes use the same operations.
+
+The local status-line relay returns the user's command after settings resolution,
+without awaiting quota processing. One background worker per credential runs the
+existing identity-aware quota path and coalesces updates received during a slow
+read. macOS `security` reads use the existing bounded-process helper with a
+60-second deadline that kills and reaps the direct child.
 
 ### Contextual Progress replies
 

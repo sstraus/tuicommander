@@ -9,8 +9,15 @@ use super::*;
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub(crate) async fn create_pty(
-    _app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    config: PtyConfig,
+) -> Result<String, String> {
+    create_desktop_pty(state.inner(), config).await
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) async fn create_desktop_pty(
+    state: &Arc<AppState>,
     config: PtyConfig,
 ) -> Result<String, String> {
     let session_id = Uuid::new_v4().to_string();
@@ -27,13 +34,19 @@ pub(crate) async fn create_pty(
     let rows = config.rows.max(24);
     let cols = config.cols.max(80);
 
+    let parent = restored_pty_parent(
+        state,
+        config.tuic_session.as_deref().filter(|_| config.restored),
+        None,
+    );
+    let spawn_parent = parent.clone();
     let spawn_config = config.clone();
     let spawn_shell = shell.clone();
     let data_dir = state.data_dir.clone();
-    let state_for_env = state.inner().clone();
+    let state_for_env = state.clone();
     let session_id_for_env = session_id.clone();
     // Undo the identity bind below if the spawn fails before the session is stored.
-    let binding = PtyBindingGuard::new(&state, &session_id);
+    let binding = PtyBindingGuard::new(state, &session_id);
     let (pair, child) = spawn_pty_pair_with_retry_async(
         PtySize {
             rows,
@@ -71,6 +84,7 @@ pub(crate) async fn create_pty(
                 cmd.env(key, value);
             }
 
+            apply_pty_parent_env(&mut cmd, spawn_parent.as_deref());
             cmd
         },
     )
@@ -89,54 +103,6 @@ pub(crate) async fn create_pty(
         .try_clone_reader()
         .map_err(|e| format!("Failed to get PTY reader: {e}"))?;
 
-    // Store session (master handle kept for resize support)
-    let paused = Arc::new(AtomicBool::new(false));
-    state.session_maps.sessions.insert(
-        session_id.clone(),
-        Mutex::new(PtySession {
-            launch_receipt: None,
-            writer: Arc::new(Mutex::new(writer)),
-            master: pair.master,
-            _child: child,
-            paused: paused.clone(),
-            worktree: None,
-            initial_cwd: config.cwd.clone(),
-            cwd: config.cwd,
-            display_name: None,
-            display_name_is_custom: false,
-            display_name_from_spawn: false,
-            is_remote: false,
-            shell: shell.clone(),
-        }),
-    );
-    binding.disarm();
-    state.assign_term_alias(&session_id, config.alias.as_deref());
-    state.metrics.total_spawned.fetch_add(1, Ordering::Relaxed);
-    state
-        .metrics
-        .active_sessions
-        .fetch_add(1, Ordering::Relaxed);
-
-    // Create ring buffer and VT log buffer for this session
-    state.session_maps.output_buffers.insert(
-        session_id.clone(),
-        Mutex::new(OutputRingBuffer::new(OUTPUT_RING_BUFFER_CAPACITY)),
-    );
-    let vt_log = state.new_vt_log_buffer(rows, cols, VT_LOG_BUFFER_CAPACITY);
-    state
-        .grid
-        .vt_log_buffers
-        .insert(session_id.clone(), Mutex::new(vt_log));
-    let grid_watch_tx = crate::grid_watch::new_grid_watch();
-    state.grid.watch.insert(session_id.clone(), grid_watch_tx);
-    state
-        .session_maps
-        .last_output_ms
-        .insert(session_id.clone(), std::sync::atomic::AtomicU64::new(0));
-    state
-        .session_maps
-        .terminal_rows
-        .insert(session_id.clone(), std::sync::atomic::AtomicU16::new(rows));
     let mut ss = crate::state::SessionState {
         spawn_root_role: crate::state::SpawnRootRole::Shell,
         ..Default::default()
@@ -152,12 +118,49 @@ pub(crate) async fn create_pty(
         .session_maps
         .session_states
         .insert(session_id.clone(), ss);
+    if let Some(parent) = parent.as_ref() {
+        state
+            .session_maps
+            .session_parent
+            .insert(session_id.clone(), parent.clone());
+    }
+    state
+        .session_maps
+        .terminal_rows
+        .insert(session_id.clone(), std::sync::atomic::AtomicU16::new(rows));
+    let paused = Arc::new(AtomicBool::new(false));
+    // The desktop window knows its own tab; the bus tells the other clients.
+    crate::launch_service::session::register_pty_session(
+        state,
+        &session_id,
+        PtySession {
+            launch_receipt: None,
+            writer: Arc::new(Mutex::new(writer)),
+            master: pair.master,
+            _child: child,
+            paused: paused.clone(),
+            worktree: None,
+            initial_cwd: config.cwd.clone(),
+            cwd: config.cwd,
+            display_name: None,
+            display_name_is_custom: false,
+            display_name_from_spawn: false,
+            is_remote: false,
+            shell: shell.clone(),
+        },
+        rows,
+        cols,
+        None,
+        config.alias.as_deref(),
+        parent,
+    );
+    binding.disarm();
 
     spawn_reader_thread(
         reader,
         paused,
         session_id.clone(),
-        state.inner().clone(),
+        state.clone(),
         tuic_session,
     );
 
@@ -173,8 +176,6 @@ pub(crate) async fn create_pty_with_worktree(
     pty_config: PtyConfig,
     worktree_config: WorktreeConfig,
 ) -> Result<WorktreeResult, String> {
-    let pty_rows = pty_config.rows.max(24);
-    let _pty_cols = pty_config.cols.max(80);
     // Create the worktree first
     let worktrees_dir = crate::worktree::resolve_worktree_dir_for_repo(
         std::path::Path::new(&worktree_config.base_repo),
@@ -269,54 +270,6 @@ pub(crate) async fn create_pty_with_worktree(
     let branch = worktree.branch.clone();
     let worktree_cwd = Some(worktree.path.to_string_lossy().to_string());
 
-    // Store session with worktree info (master handle kept for resize support)
-    let paused = Arc::new(AtomicBool::new(false));
-    state.session_maps.sessions.insert(
-        session_id.clone(),
-        Mutex::new(PtySession {
-            launch_receipt: None,
-            writer: Arc::new(Mutex::new(writer)),
-            master,
-            _child: child,
-            paused: paused.clone(),
-            worktree: Some(worktree),
-            initial_cwd: worktree_cwd.clone(),
-            cwd: worktree_cwd,
-            display_name: None,
-            display_name_is_custom: false,
-            display_name_from_spawn: false,
-            is_remote: false,
-            shell,
-        }),
-    );
-    binding.disarm();
-    state.assign_term_alias(&session_id, pty_config.alias.as_deref());
-    state.metrics.total_spawned.fetch_add(1, Ordering::Relaxed);
-    state
-        .metrics
-        .active_sessions
-        .fetch_add(1, Ordering::Relaxed);
-
-    // Create ring buffer, VT log buffer, and diff renderer for this session
-    state.session_maps.output_buffers.insert(
-        session_id.clone(),
-        Mutex::new(OutputRingBuffer::new(OUTPUT_RING_BUFFER_CAPACITY)),
-    );
-    let vt_log = state.new_vt_log_buffer(rows, cols, VT_LOG_BUFFER_CAPACITY);
-    state
-        .grid
-        .vt_log_buffers
-        .insert(session_id.clone(), Mutex::new(vt_log));
-    let grid_watch_tx = crate::grid_watch::new_grid_watch();
-    state.grid.watch.insert(session_id.clone(), grid_watch_tx);
-    state
-        .session_maps
-        .last_output_ms
-        .insert(session_id.clone(), std::sync::atomic::AtomicU64::new(0));
-    state.session_maps.terminal_rows.insert(
-        session_id.clone(),
-        std::sync::atomic::AtomicU16::new(pty_rows),
-    );
     let mut ss = crate::state::SessionState {
         spawn_root_role: crate::state::SpawnRootRole::Shell,
         ..Default::default()
@@ -332,6 +285,36 @@ pub(crate) async fn create_pty_with_worktree(
         .session_maps
         .session_states
         .insert(session_id.clone(), ss);
+    state
+        .session_maps
+        .terminal_rows
+        .insert(session_id.clone(), std::sync::atomic::AtomicU16::new(rows));
+    let paused = Arc::new(AtomicBool::new(false));
+    crate::launch_service::session::register_pty_session(
+        &state,
+        &session_id,
+        PtySession {
+            launch_receipt: None,
+            writer: Arc::new(Mutex::new(writer)),
+            master,
+            _child: child,
+            paused: paused.clone(),
+            worktree: Some(worktree),
+            initial_cwd: worktree_cwd.clone(),
+            cwd: worktree_cwd,
+            display_name: None,
+            display_name_is_custom: false,
+            display_name_from_spawn: false,
+            is_remote: false,
+            shell,
+        },
+        rows,
+        cols,
+        None,
+        pty_config.alias.as_deref(),
+        None,
+    );
+    binding.disarm();
 
     spawn_reader_thread(
         reader,
@@ -379,8 +362,15 @@ pub(crate) async fn write_pty(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     data: String,
+    expected_choice_signature: Option<String>,
 ) -> Result<(), String> {
-    write_pty_parts_off_thread(Arc::clone(&state), session_id, vec![data]).await
+    write_pty_parts_off_thread(
+        Arc::clone(&state),
+        session_id,
+        vec![data],
+        expected_choice_signature,
+    )
+    .await
 }
 
 /// Write multiple input requests atomically while preserving their bookkeeping
@@ -392,8 +382,15 @@ pub(crate) async fn write_pty_parts(
     state: State<'_, Arc<AppState>>,
     session_id: String,
     parts: Vec<String>,
+    expected_choice_signature: Option<String>,
 ) -> Result<(), String> {
-    write_pty_parts_off_thread(Arc::clone(&state), session_id, parts).await
+    write_pty_parts_off_thread(
+        Arc::clone(&state),
+        session_id,
+        parts,
+        expected_choice_signature,
+    )
+    .await
 }
 
 /// Return the current content of the input line buffer for a PTY session.
@@ -678,15 +675,18 @@ pub(crate) fn set_session_name(
     session_id: String,
     name: Option<String>,
     is_custom: Option<bool>,
+    from_spawn: Option<bool>,
+    is_echo: Option<bool>,
 ) -> Result<(), String> {
-    let entry = state
-        .session_maps
-        .sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("Session not found: {session_id}"))?;
-    entry
-        .lock()
-        .set_display_name(name, is_custom.unwrap_or(true));
+    if !state.sync_session_name(
+        &session_id,
+        name,
+        is_custom.unwrap_or(true),
+        from_spawn.unwrap_or(false),
+        is_echo.unwrap_or(false),
+    ) {
+        return Err(format!("Session not found: {session_id}"));
+    }
     Ok(())
 }
 
@@ -716,7 +716,13 @@ pub(crate) fn enqueue_agent_command(
         );
     }
     if let Some(draft) = expected_draft {
-        return enqueue_owned_draft(&state, &session_id, &text, &draft);
+        return enqueue_owned_draft(
+            &state,
+            &session_id,
+            &text,
+            &draft,
+            idempotency_key.as_deref(),
+        );
     }
     let session_id = crate::session_wake::ensure_live(&state, &session_id)?;
     enqueue_user_command(&state, &session_id, &text, idempotency_key.as_deref())

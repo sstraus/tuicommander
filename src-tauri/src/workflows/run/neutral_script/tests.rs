@@ -51,6 +51,48 @@ fn structured_process_preserves_json_artifacts_identity_and_separate_stderr() {
     assert!(observation.effect.stopped);
 }
 
+// Catches (story 3866): a stopped mutation whose own explanation is dropped, at once
+// or by the next reconciliation, so the operator does not learn what to check, or
+// a secret that a tool printed and the script did not declare.
+#[test]
+fn a_stopped_mutation_keeps_its_explanation_through_reconciliation() {
+    let script = "import sys\nsys.stderr.write('sk-'+'a'*24+' check alpha.txt\\n')\nsys.exit(3)\n";
+    let (dir, _owner, mut effect, adapter) = prepared(script, &policy(true));
+    effect.observation = Some(adapter.invoke(&effect, dir.path()).effect);
+    let said = "script stopped without successful result (exit 3): [REDACTED] check alpha.txt";
+    let uncertain = |effect: &NeutralEffect| match &effect.observation.as_ref().unwrap().outcome {
+        EffectOutcome::Uncertain { diagnostic } => diagnostic.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(uncertain(&effect), said);
+
+    effect.observation = Some(adapter.reconcile(&effect));
+    let first = uncertain(&effect);
+    assert!(
+        first.starts_with("script output/effect unavailable;")
+            && first.ends_with(&format!("\n{said}")),
+        "{first}"
+    );
+
+    effect.observation = Some(adapter.cancel(&effect));
+    assert_eq!(uncertain(&effect), first);
+}
+
+// Catches (story 3866): a phone push too large to send, one that loses the file
+// names at the end, or a cut in a text that is not the output of a script.
+#[test]
+fn only_the_output_of_a_script_is_cut_in_a_short_explanation() {
+    let stopped = "reconcile first\nscript stopped without successful result (exit 1)";
+    let long = format!("{stopped}: {}alpha.txt", "─".repeat(2_000));
+    let expected = format!("{stopped}: …{}alpha.txt", "─".repeat(291));
+    assert_eq!(short_explanation(&long), expected);
+
+    let other = "─".repeat(2_000);
+    for whole in [stopped, "reply lost", &other] {
+        assert_eq!(short_explanation(whole), whole);
+    }
+}
+
 // Catches: exit zero replacing required protocol validation; foreign attempt or
 // undeclared outcome advancing the workflow, or diagnostics becoming output.
 #[test]

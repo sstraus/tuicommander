@@ -180,6 +180,44 @@ pub(crate) fn registered_workspace_for_path_in(
         .max_by_key(|worktree| worktree.components().count())
 }
 
+/// The folder of a session, under the name its project is registered with.
+///
+/// Every client finds the project of a session by comparing the text of the two
+/// paths, so a folder reached through a symbolic link would belong to no project.
+/// The registered name is kept even when it is a link itself. A folder outside
+/// every project, or one that this machine cannot resolve, stays as given.
+pub(crate) fn registered_folder_name(folder: &str) -> String {
+    registered_folder_name_in(folder, &crate::config::local_project_folders())
+}
+
+fn registered_folder_name_in(folder: &str, registered: &[String]) -> String {
+    let given = Path::new(folder);
+    if !given.is_absolute() || registered.iter().any(|name| given.starts_with(name)) {
+        return folder.to_string();
+    }
+    let Ok(real) = tuic_ipc::paths::canonical_path(given) else {
+        return folder.to_string();
+    };
+    registered
+        .iter()
+        .filter_map(|name| {
+            let root = tuic_ipc::paths::canonical_path(name).ok()?;
+            let inside = real.strip_prefix(&root).ok()?.to_path_buf();
+            Some((root.components().count(), name, inside))
+        })
+        .max_by_key(|(depth, ..)| *depth)
+        .map_or_else(
+            || folder.to_string(),
+            |(_, name, inside)| {
+                if inside.as_os_str().is_empty() {
+                    name.clone()
+                } else {
+                    Path::new(name).join(inside).to_string_lossy().into_owned()
+                }
+            },
+        )
+}
+
 fn canonical_existing_dir(path: &Path) -> Result<PathBuf, String> {
     let canonical = tuic_ipc::paths::canonicalize_verbatim(path).map_err(|error| {
         format!(
@@ -222,7 +260,7 @@ mod tests {
                 }
             }
         });
-        let canonical = tuic_ipc::paths::canonical_path(worktree.path()).unwrap();
+        let canonical = tuic_ipc::paths::canonicalize_verbatim(worktree.path()).unwrap();
         assert_eq!(
             registered_workspace_for_path_in(&worktree.path().join("src"), &doc),
             Some(canonical.clone())
@@ -240,6 +278,54 @@ mod tests {
             registered_workspace_for_path_in(Path::new("/tmp"), &json!({})),
             None
         );
+    }
+
+    // Contract inputs: a link to a project, a folder below that link, a link to a
+    // worktree inside the project, a project registered through a link, and a
+    // folder that is in no project, is missing, or only shares a prefix.
+    // Catches: an agent started through a symbolic link shown under no project and
+    // lost at restart; a fix that resolves the folder but not a registered link.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_gets_the_registered_name_of_its_project() {
+        let root = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let root = tuic_ipc::paths::canonical_path(root.path()).unwrap();
+        let at = |path: &str| root.join(path).to_string_lossy().into_owned();
+        for dir in [
+            "real/src",
+            "real/trees/one/src",
+            "real-other",
+            "store/app/src",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (target, link) in [
+            ("real", "link"),
+            ("real/trees/one", "link-one"),
+            ("real-other", "link-other"),
+            ("store/app", "app"),
+        ] {
+            std::os::unix::fs::symlink(root.join(target), root.join(link)).unwrap();
+        }
+        let registered = [at("real"), at("real/trees/one"), at("app")];
+
+        for (given, expected) in [
+            ("link", "real"),
+            ("link/src", "real/src"),
+            ("link-one/src", "real/trees/one/src"),
+            ("app/src", "app/src"),
+            ("store/app", "app"),
+            ("store/app/src", "app/src"),
+            ("real/src", "real/src"),
+            ("link-other", "link-other"),
+            ("missing", "missing"),
+        ] {
+            assert_eq!(
+                registered_folder_name_in(&at(given), &registered),
+                at(expected),
+                "{given}"
+            );
+        }
     }
 
     /// Catches: a remote connection's workspace (a path on another host) claiming a
@@ -267,7 +353,7 @@ mod tests {
         let main = root.path().join("ego");
         assert_eq!(
             resolve_owning_project_in(main.to_str().unwrap(), &document).unwrap(),
-            main.canonical_path().unwrap()
+            main.canonicalize_verbatim().unwrap()
         );
     }
 
@@ -278,7 +364,7 @@ mod tests {
         let linked = root.path().join("ego__wt/feat-history-anchors");
         assert_eq!(
             resolve_owning_project_in(linked.to_str().unwrap(), &document).unwrap(),
-            root.path().join("ego").canonical_path().unwrap()
+            root.path().join("ego").canonicalize_verbatim().unwrap()
         );
     }
 
@@ -289,7 +375,7 @@ mod tests {
         let sibling = root.path().join("ego__wt/fix-public-candidate-737");
         assert_eq!(
             resolve_owning_project_in(sibling.to_str().unwrap(), &document).unwrap(),
-            root.path().join("ego").canonical_path().unwrap()
+            root.path().join("ego").canonicalize_verbatim().unwrap()
         );
     }
 
@@ -361,7 +447,7 @@ mod tests {
         });
         assert_eq!(
             resolve_owning_project_in(submodule.to_str().unwrap(), &document).unwrap(),
-            submodule.canonical_path().unwrap(),
+            submodule.canonicalize_verbatim().unwrap(),
             "an absorbed submodule gitdir is not its journal's owning checkout"
         );
     }
@@ -403,7 +489,7 @@ mod tests {
 
         // Ownership canonicalizes, so the owner is the resolved path — on macOS
         // `/var/…` is a symlink to `/private/var/…`.
-        let canonical_root = root.path().canonical_path().unwrap();
+        let canonical_root = root.path().canonicalize_verbatim().unwrap();
         let owner = resolve_owning_project_in(&leaf.path().to_string_lossy(), &doc).unwrap();
         assert_eq!(owner, canonical_root);
     }
@@ -426,7 +512,7 @@ mod tests {
 
         assert_eq!(
             resolve_owning_project_in(&root.path().to_string_lossy(), &doc).unwrap(),
-            root.path().canonical_path().unwrap()
+            root.path().canonicalize_verbatim().unwrap()
         );
     }
 
@@ -461,7 +547,7 @@ mod tests {
         });
 
         let owner = resolve_owning_project_in(&workspace.path().to_string_lossy(), &doc).unwrap();
-        assert_eq!(owner, root.path().canonical_path().unwrap());
+        assert_eq!(owner, root.path().canonicalize_verbatim().unwrap());
 
         let store = ProgressStore::open().unwrap();
         let recorded = store
@@ -491,7 +577,7 @@ mod tests {
         assert_eq!(
             resolve_owning_project_in(&project.path().to_string_lossy(), &serde_json::json!({}))
                 .unwrap(),
-            project.path().canonical_path().unwrap()
+            project.path().canonicalize_verbatim().unwrap()
         );
     }
 
@@ -534,7 +620,7 @@ mod tests {
         });
         assert_eq!(
             resolve_owning_project_in(&workspace.path().to_string_lossy(), &doc).unwrap(),
-            workspace.path().canonical_path().unwrap()
+            workspace.path().canonicalize_verbatim().unwrap()
         );
     }
 
@@ -552,7 +638,7 @@ mod tests {
         std::fs::write(&registry, json!({ "repos": {} }).to_string()).unwrap();
         assert_eq!(
             resolve_owning_project(Some(&workspace_path)).unwrap(),
-            workspace.path().canonical_path().unwrap()
+            workspace.path().canonicalize_verbatim().unwrap()
         );
 
         let doc = json!({
@@ -567,7 +653,7 @@ mod tests {
         std::fs::write(&registry, doc.to_string()).unwrap();
         assert_eq!(
             resolve_owning_project(Some(&workspace_path)).unwrap(),
-            root.path().canonical_path().unwrap()
+            root.path().canonicalize_verbatim().unwrap()
         );
     }
 }

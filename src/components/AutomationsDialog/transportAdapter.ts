@@ -2,7 +2,6 @@ import { invoke } from "../../invoke";
 import { rpc } from "../../transport";
 import type {
 	AutomationAction,
-	AutomationActivityAlert,
 	AutomationAdapter,
 	AutomationDefinition,
 	AutomationListItem,
@@ -24,7 +23,6 @@ export function createAutomationAdapter(connectionId?: string): AutomationAdapte
 	}
 	return {
 		targets: () => call<AutomationTargetChoice[]>({ action: "targets" }),
-		activityAlerts: () => call<AutomationActivityAlert[]>({ action: "activity_alerts" }),
 		profiles: () => call<string[]>({ action: "profiles" }),
 		templates: () => call<AutomationTemplate[]>({ action: "templates" }),
 		template: (template_id, repository, run_config, timezone) =>

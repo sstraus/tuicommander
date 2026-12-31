@@ -57,6 +57,7 @@ fn layouts() -> [(&'static str, &'static str, bool); 3] {
 // rely on silently starts (or stops) fitting.
 #[test]
 fn both_macos_layouts_have_their_pinned_socket_outcome() {
+    tuic_test_support::probe_stall_phase("socket layouts: enter assertions");
     for (name, host, fixed_fit) in layouts() {
         let host = Path::new(host);
         assert!(
@@ -75,12 +76,14 @@ fn both_macos_layouts_have_their_pinned_socket_outcome() {
             host.as_os_str().len()
         );
     }
+    tuic_test_support::probe_stall_phase("socket layouts: assertions complete");
 }
 
 // Catches: the list of fixed-name sockets being emptied, which would make the
 // gate below vacuously green.
 #[test]
 fn the_fixed_name_socket_list_is_not_empty() {
+    tuic_test_support::probe_stall_phase("fixed socket names: enter assertions");
     // black_box: a const slice makes `is_empty()` a compile-time constant, which clippy's
     // `const_is_empty` rejects; the point of this test is exactly that nobody emptied the list.
     let sockets = std::hint::black_box(FIXED_NAME_SOCKETS);
@@ -88,6 +91,7 @@ fn the_fixed_name_socket_list_is_not_empty() {
     for (what, relative) in sockets {
         assert!(!what.is_empty() && !relative.is_empty() && !relative.starts_with('/'));
     }
+    tuic_test_support::probe_stall_phase("fixed socket names: assertions complete");
 }
 
 // Catches: a machine whose temp dir is too long for the socket tests, which

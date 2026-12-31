@@ -7,6 +7,7 @@ import { getRemoteBaseUrl, getRepoConnection } from "../transportRuntime";
 import type { BranchPrStatus, CheckDetail, CheckSummary, GitHubIssue, GitHubStatus } from "../types";
 import { type RemoteEventPayload, remoteEventOrigin } from "../utils/remoteEventOrigin";
 import { appLogger } from "./appLogger";
+import { pruneMergedPrGrace } from "./mergedPrActivity";
 import { isNotificationType, prNotificationsStore } from "./prNotifications";
 import { repositoriesStore } from "./repositories";
 import { settingsStore } from "./settings";
@@ -76,6 +77,7 @@ function createGitHubStore() {
 				issues: [],
 				issuesLastPolled: 0,
 			});
+			pruneMergedPrGrace(repoPath, prStatuses);
 			return;
 		}
 
@@ -108,6 +110,7 @@ function createGitHubStore() {
 				);
 			}
 		}
+		pruneMergedPrGrace(repoPath, prStatuses);
 	}
 
 	/** Get check summary for a specific branch */

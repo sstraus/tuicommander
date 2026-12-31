@@ -11,34 +11,38 @@ const MAX_REPORT: usize = 4096;
 /// The OSC 7770 `state=` payload of a root report, or `None` when the report
 /// must not change the session: a child record (`id`), an unknown or missing
 /// state, or a report over the size limit. A root `clear` removes every record,
-/// so nothing is working: it is idle (grok quits mid-turn with only `clear`). `msg`, `title`, `kind`,
+/// so nothing is working: it is idle (grok quits mid-turn with only `clear`). `title`, `kind`,
 /// `progress` and `app` are not used, so they are not validated.
 pub(crate) fn root_state(report: &str) -> Option<&'static str> {
     if report.len() > MAX_REPORT {
         return None;
     }
-    let (mut state, mut id) = (None, None);
-    for pair in report.split(':') {
-        // A malformed pair is skipped; a repeated key: the last one wins.
-        match pair
-            .split_once('=')
-            .map(|(key, value)| (key.trim(), value.trim()))
-        {
-            Some(("state", value)) => state = Some(value),
-            Some(("id", value)) => id = Some(value),
-            _ => {}
-        }
-    }
-    if id.is_some_and(|id| !id.is_empty()) {
+    if field(report, "id").is_some_and(|id| !id.is_empty()) {
         return None;
     }
-    match state? {
+    match field(report, "state")? {
         "working" => Some("busy"),
         "blocked" => Some("awaiting"),
         "idle" | "done" | "clear" => Some("idle"),
         "error" => Some("error"),
         _ => None,
     }
+}
+
+/// The base64 `msg` of a report that [`root_state`] reads as `error`: the text the
+/// program shows for its failed turn. Empty when the report names none.
+pub(crate) fn error_message(report: &str) -> &str {
+    field(report, "msg").unwrap_or_default()
+}
+
+/// A malformed pair is skipped; a repeated key: the last one wins.
+fn field<'a>(report: &'a str, key: &str) -> Option<&'a str> {
+    report
+        .split(':')
+        .rev()
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| name.trim() == key)
+        .map(|(_, value)| value.trim())
 }
 
 #[cfg(test)]

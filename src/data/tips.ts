@@ -9,6 +9,12 @@ import { isMacOS } from "../platform";
 const mod = isMacOS() ? "Cmd" : "Ctrl";
 
 export const CONTEXTUAL_TIPS = {
+	chatAdapters: {
+		feature: "ACP v2 adapters",
+		description:
+			"Use AI Chat's new-conversation options to select a detected Codex or Claude ACP adapter. Sign in with an existing account outside TUIC; missing prices stay unknown.",
+		shortcut: null,
+	},
 	chatReasoning: {
 		feature: "Live turn reasoning",
 		description:
@@ -42,6 +48,24 @@ export const CONTEXTUAL_TIPS = {
 } satisfies Record<string, Tip>;
 
 export const TIPS: Tip[] = [
+	{
+		feature: "Quota Consumption Pace",
+		description:
+			"Quota bars compare consumption with elapsed time. The vertical tick marks ideal remaining quota; a fill ending before it means you are consuming too fast. Hover the percentage for the forecast.",
+		shortcut: null,
+	},
+	{
+		feature: "Delegation question trail",
+		description:
+			"Open a hand receipt to review each attempt's questions and answers. Its pending-count button jumps to the first unanswered question; older unresolved hands remain in the bot workspace.",
+		shortcut: null,
+	},
+	{
+		feature: "Account quota scope",
+		description:
+			"Open the status-bar quota popover for accounts used since launch. Choose All configured to inspect alternatives, and Check now for one policy-limited reading without polling unused accounts.",
+		shortcut: null,
+	},
 	{
 		feature: "Custom mods",
 		description:
@@ -345,7 +369,7 @@ export const TIPS: Tip[] = [
 	{
 		feature: "AI Chat table actions",
 		description:
-			"Use Markdown to inspect a table's exact source, Copy as Markdown to copy it, or Open as document to read it outside the conversation.",
+			"Point at a table: use Markdown to inspect a table's exact source, Copy as Markdown to copy it, or Open as document to read it outside the conversation.",
 		shortcut: null,
 	},
 	{
@@ -631,9 +655,9 @@ export const TIPS: Tip[] = [
 		shortcut: null,
 	},
 	{
-		feature: "Activity Dashboard",
-		description: "See all agent sessions, CPU usage, and errors in one panel.",
-		shortcut: `${mod}+K`,
+		feature: "Agents tab",
+		description: "See every bot, agent and terminal in one tree, with each worker under its coordinator.",
+		shortcut: `${mod}+Shift+A`,
 	},
 	{
 		feature: "Terminal Context",
@@ -763,6 +787,12 @@ export const TIPS: Tip[] = [
 		feature: "Kitty Keyboard Protocol",
 		description:
 			"Always on: agents that request it, such as Claude Code, get full Shift+Enter, Ctrl+Backspace, and other modifier combos. There is nothing to enable.",
+		shortcut: null,
+	},
+	{
+		feature: "Markdown Light Background",
+		description:
+			"Use Light in a Markdown tab header for a white document background. Your choice applies to new tabs too.",
 		shortcut: null,
 	},
 	{

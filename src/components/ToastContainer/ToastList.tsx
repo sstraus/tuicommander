@@ -1,9 +1,12 @@
 import { type Component, For, onCleanup, Show } from "solid-js";
+import { t } from "../../i18n";
 import { type Toast, toastsStore } from "../../stores/toasts";
-import { onClickKeyDown } from "../../utils/a11y";
+import { cx } from "../../utils/cx";
 import { ProgressReply } from "../ProgressDialog/ProgressReply";
 // Mobile shares this list; the UI barrel eagerly loads desktop renderers and stores.
 import { Button } from "../ui/Button";
+// A CSS `composes` would copy this whole sheet into the phone bundle a second time.
+import controls from "../ui/FormControls.module.css";
 import styles from "./ToastContainer.module.css";
 
 /** "Go to repo": `onClick` returns false when it could not navigate, and the toast stays. */
@@ -52,6 +55,13 @@ export const ToastList: Component<ToastListProps> = (props) => {
 		];
 	}
 
+	/** Only for keys on the card itself: a key on a button inside it belongs to that button. */
+	function dismissByKey(event: KeyboardEvent, toast: Toast): void {
+		if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+		event.preventDefault();
+		props.onDismiss(toast);
+	}
+
 	return (
 		<Show when={toastsStore.toasts.length > 0}>
 			<div
@@ -66,7 +76,7 @@ export const ToastList: Component<ToastListProps> = (props) => {
 							role="button"
 							tabIndex={0}
 							onClick={() => props.onDismiss(toast)}
-							onKeyDown={onClickKeyDown(() => props.onDismiss(toast))}
+							onKeyDown={(event) => dismissByKey(event, toast)}
 						>
 							<span class={styles.level} data-level={toast.level} />
 							<span class={styles.body}>
@@ -78,6 +88,22 @@ export const ToastList: Component<ToastListProps> = (props) => {
 									</span>
 								</span>
 								{toast.message && <span class={styles.message}>{toast.message}</span>}
+							</span>
+							<span class={cx(styles.close, controls.toolbar)}>
+								<Button
+									variant="ghost"
+									shape="icon"
+									aria-label={t("toast.close", "Close notice")}
+									title={t("toast.close", "Close notice")}
+									onClick={(event) => {
+										event.stopPropagation();
+										props.onDismiss(toast);
+									}}
+								>
+									<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+										<path d="m4 3 4 4 4-4 1 1-4 4 4 4-1 1-4-4-4 4-1-1 4-4-4-4 1-1Z" />
+									</svg>
+								</Button>
 							</span>
 							<span class={styles.actions}>
 								<ProgressToastReply toast={toast} part="controls" />

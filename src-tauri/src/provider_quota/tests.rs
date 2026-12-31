@@ -28,6 +28,12 @@ struct FakeOwner {
     answers: parking_lot::Mutex<VecDeque<Result<(), QuotaError>>>,
     observed: parking_lot::Mutex<Option<QuotaSnapshot>>,
     fingerprint: parking_lot::Mutex<Option<String>>,
+    /// Signed-in account; `None` falls back to the credential fingerprint.
+    identity: parking_lot::Mutex<Option<String>>,
+    /// Account named by active readings.
+    account: Option<String>,
+    /// Credential and identity fingerprints the owner switches to during a read.
+    relogin_during_read: parking_lot::Mutex<Option<(String, String)>>,
     delay: Duration,
 }
 
@@ -39,6 +45,9 @@ impl FakeOwner {
             answers: Default::default(),
             observed: Default::default(),
             fingerprint: parking_lot::Mutex::new(Some("login-1".into())),
+            identity: Default::default(),
+            account: None,
+            relogin_during_read: Default::default(),
             delay: Duration::ZERO,
         }
     }
@@ -70,13 +79,27 @@ impl QuotaOwner for FakeOwner {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
+            if let Some((credential, identity)) = self.relogin_during_read.lock().take() {
+                *self.fingerprint.lock() = Some(credential);
+                *self.identity.lock() = Some(identity);
+            }
             let answer = self.answers.lock().pop_front().unwrap_or(Ok(()));
-            answer.map(|()| snapshot(self.clock.now_ms(), 40.0, QuotaSource::Active))
+            answer.map(|()| QuotaSnapshot {
+                account: self.account.clone(),
+                ..snapshot(self.clock.now_ms(), 40.0, QuotaSource::Active)
+            })
         })
     }
 
     fn credential_fingerprint(&self, _key: &SubscriptionKey) -> Option<Fingerprint> {
         self.fingerprint.lock().clone()
+    }
+
+    fn identity_fingerprint(&self, key: &SubscriptionKey) -> Option<Fingerprint> {
+        self.identity
+            .lock()
+            .clone()
+            .or_else(|| self.credential_fingerprint(key))
     }
 }
 
@@ -615,20 +638,417 @@ async fn registry_and_codex_consumers_share_details() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-// Catches: the inventory omits accounts without a PTY, or polls a bound host key twice.
+// N2 backend/store inventory contract: scope, identity and diagnostics are observable wire data.
 #[tokio::test]
-async fn overview_tick_includes_unbound_host_accounts() {
-    let (_, owner, registry) = setup(|_| {});
+async fn account_inventory_preserves_identity_scope_and_diagnostics() {
+    let (clock, _, registry) = setup(|_| {});
     let active = key("/active");
     let inactive = key("/inactive");
     registry.bind("active-pty", active.clone());
-    registry.tick(&[active, inactive.clone()]).await;
-    assert_eq!(owner.reads(), 2);
-    let view = registry
-        .all()
-        .into_iter()
-        .find(|view| view.key == inactive)
-        .unwrap();
-    assert_eq!(view.session_ids, Vec::<String>::new());
-    assert!(view.snapshot.is_some());
+    registry.tick(&[active.clone(), inactive.clone()]).await;
+    registry.unbind("active-pty");
+    assert_eq!(
+        registry
+            .all()
+            .iter()
+            .map(|view| (
+                view.key.credential.clone(),
+                view.used_this_launch,
+                view.last_attempt_ms,
+                view.snapshot.is_some(),
+                view.session_ids.clone(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("/active".into(), true, Some(T0), true, vec![]),
+            ("/inactive".into(), false, None, false, vec![]),
+        ]
+    );
+    let mut changes = registry.subscribe();
+    clock.advance(CADENCE_MS);
+    registry.publish_time_changes();
+    let aged = changes.try_recv().unwrap();
+    assert_eq!((aged.key, aged.state), (active.clone(), QuotaState::Stale));
+    assert_eq!(registry.get(&active).last_attempt_ms, Some(T0));
+
+    let codex = SubscriptionKey::new("codex-cli", "openai-codex", "/codex");
+    let mut ego = SubscriptionKey::new("ego", "openai", "/ego");
+    ego.connection = Some("account-a".into());
+    let mut reading = snapshot(T0, 40.0, QuotaSource::Active);
+    reading.account = Some("verified-account".into());
+    reading.credits = Some("4478.4219930000".into());
+    registry.observe(&codex, reading.clone());
+    registry.observe(&ego, reading.clone());
+    registry.bind("codex-pty", codex.clone());
+    let merged = registry.account(&ego).unwrap();
+    assert_eq!(
+        (
+            merged.aliases.len(),
+            merged.view.used_this_launch,
+            merged.view.session_ids,
+            merged.view.snapshot.unwrap().credits
+        ),
+        (
+            2,
+            true,
+            vec!["codex-pty".to_owned()],
+            Some("4478.4219930000".into())
+        )
+    );
+    let other = SubscriptionKey::new("codex-cli", "openai-codex", "/different");
+    reading.account = Some("different-account".into());
+    registry.observe(&other, reading.clone());
+    assert_eq!(registry.account(&other).unwrap().aliases.len(), 1);
+
+    // T7: retry times are relative to the current clock, so no row filters to None.
+    let now = clock.now_ms();
+    for (error, code, message, retry) in [
+        (
+            QuotaError::Auth("HTTP 401".into()),
+            "auth_invalid",
+            "HTTP 401",
+            None,
+        ),
+        (
+            QuotaError::CredentialExpired,
+            "credential_expired",
+            "Saved access has expired; waiting for the owning agent to renew it",
+            None,
+        ),
+        (
+            QuotaError::SourceUnavailable {
+                reason: "unsupported_api_key".into(),
+                message: "API key has no subscription quota".into(),
+            },
+            "unsupported_api_key",
+            "API key has no subscription quota",
+            Some(now + CADENCE_MS),
+        ),
+        (
+            QuotaError::Unavailable("No quota source".into()),
+            "no_quota_source",
+            "No quota source",
+            Some(now + CADENCE_MS),
+        ),
+        (
+            QuotaError::Network("offline".into()),
+            "network",
+            "offline",
+            Some(now + 60_000),
+        ),
+        (
+            QuotaError::RateLimited {
+                retry_after_secs: Some(3600),
+            },
+            "rate_limited",
+            "Provider rate limit; waiting for retry time",
+            Some(now + 3_600_000),
+        ),
+        (
+            QuotaError::Contract("changed schema".into()),
+            "contract_error",
+            "changed schema",
+            Some(now + CADENCE_MS),
+        ),
+    ] {
+        registry.mutate(&codex, |entry| {
+            *entry = policy::Entry {
+                snapshot: Some(snapshot(T0, 50.0, QuotaSource::Active)),
+                ..Default::default()
+            };
+            policy::apply(entry, Err(error), now, CADENCE_MS, None);
+            true
+        });
+        let output = registry.get(&codex);
+        assert_eq!(
+            (
+                output.reason_code.as_deref(),
+                output.message.as_deref(),
+                output.last_attempt_ms,
+                output.retry_at_ms
+            ),
+            (Some(code), Some(message), Some(now), retry)
+        );
+    }
+}
+
+fn passive_account(registry: &QuotaRegistry, key: &SubscriptionKey) -> Option<String> {
+    let view = registry.account(key).unwrap().view;
+    assert_eq!(view.state, QuotaState::Fresh, "{view:?}");
+    view.snapshot.unwrap().account
+}
+
+// Catches F2 and the structural T7 sub-test: a token refresh wiped the proven
+// account, and an account switch kept attributing passive readings to the old one.
+#[tokio::test]
+async fn passive_readings_keep_identity_across_token_refresh_not_account_switch() {
+    let (clock, owner, registry) = setup(|o| {
+        o.account = Some("account-a".into());
+        *o.identity.get_mut() = Some("identity-a".into());
+    });
+    let k = key("/codex");
+    registry.ensure(&k).await;
+
+    *owner.fingerprint.lock() = Some("login-2".into());
+    clock.advance(CADENCE_MS);
+    *owner.observed.lock() = Some(snapshot(clock.now_ms(), 41.0, QuotaSource::Passive));
+    registry.ensure(&k).await;
+    let after_refresh = passive_account(&registry, &k);
+
+    *owner.identity.lock() = Some("identity-b".into());
+    clock.advance(CADENCE_MS);
+    *owner.observed.lock() = Some(snapshot(clock.now_ms(), 42.0, QuotaSource::Passive));
+    registry.ensure(&k).await;
+    let after_switch = passive_account(&registry, &k);
+
+    assert_eq!(
+        (after_refresh, after_switch, owner.reads()),
+        (Some("account-a".into()), None, 1)
+    );
+}
+
+// Catches F1: a re-login during an active read turned a good reading into
+// `no_quota_source` with a cadence backoff that also blocked refresh.
+#[tokio::test]
+async fn relogin_during_read_keeps_reading_without_backoff_or_identity() {
+    let (clock, owner, registry) = setup(|o| {
+        o.account = Some("account-a".into());
+        *o.identity.get_mut() = Some("identity-a".into());
+        *o.relogin_during_read.get_mut() = Some(("login-2".into(), "identity-b".into()));
+    });
+    let k = key("/codex");
+    let view = registry.ensure(&k).await;
+    clock.advance(CADENCE_MS);
+    *owner.observed.lock() = Some(snapshot(clock.now_ms(), 41.0, QuotaSource::Passive));
+    registry.ensure(&k).await;
+    assert_eq!(
+        (
+            view.state,
+            view.reason_code,
+            view.retry_at_ms,
+            view.snapshot.and_then(|s| s.account),
+            passive_account(&registry, &k),
+        ),
+        (
+            QuotaState::Fresh,
+            None,
+            None,
+            Some("account-a".into()),
+            None
+        )
+    );
+}
+
+/// Catches: passive recovery erasing a cooldown diagnostic or showing an outage
+/// over a reading newer than the failed request, including after that reading ages.
+#[tokio::test]
+async fn backoff_diagnostics_survive_passive_recovery() {
+    let (clock, owner, registry) = setup(|_| {});
+    let k = key("backoff-diagnostic");
+    owner.answer(Err(QuotaError::RateLimited {
+        retry_after_secs: Some(3600),
+    }));
+    let retry = T0 + 3_600_000;
+    for (observed, expected) in [
+        (None, QuotaState::Backoff { until_ms: retry }),
+        (Some(T0), QuotaState::Backoff { until_ms: retry }),
+        (Some(T0 + 1), QuotaState::Stale),
+        (Some(T0 + 600_000), QuotaState::Fresh),
+    ] {
+        if let Some(observed) = observed {
+            registry.observe(&k, snapshot(observed, 12.0, QuotaSource::Passive));
+        } else {
+            registry.ensure(&k).await;
+            clock.advance(600_000);
+        }
+        let view = registry.ensure(&k).await;
+        assert_eq!(
+            (
+                view.state,
+                view.reason_code.as_deref(),
+                view.message.as_deref(),
+                view.retry_at_ms
+            ),
+            (
+                expected,
+                Some("rate_limited"),
+                Some("Provider rate limit; waiting for retry time"),
+                Some(retry)
+            )
+        );
+    }
+    assert_eq!(registry.get(&k).last_attempt_ms, Some(T0));
+    clock.advance(3_000_000);
+    let recovered = registry.ensure(&k).await;
+    assert_eq!(
+        (
+            recovered.state,
+            recovered.reason_code,
+            recovered.message,
+            recovered.retry_at_ms
+        ),
+        (QuotaState::Fresh, None, None, None)
+    );
+
+    for error in [
+        QuotaError::CredentialExpired,
+        QuotaError::Auth("HTTP 401".into()),
+    ] {
+        let (_, owner, registry) = setup(|_| {});
+        let failed = key("expired-backoff-recovery");
+        owner.answer(Err(QuotaError::RateLimited {
+            retry_after_secs: Some(3600),
+        }));
+        registry.ensure(&failed).await;
+        // Consume the expired cooldown with a different active failure.
+        owner.clock.advance(3_600_000);
+        owner.answer(Err(error));
+        let failure = registry.ensure(&failed).await;
+        assert_eq!(failure.retry_at_ms, None);
+        registry.observe(
+            &failed,
+            snapshot(owner.clock.now_ms() + 1, 21.0, QuotaSource::Passive),
+        );
+        let recovered = registry.get(&failed);
+        assert_eq!(
+            (
+                recovered.state,
+                recovered.reason_code,
+                recovered.message,
+                recovered.retry_at_ms,
+            ),
+            (QuotaState::Fresh, None, None, None)
+        );
+    }
+
+    let inventory = key("inventory-recovery");
+    owner.answer(Err(QuotaError::RateLimited {
+        retry_after_secs: Some(3600),
+    }));
+    registry.ensure(&inventory).await;
+    let inventory_retry = clock.now_ms() + 3_600_000;
+    registry.account_metadata(&inventory, Some(1), None, false);
+    assert_eq!(
+        registry.get(&inventory).reason_code.as_deref(),
+        Some("credential_missing")
+    );
+    registry.account_metadata(&inventory, Some(1), None, true);
+    let recovered = registry.ensure(&inventory).await;
+    assert_eq!(
+        (
+            recovered.state,
+            recovered.reason_code.as_deref(),
+            recovered.message.as_deref(),
+            recovered.retry_at_ms,
+        ),
+        (
+            QuotaState::Backoff {
+                until_ms: inventory_retry
+            },
+            Some("provider_cooldown"),
+            Some("Provider cooldown; waiting for retry time"),
+            Some(inventory_retry),
+        )
+    );
+    clock.advance(3_600_000);
+    registry.account_metadata(&inventory, Some(1), None, false);
+    registry.account_metadata(&inventory, Some(1), None, true);
+    let recovered = registry.get(&inventory);
+    assert_eq!(
+        (
+            recovered.reason_code,
+            recovered.message,
+            recovered.retry_at_ms
+        ),
+        (None, None, None)
+    );
+
+    let restored = key("restored-diagnostic");
+    registry.restore_backoff(&restored, clock.now_ms() + 3_600_000);
+    registry.observe(
+        &restored,
+        snapshot(clock.now_ms(), 20.0, QuotaSource::Passive),
+    );
+    clock.advance(CADENCE_MS);
+    let view = registry.get(&restored);
+    assert_eq!(
+        (
+            view.state,
+            view.reason_code.as_deref(),
+            view.message.as_deref()
+        ),
+        (
+            QuotaState::Stale,
+            Some("restored_backoff"),
+            Some("Saved provider cooldown; waiting for retry time")
+        )
+    );
+}
+
+/// Catches: forced checks silently returning an inventory error without an attempt.
+#[tokio::test]
+async fn forced_inventory_refresh_attempts_read_or_explains_unavailable() {
+    for (reason, error, expected_reason, expected_message, attempted) in [
+        ("credential_expired", None, None, None, true),
+        (
+            "credential_expired",
+            Some(QuotaError::CredentialExpired),
+            Some("credential_expired"),
+            Some("Saved access has expired; waiting for the owning agent to renew it"),
+            true,
+        ),
+        (
+            "api_key",
+            None,
+            Some("api_key"),
+            Some("This account uses an API key; subscription quota is not available"),
+            false,
+        ),
+        (
+            "no_quota_source",
+            None,
+            Some("no_quota_source"),
+            Some("This account has no supported quota source"),
+            false,
+        ),
+        (
+            "credential_missing",
+            None,
+            Some("credential_missing"),
+            Some("No saved credential is present for this configured account"),
+            false,
+        ),
+    ] {
+        let (clock, owner, registry) = setup(|_| {});
+        let k = key("inventory-check");
+        registry.account_metadata(&k, Some(1), Some(reason), true);
+        if let Some(error) = error {
+            owner.answer(Err(error));
+        }
+        // Scheduled reads must not turn inventory discovery into background polling.
+        assert_eq!(registry.ensure(&k).await.last_attempt_ms, None);
+        let checked = registry.refresh(&k).await.unwrap();
+        assert_eq!(
+            (
+                checked.last_attempt_ms,
+                checked.reason_code.as_deref(),
+                checked.message.as_deref(),
+                checked.snapshot.as_ref().map(|s| s.windows[0].used_percent),
+            ),
+            (
+                attempted.then_some(T0),
+                expected_reason,
+                expected_message,
+                expected_reason.is_none().then_some(40.0),
+            )
+        );
+        if expected_reason.is_none() {
+            clock.advance(CADENCE_MS);
+            let scheduled = registry.ensure(&k).await;
+            assert_eq!(
+                (scheduled.state, scheduled.last_attempt_ms),
+                (QuotaState::Fresh, Some(T0 + CADENCE_MS))
+            );
+        }
+    }
 }

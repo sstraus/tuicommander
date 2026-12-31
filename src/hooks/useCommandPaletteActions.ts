@@ -1,11 +1,13 @@
-import { type Accessor, createEffect, createMemo, onCleanup } from "solid-js";
+import { type Accessor, createEffect, createMemo, createResource, onCleanup } from "solid-js";
 import { type ActionEntry, getActionEntries } from "../actions/actionRegistry";
 import { t } from "../i18n";
+import { invoke } from "../invoke";
 import { appLogger } from "../stores/appLogger";
 import { commandPaletteStore } from "../stores/commandPalette";
 import { contextMenuActionsStore } from "../stores/contextMenuActionsStore";
 import { designModeBrowsers, designModeStore } from "../stores/designMode";
 import { handTo } from "../stores/handTo";
+import { mdTabsStore } from "../stores/mdTabs";
 import { pluginStore } from "../stores/pluginStore";
 import { promptLibraryStore, type SavedPrompt } from "../stores/promptLibrary";
 import { repositoriesStore } from "../stores/repositories";
@@ -29,6 +31,10 @@ interface CommandPaletteActionOptions {
 
 /** Builds the command palette's static registry plus reactive repository, plugin, terminal, and prompt actions. */
 export function useCommandPaletteActions(options: CommandPaletteActionOptions): Accessor<ActionEntry[]> {
+	const [bots] = createResource(
+		() => commandPaletteStore.state.isOpen,
+		() => invoke<{ id: string; name: string }[]>("list_bots"),
+	);
 	onCleanup(designModeStore.subscribe());
 	createEffect(() => {
 		const path = repositoriesStore.state.activeRepoPath;
@@ -36,6 +42,15 @@ export function useCommandPaletteActions(options: CommandPaletteActionOptions): 
 	});
 	return createMemo(() => {
 		const entries = getActionEntries(options.shortcutHandlers);
+		for (const bot of bots() ?? [])
+			entries.push({
+				id: `open-bot:${bot.id}`,
+				label: bot.name,
+				category: "Bots",
+				keywords: "bot",
+				keybinding: "",
+				execute: () => mdTabsStore.addBot(bot.id, bot.name),
+			});
 		if (isTauri()) {
 			entries.push({
 				id: "remove-merged-worktrees",
@@ -55,7 +70,7 @@ export function useCommandPaletteActions(options: CommandPaletteActionOptions): 
 				entries.push({
 					id: `hand-to:${target.id}`,
 					label: `Hand ${branch} to ${target.label}`,
-					category: "Bots",
+					category: target.kind === "bot" ? "Bots" : "Agents",
 					keybinding: "",
 					execute: () => void handTo.hand({ path: workspace?.worktreePath ?? path, branch }, target.id),
 				});

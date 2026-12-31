@@ -614,6 +614,14 @@ async fn remote_repo_get(
     Ok(body)
 }
 
+/// Only publish the parsed GitHub slug, never an origin URL with credentials.
+fn tag_github_repository(entry: &mut serde_json::Value, origin: Option<&str>) {
+    let origin = origin.and_then(|url| url.split(['?', '#']).next());
+    if let Some((owner, name)) = origin.and_then(crate::github::parse_remote_url) {
+        entry["github_repository"] = serde_json::json!(format!("{owner}/{name}"));
+    }
+}
+
 /// A repository registered under a remote connection lives on that host. Local
 /// git cannot see its path, so the owning daemon answers for its row.
 async fn remote_repo_row(
@@ -622,9 +630,10 @@ async fn remote_repo_row(
     path: &str,
     mut entry: serde_json::Value,
 ) -> serde_json::Value {
-    let (info, worktrees) = tokio::join!(
+    let (info, worktrees, origin) = tokio::join!(
         remote_repo_get(state, connection_id, "/repo/info", path),
         remote_repo_get(state, connection_id, "/worktrees/paths", path),
+        remote_repo_get(state, connection_id, "/repo/remote-url", path),
     );
     match info {
         Ok(info) => {
@@ -640,6 +649,9 @@ async fn remote_repo_row(
             entry["remote_error"] = serde_json::json!(error);
             return entry;
         }
+    }
+    if let Ok(origin) = origin {
+        tag_github_repository(&mut entry, origin["url"].as_str());
     }
     match worktrees {
         Ok(map) if map.as_object().is_some_and(|map| !map.is_empty()) => {
@@ -707,6 +719,8 @@ pub(super) async fn repo_list_rows(
         entry["branch"] = serde_json::json!(info.branch);
         entry["status"] = serde_json::json!(info.status);
         entry["is_git_repo"] = serde_json::json!(info.is_git_repo);
+        let origin = crate::git::read_remote_url(std::path::Path::new(path));
+        tag_github_repository(&mut entry, origin.as_deref());
         // Include ahead/behind for git repos with remotes
         if info.is_git_repo {
             let gh = crate::github::get_github_status_cached(state, path);
@@ -887,6 +901,32 @@ fn resolve_mcp_origin_agent_type(
         .and_then(|entry| entry.agent_type.clone())
 }
 
+/// Resolve native ACP authority first; a stale native channel never falls back to
+/// a peer's newer connection. Only a durable live bot may use stdio peer routing.
+fn resolve_scoped_acp_origin(
+    state: &Arc<AppState>,
+    mcp_session_id: Option<&str>,
+) -> Option<crate::acp::AcpMcpOrigin> {
+    let id = mcp_session_id?;
+    if let Some(origin) = state.mcp.acp_origins.get(id) {
+        let snapshot = state.acp.snapshot(origin.connection_id).ok()?;
+        return (snapshot.generation == origin.generation && snapshot.settlement.is_none())
+            .then(|| origin.value().clone());
+    }
+    let peer = resolve_mcp_origin_session(state, Some(id))?;
+    let bot = crate::bots::bot_for_peer(&peer).ok()??;
+    let snapshot = state.acp.peer_snapshot(&bot.id)?;
+    snapshot
+        .settlement
+        .is_none()
+        .then_some(crate::acp::AcpMcpOrigin {
+            peer_id: Some(bot.id),
+            connection_id: snapshot.connection_id,
+            generation: snapshot.generation,
+            bot_fork: state.mcp.bot_forks.contains(id),
+        })
+}
+
 /// Speak into the conversation this caller is the target of.
 ///
 /// The binding is the whole security property, and it is checked in
@@ -908,13 +948,7 @@ pub(super) fn handle_voice(
     };
 
     let pty = resolve_mcp_origin_pty(state, mcp_session_id);
-    let origin = mcp_session_id.and_then(|id| {
-        state
-            .mcp
-            .acp_origins
-            .get(id)
-            .map(|entry| entry.value().clone())
-    });
+    let origin = resolve_scoped_acp_origin(state, mcp_session_id);
     if pty.is_none() && origin.is_none() {
         return serde_json::json!({"error":
             "This connection is not bound to a terminal or AI Chat, so there is no conversation to speak into"
@@ -992,6 +1026,8 @@ pub(super) fn handle_voice(
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum WorkflowToolAction {
     Neutral {
+        #[serde(default)]
+        path: Option<String>,
         input: Box<crate::workflows::neutral_api::model::NeutralAction>,
     },
 }
@@ -1015,6 +1051,19 @@ pub(super) fn story_action_schema() -> serde_json::Value {
         serde_json::to_value(generator.into_root_schema_for::<crate::stories::StoryAction>())
             .expect("story input schema");
     schema.as_object_mut().unwrap().remove("$schema");
+    let variants = if schema.get("oneOf").is_some() {
+        "oneOf"
+    } else {
+        "anyOf"
+    };
+    for variant in schema[variants]
+        .as_array_mut()
+        .expect("story action variants")
+    {
+        variant["properties"]["path"] = serde_json::json!({
+            "type":"string", "description":"Bot callers must select an absolute registered repository path. Other callers use their bound project."
+        });
+    }
     schema
 }
 
@@ -1040,7 +1089,7 @@ pub(super) fn handle_workflow(
         }
     };
     match action {
-        WorkflowToolAction::Neutral { input } => {
+        WorkflowToolAction::Neutral { input, path } => {
             if !caller.is_owner() {
                 return serde_json::json!({"error":"neutral workflow requires a local or authenticated caller"});
             }
@@ -1056,24 +1105,45 @@ pub(super) fn handle_workflow(
                     ))
                 })
                 .or_else(|| {
-                    let origin = state.mcp.acp_origins.get(mcp_session_id?)?;
-                    let snapshot = state.acp.snapshot(origin.connection_id).ok()?;
-                    if snapshot.generation != origin.generation || snapshot.settlement.is_some() {
-                        return None;
-                    }
+                    let origin = resolve_scoped_acp_origin(state, mcp_session_id)?;
                     let peer = origin.peer_id.as_deref()?;
                     Some((
                         state.acp.peer_root(peer)?.to_string_lossy().into_owned(),
                         peer.to_owned(),
                     ))
                 });
-            let Some((project, identity)) = bound else {
+            let Some((mut project, identity)) = bound else {
                 let error = "neutral workflow requires a bound live managed session with a project";
                 return if manual_review {
                     workflow_pr_review_unbound(error)
                 } else {
                     serde_json::json!({"error":error})
                 };
+            };
+            if let Some(path) = path {
+                use crate::workflows::neutral_api::model::NeutralAction;
+                if !matches!(
+                    input.as_ref(),
+                    NeutralAction::StartDelivery { .. }
+                        | NeutralAction::StartPrReview { .. }
+                        | NeutralAction::DeliveryRuns { .. }
+                        | NeutralAction::Inspect { .. }
+                        | NeutralAction::Cancel { .. }
+                        | NeutralAction::ResolveMutation { .. }
+                ) || !crate::bots::is_bot_peer(&identity).unwrap_or(false)
+                {
+                    return serde_json::json!({"error":"workflow path is only available to bots for start_delivery, start_pr_review, delivery_runs, inspect, cancel and resolve_mutation"});
+                }
+                let Some(selected) = crate::bots::registered_project(&path) else {
+                    return serde_json::json!({"error":"Bot workflow path must select a registered repository."});
+                };
+                project = selected.to_string_lossy().into_owned();
+            }
+            let inspection = match input.as_ref() {
+                crate::workflows::neutral_api::model::NeutralAction::Inspect { full, .. } => {
+                    Some(*full)
+                }
+                _ => None,
             };
             match crate::workflows::neutral_api::neutral_action(
                 state,
@@ -1082,7 +1152,12 @@ pub(super) fn handle_workflow(
                 Some(crate::workflows::NativeCaller::Agent(identity)),
             ) {
                 Ok(reply) => {
-                    crate::workflows::neutral_api::agent_view::compact(to_json_or_error(reply))
+                    let reply = to_json_or_error(reply);
+                    if inspection == Some(true) {
+                        reply
+                    } else {
+                        crate::workflows::neutral_api::agent_view::compact(reply)
+                    }
                 }
                 Err(error)
                     if manual_review
@@ -1103,15 +1178,36 @@ pub(super) fn handle_story(
     mcp_session_id: Option<&str>,
 ) -> serde_json::Value {
     let pty = resolve_mcp_origin_pty(state, mcp_session_id);
-    let acp_peer = mcp_session_id.and_then(|id| {
-        let origin = state.mcp.acp_origins.get(id)?;
-        let snapshot = state.acp.snapshot(origin.connection_id).ok()?;
-        (snapshot.generation == origin.generation && snapshot.settlement.is_none())
-            .then(|| origin.peer_id.clone())
-            .flatten()
-    });
+    let acp_peer =
+        resolve_scoped_acp_origin(state, mcp_session_id).and_then(|origin| origin.peer_id);
     if pty.is_none() && acp_peer.is_none() {
         return serde_json::json!({"error": "story requires a bound live managed session"});
+    }
+    let mut args = args.clone();
+    let mut selected_project = None;
+    if let Some(peer) = &acp_peer {
+        let is_bot = match crate::bots::is_bot_peer(peer) {
+            Ok(value) => value,
+            Err(error) => return serde_json::json!({"error":error}),
+        };
+        if is_bot {
+            let repositories = crate::bots::registered_repositories();
+            let Some(path) = args.get("path").and_then(serde_json::Value::as_str) else {
+                return serde_json::json!({
+                    "error":"Bot story calls require an explicit path. Choose a registered repository.",
+                    "repositories":repositories
+                });
+            };
+            selected_project = crate::bots::registered_project(path);
+            if selected_project.is_none() {
+                return serde_json::json!({
+                    "error":"Bot story path must select a registered repository.", "repositories":repositories
+                });
+            }
+            args.as_object_mut()
+                .expect("story request object")
+                .remove("path");
+        }
     }
     let action: crate::stories::StoryAction = match serde_json::from_value(args.clone()) {
         Ok(value) => value,
@@ -1128,10 +1224,12 @@ pub(super) fn handle_story(
             Some(&pty),
         ))
     } else {
+        let peer = acp_peer.unwrap();
+        let Some(project) = selected_project.or_else(|| state.acp.peer_root(&peer)) else {
+            return serde_json::json!({"error":"ACP peer is not live"});
+        };
         to_json_or_error(crate::stories::story_action_for_acp_peer(
-            state,
-            &acp_peer.unwrap(),
-            action,
+            state, &peer, &project, action,
         ))
     }
 }
@@ -1258,6 +1356,8 @@ fn report_progress_with_origin(
         pty_id,
         author,
     )?;
+    let question = submitted.question;
+    let plain = question.is_none();
     let blocked_question = (submitted.kind == crate::progress::ProgressKind::Blocked)
         .then(|| (submitted.pty_id.clone(), submitted.text.clone()));
     let receipt = emit_progress_entry_with_acp(state, submitted, acp_session_id);
@@ -1273,34 +1373,25 @@ fn report_progress_with_origin(
                 "prompt_text": text,
                 "confident": true,
                 "source": "progress-blocked",
+                "progress_id": receipt.id,
+                "question": question,
             })
             .into(),
         });
     }
-    if let (Some(session_id), Some((_, text))) = (acp_session_id, blocked_question.as_ref()) {
-        let push_ready = crate::state::AppState::mobile_push_ready(state);
-        let window_focused = state
-            .desktop_window_focused
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if push_ready
-            && crate::state::mobile_push_away(
-                window_focused,
-                if window_focused {
-                    crate::state::hid_idle_seconds()
-                } else {
-                    None
-                },
-            )
-        {
-            crate::state::AppState::send_mobile_push_url(
-                state,
-                format!(
-                    "/mobile?acpSessionId={}",
-                    url::form_urlencoded::byte_serialize(session_id.as_bytes()).collect::<String>()
-                ),
-                text,
-            );
-        }
+    if plain
+        && let (Some(session_id), Some((_, text))) = (acp_session_id, blocked_question.as_ref())
+        && crate::state::AppState::mobile_push_ready(state)
+        && crate::question_notices::away(state)
+    {
+        crate::state::AppState::send_mobile_push_url(
+            state,
+            format!(
+                "/mobile?acpSessionId={}",
+                url::form_urlencoded::byte_serialize(session_id.as_bytes()).collect::<String>()
+            ),
+            text,
+        );
     }
     Ok(receipt)
 }
@@ -1552,6 +1643,7 @@ fn handle_ui_toast(
             urgency,
             origin_repo_path,
             origin_session_id,
+            question_id: None,
         },
     );
     serde_json::json!({"ok": true})
@@ -1823,6 +1915,11 @@ pub(super) async fn handle_repo_with_caller(
             }).await
         }
         RepoAction::Status { path } => handle_repo_status(state, path.as_deref()),
+        RepoAction::GithubIssues { .. }
+        | RepoAction::PullRequests { .. }
+        | RepoAction::PullRequest { .. }
+        | RepoAction::PullRequestReviews { .. }
+        | RepoAction::Commit { .. } => super::mcp_repo_facts::handle(state, action).await,
         RepoAction::BranchIntegrations { .. }
         | RepoAction::BranchIntegration { .. }
         | RepoAction::SafeWorktrees { .. }

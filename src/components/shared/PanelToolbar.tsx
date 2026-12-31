@@ -18,6 +18,7 @@ export interface PanelToolbarMenuItem {
 	label: string;
 	onSelect: () => void;
 	disabled?: boolean;
+	tooltip?: string;
 	/** Draws a separator line before the item (the Dropdown renders a `divider` item as a bare line). */
 	divider?: boolean;
 }
@@ -69,9 +70,9 @@ export function PanelToolbar(props: {
 					ref={(menu) => {
 						if (trigger) registerOutsideDismissOwner(menu, trigger);
 					}}
-					items={props.menu.flatMap(({ id, label, disabled, divider }, index) => [
+					items={props.menu.flatMap(({ id, label, disabled, tooltip, divider }, index) => [
 						...(divider && index > 0 ? [{ id: `${id}-divider`, label: "", divider: true }] : []),
-						{ id, label, disabled },
+						{ id, label, disabled, tooltip },
 					])}
 					onSelect={(id) => {
 						setOpen(false);
@@ -84,7 +85,7 @@ export function PanelToolbar(props: {
 	);
 }
 
-const MoreIcon = () => (
+export const MoreIcon = () => (
 	<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
 		<path d="M8 9a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM1.5 9a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm13 0a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
 	</svg>
@@ -120,6 +121,12 @@ export const ToolbarIcons = {
 	comment: () => (
 		<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
 			<path d="M1 2.75C1 1.78 1.78 1 2.75 1h10.5c.97 0 1.75.78 1.75 1.75v7.5A1.75 1.75 0 0 1 13.25 12H9.06l-2.57 2.57A.75.75 0 0 1 5.25 14v-2h-2.5A1.75 1.75 0 0 1 1 10.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .14.11.25.25.25h3.25a.75.75 0 0 1 .75.75v1.19l1.72-1.72a.75.75 0 0 1 .53-.22h4.25a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z" />
+		</svg>
+	),
+	/** The bell of the main toolbar. */
+	follow: () => (
+		<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+			<path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z" />
 		</svg>
 	),
 	person: () => (

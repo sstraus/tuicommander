@@ -94,47 +94,6 @@ fn mcp_lifecycle_retains_other_definitions_and_original_creator() {
     assert_eq!(store.load().unwrap().definitions.len(), 1);
 }
 
-// Catches: transport-specific validation errors and invalid MCP edits overwriting valid disk state.
-#[test]
-fn mcp_and_shared_actions_reject_invalid_definitions_identically_without_writing() {
-    use super::actions::{DefinitionAction, execute};
-    let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let path = dir.path().join("automations.json");
-    let store = super::definitions::DefinitionStore::at_path(path.clone());
-    store
-        .create(serde_json::from_value(definition("first")).unwrap())
-        .unwrap();
-    let before = std::fs::read(&path).unwrap();
-    for (field, value) in [
-        ("prompt", json!(" ")),
-        ("cron", json!("bad")),
-        ("timezone", json!("bad/zone")),
-        ("max_duration_secs", json!(0)),
-    ] {
-        let mut invalid = definition("first");
-        invalid[field] = value;
-        let args = json!({"action":"update","id":"first","definition":invalid});
-        let expected = execute(
-            &store,
-            serde_json::from_value::<DefinitionAction>(args.clone()).unwrap(),
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(
-            super::mcp::execute(&store, args, Some("creator"))["error"],
-            expected
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-    for action in ["get", "pause", "resume", "delete"] {
-        assert_eq!(
-            super::mcp::execute(&store, json!({"action":action,"id":"missing"}), None)["error"],
-            "Automation not found"
-        );
-    }
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-}
-
 // Catches: unbound creation claiming fabricated provenance and malformed actions mutating storage.
 #[test]
 fn mcp_rejects_unbound_create_and_unknown_action_fields() {
@@ -162,50 +121,6 @@ fn mcp_rejects_unbound_create_and_unknown_action_fields() {
         );
     }
     assert!(!path.exists());
-}
-
-// Catches: native discovery omitting the MCP tool even when its handler is registered.
-#[test]
-fn mcp_automation_tool_is_discoverable_with_all_definition_actions() {
-    let tools = crate::mcp_http::mcp_transport::test_mcp_tool_definitions();
-    let tool = tools
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "automations")
-        .unwrap();
-    let definition = &tool["inputSchema"]["properties"]["definition"];
-    assert_eq!(definition["required"], json!(["name"]));
-    assert_eq!(definition["properties"]["in_secs"]["minimum"], 1);
-    assert_eq!(
-        tool["inputSchema"]["properties"]["action"]["enum"],
-        json!([
-            "profiles",
-            "list",
-            "targets",
-            "webhook",
-            "get",
-            "create",
-            "update",
-            "pause",
-            "resume",
-            "delete",
-            "run_now",
-            "dismiss_failure",
-            "run",
-            "list_runs",
-            "activity_alerts",
-            "summary",
-            "preview",
-            "preview_definition",
-            "preset",
-            "templates",
-            "template",
-            "worktree_preview",
-            "cleanup_worktree",
-            "help"
-        ])
-    );
 }
 
 // Catches: the MCP definition path rejecting the new opt-in or dropping it

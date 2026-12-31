@@ -61,6 +61,33 @@ export function terminalToolTitle(call: AcpToolCall, agent?: string): string {
 	return call.title;
 }
 
+/** The end that the backend puts on a string it cut. */
+const CUT_RE = /… \[truncated, (\d+) chars total\]$/;
+
+export interface ToolCommand {
+	text: string;
+	/** Set when the backend cut the command: the characters in `text` and in the whole command. */
+	cut?: { shown: number; total: number };
+}
+
+/** The command a tool call ran, with its line breaks: `command`, or the `argv` of ego. */
+export function toolCommand(call: AcpToolCall): ToolCommand | undefined {
+	if (!call.rawInput || typeof call.rawInput !== "object") return undefined;
+	const { command, argv } = call.rawInput as Record<string, unknown>;
+	let text = typeof command === "string" ? command : "";
+	if (!text && Array.isArray(argv)) {
+		const words = argv.filter((word): word is string => typeof word === "string");
+		// `sh -c script`: the script is the command.
+		text = words.length === 3 && /^-l?c$/.test(words[1]) ? words[2] : words.join(" ");
+	}
+	if (!text.trim()) return undefined;
+	const cut = CUT_RE.exec(text);
+	if (!cut) return { text };
+	const kept = text.slice(0, cut.index);
+	// The backend counts characters, not UTF-16 units.
+	return { text: kept, cut: { shown: [...kept].length, total: Number(cut[1]) } };
+}
+
 /** Require a CLI call followed by its output marker, not indentation or multiline prose alone. */
 function pasteStart(text: string): number {
 	const lines = text.split("\n");

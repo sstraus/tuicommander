@@ -536,7 +536,13 @@ There are no per-object GHA entries or retained Cargo target/registry archives
 in these flows. Node/Vulkan caches in these flows are also disabled. Linked
 executables are restored through pass evidence, not compiler caches.
 
-Only the default branch saves compiler seeds. A seed key contains OS, runner
+Only the default branch saves compiler seeds, and only a real compile produces
+one. Pass evidence skips the compile, so on the default branch the `rust`,
+`check-remote` and `rust-cross` jobs first probe their slot
+(`operation: probe`, a lookup-only restore) and force the job to run while the
+seed is missing (runs 50426273067 and 50606165249 reused candidate evidence on
+every native job and saved no macOS or Windows seed). A seed that does not fit
+the budget logs a `::warning::` instead of failing silently. A seed key contains OS, runner
 architecture, one fixed lane and the pinned Rust version, not a commit, branch,
 lockfile hash or run ID. Candidates and PRs only restore. The
 [GitHub cache reference](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)

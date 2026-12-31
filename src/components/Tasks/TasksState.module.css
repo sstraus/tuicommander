@@ -1,0 +1,15 @@
+.area { flex: 1; min-height: 0; overflow: auto; padding: 32px 16px; }
+.card { box-sizing: border-box; display: flex; flex-direction: column; align-items: flex-start; gap: 16px; width: min(460px, 100%); margin: 24px auto 0; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--bg-secondary); }
+.message { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.card h3 { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--fg-primary); font-size: var(--font-base); font-weight: 600; }
+.card p { margin: 0; color: var(--fg-secondary); overflow-wrap: anywhere; }
+.card .detail { font-family: var(--font-mono); font-size: var(--font-sm); }
+.icon, .spinner { flex: 0 0 auto; color: var(--accent); }
+.card[data-kind="error"] .icon { color: var(--warning); }
+.spinner { animation: tasks-spin 1s linear infinite; }
+.banner { flex: 0 0 auto; max-height: 40%; overflow: auto; }
+.banner .card { width: auto; margin: 8px 12px; padding: 12px; flex-direction: row; align-items: center; flex-wrap: wrap; border-color: var(--warning); border-radius: var(--radius-md); }
+.banner .message { flex: 1 1 200px; }
+@keyframes tasks-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+@container (max-width: 500px) { .area { padding: 16px 12px; } .card { margin-top: 8px; padding: 16px; } }

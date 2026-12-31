@@ -1,7 +1,7 @@
 //! Native-only account entry. Credentials go straight to the account owner service.
 #[cfg(any(feature = "desktop", test))]
 use super::Submission;
-use super::{Field, FieldKind, Form, Status, forms};
+use super::{Field, FieldKind, Form, Sink, Status, forms};
 use crate::{AppState, accounts};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ pub(crate) async fn request(state: &Arc<AppState>, mut request: Request) -> Resu
     if form.reason.len() > 4096 {
         return Err("Account entry metadata is too long".into());
     }
-    forms::ask_with_sink(state, form, Some(request)).await
+    forms::ask_with_sink(state, form, Some(Sink::Account(request))).await
 }
 
 #[cfg(feature = "desktop")]
@@ -88,6 +88,9 @@ pub(super) async fn submit_native(
             let nonce = Zeroizing::new(submission.nonce.clone());
             return store.submit(&nonce, submission);
         }
+        if !matches!(pending.sink, Some(Sink::Account(_))) {
+            return Err("This window does not take an account credential".into());
+        }
         match submission.status.as_str() {
             "declined" if submission.values.is_empty() && submission.template.is_none() => {}
             "stored"
@@ -107,7 +110,9 @@ pub(super) async fn submit_native(
             .ok_or("Unknown or expired secret form")?
     };
     let mut pending = pending;
-    let sink = pending.sink.take().ok_or("Missing account sink")?;
+    let Some(Sink::Account(request)) = pending.sink.take() else {
+        return Err("Missing account sink".into());
+    };
     let result = if submission.status == "declined" {
         Ok(())
     } else {
@@ -115,7 +120,7 @@ pub(super) async fn submit_native(
             .values
             .remove("TOKEN")
             .ok_or("Missing account credential")?;
-        match sink {
+        match request {
             Request::Add { account } => accounts::add_account(account, token).await.map(|_| ()),
             Request::Rotate { id } => {
                 let result = accounts::set_secret(id.clone(), token).await;

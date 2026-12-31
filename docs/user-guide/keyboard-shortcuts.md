@@ -63,12 +63,24 @@ Control key on every platform, including macOS.
 Enter that confirms an IME candidate does not send the draft. Mobile terminal
 keybar controls send native terminal keys; they do not use Compose shortcuts.
 
-## AI Chat Composer
+## Shared message composers
 
-Compose, AI Chat and the mobile terminal composer handle `Cmd+S` and `Ctrl+S`
-locally to park, restore or swap the prompt draft. Enter and Ctrl+Enter send;
-Shift+Enter inserts a newline. The same action is available from the composer button on a
-phone; it is not a configurable global shortcut.
+Compose, AI Chat, bot messages and the phone terminal use the same compose control.
+On desktop, Enter sends and Shift+Enter inserts a line. On the phone, Enter inserts
+a line at the cursor; tap Send to submit. Enter still selects an incomplete command
+from the built-in chat command menu. IME confirmation does not send. A failed delivery
+keeps the draft. Queue and attachment actions appear only when the destination
+supports them. See the [capability inventory](../frontend/prompt-input-keyboard-inventory.md)
+for each destination.
+
+These composers handle `Cmd+S` and `Ctrl+S`
+locally to park, restore or swap the prompt draft. On desktop, Enter and Ctrl+Enter
+send; Shift+Enter inserts a newline. Parking is also available from the action bar or
+the phone's composer menu; it is not a configurable global shortcut.
+
+Comments, reviews, replies and answers use a plain field. Use the button to send. These
+fields also have a send key: Enter in a Progress reply (Shift+Enter inserts a line), and
+`Cmd+Enter` / `Ctrl+Enter` in a Progress side question and in a comment on selected diff lines.
 
 Press `Escape` in the AI Chat composer or transcript to stop a running turn
 without clearing your draft. When Find is open, Escape closes Find first.
@@ -170,7 +182,7 @@ Note: File browser and Markdown panels are mutually exclusive — opening one cl
 |----------|--------|
 | `Cmd+P` | Command palette |
 | `Cmd+Shift+P` | Open Terminal Progress |
-| `Cmd+Shift+A` | Activity dashboard |
+| `Cmd+Shift+A` | Agents tab |
 
 ## Git
 
@@ -312,7 +324,7 @@ Hold `Cmd` alone (`Ctrl` on Windows/Linux) for 450 ms to show shortcut badges on
 | `find-in-terminal` | `Cmd+F` | Find in terminal |
 | `command-palette` | `Cmd+P` | Command palette |
 | `progress` | `Cmd+Shift+P` | Open Terminal Progress |
-| `activity-dashboard` | `Cmd+Shift+A` | Activity dashboard |
+| `activity-dashboard` | `Cmd+Shift+A` | Agents tab |
 | `toggle-error-log` | `Cmd+Shift+E` | Toggle error log |
 | `toggle-mcp-popup` | `Cmd+Shift+I` | MCP servers popup (per-repo) |
 | `switch-branch-1..9` | `Cmd+Ctrl+1..9` | Sidebar: Orchestrator (1), Architect (2), visible branches (3–9); Global Workspace: tab N |
@@ -336,7 +348,7 @@ Hold `Cmd` alone (`Ctrl` on Windows/Linux) for 450 ms to show shortcut badges on
 | `toggle-outline` | `Cmd+Alt+L` | Toggle outline panel |
 | `ask-side-question` | `Cmd+Alt+Q` | Open Progress on the active terminal with the side-question box focused |
 | `toggle-compose-panel` | `Cmd+I` | Toggle compose panel |
-| `detach-activity-dashboard` | — | Open Activity Dashboard in separate window |
+| `detach-activity-dashboard` | — | Open Agents in separate window |
 | `toggle-tunnels` | — | SSH Tunnels panel |
 | `process-manager` | — | Process Manager |
 | `open-generators` | — | Open generators |

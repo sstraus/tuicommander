@@ -1,4 +1,4 @@
-import { type Component, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { type Component, createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { appLogger } from "../../stores/appLogger";
 import { type CommandBlock, terminalsStore } from "../../stores/terminals";
 import { onClickKeyDown } from "../../utils/a11y";
@@ -33,11 +33,15 @@ interface TerminalOverviewEntry {
 	shellState: string | null;
 }
 
-export const CommandOverview: Component = () => {
+export const CommandOverview: Component<{ visible?: () => boolean }> = (props) => {
 	// Tick every 10s to refresh relative timestamps
 	const [now, setNow] = createSignal(Date.now());
-	const timer = setInterval(() => setNow(Date.now()), 10_000);
-	onCleanup(() => clearInterval(timer));
+	createEffect(() => {
+		if (props.visible?.() === false) return;
+		setNow(Date.now());
+		const timer = setInterval(() => setNow(Date.now()), 10_000);
+		onCleanup(() => clearInterval(timer));
+	});
 
 	const entries = createMemo<TerminalOverviewEntry[]>(() => {
 		const ids = terminalsStore.getIds();

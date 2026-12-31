@@ -5,6 +5,7 @@
 }
 
 .controls {
+  composes: toolbar from "../ui/FormControls.module.css";
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -21,6 +22,11 @@
 .search {
   flex: 1;
   min-width: 0;
+}
+
+.chevron {
+  display: inline-flex;
+  transform: rotate(90deg);
 }
 
 .dayHeader {

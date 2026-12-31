@@ -1,6 +1,6 @@
 //! Shared HTTP, IPC, MCP and CLI boundary; all state belongs to the addressed backend.
 use super::{
-    actions::{self, DefinitionAction},
+    actions,
     definitions::DefinitionStore,
     model::AutomationDefinition,
     run::SummaryWindow,
@@ -40,7 +40,7 @@ pub(crate) enum AutomationAction {
     },
     Update {
         id: Option<String>,
-        #[schemars(with = "Value")]
+        #[schemars(with = "Option<Value>")]
         definition: Option<AutomationDefinition>,
         enabled: Option<bool>,
     },
@@ -75,7 +75,6 @@ pub(crate) enum AutomationAction {
         /// Group identical failures before pagination; each representative includes failure_count
         group_failures: bool,
     },
-    ActivityAlerts {},
     Summary {
         window: SummaryWindow,
     },
@@ -194,7 +193,10 @@ async fn execute_action(
         .await
         .map_err(|error| format!("Automation cleanup task failed: {error}"))?;
     }
-    let dismissed = matches!(action, AutomationAction::DismissFailure { .. });
+    let attention_changed = matches!(
+        action,
+        AutomationAction::DismissFailure { .. } | AutomationAction::Delete { .. }
+    );
     let notify = state.clone();
     let reply = tokio::task::spawn_blocking(move || {
         let definitions = DefinitionStore::new();
@@ -237,7 +239,7 @@ async fn execute_action(
     .await
     .map_err(|error| format!("Automation task failed: {error}"))?;
     // Other open clients refresh Needs You only on a published change.
-    if dismissed && reply.is_ok() {
+    if attention_changed && reply.is_ok() {
         crate::boss_attention::changed(&notify);
     }
     reply
@@ -318,7 +320,7 @@ fn execute_stored_configured(
                 } else {
                     Vec::new()
                 };
-                let history = runs.history(Some(&definition.id), 1, 0)?;
+                let history = runs.history(Some(&definition.id), 7, 0)?;
                 let last = history.first().map(|run| {
                     let channels =
                         super::notifications::transition(run).map_or_else(Vec::new, |transition| {
@@ -339,6 +341,8 @@ fn execute_stored_configured(
                         "at_ms": run.created_ms,
                         "reason": run.reason,
                         "channels": channels,
+                        "cause_code": run.cause_code,
+                        "presentation": super::presentation::run(run, true),
                     })
                 });
                 items.push(json!({
@@ -347,9 +351,17 @@ fn execute_stored_configured(
                     "upcoming_run_ms": upcoming,
                     "last_status": history.first().map(|run| run.status),
                     "last_run": last,
+                    "health": super::presentation::health(definition.enabled, profile_error.is_some(), history.first().map(|run| run.status), !upcoming.is_empty()),
+                    "recent_statuses": history.iter().map(|run| run.status).collect::<Vec<_>>(),
                     "run_config_error": profile_error,
                 }));
             }
+            items.sort_by_key(|item| match item["health"].as_str() {
+                Some("attention") => 0,
+                Some("overdue") => 1,
+                Some("healthy") => 2,
+                _ => 3,
+            });
             Ok(Value::Array(items))
         }
         AutomationAction::Targets {} => value(super::targets::list()?),
@@ -395,14 +407,7 @@ fn execute_stored_configured(
             (Some(definition), None) => {
                 validate_profile(&definition)?;
                 let id = id.unwrap_or_else(|| definition.id.clone());
-                actions::execute(
-                    definitions,
-                    DefinitionAction::Update {
-                        id: id.clone(),
-                        definition,
-                    },
-                    None,
-                )?;
+                definitions.update(&id, definition)?;
                 value(definitions.get(&id)?)
             }
             (None, Some(enabled)) => {
@@ -416,20 +421,29 @@ fn execute_stored_configured(
             _ => Err("Automation update requires exactly one of definition or enabled".into()),
         },
         AutomationAction::Pause { id } => {
-            actions::execute(definitions, DefinitionAction::Pause { id }, None)
+            definitions.set_enabled(&id, false)?;
+            Ok(json!({"ok": true}))
         }
         AutomationAction::Resume { id } => {
             validate_profile(&definitions.get(&id)?)?;
-            actions::execute(definitions, DefinitionAction::Resume { id }, None)
+            definitions.set_enabled(&id, true)?;
+            Ok(json!({"ok": true}))
         }
         AutomationAction::Delete { id } => {
-            actions::execute(definitions, DefinitionAction::Delete { id }, None)
+            definitions.remove(&id)?;
+            Ok(json!({"ok": true}))
         }
         AutomationAction::DismissFailure { run_id } => {
             runs.dismiss_attention(&run_id, now.timestamp_millis())?;
             Ok(json!({"ok": true}))
         }
-        AutomationAction::Run { id } => value(runs.get(&id)?),
+        AutomationAction::Run { id } => {
+            let run = runs.get(&id)?;
+            let current = definitions.get(&run.definition.id).ok();
+            let mut result = value(&run)?;
+            result["presentation"] = value(super::presentation::run(&run, current.is_some()))?;
+            Ok(result)
+        }
         AutomationAction::ListRuns {
             id,
             limit,
@@ -442,14 +456,26 @@ fn execute_stored_configured(
                 value(runs.history(id.as_deref(), limit, offset)?)?
             };
             // Full output only through `run`; a page of six runs once weighed 1.1 MB.
+            let config = definitions.load()?;
             for run in listed.as_array_mut().into_iter().flatten() {
+                let status = serde_json::from_value(run["status"].clone())
+                    .map_err(|error| error.to_string())?;
+                let current = config.definitions.iter().find(|definition| {
+                    Some(definition.id.as_str()) == run["definition"]["id"].as_str()
+                });
+                run["presentation"] = value(super::presentation::for_status(
+                    status,
+                    run["session_id"].is_string() || run["task_id"].is_string(),
+                    current.is_some(),
+                    serde_json::from_value(run["cause_code"].clone())
+                        .map_err(|error| error.to_string())?,
+                ))?;
                 for stream in ["stdout", "stderr"] {
                     excerpt(&mut run[stream]);
                 }
             }
             Ok(listed)
         }
-        AutomationAction::ActivityAlerts {} => value(runs.activity_alerts(now.timestamp_millis())?),
         AutomationAction::Summary { window } => {
             value(runs.summary(window, now.timestamp_millis())?)
         }

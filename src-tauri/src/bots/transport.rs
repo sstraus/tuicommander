@@ -31,9 +31,52 @@ async fn create_action(
     state: &std::sync::Arc<crate::AppState>,
     input: BotInput,
 ) -> Result<Bot, BotError> {
-    let bot = blocking(move || create_at(&path(), input, now())).await?;
+    let owner = Arc::clone(state);
+    let bot = blocking(move || {
+        let bot = create_at(&path(), input.for_new_bot(), now())?;
+        runtime::report_setup(&owner, &path(), &bot);
+        Ok(bot)
+    })
+    .await?;
     crate::boss_attention::changed(state);
     Ok(bot)
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn bot_contract(
+    state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
+    request: contracts::editor::Request,
+) -> Result<serde_json::Value, BotError> {
+    contract_action(state.inner(), request).await
+}
+async fn contract_action(
+    state: &std::sync::Arc<crate::AppState>,
+    request: contracts::editor::Request,
+) -> Result<serde_json::Value, BotError> {
+    let saving = matches!(&request, contracts::editor::Request::Save { .. });
+    let owner = Arc::clone(state);
+    let (result, saved) = blocking(move || {
+        let result =
+            contracts::editor::action(&path(), &crate::config::config_dir(), request, now())?;
+        if !saving {
+            return Ok((result, None));
+        }
+        let bot: Bot = serde_json::from_value(result.clone()).map_err(store_error)?;
+        runtime::report_setup(&owner, &path(), &bot);
+        Ok((result, Some(bot.id)))
+    })
+    .await?;
+    if let Some(id) = saved {
+        crate::boss_attention::changed(state);
+        runtime::BotRuntime::follow_program(state, id);
+    }
+    Ok(result)
+}
+pub(crate) async fn http_contract(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<contracts::editor::Request>,
+) -> Response {
+    response(contract_action(&state, request).await)
 }
 /// A per-role notes folder under the TUIC config directory, so bots do not
 /// scatter ad-hoc folders in the home root. Only a suggestion for a new bot.
@@ -78,8 +121,15 @@ async fn update_action(
     id: String,
     input: BotInput,
 ) -> Result<Bot, BotError> {
-    let bot = blocking(move || update_at(&path(), &id, input, now())).await?;
+    let owner = Arc::clone(state);
+    let bot = blocking(move || {
+        let bot = update_at(&path(), &id, input, now())?;
+        runtime::report_setup(&owner, &path(), &bot);
+        Ok(bot)
+    })
+    .await?;
     crate::boss_attention::changed(state);
+    runtime::BotRuntime::follow_program(state, bot.id.clone());
     Ok(bot)
 }
 fn response<T: Serialize>(result: Result<T, BotError>) -> Response {
@@ -90,7 +140,9 @@ fn response<T: Serialize>(result: Result<T, BotError>) -> Response {
                 BotError::TypeExists { .. } => StatusCode::CONFLICT,
                 BotError::NotFound => StatusCode::NOT_FOUND,
                 BotError::InvalidInput { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-                BotError::Store { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+                BotError::Store { .. } | BotError::Program { .. } => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
             };
             (status, Json(error)).into_response()
         }
@@ -134,6 +186,8 @@ pub(crate) struct Pause {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Work {
     text: String,
+    steer_turn_id: Option<crate::acp::AcpTurnId>,
+    idempotency_key: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,9 +195,37 @@ pub(crate) struct ReadThrough {
     through: i64,
 }
 
-#[cfg_attr(feature = "desktop", tauri::command)]
-pub(crate) async fn bot_history(id: String) -> Result<history::History, BotError> {
-    blocking(move || history::history_at(&path(), &id)).await
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn bot_history(
+    state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
+    id: String,
+    from: Option<i64>,
+) -> Result<history::History, BotError> {
+    history_view(state.inner(), id, from).await
+}
+async fn history_view(
+    state: &Arc<AppState>,
+    id: String,
+    from: Option<i64>,
+) -> Result<history::History, BotError> {
+    let owner = Arc::clone(state);
+    blocking(move || history::view(&owner, &path(), &id, from)).await
+}
+/// Look for the program of the bot again, after the user installed it. It starts nothing.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn bot_check_setup(
+    state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
+    id: String,
+) -> Result<(), BotError> {
+    check_setup(state.inner(), id).await
+}
+async fn check_setup(state: &Arc<AppState>, id: String) -> Result<(), BotError> {
+    let owner = Arc::clone(state);
+    blocking(move || runtime::record_setup(&owner, &path(), &get_at(&path(), &id)?)).await?;
+    crate::boss_attention::changed(state);
+    Ok(())
 }
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub(crate) async fn bot_mark_read(id: String, through: i64) -> Result<(), BotError> {
@@ -155,7 +237,7 @@ pub(crate) async fn bot_session(
     state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
     id: String,
 ) -> Result<runtime::Live, BotError> {
-    runtime::BotRuntime::ensure(&state, id).await
+    runtime::BotRuntime::session(&state, id).await
 }
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -163,8 +245,10 @@ pub(crate) async fn bot_submit(
     state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
     id: String,
     text: String,
+    steer_turn_id: Option<crate::acp::AcpTurnId>,
+    idempotency_key: Option<String>,
 ) -> Result<crate::acp::AcpTurnId, BotError> {
-    runtime::BotRuntime::submit(&state, id, text).await
+    user_submit(&state, id, text, steer_turn_id, idempotency_key).await
 }
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -173,6 +257,31 @@ pub(crate) async fn bot_rotate(
     id: String,
 ) -> Result<runtime::Live, BotError> {
     runtime::BotRuntime::rotate(&state, id).await
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn bot_fork(
+    state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
+    id: String,
+) -> Result<fork::ForkView, BotError> {
+    runtime::BotRuntime::fork(&state, id).await
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn bot_fork_history(
+    state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
+    id: String,
+    from: usize,
+) -> Result<Option<fork::ForkView>, BotError> {
+    Ok(runtime::BotRuntime::fork_view(&state, &id, from))
+}
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub(crate) async fn bot_fork_close(
+    state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
+    id: String,
+) -> Result<(), BotError> {
+    runtime::BotRuntime::close_fork(&state, id).await
 }
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -201,8 +310,26 @@ pub(crate) async fn delete_bot(
     runtime::BotRuntime::delete(&state, id, confirmed).await
 }
 
-pub(crate) async fn http_history(Path(id): Path<String>) -> Response {
-    response(bot_history(id).await)
+#[derive(Deserialize)]
+pub(crate) struct HistoryQuery {
+    from: Option<i64>,
+}
+pub(crate) async fn http_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    response(history_view(&state, id, query.from).await)
+}
+pub(crate) async fn http_check_setup(
+    caller: CallerAuthority,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = owner(caller) {
+        return r;
+    }
+    response(check_setup(&state, id).await)
 }
 pub(crate) async fn http_mark_read(
     Path(id): Path<String>,
@@ -229,7 +356,7 @@ pub(crate) async fn http_session(
     if let Some(r) = owner(caller) {
         return r;
     }
-    response(runtime::BotRuntime::ensure(&state, id).await)
+    response(runtime::detached(async move { runtime::BotRuntime::session(&state, id).await }).await)
 }
 pub(crate) async fn http_submit(
     caller: CallerAuthority,
@@ -240,7 +367,76 @@ pub(crate) async fn http_submit(
     if let Some(r) = owner(caller) {
         return r;
     }
-    response(runtime::BotRuntime::submit(&state, id, body.text).await)
+    response(
+        runtime::detached(async move {
+            user_submit(
+                &state,
+                id,
+                body.text,
+                body.steer_turn_id,
+                body.idempotency_key,
+            )
+            .await
+        })
+        .await,
+    )
+}
+async fn user_submit(
+    state: &Arc<crate::AppState>,
+    id: String,
+    text: String,
+    steer_turn_id: Option<crate::acp::AcpTurnId>,
+    idempotency_key: Option<String>,
+) -> Result<crate::acp::AcpTurnId, BotError> {
+    // The key marks a message of the user, see `refused_messages`.
+    let idempotency_key = idempotency_key.or_else(|| Some(uuid::Uuid::new_v4().to_string()));
+    let (live, turn) =
+        runtime::BotRuntime::submit_request(state, id, text, steer_turn_id, idempotency_key)
+            .await?;
+    if let Some(peer) = state
+        .acp
+        .conversation_peer(live.connection_id, &live.session_id.into())
+    {
+        crate::progress::answer_from_user(state, &peer);
+    }
+    Ok(turn)
+}
+pub(crate) async fn http_fork(
+    caller: CallerAuthority,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = owner(caller) {
+        return r;
+    }
+    response(runtime::detached(async move { runtime::BotRuntime::fork(&state, id).await }).await)
+}
+#[derive(Deserialize)]
+pub(crate) struct ForkQuery {
+    from: usize,
+}
+pub(crate) async fn http_fork_history(
+    caller: CallerAuthority,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ForkQuery>,
+) -> Response {
+    if let Some(r) = owner(caller) {
+        return r;
+    }
+    response(Ok(runtime::BotRuntime::fork_view(&state, &id, query.from)))
+}
+pub(crate) async fn http_fork_close(
+    caller: CallerAuthority,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = owner(caller) {
+        return r;
+    }
+    response(
+        runtime::detached(async move { runtime::BotRuntime::close_fork(&state, id).await }).await,
+    )
 }
 pub(crate) async fn http_rotate(
     caller: CallerAuthority,
@@ -250,7 +446,7 @@ pub(crate) async fn http_rotate(
     if let Some(r) = owner(caller) {
         return r;
     }
-    response(runtime::BotRuntime::rotate(&state, id).await)
+    response(runtime::detached(async move { runtime::BotRuntime::rotate(&state, id).await }).await)
 }
 pub(crate) async fn http_pause(
     caller: CallerAuthority,
@@ -261,7 +457,10 @@ pub(crate) async fn http_pause(
     if let Some(r) = owner(caller) {
         return r;
     }
-    response(runtime::BotRuntime::pause(&state, id, body.paused).await)
+    response(
+        runtime::detached(async move { runtime::BotRuntime::pause(&state, id, body.paused).await })
+            .await,
+    )
 }
 pub(crate) async fn http_stop_children(
     caller: CallerAuthority,
@@ -278,7 +477,12 @@ pub(crate) async fn http_delete(
     Path(id): Path<String>,
     Json(body): Json<Confirm>,
 ) -> Response {
-    response(runtime::BotRuntime::delete(&state, id, body.confirmed).await)
+    response(
+        runtime::detached(
+            async move { runtime::BotRuntime::delete(&state, id, body.confirmed).await },
+        )
+        .await,
+    )
 }
 
 #[cfg(feature = "desktop")]
@@ -293,8 +497,16 @@ async fn request_action(
     state: &Arc<AppState>,
     input: work::Command,
 ) -> Result<work::Request, BotError> {
-    let request = blocking(move || work::execute_at(&path(), input)).await?;
-    crate::boss_attention::changed(state);
+    let changed = !matches!(&input, work::Command::Get { .. });
+    let owner = Arc::clone(state);
+    let request = blocking(move || {
+        let request = work::execute_at(&path(), input)?;
+        handoffs::project_receipt(&connect(&path())?, &owner, request)
+    })
+    .await?;
+    if changed {
+        crate::boss_attention::changed(state);
+    }
     Ok(request)
 }
 pub(crate) async fn http_request(
@@ -331,6 +543,26 @@ pub(crate) async fn http_question(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+pub(crate) async fn bot_model_settings(
+    state: tauri::State<'_, Arc<AppState>>,
+    input: model_settings::Command,
+) -> Result<model_settings::View, BotError> {
+    let state = state.inner().clone();
+    runtime::detached(async move { model_settings::execute(&state, input).await }).await
+}
+pub(crate) async fn http_model_settings(
+    caller: CallerAuthority,
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<model_settings::Command>,
+) -> Response {
+    if let Some(response) = owner(caller) {
+        return response;
+    }
+    response(runtime::detached(async move { model_settings::execute(&state, input).await }).await)
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
 pub(crate) async fn bot_workspace(
     state: tauri::State<'_, Arc<AppState>>,
     id: String,
@@ -352,38 +584,6 @@ pub(crate) async fn http_workspace(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub(crate) async fn bot_cutover(
-    state: tauri::State<'_, std::sync::Arc<crate::AppState>>,
-    id: String,
-    repositories: Vec<String>,
-) -> Result<Bot, BotError> {
-    cutover_action(state.inner().clone(), id, repositories).await
-}
-async fn cutover_action(
-    state: std::sync::Arc<crate::AppState>,
-    id: String,
-    repositories: Vec<String>,
-) -> Result<Bot, BotError> {
-    blocking(move || coordination::cutover(&state, &id, repositories)).await
-}
-#[derive(Deserialize)]
-pub(crate) struct CutoverInput {
-    repositories: Vec<String>,
-}
-pub(crate) async fn http_cutover(
-    caller: CallerAuthority,
-    State(state): State<std::sync::Arc<crate::AppState>>,
-    Path(id): Path<String>,
-    Json(input): Json<CutoverInput>,
-) -> Response {
-    if let Some(response) = owner(caller) {
-        return response;
-    }
-    response(cutover_action(state, id, input.repositories).await)
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
 pub(crate) async fn bot_hand(
     state: tauri::State<'_, Arc<AppState>>,
     input: handoffs::Command,
@@ -398,5 +598,5 @@ pub(crate) async fn http_hand(
     if let Some(response) = owner(caller) {
         return response;
     }
-    response(handoffs::execute(&state, input).await)
+    response(runtime::detached(async move { handoffs::execute(&state, input).await }).await)
 }

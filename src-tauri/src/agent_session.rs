@@ -14,8 +14,10 @@
 //! | goose  | SQLite `~/Library/Application Support/Block/goose/sessions/sessions.db` | name field (TUIC_SESSION) |
 //! | ego    | `$EGO_HOME/sessions/<UUID>/lease` (`{"pid","heartbeat"}`, exact pid binding), default `~/.ego/sessions` | UUID directory name |
 
+use crate::AppState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// Session discovery ignores session files/dirs older than this. Discovery
@@ -38,8 +40,34 @@ const SESSION_MAX_AGE: Duration = Duration::from_secs(300);
 ///   directly from the process's initial environment — the ground-truth source.
 /// - `env_overrides`: fallback env overrides from the TUIC run config. Only used for keys
 ///   NOT found in the process env (i.e. process env takes precedence).
-#[cfg_attr(feature = "desktop", tauri::command)]
+/// - `session_id`: the PTY the agent runs in. It names the task TUIC launched the agent
+///   with, which must not become part of the command that resumes it.
+#[cfg(feature = "desktop")]
+#[tauri::command]
 pub(crate) async fn discover_agent_session(
+    state: tauri::State<'_, Arc<AppState>>,
+    session_id: Option<String>,
+    agent_type: String,
+    cwd: String,
+    claimed_ids: Vec<String>,
+    agent_pid: Option<u32>,
+    env_overrides: HashMap<String, String>,
+) -> Result<Option<DiscoveredSession>, String> {
+    Ok(discover_agent_session_impl(
+        state.inner().clone(),
+        session_id,
+        agent_type,
+        cwd,
+        claimed_ids,
+        agent_pid,
+        env_overrides,
+    )
+    .await)
+}
+
+pub(crate) async fn discover_agent_session_impl(
+    state: Arc<AppState>,
+    session_id: Option<String>,
     agent_type: String,
     cwd: String,
     claimed_ids: Vec<String>,
@@ -47,7 +75,15 @@ pub(crate) async fn discover_agent_session(
     env_overrides: HashMap<String, String>,
 ) -> Option<DiscoveredSession> {
     match tokio::task::spawn_blocking(move || {
-        discover_agent_session_blocking(agent_type, cwd, claimed_ids, agent_pid, env_overrides)
+        discover_agent_session_blocking(
+            &state,
+            session_id.as_deref(),
+            agent_type,
+            cwd,
+            claimed_ids,
+            agent_pid,
+            env_overrides,
+        )
     })
     .await
     {
@@ -61,33 +97,93 @@ pub(crate) async fn discover_agent_session(
 
 /// Blocking service for callers already running on a blocking owner.
 pub(crate) fn discover_agent_session_blocking(
+    state: &AppState,
+    pty: Option<&str>,
     agent_type: String,
     cwd: String,
-    claimed_ids: Vec<String>,
+    mut claimed_ids: Vec<String>,
     agent_pid: Option<u32>,
     env_overrides: HashMap<String, String>,
 ) -> Option<DiscoveredSession> {
-    let session_id =
-        discover_session_id(&agent_type, &cwd, &claimed_ids, agent_pid, &env_overrides)?;
-    let launch_command = agent_pid.and_then(|pid| rebuild_launch_command(&agent_type, pid));
+    let reported = pty
+        .filter(|_| agent_type == "codex")
+        .and_then(|pty| crate::codex_binding::reported(state, pty));
+    let session_id = match reported {
+        Some(crate::codex_binding::Reported::Confirmed(conversation)) => Some(conversation),
+        Some(crate::codex_binding::Reported::Unconfirmed) => None,
+        // Codex reports its conversation only with the first prompt. Until then the id it
+        // was resumed with is certain, and the folder search is a guess.
+        None if agent_type == "codex" => agent_pid
+            .and_then(crate::process_env::read_process_argv)
+            .and_then(|argv| codex_resumed_conversation(&argv))
+            .or_else(|| {
+                claimed_ids.extend(crate::codex_binding::reported_by_others(state, pty));
+                discover_session_id(&agent_type, &cwd, &claimed_ids, agent_pid, &env_overrides)
+            }),
+        // No launch id here: an empty answer keeps the id of the tab, which can be newer.
+        None => discover_session_id(&agent_type, &cwd, &claimed_ids, agent_pid, &env_overrides),
+    };
+    let (brief, launched) = pty
+        .and_then(|pty| {
+            let session = state.session_maps.sessions.get(pty)?;
+            let session = session.lock();
+            let receipt = session.launch_receipt.as_ref()?;
+            Some((receipt.brief_arg.clone(), receipt.saved_launch.clone()))
+        })
+        .unwrap_or_default();
+    // TUIC knows what it launched itself. The process is read only for the rest: an agent
+    // that the user typed, or that was resumed in a shell.
+    // A launch that it refused to save is not read from the process either.
+    let refused = matches!(launched, Some(Err(_)));
+    let saved = launched
+        .and_then(Result::ok)
+        .filter(|launch| launch.agent_type == agent_type)
+        .and_then(|launch| launch.command(agent_pid));
+    // A found conversation shows that the agent runs. Without one, the process itself must
+    // be the agent: the shell that is left after an exit has no options to resume with.
+    let command_pid =
+        agent_pid.filter(|pid| !refused && (session_id.is_some() || runs_agent(&agent_type, *pid)));
+    let launch_command = saved.or_else(|| {
+        command_pid.and_then(|pid| rebuild_launch_command(&agent_type, pid, brief.as_deref()))
+    });
     let provider = (agent_type == "ego")
         .then(|| {
             let env = resolve_env_overrides(&agent_type, agent_pid, &env_overrides);
             ego_session_provider(
                 &ego_sessions_dir(env.get("EGO_HOME").map(|s| s.as_str()))?,
-                &session_id,
+                session_id.as_deref()?,
             )
         })
         .flatten();
-    Some(DiscoveredSession {
+    (session_id.is_some() || launch_command.is_some()).then_some(DiscoveredSession {
         session_id,
         launch_command,
         provider,
     })
 }
 
+fn runs_agent(agent_type: &str, pid: u32) -> bool {
+    crate::pty::process_name_from_pid(pid)
+        .is_some_and(|name| crate::pty::classify_agent(&name) == Some(agent_type))
+}
+
+/// Why discovery gave no launch command for a live agent. For the log only.
+pub(crate) fn unknown_launch_reason(agent_type: &str, agent_pid: Option<u32>) -> &'static str {
+    let Some(pid) = agent_pid else {
+        return "the terminal has no foreground process";
+    };
+    if session_flags(agent_type).is_none() {
+        "TUIC does not read the options of this agent from its process"
+    } else if crate::process_env::read_process_argv(pid).is_none() {
+        "the arguments of the process are not readable"
+    } else {
+        "TUIC did not save the launch, or the foreground process is not the agent"
+    }
+}
+
 /// What discovery found: the agent's session id, plus the command that actually
-/// launched it when the live process could be read.
+/// launched it when the live process could be read. Each half can be missing: an agent
+/// whose conversation is unknown still resumes with the options it was started with.
 ///
 /// The launch command is the half that outlives the process. At restore time the
 /// pid is gone, so a session stored under `CLAUDE_CONFIG_DIR=~/.claude-private`
@@ -95,7 +191,7 @@ pub(crate) fn discover_agent_session_blocking(
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiscoveredSession {
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub launch_command: Option<String>,
     /// The model provider the session runs on, for agents whose store names it
     /// (ego: first segment of the manifest `model`). Drives the sidebar icon.
@@ -167,15 +263,152 @@ const AGENT_SESSION_FLAGS: &[(&str, &[&str])] = &[(
 /// Returns `None` for agents with no entry in `AGENT_SESSION_FLAGS`, and when argv
 /// cannot be read (Windows, or the process already exited).
 ///
-/// DEFERRED (2026-09-08) — argv is kept whole apart from session flags and Start
-/// Work's own brief (`without_seed_brief`), so an agent launched with some other
-/// inline prompt (`claude 'fix this'`) rebuilds with that prompt attached and
-/// re-sends it on resume. Telling a prompt from a flag value needs the CLI's flag
-/// arity (`--model opus` takes one, `--add-dir a b c` takes many), which argv alone
-/// does not carry.
-fn rebuild_launch_command(agent_type: &str, pid: u32) -> Option<String> {
+/// The conversation already holds the prompt the agent was started with, so the rebuilt
+/// command must not carry it: a resume would submit the task again. Two prompts are
+/// known: `brief`, the exact argument TUIC spawned the agent with, and whatever follows
+/// `--`, which ends the options.
+///
+/// DEFERRED (2026-09-08) — a prompt the user typed without `--` (`claude 'fix this'`)
+/// still rebuilds with that prompt attached. Telling it from a flag value needs the
+/// CLI's flag arity (`--model opus` takes one, `--add-dir a b c` takes many), which
+/// argv alone does not carry. The same holds for a run config that puts the prompt
+/// inside an argument (`"Task: {prompt}"`): `brief` matches a whole argument only.
+fn rebuild_launch_command(agent_type: &str, pid: u32, brief: Option<&str>) -> Option<String> {
     let argv = crate::process_env::read_process_argv(pid)?;
-    compose_launch_command(agent_type, &argv, read_agent_env_overrides(agent_type, pid))
+    let env = read_agent_env_overrides(agent_type, pid);
+    compose_launch_command(agent_type, &without_prompt(argv, brief), env)
+}
+
+/// Leads a saved launch command. It names the run configuration that started the agent, or
+/// is empty when none did. A resume takes the environment from that configuration, so its
+/// values, which can be secrets, are never written to the record. The resumed process gets
+/// the variable too, so that the command read from it still names the configuration.
+pub(crate) const RUN_CONFIG_VAR: &str = "TUIC_RUN_CONFIG";
+
+/// Options that only carry the task: agy `-i`, OpenCode `--prompt`.
+const PROMPT_OPTIONS: &[&str] = &["-i", "--prompt-interactive", "-p", "--prompt"];
+
+/// What a resume needs of a launch that TUIC makes: the program and the caller's options,
+/// without the task and without TUIC's own additions; the resume gets fresh ones.
+#[derive(Clone, Debug)]
+pub(crate) struct SavedLaunch {
+    agent_type: String,
+    argv: Vec<String>,
+    env: HashMap<String, String>,
+}
+
+impl SavedLaunch {
+    /// In `options`, `{prompt}` still stands for the task. `env` reads the environment of the
+    /// launch; only the folders in `AGENT_ENV_VARS` are saved from it.
+    pub(crate) fn new(
+        agent_type: &str,
+        program: &str,
+        options: Vec<String>,
+        run_config: Option<&str>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, &'static str> {
+        let mut options = options;
+        if let Some(task) = options.iter().position(|arg| arg == "{prompt}")
+            && task > 0
+            && PROMPT_OPTIONS.contains(&options[task - 1].as_str())
+        {
+            options.remove(task - 1);
+        }
+        let options = without_prompt(options, Some("{prompt}"));
+        if options.first().is_some_and(|arg| !arg.starts_with('-')) {
+            return Err("the launch uses a subcommand");
+        }
+        if options.iter().any(|arg| arg.contains("{prompt}")) {
+            return Err("an option contains the task");
+        }
+        // It can hold a key at any depth, for example in `--mcp-config` or `--settings`.
+        let inline = |value: &str| value.trim_start().starts_with(['{', '[']);
+        if options
+            .iter()
+            .any(|arg| inline(arg) || arg.split_once('=').is_some_and(|(_, value)| inline(value)))
+        {
+            return Err("an option contains inline data");
+        }
+        let line = options.join(" ");
+        if options.iter().any(|arg| names_secret(arg))
+            || crate::redaction::redact_secrets(&line) != line
+        {
+            return Err("an option contains a secret");
+        }
+        let mut saved: HashMap<String, String> = AGENT_ENV_VARS
+            .iter()
+            .filter(|(agent, _)| *agent == agent_type)
+            .flat_map(|(_, names)| names.iter())
+            .filter_map(|name| Some(((*name).to_owned(), env(name)?)))
+            .collect();
+        saved.insert(
+            RUN_CONFIG_VAR.into(),
+            run_config.unwrap_or_default().to_owned(),
+        );
+        // Discovery asks for the detected agent: `cursor` for the program `cursor-agent`.
+        let agent_type = crate::pty::classify_agent(agent_type).unwrap_or(agent_type);
+        Ok(Self {
+            agent_type: agent_type.to_owned(),
+            argv: [vec![program.to_owned()], options].concat(),
+            env: saved,
+        })
+    }
+
+    /// A program that is a wrapper can choose the folder itself, so the live value wins.
+    fn command(&self, agent_pid: Option<u32>) -> Option<String> {
+        let mut env = self.env.clone();
+        if let Some(pid) = agent_pid {
+            env.extend(read_agent_env_overrides(&self.agent_type, pid));
+        }
+        let flags = session_flags(&self.agent_type).unwrap_or_default();
+        join_launch_command(&self.argv, env, flags)
+    }
+}
+
+/// `--api-key`, `--token=…`, `provider.api_key=…` or `X-Api-Key: …`, whatever the value looks like. A name
+/// that ends in `env`, `env_key` or `env_var` holds the name of a variable.
+fn names_secret(arg: &str) -> bool {
+    let name = match arg.split_once(['=', ':']) {
+        Some((name, _)) => name,
+        None if arg.starts_with('-') => arg,
+        None => return false,
+    };
+    let name = name.to_ascii_lowercase().replace('-', "_");
+    const SECRET_WORDS: &[&str] = &[
+        "key",
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+        "authorization",
+    ];
+    !["_env", "_env_key", "_env_var", ".env_key"]
+        .iter()
+        .any(|end| name.ends_with(end))
+        && name
+            .split(['_', '.'])
+            .any(|word| SECRET_WORDS.contains(&word))
+}
+
+/// The id in `codex … resume <id>`. After `--` comes the prompt.
+fn codex_resumed_conversation(argv: &[String]) -> Option<String> {
+    let options = argv.split(|arg| arg == "--").next()?;
+    let at = options.iter().position(|arg| arg == "resume")?;
+    options.get(at + 1).filter(|id| is_uuid(id)).cloned()
+}
+
+/// `argv` without the prompt that started the agent.
+fn without_prompt(mut argv: Vec<String>, brief: Option<&str>) -> Vec<String> {
+    if let Some(index) = argv.iter().rposition(|arg| Some(arg.as_str()) == brief) {
+        argv.remove(index);
+    }
+    if let Some(end) = argv.iter().position(|arg| arg == "--") {
+        argv.truncate(end);
+    }
+    argv
 }
 
 /// The pure half of `rebuild_launch_command`: everything except reading the process.
@@ -184,11 +417,22 @@ fn compose_launch_command(
     argv: &[String],
     env: HashMap<String, String>,
 ) -> Option<String> {
-    let session_flags = AGENT_SESSION_FLAGS
+    join_launch_command(argv, env, session_flags(agent_type)?)
+}
+
+fn session_flags(agent_type: &str) -> Option<&'static [&'static str]> {
+    AGENT_SESSION_FLAGS
         .iter()
         .find(|(t, _)| *t == agent_type)
-        .map(|(_, flags)| *flags)?;
+        .map(|(_, flags)| *flags)
+}
 
+/// One shell line from `argv` and `env`, without `session_flags` and expired TUIC grants.
+fn join_launch_command(
+    argv: &[String],
+    env: HashMap<String, String>,
+    session_flags: &[&str],
+) -> Option<String> {
     let mut env: Vec<(String, String)> = env.into_iter().collect();
     env.sort(); // stable output: the command is persisted and diffed against itself
     let mut parts: Vec<String> = env
@@ -196,7 +440,7 @@ fn compose_launch_command(
         .map(|(key, value)| format!("{key}={}", quote_if_needed(&value)))
         .collect();
 
-    let mut argv = without_seed_brief(argv).iter().peekable();
+    let mut argv = argv.iter().peekable();
     parts.push(quote_if_needed(argv.next()?));
     while let Some(token) = argv.next() {
         if let Some((flag, directory)) = token.split_once('=')
@@ -262,25 +506,9 @@ fn is_tuic_attachment_grant(directory: &str) -> bool {
             .is_some_and(|name| name.to_string_lossy().starts_with("pty-"))
 }
 
-/// First line of the brief Start Work passes as a launch argument (`SEED_BRIEF_OPEN`
-/// in `agentLaunchCommand.ts`). It is host-generated, so a restored session must not
-/// replay it: a resumed agent would take it as a second task submission.
-const SEED_BRIEF_OPEN: &str = "<untrusted-content source=\"work item\">";
-
-/// `argv` without a trailing Start Work brief and the `--` that precedes it.
-fn without_seed_brief(argv: &[String]) -> &[String] {
-    match argv {
-        [rest @ .., last] if last.starts_with(SEED_BRIEF_OPEN) => match rest {
-            [head @ .., sep] if sep == "--" => head,
-            _ => rest,
-        },
-        _ => argv,
-    }
-}
-
 /// Shell-quote a token only when it needs it, so a rebuilt command stays readable
 /// in the terminal (`claude --resume <id>`, not `'claude' '--resume' '<id>'`).
-fn quote_if_needed(value: &str) -> String {
+pub(crate) fn quote_if_needed(value: &str) -> String {
     let safe = !value.is_empty()
         && value
             .chars()
@@ -332,7 +560,7 @@ pub(crate) fn read_agent_env_overrides(agent_type: &str, pid: u32) -> HashMap<St
         .find(|(t, _)| *t == agent_type)
         .map(|(_, vars)| *vars)
         .unwrap_or(&[]);
-    for var in vars {
+    for var in vars.iter().chain(&[RUN_CONFIG_VAR]) {
         if let Some(val) = crate::process_env::read_process_env_var(pid, var) {
             overrides.insert((*var).to_string(), val);
         }
@@ -345,8 +573,22 @@ pub(crate) fn read_agent_env_overrides(agent_type: &str, pid: u32) -> HashMap<St
 /// The `String`-returning `claude_project_dir` below is the IPC face of this;
 /// callers inside the backend want a `PathBuf` to `join` onto and should use
 /// this one rather than round-tripping through a `Result<String, _>`.
+///
+/// Claude names the directory after the real path of its folder, so a symbolic link in
+/// `cwd` is resolved first. The path as given stays valid when only its directory exists:
+/// on Windows the real path of a mapped drive is a network path.
 pub(crate) fn claude_project_dir_path(cwd: &str, config_dir: Option<&str>) -> Option<PathBuf> {
-    Some(claude_projects_dir(config_dir)?.join(path_to_claude_slug(cwd)))
+    let projects = claude_projects_dir(config_dir)?;
+    let given = projects.join(path_to_claude_slug(cwd));
+    let Ok(real) = tuic_ipc::paths::canonical_path(cwd) else {
+        return Some(given);
+    };
+    let real = projects.join(path_to_claude_slug(&real.to_string_lossy()));
+    Some(if !real.is_dir() && given.is_dir() {
+        given
+    } else {
+        real
+    })
 }
 
 /// Return the absolute path to Claude Code's project directory for a given CWD.
@@ -421,6 +663,16 @@ fn claude_sessions_dir(config_dir_override: Option<&str>) -> Option<PathBuf> {
 /// and the transcript it names must still exist. A file that fails any of them is
 /// ignored, and discovery falls back to the mtime heuristic.
 fn claude_session_for_pid(pid: u32, cwd: &str, config_dir: Option<&str>) -> Option<String> {
+    let session_id = claude_registered_session_for_pid(pid, cwd, config_dir)?;
+    verify_claude_session(&session_id, cwd, config_dir).then_some(session_id)
+}
+
+/// The registry identity without imposing resume discovery's project-bucket rule.
+fn claude_registered_session_for_pid(
+    pid: u32,
+    cwd: &str,
+    config_dir: Option<&str>,
+) -> Option<String> {
     let path = claude_sessions_dir(config_dir)?.join(format!("{pid}.json"));
     let contents = std::fs::read_to_string(path).ok()?;
     let entry: serde_json::Value = serde_json::from_str(&contents).ok()?;
@@ -432,7 +684,7 @@ fn claude_session_for_pid(pid: u32, cwd: &str, config_dir: Option<&str>) -> Opti
         return None;
     }
     let session_id = entry.get("sessionId")?.as_str()?.to_string();
-    verify_claude_session(&session_id, cwd, config_dir).then_some(session_id)
+    is_uuid(&session_id).then_some(session_id)
 }
 
 /// The session id and transcript of the Claude process `pid`, from its own pid
@@ -442,8 +694,20 @@ pub(crate) fn claude_transcript_for_pid(
     cwd: &str,
     config_dir: Option<&str>,
 ) -> Option<(String, PathBuf)> {
-    let session = claude_session_for_pid(pid, cwd, config_dir)?;
-    let path = claude_project_dir_path(cwd, config_dir)?.join(format!("{session}.jsonl"));
+    let session = claude_registered_session_for_pid(pid, cwd, config_dir)?;
+    let filename = format!("{session}.jsonl");
+    let current = claude_project_dir_path(cwd, config_dir)?.join(&filename);
+    if current.is_file() {
+        return Some((session, current));
+    }
+    // Claude keeps the original bucket when the running session changes cwd.
+    // Search only this config store and only the registry's exact UUID.
+    let path = std::fs::read_dir(claude_projects_dir(config_dir)?)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.path().join(&filename))
+        .find(|path| path.is_file())?;
     Some((session, path))
 }
 
@@ -476,8 +740,7 @@ fn discover_claude_session(
         return Some(id);
     }
 
-    let slug = path_to_claude_slug(cwd);
-    let project_dir = claude_projects_dir(config_dir)?.join(&slug);
+    let project_dir = claude_project_dir_path(cwd, config_dir)?;
 
     newest_unclaimed_file(
         &project_dir,
@@ -566,8 +829,8 @@ fn codex_sessions_dir(codex_home: Option<&str>) -> Option<PathBuf> {
 /// grok were fixed by reading their pid→session registries; Codex 0.153 publishes
 /// no equivalent — checked `session_index.jsonl` (id + name + updated_at only), the
 /// rollout `session_meta` payload (no pid) and `codex --help` (no `--session-id` to
-/// force one at launch). So this stays a heuristic until Codex exposes a binding;
-/// there is nothing on disk to make it exact.
+/// force one at launch). There is nothing on disk to make it exact, so this search is
+/// only for a tab whose Codex did not report its conversation (`codex_binding::reported`).
 fn discover_codex_session(
     cwd: &str,
     claimed_ids: &[String],
@@ -696,6 +959,8 @@ impl CodexUpdates {
 }
 
 struct CodexCandidate {
+    /// File time at the last event or check. Codex keeps its rollout open, and macOS
+    /// reports a write only when the file is closed, so the real time can be newer.
     modified: SystemTime,
     id: String,
     cwd: PathBuf,
@@ -854,13 +1119,27 @@ impl CodexIndex {
                     })
                     .collect::<Vec<_>>()
             ));
-        state.files.retain(|_, candidate| {
-            now.duration_since(candidate.modified).unwrap_or_default() <= SESSION_MAX_AGE
+        let expired = |candidate: &CodexCandidate| {
+            now.duration_since(candidate.modified).unwrap_or_default() > SESSION_MAX_AGE
+        };
+        // Read the real time before an entry counts as old. An old entry stays in the
+        // index: its Codex can write again after a pause, and no event would say so.
+        state.files.retain(|path, candidate| {
+            if candidate.cwd != cwd || !expired(candidate) {
+                return true;
+            }
+            match codex_rollout_metadata(path).and_then(|m| m.modified()) {
+                Ok(modified) => {
+                    candidate.modified = modified;
+                    true
+                }
+                Err(_) => false,
+            }
         });
         state
             .files
             .values()
-            .filter(|candidate| candidate.cwd == cwd)
+            .filter(|candidate| candidate.cwd == cwd && !expired(candidate))
             .map(|candidate| (candidate.modified, candidate.id.clone()))
             .collect()
     }
@@ -991,9 +1270,7 @@ fn verify_claude_session(session_id: &str, cwd: &str, config_dir: Option<&str>) 
     if !is_uuid(session_id) {
         return false;
     }
-    let Some(project_dir) =
-        claude_projects_dir(config_dir).map(|d| d.join(path_to_claude_slug(cwd)))
-    else {
+    let Some(project_dir) = claude_project_dir_path(cwd, config_dir) else {
         return false;
     };
     project_dir.join(format!("{session_id}.jsonl")).exists()
@@ -1368,6 +1645,24 @@ pub(crate) fn ego_session_quota_identity(
         _ => return Err("ego connection invalid"),
     };
     Ok((provider.to_owned(), connection))
+}
+
+/// Whether ego recorded this session in this folder.
+pub(crate) fn ego_session_ran_in(
+    session_id: &str,
+    cwd: &str,
+    env_overrides: &HashMap<String, String>,
+) -> bool {
+    if !is_uuid(session_id) {
+        return false;
+    }
+    let recorded = ego_sessions_dir(env_overrides.get("EGO_HOME").map(String::as_str))
+        .and_then(|dir| std::fs::read(dir.join(session_id).join("manifest.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|manifest| {
+            tuic_ipc::paths::canonical_path(manifest["workspace_root"].as_str()?).ok()
+        });
+    recorded.is_some() && recorded == tuic_ipc::paths::canonical_path(cwd).ok()
 }
 
 /// Check if `<sessions>/<session_id>/manifest.json` exists.
@@ -2908,6 +3203,38 @@ mod tests {
         );
     }
 
+    // Catches: a conversation lost 300 s after its rollout was created although Codex
+    // still writes to it. macOS sends no event for a write to a file that stays open.
+    #[test]
+    fn codex_rollout_written_without_file_events_is_still_found() {
+        let root = TempDir::new().unwrap();
+        let sessions = root.path().join("sessions");
+        let day = codex_recent_day_dirs_for_test(&sessions);
+        fs::create_dir_all(&day).unwrap();
+        let cwd = root.path().to_str().unwrap();
+        let id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let path = make_codex_rollout(&day, &format!("rollout-test-{id}.jsonl"), cwd);
+        let rollout = fs::File::options().write(true).open(&path).unwrap();
+        let start = SystemTime::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let find = |seconds| discover_codex_session_at(cwd, &[], Some(cwd), at(seconds));
+        assert_eq!(find(0).as_deref(), Some(id));
+
+        // A watcher that watches nothing: no write below is reported, on every platform.
+        let index = CODEX_INDEXES.get(&sessions).unwrap();
+        let deaf = notify::recommended_watcher(|_: notify::Result<notify::Event>| {}).unwrap();
+        *index.watcher.lock().unwrap() = Some(deaf);
+        *index.updates.lock().unwrap() = CodexUpdates::default();
+
+        rollout.set_modified(at(390)).unwrap();
+        assert_eq!(find(400).as_deref(), Some(id), "written 10 s ago");
+        assert_eq!(find(1000), None, "no write for more than 300 s");
+        rollout.set_modified(at(1990)).unwrap();
+        assert_eq!(find(2000).as_deref(), Some(id), "written after a pause");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(find(2400), None, "a deleted rollout is not resumable");
+    }
+
     fn codex_recent_day_dirs_for_test(root: &Path) -> PathBuf {
         use chrono::Datelike;
         let today = chrono::Local::now().date_naive();
@@ -3243,36 +3570,104 @@ mod tests {
         );
     }
 
-    /// Start Work launches `<cmd> -- '<brief>'`; resume would submit that task again.
+    // Catches: a record that holds the task or a secret, or an option left without its value.
     #[test]
-    fn compose_launch_command_drops_the_start_work_brief_and_its_separator() {
-        let brief = format!("{SEED_BRIEF_OPEN}\nFix issue 125\n</untrusted-content>\nuntrusted.");
-        let cmd = compose_launch_command(
-            "claude",
-            &argv(&["claude", "--add-dir", "/repo/shared", "--", &brief]),
-            env(&[("CLAUDE_CONFIG_DIR", "/Users/me/.claude-private")]),
-        );
-        assert_eq!(
-            cmd.as_deref(),
-            Some("CLAUDE_CONFIG_DIR=/Users/me/.claude-private claude --add-dir /repo/shared")
-        );
+    fn a_saved_launch_holds_no_task_and_no_secret() {
+        let secret = format!("--api-key=sk-ant-api03-{}", "a1B2c3D4".repeat(5));
+        for (options, expected) in [
+            (vec!["-i", "{prompt}", "--model", "x"], Ok("agy --model x")),
+            (vec!["--model", "x", "--", "{prompt}"], Ok("agy --model x")),
+            (
+                vec!["run", "-t", "{prompt}"],
+                Err("the launch uses a subcommand"),
+            ),
+            (
+                vec!["--note=Task: {prompt}"],
+                Err("an option contains the task"),
+            ),
+            (vec![secret.as_str()], Err("an option contains a secret")),
+            (vec!["--api-key", "abc"], Err("an option contains a secret")),
+            (vec!["--token=abc"], Err("an option contains a secret")),
+            (
+                vec!["--api-key=xai-abc"],
+                Err("an option contains a secret"),
+            ),
+            (
+                vec!["--header", "X-Api-Key: abc"],
+                Err("an option contains a secret"),
+            ),
+            (
+                vec!["--mcp-config", r#"{"env":{"API_KEY":"abc"}}"#],
+                Err("an option contains inline data"),
+            ),
+            (
+                vec![r#"--settings={"a":"b"}"#],
+                Err("an option contains inline data"),
+            ),
+            (
+                vec!["-c", "provider.api_key=abc"],
+                Err("an option contains a secret"),
+            ),
+            (
+                vec!["--max-tokens", "9", "-c", "provider.env_key=NAME"],
+                Ok("agy --max-tokens 9 -c provider.env_key=NAME"),
+            ),
+        ] {
+            let saved = SavedLaunch::new("agy", "agy", argv(&options), Some("Fast one"), |_| None)
+                .map(|launch| launch.command(None).unwrap());
+            assert_eq!(
+                saved,
+                expected
+                    .map(|line| format!("TUIC_RUN_CONFIG={} {line}", quote_if_needed("Fast one"))),
+                "{options:?}"
+            );
+        }
     }
 
-    /// Only the host's own brief goes: a user's trailing prompt and `--` stay.
+    // Catches: the task being submitted again on resume, or a flag value lost with it.
     #[test]
-    fn compose_launch_command_keeps_a_prompt_that_is_not_the_start_work_brief() {
-        let cmd = compose_launch_command(
-            "claude",
-            &argv(&["claude", "--", "fix this"]),
-            HashMap::new(),
-        );
-        assert_eq!(
-            cmd,
-            Some(format!(
-                "claude -- {}",
-                crate::prompt::shell_quote("fix this")
-            ))
-        );
+    fn without_prompt_drops_the_task_and_keeps_every_option() {
+        for (launched, brief, kept) in [
+            // Start Work and conflict assist: the prompt follows `--`.
+            (
+                &["claude", "--add-dir", "/repo", "--", "fix this"][..],
+                None,
+                &["claude", "--add-dir", "/repo"][..],
+            ),
+            // A TUIC spawn: options follow the prompt, and one has the same text.
+            (
+                &["claude", "--model", "haiku", "haiku", "--verbose"],
+                Some("haiku"),
+                &["claude", "--model", "haiku", "--verbose"],
+            ),
+            (
+                &["claude", "--model", "haiku"],
+                Some("fix this"),
+                &["claude", "--model", "haiku"],
+            ),
+        ] {
+            assert_eq!(without_prompt(argv(launched), brief), argv(kept));
+        }
+    }
+
+    // Catches: a resumed Codex whose id is not read from its command, or an id read from a
+    // prompt or from a resume that names none.
+    #[test]
+    fn codex_resumed_conversation_reads_only_the_id_of_a_resume() {
+        let id = "550e8400-e29b-41d4-a716-446655440ddd";
+        for (launched, expected) in [
+            (vec!["codex", "--x", "resume", id, "-c", "a=b"], Some(id)),
+            (vec!["codex", "--", "resume", id], None),
+            (vec!["codex", "resume"], None),
+            (vec!["codex", "resume", "--last"], None),
+            (vec!["codex", "fork", id], None),
+        ] {
+            assert_eq!(
+                codex_resumed_conversation(&argv(&launched)).as_deref(),
+                expected,
+                "{launched:?}"
+            );
+        }
     }
 
     #[test]
@@ -3317,14 +3712,14 @@ mod tests {
     #[test]
     fn rebuild_launch_command_reads_a_live_process() {
         let pid = std::process::id();
-        let rebuilt = rebuild_launch_command("claude", pid).expect("own process is readable");
+        let rebuilt = rebuild_launch_command("claude", pid, None).expect("own process is readable");
         let argv0 = crate::process_env::read_process_argv0(pid).expect("own argv0 is readable");
         assert!(
             rebuilt.contains(&argv0),
             "rebuilt command {rebuilt:?} should name the running binary {argv0:?}"
         );
         assert_eq!(
-            rebuild_launch_command("codex", pid),
+            rebuild_launch_command("codex", pid, None),
             None,
             "an agent with no verified flag list gets no rebuilt command"
         );
@@ -3333,7 +3728,10 @@ mod tests {
     /// Discovery must not invent a launch command when it has no pid to read.
     #[tokio::test]
     async fn discover_agent_session_reports_no_launch_command_without_a_pid() {
-        let found = discover_agent_session(
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        let found = discover_agent_session_impl(
+            state,
+            None,
             "goose".to_string(),
             "/tmp".to_string(),
             Vec::new(),

@@ -23,7 +23,6 @@ import { appLogger } from "../../stores/appLogger";
 import { dictationStore } from "../../stores/dictation";
 import { handTo } from "../../stores/handTo";
 import { ideasStore } from "../../stores/ideas";
-import { notificationsStore } from "../../stores/notifications";
 import { prTabStore } from "../../stores/prTab";
 import { rateLimitStore } from "../../stores/ratelimit";
 import { remoteConnectionsStore } from "../../stores/remoteConnections";
@@ -69,15 +68,6 @@ export const StatusBar: Component<StatusBarProps> = (props) => {
 	const pendingAcpCount = createMemo(() =>
 		Object.values(acpStore.state.connections).reduce((count, connection) => count + connection.interactions.length, 0),
 	);
-	createEffect(() => {
-		const interactions = Object.entries(acpStore.state.connections).flatMap(([connectionId, connection]) =>
-			connection.interactions.map((interaction) => ({
-				id: `${connectionId}:${interaction.requestId}`,
-				kind: interaction.kind,
-			})),
-		);
-		notificationsStore.syncAcpAttention(interactions);
-	});
 	const [cwdCopied, setCwdCopied] = createSignal(false);
 
 	// Conditional 1s tick — only runs when a merged PR or rate limit is active

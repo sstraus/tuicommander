@@ -9,7 +9,13 @@ impl PromptReceipt {
         cwd: Option<&str>,
         queued: bool,
     ) -> Self {
-        let mut receipt = Self::default();
+        let mut receipt = Self {
+            brief_arg: args
+                .iter()
+                .find(|arg| !prompt.is_empty() && *arg == prompt)
+                .cloned(),
+            ..Self::default()
+        };
         if queued || args.iter().any(|arg| arg.contains(prompt)) && !prompt.is_empty() {
             receipt.push(PromptSection::captured(
                 "Launch brief",

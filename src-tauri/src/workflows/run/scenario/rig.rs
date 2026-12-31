@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-/// Longest total wait for a run whose adapter calls keep running.
-const IN_FLIGHT_LIMIT: Duration = Duration::from_secs(60);
+/// Longest total wait for a run that must still move.
+const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Starts (or, after a restart, resumes) the run and returns its id. It must be idempotent.
 pub(super) type StartFn = Box<dyn Fn(&Rig) -> String>;
@@ -96,8 +96,8 @@ impl Rig {
 
     /// The scripted operator answers every open approval; it never invents one.
     /// Returns the snapshot once the run is terminal or idle for `patience`.
-    /// An adapter call still in flight is work, not idleness: only `patience` without an
-    /// update and without a running call ends the wait (bounded by `IN_FLIGHT_LIMIT`).
+    /// `patience` without an update ends the wait only when the run may stay where it is.
+    /// A slow turn on a busy machine is not idleness, so any other run gets `SETTLE_LIMIT`.
     pub(super) async fn settle(&self, run: &str, patience: Duration) -> NeutralExecution {
         self.wait(run, patience, true).await
     }
@@ -136,6 +136,24 @@ impl Rig {
         .unwrap();
     }
 
+    fn frozen(&self, run: &NeutralExecution) -> bool {
+        (*self.calls.frozen_after.lock()).is_some_and(|last| run.sequence >= last)
+    }
+
+    /// Whether nothing moves this running execution by itself: the injected crash, a lost
+    /// caller binding, an uncertain effect or an open question.
+    fn may_stay(&self, run: &NeutralExecution) -> bool {
+        self.frozen(run)
+            || !self.bound(&run.run.id)
+            || run.effects.values().any(|e| {
+                (e.question.is_some() && e.answer.is_none())
+                    || matches!(
+                        e.observation.as_ref().map(|o| &o.outcome),
+                        Some(super::run::neutral_effects::EffectOutcome::Uncertain { .. })
+                    )
+            })
+    }
+
     async fn wait(&self, run: &str, patience: Duration, answer: bool) -> NeutralExecution {
         let started = std::time::Instant::now();
         loop {
@@ -161,6 +179,23 @@ impl Rig {
                     revision: effect.question.as_ref().unwrap().revision,
                     approved: true,
                 };
+                if effect.invocation.descriptor.id.namespace == "inbox"
+                    && effect.invocation.descriptor.id.name == "approval"
+                {
+                    assert_eq!(
+                        effect.question.as_ref().unwrap().title,
+                        super::scenarios::SCHEDULED_TEXT
+                    );
+                    assert!(
+                        crate::workflows::neutral_api::neutral_action(
+                            &self.state,
+                            &self.project,
+                            action.clone(),
+                            None,
+                        )
+                        .is_err()
+                    );
+                }
                 // A frozen or racing commit fails here; the wait below retries.
                 let _ = crate::workflows::neutral_api::neutral_action(
                     &self.state,
@@ -170,9 +205,25 @@ impl Rig {
                 );
             }
             if tokio::time::timeout(patience, changed).await.is_err() {
-                let in_flight = !owner.neutral_effect_calls.lock().is_empty();
-                if !in_flight || started.elapsed() > IN_FLIGHT_LIMIT {
-                    return owner.store.neutral_execution(run).unwrap();
+                let snapshot = owner.store.neutral_execution(run).unwrap();
+                // After an injected crash a finished call keeps its result and tries
+                // to save it for ever. Only a call that still runs is work then.
+                let in_flight = if self.frozen(&snapshot) {
+                    self.calls
+                        .running
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        > 0
+                } else {
+                    !owner.neutral_effect_calls.lock().is_empty()
+                };
+                if !in_flight && self.may_stay(&snapshot) {
+                    return snapshot;
+                }
+                if started.elapsed() > SETTLE_LIMIT {
+                    let events = owner.store.neutral_events_after(run, 0, 500).unwrap();
+                    panic!(
+                        "the run stands still, in flight: {in_flight}\n{snapshot:#?}\n{events:#?}"
+                    );
                 }
             }
         }

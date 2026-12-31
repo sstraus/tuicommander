@@ -104,23 +104,20 @@ export function PrReviewWorkflowAction(props: { project: string; pullRequestUrl:
 						<For each={list()}>{(target) => <option value={target.binding_id}>{target.name}</option>}</For>
 					</Select>
 				</Show>
-				<Button
-					type="button"
-					size={props.compact ? "compact" : "default"}
-					disabled={busy() || targets.loading || !binding()}
-					title={reason() || undefined}
-					onClick={() => void start()}
+				<span
+					data-tooltip={[reason(), targets()?.error].filter(Boolean).join(" ") || undefined}
+					data-tooltip-align="left"
 				>
-					{t("prReviewWorkflow.start", "Review with workflow")}
-				</Button>
+					<Button
+						type="button"
+						size={props.compact ? "compact" : "default"}
+						disabled={busy() || targets.loading || !binding()}
+						onClick={() => void start()}
+					>
+						{t("prReviewWorkflow.start", "Review with workflow")}
+					</Button>
+				</span>
 			</div>
-			<Show when={reason()}>
-				{(text) => (
-					<p class={s.muted} title={targets()?.error || undefined}>
-						{text()}
-					</p>
-				)}
-			</Show>
 			<Show when={run()}>
 				{(started) => (
 					<div class={s.row} role="status">

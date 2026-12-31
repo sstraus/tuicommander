@@ -10,6 +10,7 @@
 //!   bash — (future) BASH_ENV or --init-file
 //!   fish — (future) XDG_CONFIG_HOME/fish/conf.d/ auto-source
 
+use crate::agent_hook_launch::{OPENCODE_ROOT_ONLY_OPTIONS, OPENCODE_VALUE_OPTIONS};
 use std::path::Path;
 
 /// Zsh shell integration script.
@@ -57,18 +58,21 @@ __TUIC_WINDOWS_CLAUDE_ZSH__
   }
   opencode() {
     # Only the default project command starts the interactive TUI.
-    local a takes_value=0
+    local a takes_value=0 root_only=0 flag="$TUIC_OPENCODE_SCREEN_FLAG"
     for a in "$@"; do
       if [[ "$takes_value" == 1 ]]; then takes_value=0; continue; fi
       case "$a" in
-        --) break;;
+        --) root_only=1; break;;
         __TUIC_OPENCODE_VALUE_OPTIONS__) takes_value=1;;
+        __TUIC_OPENCODE_ROOT_ONLY_OPTIONS__) root_only=1;;
         -*) ;;
         __TUIC_OPENCODE_COMMANDS__) command opencode "$@"; return;;
-        *) break;;
+        *) root_only=1; break;;
       esac
     done
-    local screen=$(__tuic_screen_arg "$TUIC_OPENCODE_SCREEN_FLAG" "" "$@")
+    # The mini subcommand takes no directory and not every root option.
+    [[ "$root_only" == 1 && "$flag" == mini ]] && flag=
+    local screen=$(__tuic_screen_arg "$flag" "" "$@")
     command opencode ${screen:+"$screen"} "$@"
   }
   goose() {
@@ -134,18 +138,21 @@ __TUIC_WINDOWS_CLAUDE_BASH__
   }
   opencode() {
     # Only the default project command starts the interactive TUI.
-    local a takes_value=0
+    local a takes_value=0 root_only=0 flag="$TUIC_OPENCODE_SCREEN_FLAG"
     for a in "$@"; do
       if [[ "$takes_value" == 1 ]]; then takes_value=0; continue; fi
       case "$a" in
-        --) break;;
+        --) root_only=1; break;;
         __TUIC_OPENCODE_VALUE_OPTIONS__) takes_value=1;;
+        __TUIC_OPENCODE_ROOT_ONLY_OPTIONS__) root_only=1;;
         -*) ;;
         __TUIC_OPENCODE_COMMANDS__) command opencode "$@"; return;;
-        *) break;;
+        *) root_only=1; break;;
       esac
     done
-    local screen=$(__tuic_screen_arg "$TUIC_OPENCODE_SCREEN_FLAG" "" "$@")
+    # The mini subcommand takes no directory and not every root option.
+    [[ "$root_only" == 1 && "$flag" == mini ]] && flag=
+    local screen=$(__tuic_screen_arg "$flag" "" "$@")
     command opencode ${screen:+"$screen"} "$@"
   }
   goose() {
@@ -232,6 +239,7 @@ __TUIC_WINDOWS_CLAUDE_FISH__
   function opencode --wraps opencode
     # Only the default project command starts the interactive TUI.
     set -l takes_value 0
+    set -l root_only 0
     for a in $argv
       if test "$takes_value" = 1
         set takes_value 0
@@ -239,18 +247,24 @@ __TUIC_WINDOWS_CLAUDE_FISH__
       end
       switch $a
         case --
+          set root_only 1
           break
         case __TUIC_OPENCODE_VALUE_OPTIONS_FISH__
           set takes_value 1
+        case __TUIC_OPENCODE_ROOT_ONLY_OPTIONS_FISH__
+          set root_only 1
         case '-*'
         case __TUIC_OPENCODE_COMMANDS_FISH__
           command opencode $argv; return
         case '*'
+          set root_only 1
           break
       end
     end
     set -l flag ''
     if set -q TUIC_OPENCODE_SCREEN_FLAG; set flag $TUIC_OPENCODE_SCREEN_FLAG; end
+    # The mini subcommand takes no directory and not every root option.
+    if test "$root_only" = 1; and test "$flag" = mini; set flag ''; end
     set -l screen (__tuic_screen_arg "$flag" '' $argv)
     command opencode $screen $argv
   end
@@ -330,6 +344,8 @@ if [ -n "$screen_flag" ]; then
     set -- "$@" "$arg"
   done
 fi
+# An alias of `opencode mini` repeats the subcommand that Rust prepared.
+[ "$name $1 $2" != 'opencode mini mini' ] || shift
 # A redirected advisor is not the terminal's managed peer. Mark the exec'd
 # process as an ancestry boundary too: ego can scrub its bridge's environment.
 # Explicit hosts opt in for this launch only; do not leak the opt-in to tools.
@@ -769,13 +785,13 @@ fn inject_screen_policy(
     if !crate::agent_hook_launch::prevents_alt_screen_in(config, agent_type) {
         return;
     }
-    let Some((flag, skipped_command)) = crate::agent_hook_launch::screen_policy(agent_type) else {
+    let Some((_, skipped_command)) = crate::agent_hook_launch::screen_policy(agent_type) else {
         return;
     };
-    if !crate::agent::supports_no_alt_screen(agent_type, binary_path) {
+    let Some(argument) = crate::agent::screen_argument(agent_type, binary_path) else {
         return;
-    }
-    cmd.env(flag_key, flag);
+    };
+    cmd.env(flag_key, argument);
     // OpenCode shell wrappers classify all verbs; the shared run exclusion
     // remains relevant only to structured launches.
     if agent_type != "opencode"
@@ -800,9 +816,6 @@ fn write_if_changed(path: &Path, content: &str) -> bool {
 /// Shared by the three shell wrappers; paths such as `./mcp` remain interactive.
 const OPENCODE_COMMANDS: &str = "completion|acp|mcp|attach|run|debug|providers|auth|agent|upgrade|uninstall|serve|web|models|stats|export|import|github|pr|session|plugin|plug|db";
 
-/// Root options that consume a value in the same recorded OpenCode help.
-const OPENCODE_VALUE_OPTIONS: &str = "--log-level|--port|--hostname|--mdns-domain|--cors|-m|--model|-s|--session|--prompt|--agent|--replay-limit";
-
 /// Embed the recorded help as one shell-quoted value, shared by all wrappers.
 fn render_integration(template: &str) -> String {
     render_integration_for_platform(template, cfg!(windows))
@@ -818,6 +831,8 @@ fn render_integration_for_platform(template: &str, windows: bool) -> String {
         .replace("__TUIC_OPENCODE_COMMANDS_FISH__", &OPENCODE_COMMANDS.replace('|', " "))
         .replace("__TUIC_OPENCODE_VALUE_OPTIONS__", OPENCODE_VALUE_OPTIONS)
         .replace("__TUIC_OPENCODE_VALUE_OPTIONS_FISH__", &OPENCODE_VALUE_OPTIONS.replace('|', " "))
+        .replace("__TUIC_OPENCODE_ROOT_ONLY_OPTIONS__", OPENCODE_ROOT_ONLY_OPTIONS)
+        .replace("__TUIC_OPENCODE_ROOT_ONLY_OPTIONS_FISH__", &OPENCODE_ROOT_ONLY_OPTIONS.replace('|', " "))
         .replace("__TUIC_RECORDED_CLAUDE_HELP__", &format!("'{help}'"))
         .replace(
             "__TUIC_CLAUDE_HELP_USABLE__",
@@ -1251,17 +1266,8 @@ mod tests {
         };
         use std::path::{Path, PathBuf};
 
-        /// Stand-in for the agent binary: prints the argument list the wrapper
-        /// built, and nothing else.
-        ///
-        /// It is installed as a **symlink to `/bin/echo`**, never as a freshly
-        /// written script. On macOS the first exec of a new executable blocks
-        /// on an exec-time code scan — AGENTS.md, "A freshly written executable
-        /// is not a cheap thing to run" — and this matrix execs one per
-        /// assertion. A symlink resolves to an inode the OS has already vetted:
-        /// measured at ~3ms per exec here against seconds for a new file. Do
-        /// not turn it back into a script to make it print more.
-        const REAL_ECHO: &str = "/bin/echo";
+        /// Prints argv without interpreting options such as GNU echo's `--version`.
+        const ARGV_STUB: &str = "#!/bin/sh\nprintf '%s\\n' \"$*\"\n";
 
         /// The launch matrix. Every one of these must be installed wherever
         /// these tests run — there is no presence probe and nothing is skipped.
@@ -1291,10 +1297,6 @@ mod tests {
 
         /// A `PATH` prefix holding `claude` and `codex` stand-ins.
         fn agent_bin_dir() -> PathBuf {
-            assert!(
-                Path::new(REAL_ECHO).exists(),
-                "{REAL_ECHO} is missing; the wrapper launch harness needs it"
-            );
             // Under `target/`, so it is gitignored and survives between runs.
             let dir = std::env::var_os("TUIC_SHELL_TEST_BIN_DIR")
                 .map(PathBuf::from)
@@ -1302,16 +1304,25 @@ mod tests {
                     Path::new(env!("CARGO_MANIFEST_DIR")).join("target/fake-agent-bin")
                 });
             std::fs::create_dir_all(&dir).expect("create fake agent bin dir");
+            let executable = dir.join(".argv-stub");
+            if !std::fs::read_to_string(&executable).is_ok_and(|found| found == ARGV_STUB) {
+                use std::os::unix::fs::PermissionsExt;
+                let staging = staging_path(&dir, ".argv-stub");
+                std::fs::write(&staging, ARGV_STUB).expect("write argv stub");
+                std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod argv stub");
+                std::fs::rename(staging, &executable).expect("install argv stub");
+            }
 
             for agent in ["claude", "codex", "grok", "opencode", "goose", "pi", "ego"] {
                 let link = dir.join(agent);
-                if std::fs::read_link(&link).is_ok_and(|target| target == Path::new(REAL_ECHO)) {
+                if std::fs::read_link(&link).is_ok_and(|target| target == executable) {
                     continue;
                 }
                 // Stage under a unique name and rename over the target, so
                 // tests running in parallel never observe a missing link.
                 let staging = staging_path(&dir, agent);
-                std::os::unix::fs::symlink(REAL_ECHO, &staging).expect("stage agent symlink");
+                std::os::unix::fs::symlink(&executable, &staging).expect("stage agent symlink");
                 std::fs::rename(&staging, &link).expect("install agent symlink");
             }
             dir
@@ -1337,7 +1348,7 @@ mod tests {
                 // also needs a downstream executable for this installer contract.
                 if agent == "agy" {
                     let staging = staging_path(&real, agent);
-                    std::os::unix::fs::symlink(REAL_ECHO, &staging).unwrap();
+                    std::os::unix::fs::symlink(real.join(".argv-stub"), &staging).unwrap();
                     std::fs::rename(staging, real.join(agent)).unwrap();
                 }
                 let executable = tuic_ipc::paths::canonical_path(shim.join(agent)).unwrap();
@@ -1977,12 +1988,13 @@ printf 'SESSION=%s\nATTACHMENTS=%s\nINSTRUCTIONS=%s\nISOLATED=%s\nHOSTED=%s\n' "
             let path = format!("{}:{}:/usr/bin:/bin", shim.display(), dir.path().display());
             let attachments = dir.path().join("attachments");
             let detected = shim.join("ego").to_string_lossy().into_owned();
-            let args = crate::agent_hook_launch::launch_args(
+            let args = crate::agent_hook_launch::launch_args_for(
                 "ego",
                 &detected,
                 &["--profile".into(), "workflow".into()],
                 &dir.path().join("config"),
                 &attachments,
+                false,
             );
             let program = crate::windows_launch::resolve_launch_program(
                 &detected,
@@ -2387,7 +2399,30 @@ printf 'SESSION=%s\nATTACHMENTS=%s\nINSTRUCTIONS=%s\nISOLATED=%s\nHOSTED=%s\n' "
             );
         }
 
+        // Catches: 2.5.1 rejects a directory, --auto or a second verb after `mini`.
+        fn opencode_mini_subcommand_leads_only_accepted_arguments(shell: &str) {
+            assert_in_shell(
+                shell,
+                "only launches that the mini subcommand accepts gain it",
+                &[("TUIC_OPENCODE_SCREEN_FLAG", "mini")],
+                "opencode\nopencode -c --standalone\nopencode --model x\nopencode mini -c\nopencode run task\nopencode project\nopencode -- project\nopencode --auto\nopencode --version\ncommand opencode mini mini -c",
+                &[
+                    "mini",
+                    "mini -c --standalone",
+                    "mini --model x",
+                    "mini -c",
+                    "run task",
+                    "project",
+                    "-- project",
+                    "--auto",
+                    "--version",
+                    "mini -c",
+                ],
+            );
+        }
+
         launch_matrix!(
+            opencode_mini_subcommand_leads_only_accepted_arguments,
             goose_no_session_preserves_stateless_argv,
             goose_explicit_name_or_path_preserves_argv,
             goose_session_keeps_naming_and_explicit_resume,

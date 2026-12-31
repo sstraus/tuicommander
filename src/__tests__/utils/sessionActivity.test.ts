@@ -2,9 +2,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { applySessionStateEvent } from "../../hooks/useAgentPolling";
 import type { SessionInfo } from "../../mobile/useSessions";
 import { deriveStatus } from "../../mobile/utils/deriveStatus";
-import { snapshotToRows } from "../../panelAdapters/activity";
+import { agentsSection } from "../../stores/agentsSection";
 import { terminalsStore } from "../../stores/terminals";
-import { buildActivitySnapshot } from "../../utils/activitySnapshot";
 import { terminalActivityOf } from "../../utils/terminalActivityOf";
 
 /** One backend snapshot as every transport carries it (Rust SessionState). */
@@ -22,11 +21,12 @@ describe("the backend activity value on every screen (#3281-3a0d)", () => {
 	const ids: string[] = [];
 	afterEach(() => {
 		for (const id of ids.splice(0)) terminalsStore.remove(id);
+		agentsSection._testStopTracking();
 	});
 
 	// Catches: a UI layer that recombines shell-busy with agent state and
-	// disagrees with another screen (sidebar idle, dashboard working, mobile busy).
-	it("shows an idle agent with busy shell output as idle in the sidebar, dashboard and mobile", () => {
+	// disagrees with another screen (sidebar idle, Agents tab working, mobile busy).
+	it("shows an idle agent with busy shell output as idle in the sidebar, the Agents tab and mobile", () => {
 		const id = terminalsStore.add({
 			sessionId: "activity-s1",
 			fontSize: 14,
@@ -39,7 +39,7 @@ describe("the backend activity value on every screen (#3281-3a0d)", () => {
 		applySessionStateEvent({ session_id: "activity-s1", state: idleAgentWithBusyShell });
 
 		const sidebar = terminalActivityOf(id);
-		const row = snapshotToRows(buildActivitySnapshot()).find((r) => r.id === id);
+		const row = agentsSection.tree().agents.find((entry) => entry.agent.id === id);
 		const mobile = deriveStatus({
 			session_id: "activity-s1",
 			cwd: "/repo",
@@ -48,10 +48,9 @@ describe("the backend activity value on every screen (#3281-3a0d)", () => {
 			state: idleAgentWithBusyShell,
 		} satisfies SessionInfo);
 
-		expect({ sidebar, dashboard: row?.status.label, dashboardWorking: row?.isWorking, mobile }).toEqual({
+		expect({ sidebar, agentsTab: row?.state, mobile }).toEqual({
 			sidebar: "idle",
-			dashboard: "Idle",
-			dashboardWorking: false,
+			agentsTab: "idle",
 			mobile: "idle",
 		});
 	});

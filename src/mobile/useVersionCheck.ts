@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
 import { appLogger } from "../stores/appLogger";
+import { HttpRpcError, readHostVersion } from "../transport";
 import { createVisibilityInterval } from "./utils/visibilityInterval";
 
 const CHECK_INTERVAL_MS = 60_000;
@@ -21,18 +22,16 @@ export function useVersionCheck() {
 
 	async function check() {
 		try {
-			const resp = await fetch("/api/version");
-			if (!resp.ok) return;
+			const { git_hash: serverHash } = await readHostVersion();
 			consecutiveFailures = 0;
 			setServerDown(false);
-			const data = (await resp.json()) as { version: string; git_hash: string };
-			const serverHash = data.git_hash;
 			if (!serverHash || !clientHash || isDev) return;
 			if (serverHash !== clientHash) {
 				appLogger.info("app", `Update available: ${clientHash} → ${serverHash}`);
 				setUpdateAvailable(true);
 			}
-		} catch {
+		} catch (error) {
+			if (error instanceof HttpRpcError) return;
 			consecutiveFailures++;
 			if (consecutiveFailures >= CONSECUTIVE_FAILURES_THRESHOLD) {
 				setServerDown(true);

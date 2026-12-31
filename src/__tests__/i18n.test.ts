@@ -1,7 +1,11 @@
 import { createEffect, createRoot } from "solid-js";
-import { afterEach, describe, expect, it } from "vitest";
-import { locale, setLocale, t } from "../i18n";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AVAILABLE_LOCALES, locale, setLocale, t } from "../i18n";
 import en from "../i18n/en.json";
+
+vi.mock("../i18n/catalogs", () => ({
+	catalogs: { fr: { "github.retry": "Réessayer", "toolbar.commandPalette": "Palette de commandes ({key})" } },
+}));
 
 const catalog: Record<string, string> = en;
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
@@ -19,8 +23,18 @@ describe("en.json", () => {
 });
 
 describe("t()", () => {
-	it("returns the catalog message for a known key instead of the fallback", () => {
-		expect(t("github.retry", "UNUSED FALLBACK")).toBe("Retry");
+	it("returns the fallback in English, also for a key that en.json carries", () => {
+		expect(t("github.retry", "Text in the code")).toBe("Text in the code");
+	});
+
+	it("returns the catalog message of the selected locale instead of the fallback", () => {
+		setLocale("fr");
+		expect(t("github.retry", "Retry")).toBe("Réessayer");
+		expect(t("does.not.exist", "Plain fallback")).toBe("Plain fallback");
+	});
+
+	it("offers English, which has no catalog, and each locale with a catalog", () => {
+		expect(AVAILABLE_LOCALES).toEqual(["en", "fr"]);
 	});
 
 	it("returns the fallback when the key is missing from the catalog", () => {
@@ -49,7 +63,8 @@ describe("t()", () => {
 	});
 
 	it("substitutes params into a catalog message", () => {
-		expect(t("toolbar.commandPalette", "UNUSED {key}", { key: "⌘P" })).toBe("Command palette (⌘P)");
+		setLocale("fr");
+		expect(t("toolbar.commandPalette", "Command palette ({key})", { key: "⌘P" })).toBe("Palette de commandes (⌘P)");
 	});
 
 	it("substitutes params into the fallback when the key is missing", () => {
@@ -73,16 +88,16 @@ describe("t()", () => {
 		createRoot((d) => {
 			dispose = d;
 			createEffect(() => {
-				seen.push(t("github.retry", "FALLBACK"));
+				seen.push(t("github.retry", "Retry"));
 			});
 		});
 		await flush();
 		expect(seen).toEqual(["Retry"]);
 
-		setLocale("zz");
+		setLocale("fr");
 		await flush();
-		expect(seen).toEqual(["Retry", "FALLBACK"]);
-		expect(locale()).toBe("zz");
+		expect(seen).toEqual(["Retry", "Réessayer"]);
+		expect(locale()).toBe("fr");
 		dispose();
 	});
 });

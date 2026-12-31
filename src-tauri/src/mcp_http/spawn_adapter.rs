@@ -15,7 +15,7 @@ use serde::Deserialize;
 /// in `agent(register).workflow`, which the caller has already read.
 pub(crate) fn spawn_response(
     session_id: &str,
-    task_id: &str,
+    task_id: Option<&str>,
     peer_name: &str,
     spawn_ts: u64,
     caller_tuic: Option<&str>,
@@ -178,6 +178,7 @@ pub(super) fn into_request(
         None => None,
     };
     Ok(SpawnRequest {
+        origin: crate::launch_service::spawn::SpawnOrigin::Managed,
         handoff: crate::bots::handoff::Handoff {
             work_item,
             engagement_note,
@@ -205,7 +206,7 @@ pub(crate) fn response(result: Result<SpawnedSession, SpawnError>) -> serde_json
     match result {
         Ok(child) => spawn_response(
             &child.session_id,
-            &child.task_id,
+            child.task_id.as_deref(),
             &child.name,
             child.server_ts,
             child.parent_session_id.as_deref(),
@@ -215,7 +216,7 @@ pub(crate) fn response(result: Result<SpawnedSession, SpawnError>) -> serde_json
         Err(error) => {
             let mut response = serde_json::json!({"error":error.to_string()});
             match error {
-                SpawnError::Message(_) => {}
+                SpawnError::Message(_) | SpawnError::Capacity | SpawnError::InvalidRequest(_) => {}
                 SpawnError::NotStarted(_) => response["effect"] = serde_json::json!("not_started"),
                 SpawnError::CapabilityDenied(capability) => {
                     response["code"] = serde_json::json!("capability_denied");
@@ -247,14 +248,8 @@ mod tests {
         let wire = serde_json::json!({"action":"spawn", "work_item":{"source":"story","id":"3488-b7a6"}, "engagement_note":"Focus on the launch boundary"});
         let spawn = parse(&wire).expect("MCP reference-only spawn");
         let http: super::super::types::SpawnAgentRequest = serde_json::from_value(serde_json::json!({"prompt":"Work on the referenced item.","work_item":wire["work_item"],"engagement_note":wire["engagement_note"]})).unwrap();
-        let ipc: crate::state::AgentConfig = serde_json::from_value(serde_json::json!({"prompt":"Work on the referenced item.","print_mode":false,"work_item":wire["work_item"],"engagement_note":wire["engagement_note"]})).unwrap();
         let workflow: crate::workflows::neutral::NeutralStartRequest = serde_json::from_value(serde_json::json!({"publication":{"project":"/repo","id":"flow","revision":1},"request_id":"handoff","inputs":{},"limits":{"max_activations":1,"max_concurrency":1,"max_duration_ms":1000},"work_item":wire["work_item"],"engagement_note":wire["engagement_note"]})).unwrap();
-        for decoded in [
-            &spawn.handoff,
-            &http.handoff,
-            &ipc.handoff,
-            &workflow.handoff,
-        ] {
+        for decoded in [&spawn.handoff, &http.handoff, &workflow.handoff] {
             assert_eq!(decoded, &handoff);
         }
         let output = spawn

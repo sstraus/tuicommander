@@ -4,6 +4,7 @@ import { appLogger } from "../../stores/appLogger";
 import { repositoriesStore } from "../../stores/repositories";
 import { onClickKeyDown } from "../../utils/a11y";
 import { relativeTime } from "../../utils/time";
+import { FilePathLabel } from "../shared/FilePathLabel";
 import { Button } from "../ui/Button";
 import type { OpenDiffFn } from "./GitPanel";
 import s from "./HistoryTab.module.css";
@@ -127,9 +128,7 @@ export const HistoryTab: Component<HistoryTabProps> = (props) => {
 					<svg class={s.fileIcon} width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
 						<path d="M13 4H8.4L7 2H3a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1z" />
 					</svg>
-					<span class={s.filePath} title={props.filePath!}>
-						{props.filePath}
-					</span>
+					<FilePathLabel class={s.filePath} path={props.filePath!} />
 				</div>
 			</Show>
 

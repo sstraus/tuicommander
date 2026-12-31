@@ -14,6 +14,14 @@ pub(super) fn admit(
     match super::native_review_policy::reserve(&bound.context, &bound.store, &effect.key) {
         Ok(_) => Ok(None),
         Err(reason) if reason == "independent reviewer admission budget exhausted" => {
+            if !effect.invocation.descriptor.outcomes.contains("exhausted") {
+                return Ok(Some(EffectObservation {
+                    stopped: true,
+                    outcome: EffectOutcome::Completed {
+                        result: NeutralResult::Failed { diagnostic: reason },
+                    },
+                }));
+            }
             Ok(Some(EffectObservation {
                 stopped: true,
                 outcome: EffectOutcome::Completed {
@@ -249,116 +257,6 @@ mod tests {
             NeutralStatus::Completed {
                 outcome: "budget".into()
             }
-        );
-    }
-
-    // Catches old pinned definitions failing as a generic fault, or an open
-    // run silently accepting the changed worker/role outcome contract.
-    #[tokio::test]
-    async fn obsolete_worker_and_role_contracts_require_republication() {
-        use crate::workflows::{
-            WorkflowStore, catalog::WorkflowCatalog, neutral_host::NeutralCatalogHost,
-        };
-        let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-        let _guard = crate::config::set_config_dir_override(config.path().into());
-        let f = Fixture::new();
-        let (_protocol, runtime) = super::super::neutral_model_adapter_tests::fixture("{}", false);
-        let run = role_run_custom(
-            &f,
-            "reviewer",
-            &runtime,
-            super::super::NativeCaller::Owner,
-            None,
-            |_| {},
-        );
-        let mut old = run.descriptor(0).unwrap().clone();
-        old.outcomes.remove("exhausted");
-        let mut old_catalog = WorkflowCatalog::new();
-        old_catalog.register(old.clone()).unwrap();
-        let handlers = [old.handler.clone()].into();
-        let mut definition = run.publication.definition.clone();
-        definition
-            .control
-            .edges
-            .get_mut("work")
-            .unwrap()
-            .remove("exhausted");
-        let workflows = WorkflowStore::open_at(&f.dir.path().join("old-role.sqlite3")).unwrap();
-        let publication = workflows
-            .publish_test_workflow(
-                &run.publication.project,
-                "old-role-contract",
-                0,
-                definition,
-                &old_catalog,
-                &handlers,
-            )
-            .unwrap();
-        let catalog = f.host.catalog(&run.publication.project).unwrap();
-        let error = workflows
-            .get_neutral_publication(
-                &publication.project,
-                &publication.id,
-                publication.revision,
-                &catalog,
-                &handlers,
-            )
-            .unwrap_err();
-        assert_eq!(
-            crate::workflows::neutral_api::refusal::classify(&error),
-            Some(crate::workflows::neutral_api::refusal::Refusal::Conflict)
-        );
-        assert!(
-            error.contains("old-role-contract@1") && error.contains("republish"),
-            "{error}"
-        );
-        let mut request = run.run.request.clone();
-        request.publication.id = publication.id;
-        request.publication.revision = publication.revision;
-        request.request_id = "old-contract-run".into();
-        let retained = f
-            .owner
-            .start_neutral(&workflows, &request, &old_catalog, &handlers)
-            .unwrap();
-        f.host
-            .bind_run(&f.owner.store, &retained.id, f.context.clone())
-            .unwrap();
-        let retained = f.owner.store.neutral_execution(&retained.id).unwrap();
-        let retained = step(
-            &f.owner,
-            &retained,
-            "old-enter",
-            super::super::store::now_ms(),
-        );
-        let retained = step(
-            &f.owner,
-            &retained,
-            "old-activation",
-            super::super::store::now_ms(),
-        );
-        let invocation = super::super::native_agent_test_support::invocation(&retained);
-        let error = f.host.prepare(&invocation).unwrap_err();
-        assert!(
-            error.starts_with("conflict:")
-                && error.contains("old-role-contract@1")
-                && error.contains("republish")
-        );
-        let mut invocation = invocation;
-        let mut worker = crate::workflows::native_operation_catalog()
-            .unwrap()
-            .descriptors()
-            .find(|descriptor| descriptor.handler.name == super::super::native_worker::HANDLER)
-            .unwrap()
-            .clone();
-        for outcome in ["needs_input", "agent_error", "lost"] {
-            worker.outcomes.remove(outcome);
-        }
-        invocation.descriptor = worker;
-        assert!(
-            f.host
-                .prepare(&invocation)
-                .unwrap_err()
-                .contains("republish")
         );
     }
 }

@@ -16,7 +16,14 @@ pub(crate) struct Observation {
     pub task_unknown_exit: bool,
     pub live: bool,
     pub awaiting: bool,
+    /// The agent ran a turn, ended it and has nothing left to wait for.
+    pub turn_ended: bool,
+    /// The agent itself reported that its login is unavailable.
+    pub login_unavailable: bool,
+    /// The error kind of the last turn, when the agent ended it as failed.
+    pub turn_failure: Option<String>,
     pub exit: Option<i32>,
+    /// The newest report. A blocked report counts only while its question is open.
     pub progress: Option<crate::progress::ProgressKind>,
     pub output: Option<String>,
     pub reason: Option<String>,
@@ -26,7 +33,8 @@ pub(crate) trait CompletionEffects {
     fn observe(&self, run: &AutomationRun) -> Observation;
     fn stop(&self, run: &AutomationRun) -> Result<(), String>;
     fn publish(&self, run: &AutomationRun);
-    /// Close completed opted-in run sessions whose close waited for their children.
+    /// Close completed opted-in run sessions whose close waited for their children
+    /// or for a draft of the user.
     fn settle_deferred_closes(&self) {}
 }
 
@@ -40,16 +48,29 @@ pub(crate) fn reconcile(
     for run in runs.open_runs()? {
         let observed = effects.observe(&run);
         let expired = now >= run.deadline_ms.unwrap_or_else(|| deadline(&run));
-        let next = if expired {
-            if let Err(error) = effects.stop(&run) {
-                stop_errors.push(format!("Run {}: {error}", run.id));
-                continue;
-            }
+        let evidence = matches!(run.status, RunStatus::Running | RunStatus::NeedsYou)
+            .then(|| classify(&observed))
+            .flatten();
+        // The agent stays alive at its prompt after a refused login, and nothing
+        // in this run can sign it in, so waiting for the deadline only hides why.
+        let refused = observed.login_unavailable
+            && evidence.is_some_and(|status| status != RunStatus::Completed);
+        let failed_turn = observed
+            .turn_failure
+            .as_deref()
+            .filter(|_| observed.turn_ended && evidence == Some(RunStatus::Failed));
+        if (expired || refused || failed_turn.is_some())
+            && let Err(error) = effects.stop(&run)
+        {
+            stop_errors.push(format!("Run {}: {error}", run.id));
+            continue;
+        }
+        let next = if refused || failed_turn.is_some() {
+            Some(RunStatus::Failed)
+        } else if expired {
             Some(RunStatus::TimedOut)
-        } else if !matches!(run.status, RunStatus::Running | RunStatus::NeedsYou) {
-            None
         } else {
-            classify(&observed)
+            evidence
         };
         let Some(next) = next else { continue };
         if next == run.status {
@@ -61,9 +82,18 @@ pub(crate) fn reconcile(
             RunDetails {
                 stdout: (!next.is_open()).then_some(observed.output).flatten(),
                 reason: Some(observed.reason.unwrap_or_else(|| {
+                    if refused {
+                        return format!(
+                            "Login unavailable for saved profile '{}'. Sign in with that profile, then retry",
+                            run.definition.run_config
+                        );
+                    }
+                    if let Some(kind) = failed_turn {
+                        return format!("The agent ended its turn with an error: {kind}");
+                    }
                     match next {
                         RunStatus::Completed => {
-                            "Completion confirmed by task, progress or known process exit"
+                            "Completion confirmed by task, progress, finished turn or known process exit"
                         }
                         RunStatus::Failed => "Owned task or process failed",
                         RunStatus::NeedsYou => "Owned agent requires input",
@@ -115,12 +145,61 @@ fn classify(o: &Observation) -> Option<RunStatus> {
         || o.progress == Some(ProgressKind::Blocked)
     {
         Some(RunStatus::NeedsYou)
+    } else if o.turn_ended && o.turn_failure.is_some() {
+        Some(RunStatus::Failed)
+    } else if o.turn_ended {
+        Some(RunStatus::Completed)
     } else {
         Some(RunStatus::Running)
     }
 }
 
 pub(crate) struct NativeCompletion<'a>(pub &'a std::sync::Arc<AppState>);
+
+impl NativeCompletion<'_> {
+    /// A finished turn is the end of a run unless a child still works for it,
+    /// mail for it is unread or a provider retry is due: each starts another turn.
+    fn turn_ended(&self, session: &str) -> bool {
+        !has_live_child(self.0, session)
+            && !has_unread_peer_mail(self.0, session)
+            && !crate::api_retry::is_pending(self.0, session)
+            && crate::agent_health::turn_finished(
+                self.0,
+                session,
+                &mut crate::pty::process_tree_snapshot,
+            )
+    }
+
+    fn login_unavailable(&self, session: &str) -> bool {
+        let Some((refused, agent)) = self
+            .0
+            .session_maps
+            .session_states
+            .get(session)
+            .map(|state| {
+                (
+                    state.turn_failure.as_deref() == Some("authentication_failed"),
+                    state.agent_type.clone(),
+                )
+            })
+        else {
+            return false;
+        };
+        refused
+            || agent.is_some_and(|agent| {
+                self.0
+                    .grid
+                    .vt_log_buffers
+                    .get(session)
+                    .is_some_and(|buffer| {
+                        buffer.lock().with_screen_rows(|rows| {
+                            crate::pty::login_refusal::shows_login_refusal(&agent, rows)
+                        })
+                    })
+            })
+    }
+}
+
 impl CompletionEffects for NativeCompletion<'_> {
     fn observe(&self, run: &AutomationRun) -> Observation {
         if let Some(binding) = &run.target_binding {
@@ -134,7 +213,8 @@ impl CompletionEffects for NativeCompletion<'_> {
             .as_deref()
             .and_then(|id| self.0.tasks.get(id))
             .filter(|task| task.session_id.as_deref() == Some(session));
-        let progress = run
+        let since = i128::from(run.started_ms.unwrap_or(run.created_ms));
+        let reports: Vec<_> = run
             .workspace
             .as_deref()
             .and_then(|workspace| {
@@ -148,20 +228,39 @@ impl CompletionEffects for NativeCompletion<'_> {
                 )
                 .ok()
             })
-            .and_then(|page| {
-                page.entries
-                    .into_iter()
-                    .find(|entry| {
-                        i128::from(entry.created_at_ms)
-                            >= i128::from(run.started_ms.unwrap_or(run.created_ms))
-                            && matches!(
-                                entry.kind,
-                                crate::progress::ProgressKind::Done
-                                    | crate::progress::ProgressKind::Blocked
-                                    | crate::progress::ProgressKind::Intent
-                            )
-                    })
-                    .map(|entry| entry.kind)
+            .map(|page| page.entries)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| i128::from(entry.created_at_ms) >= since)
+            .collect();
+        let open_question = reports.iter().any(|entry| entry.answered == Some(false));
+        let (awaiting, turn_failure) = self
+            .0
+            .session_maps
+            .session_states
+            .get(session)
+            .map(|s| {
+                (
+                    s.awaiting_input || s.declared_question.is_some(),
+                    s.turn_failure.clone(),
+                )
+            })
+            .unwrap_or_default();
+        // The journal keeps the answer of a yes/no question only. The session
+        // waits until a free-text question gets its answer.
+        let progress = reports
+            .iter()
+            .map(|entry| entry.kind)
+            .find(|kind| {
+                matches!(
+                    kind,
+                    crate::progress::ProgressKind::Done
+                        | crate::progress::ProgressKind::Blocked
+                        | crate::progress::ProgressKind::Intent
+                )
+            })
+            .filter(|kind| {
+                *kind != crate::progress::ProgressKind::Blocked || awaiting || open_question
             });
         Observation {
             native_status: None,
@@ -173,18 +272,16 @@ impl CompletionEffects for NativeCompletion<'_> {
                 .and_then(|t| t.result.as_ref())
                 .is_some_and(|r| r.get("exit_code").is_some_and(serde_json::Value::is_null)),
             live: self.0.session_maps.sessions.contains_key(session),
-            awaiting: self
-                .0
-                .session_maps
-                .session_states
-                .get(session)
-                .is_some_and(|s| s.awaiting_input),
+            awaiting,
+            turn_failure,
             exit: self
                 .0
                 .session_maps
                 .exit_codes
                 .get(session)
                 .map(|code| *code),
+            login_unavailable: self.login_unavailable(session),
+            turn_ended: !open_question && self.turn_ended(session),
             progress,
             reason: None,
             output: self.0.grid.vt_log_buffers.get(session).map(|buffer| {
@@ -236,14 +333,17 @@ impl CompletionEffects for NativeCompletion<'_> {
             super::notifications::settle(&store, run, "bell", false);
         }
         // The immutable run snapshot owns this policy and this exact PTY binding.
-        // Never infer completion from idle, and never remove its workspace here.
+        // Never remove its workspace here.
         if run.status == RunStatus::Completed
             && run.definition.close_on_finish
             && let Some(session) = run.session_id.as_deref()
         {
-            // A live child still reports to this session: closing now loses its mail.
+            // A live child still reports to this session: closing now loses its
+            // mail. A draft in the composer is the user's: closing loses it.
             let mut pending = self.0.automation_runtime.pending_closes();
-            if has_live_child(self.0, session) {
+            if has_live_child(self.0, session)
+                || crate::pty::has_partial_user_input(self.0, session)
+            {
                 pending.insert(session.to_owned(), run.id.clone());
             } else {
                 close_run_session(self.0, session, &run.id);
@@ -268,6 +368,7 @@ impl CompletionEffects for NativeCompletion<'_> {
             if has_live_child(self.0, session)
                 || !agent_settled(self.0, session)
                 || has_unread_peer_mail(self.0, session)
+                || crate::pty::has_partial_user_input(self.0, session)
             {
                 return true;
             }

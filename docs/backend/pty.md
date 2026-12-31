@@ -1,5 +1,12 @@
 # PTY Management
 
+Browser `beforeunload` saves terminal metadata without closing PTYs. Page close and
+reload leave sessions running and counted toward the session limit; browser startup
+re-adopts them through `list_active_sessions`. Explicit terminal-tab close still ends
+the PTY and forgets its saved agent record. Desktop quit follows the Rust close policy.
+
+The shared PTY spawn boundary converts an already-resolved or restored Windows cwd to its ordinary spelling before starting a shell, including main checkouts that have no checkout-use lease. Persisted workspace identities keep their original spelling; no record migration is needed. Leased checkout aliases still resolve before spawn.
+
 Claude restore and terminal launch preparation reuse the structured launch status-settings builder (`agent_hook_launch::augment_launch`). `session_resume::prepare_shell_launch_args` decodes retained Claude shell words for option detection, preserves their original shell spelling, and quotes only appended hook argv, including the generated settings path; both resume and the terminal-preparation IPC/HTTP command use this boundary. Absolute discovered executables therefore do not depend on the interactive shell function for state hooks. Explicit settings, `--bare`, administrative verbs and the native-status opt-out remain authoritative (#2858-2b1c).
 
 Codex trusted native tool receipts use `codex-tool` OSC frames scoped to the existing exact session binding and current turn. Tool activity preserves open human waits; native user-input questions use the shared parsed-question accumulator and both existing desktop and HTTP/WS event paths. Matching results and terminal lifecycle events retract native question waits. Permission ownership remains outside this adapter until the CLI exposes it (#2695-41da).
@@ -8,7 +15,7 @@ Question text recovery (#2633-cbd3): `agent_question::enrich` runs in `session_s
 
 Structured question cards (#2634-ea5b): the hook owners keep the normalized payload of the request they hold open (`agent_hook_payload::QuestionCard`): `ClaudeHooks` for `AskUserQuestion`/`ExitPlanMode`, `CodexTools` for `request_user_input`, and `pty/ego_events.rs` for ego `OSC 7770;agent-event=<base64>` `modal_open` frames (version 1, 16 KiB cap, current native session only; ego coarse `state=` frames stay the wait authority). `ChunkProcessor::publish_wait` writes `wait_request` and `wait_card` (both serde skip) on change. `agent_hook_payload::apply` in `session_state_with_shell` copies the card to the serialized `question_card` only while `awaiting_input` and `wait_request == card.request_id`; it sets `question_text` from the card when no screen dialog exists and otherwise adds `header`, `question_index`, `question_count` and missing option hints to `choice_prompt`. Native keys stay screen-derived. Retraction: PostToolUse, the decline screen (now also `User rejected Claude's plan`, which calls `ClaudeHooks::settle_question`), Claude `state=idle`, ego `modal_end`/`turn_end`/`session_end`, OSC 133 `A` (shell return) and the existing awaiting clears, which also drop `wait_card`. Retired ids never reopen. Fixtures: `fixtures/agent_hook_payload/` (native hook stdin) and `fixtures/agent_prompts/*-2634.tcap`.
 
-Tool readout (#2636-5551): each native owner keeps an `agent_tool_readout::ToolReadout` of its live calls by native id — `ClaudeHooks` (PreToolUse `tool_name`; PostToolUse/PostToolUseFailure end), `CodexTools` (bound turn only), `GrokHooks` (camelCase `toolName`; post/failure/permission_denied end), `EgoEvents` (`tool_start` `data.label`; `tool_end`). Pi and OpenCode write `OSC 7770;agent-tool=<TUIC_SESSION>:<base64 {"event":"start"|"end","id","name"}>` from the managed extension/plugin; `ChunkProcessor.agent_tools` takes it only for agent type `pi`/`opencode` and the matching owner. An end removes only its own id and retires it, so a late end or a repeated start cannot change a newer call. Coarse `state=idle|prompt` (`retire_tools`), turn/session end, interrupt and OSC 133 `A` clear all. Labels drop control characters, collapse whitespace and keep 64 characters; at most 16 live calls per owner. `ChunkProcessor::publish_tool` emits `tool-activity {name}` only on change; the accumulator sets `SessionState.current_tool`, which `PtyExit` clears and `session_state_with_shell` hides while the shell is idle. Metadata only: it never changes shell or agent state. Fixtures: `fixtures/agent_tool_readout/` (ego 0.4.3 frames).
+Tool readout (#2636-5551): each native owner keeps an `agent_tool_readout::ToolReadout` of its live calls by native id — `ClaudeHooks` (PreToolUse `tool_name`; PostToolUse/PostToolUseFailure/PostToolBatch end), `CodexTools` (bound turn only), `GrokHooks` (camelCase `toolName`; post/failure/permission_denied end), `EgoEvents` (`tool_start` `data.label`; `tool_end`). Pi and OpenCode write `OSC 7770;agent-tool=<TUIC_SESSION>:<base64 {"event":"start"|"end","id","name"}>` from the managed extension/plugin; `ChunkProcessor.agent_tools` takes it only for agent type `pi`/`opencode` and the matching owner. An end removes only its own id and retires it, so a late end or a repeated start cannot change a newer call. Coarse `state=idle|prompt` (`retire_tools`), turn/session end, interrupt and OSC 133 `A` clear all. Labels drop control characters, collapse whitespace and keep 64 characters; at most 16 live calls per owner. `ChunkProcessor::publish_tool` emits `tool-activity {name}` only on change; the accumulator sets `SessionState.current_tool`, which `PtyExit` clears and `session_state_with_shell` hides while the shell is idle. Metadata only: it never changes shell or agent state. Fixtures: `fixtures/agent_tool_readout/` (ego 0.4.3 frames).
 
 Pi event channel (#2994-a1d0): the managed Pi extension also writes `OSC 7770;pi-event=<TUIC_SESSION>:<base64 JSON {"kind":…}>`. It is a generic typed channel: each kind is one kind of pi data, and TUIC ignores a kind it does not know. `ChunkProcessor` passes it to `provider_quota::pi::receive_event` only for agent type `pi` and the matching owner; frames above 8 KiB are dropped. The first kind, `provider_response`, carries `provider` (`ctx.model.provider`), `status`, `headers` and the `agent_dir`/`home` that name the pi credential. Both sides keep only `provider_quota::pi::QUOTA_HEADERS` (an allow-list; the extension source is generated from it) with values of at most 64 characters, so no auth header can cross. The frame binds the session to `pi:<provider>:<agent dir>` and stores the windows as a passive quota. Metadata only: it never changes shell or agent state. Fixture: `fixtures/agent_prompts/pi-provider-response-2994.osc`.
 
@@ -153,6 +160,17 @@ close_pty(cleanup_worktree)
     └── Optionally remove associated git worktree
 ```
 
+The path that removes a live session from the session map publishes its one
+`session-closed` event on desktop IPC and SSE. Explicit close and kill publish
+before signalling the child, so they do not depend on reader EOF. A later reader
+EOF still completes exit bookkeeping but does not publish another close event.
+Natural exit keeps `process_exit`; closing a suspended record keeps
+`suspended_closed`. The desktop payload captures `agent_type` before teardown;
+a suspended-record close takes it from that record. Output and exit tombstones
+remain available for post-mortem reads. Late reader exit updates only an existing
+session-state row. Parsed output cannot recreate a removed row once close has
+recorded its exit reason, including the interval before reader EOF.
+
 The lossless session-state queue captures whether each PTY event belongs to a
 parented session before live teardown removes `session_parent`. Question and
 exit Web Push use that captured ancestry and the current host notification
@@ -167,7 +185,7 @@ clients render it together with the last prompt above the terminal.
 The idle-close task considers only managed child PTYs with an idle or completed
 agent state. After the configured per-agent delay it sends the parent an
 `idle_timeout` lifecycle notice and closes through the normal session-close
-path without removing the worktree. Activity restarts the window; unread mail,
+path without removing the worktree. Activity restarts the window; unread mail, an unsent draft,
 background work, a live detached runner, a failed background wake, and keep-open
 disable closure while they remain present.
 The five-second idle sweep reads in-memory state first and requests a process
@@ -206,6 +224,9 @@ not settle a managed task before that wait returns: the waiter publishes the
 actual exit code (or `128 + signal`) to the task and parent exit notification.
 Only an observed zero exit completes a task; an unavailable status fails it.
 The task and parent link are registered before its reader starts.
+The exit owner captures the stable peer and agent identity before publishing
+`SessionClosed` or releasing live bindings. The later wait result uses that
+identity for the parent report, including suppression after a prior RESULT.
 
 Ordinary post-mortem buffers expire through the five-minute tombstone sweeper.
 The raw PTY flight recorder is registered when its reader starts. Its HTTP
@@ -283,9 +304,17 @@ character budget, then reads hard-wrap continuations only above the input-box
 chrome cutoff. A capped history scroll keeps the open intent's anchor stable;
 repainting its unchanged anchor does not close it as replaced prose.
 
-For a managed Claude child with workspace trust acceptance enabled, the rendered screen is also checked for its exact startup safety question, both choices, and **No, exit** selected above **Yes, I trust this folder**, as recorded in the Claude startup capture. Only then does the reader send Down followed by Enter under the PTY writer lock, once for that session. Other dialogs and user-opened terminals are never answered by this path; session cleanup removes an unused allowance.
+For a managed Claude child with workspace trust acceptance enabled, the rendered screen is also checked for its exact startup safety question, both choices, and **No, exit** selected above **Yes, I trust this folder**, as recorded in the Claude startup capture. Only then does TUIC answer with Down and Enter, as described below. Other dialogs and user-opened terminals are never answered by this path; session cleanup removes an unused allowance.
 
-The same per-session policy (`managed_first_run`) covers every managed child: an `agent spawn` child and a workflow-launched agent use one spawn path. A managed Claude child also answers the external `CLAUDE.md` imports dialog with its default **No, disable external imports** (Enter), once, with the `Esc to cancel` footer or the `Esc to disable` footer of Claude Code 2.1.339 (`claude-startup-3428.tcap`). The added-directory picker (`Esc to exit`) is not answered. A trust or imports dialog painted before the foreground agent is detected is answered when the identity arrives, without a new screen change (`startup_dialog::recover_after_identity`). A first-run dialog that TUIC does not answer (its `Enter to confirm · Esc to cancel` footer is the last row, and it is not a known dialog with its default selection, or trust acceptance is off) sets `awaiting_input` with the dialog text. The parent receives the usual `awaiting_input` notice with that text, and a workflow run shows its awaiting-input incident. Recorded in `claude-first-run-3017.tcap` (Claude Code 2.1.322).
+The same per-session policy (`managed_first_run`) covers every managed child: an `agent spawn` child and a workflow-launched agent use one spawn path. A managed Claude child also answers the external `CLAUDE.md` imports dialog with its default **No, disable external imports** (Enter), with the `Esc to cancel` footer or the `Esc to disable` footer (`claude-startup-3428.tcap`), in any letter case. The added-directory picker (`Esc to exit`) is not answered. The workspace trust picker of Claude Code 2.1.358 asks **Trust this folder?** and names the folder (`claude-2.1.358-startup-lowercase-3815.tcap`): it is answered under the same setting, only when that folder is the launch directory of the session. A trust or imports dialog painted before the foreground agent is detected is answered when the identity arrives, without a new screen change (`startup_dialog::recover_after_identity`).
+
+The session timer types these answers (`startup_dialog::advance_managed_answer`), not the reader. Claude 2.1.358 ignores keys for about 200 ms after the paint and then moves the trust selection back to **No, exit**, so an Enter at the wrong moment is lost or ends the child. The first key therefore waits until the dialog is still open at the second tick, one to two seconds after the paint. Every key needs a screen that proves it: Enter on the trust dialog is typed only while **Yes, I trust this folder** is selected. A key without an effect can still wait in the queue of a slow Claude, and the trust picker wraps: a second Down would select **No, exit** again, and a second Enter would reach the next screen (#3884-8b84). So TUIC answers once more only when the screen showed **Yes** after the Down and the selection then went back. If the dialog stays open without that proof for ten ticks (`ANSWER_PATIENCE_TICKS`), or a person moved the selection before the first key, TUIC types nothing more and reports it as a question. A dialog that closed and appears again is also a question. Queued input waits while an answer is in progress. Recorded in `claude-2.1.358-startup-ignored-answer-3815.tcap`.
+
+A first-run dialog that TUIC does not answer sets `awaiting_input` with the dialog text. The parent receives the usual `awaiting_input` notice with that text, and a workflow run shows its awaiting-input incident. Recorded in `claude-first-run-3017.tcap` (Claude Code 2.1.322).
+
+While TUIC answers a dialog, the `blocked` report of Claude (OSC 7501), from which TUIC reads no text, raises no question and no parent mail; when TUIC gives up, the question carries the dialog text (#3878-5e9b).
+
+A startup screen that TUIC does not recognise gets no input and becomes a question too, and a child behind a startup dialog has not ended a turn. See [Before the first turn](agent-state-detection.md#before-the-first-turn-3851-e996).
 
 
 **Pause behavior:** When `paused` flag is set (`AtomicBool`), the reader thread sleeps in 10 ms slices instead of reading. This prevents output flooding during background operations.
@@ -460,7 +489,7 @@ array of decimal numbers — ~250 KB of string per 110 KB frame, plus an extra I
 round trip. The HTTP twin (`/sessions/{id}/terminal/styled-rows`) answers
 `application/octet-stream` for the same reason.
 
-This coalesces rapid writes (e.g. spinner CR+erase+rewrite within 16ms) into a single frame, eliminating flicker from intermediate erase states. The ticker exits when the reader's `running` flag clears, with a final flush to avoid losing the last frame. The reader clears it only after `flush_eof` has applied the bytes held at EOF, so that final frame carries them.
+This coalesces rapid writes (e.g. spinner CR+erase+rewrite within 16ms) into a single frame, eliminating flicker from intermediate erase states. The ticker exits when the reader's `running` flag clears, with a final flush to avoid losing the last frame. The reader clears it only after `flush_eof` has applied the bytes held at EOF, then waits up to 500 ms for the ticker to publish a full snapshot before emitting exit and releasing subscriptions. The grid WebSocket drains any unseen snapshot before forwarding exit.
 
 **Synchronized output (DEC mode 2026).** TUIC advertises `Sy` in the spoofed `TERM_FEATURES`, so agents — Codex in particular — wrap each repaint in `ESC[?2026h` … `ESC[?2026l`. The vendored VTE buffers those bytes and applies them atomically on ESU, but its 150ms `SYNC_UPDATE_TIMEOUT` is **passive**: it records a deadline and never fires. The embedder must enforce it, and the ticker is the only wakeup that can — by definition no further PTY bytes are coming.
 
@@ -482,7 +511,7 @@ OS samples receive a generation under the session lock. Older samples cannot ove
 
 The output reader checks the grid's alternate-screen state for agent sessions. On the first entry per session, it logs a warning with the agent type and detected CLI version. This catches agent versions or launch paths that bypass the native-scrollback launch defaults without spamming on repaints.
 
-PTY identity applies Claude's primary-screen environment control only while that agent's `prevent_alt_screen` setting is enabled. `apply_agent_screen_env` covers IPC, HTTP and MCP spawns before explicit caller environment values are installed. Rust also probes Codex, Grok and OpenCode when creating a shell PTY and exports supported flags and Codex’s `exec` exclusion into its environment. OpenCode wrappers apply `--mini` only to the interactive TUI: recorded subcommands and aliases bypass it, including after root options. Option values and project paths retain the interactive policy. Goose wrappers omit TUIC session naming for `--no-session`, `--name NAME`, `--name=NAME`, `-n NAME`, `-nNAME`, `--path PATH`, `--path=PATH`, `--resume` or `-r`. The zsh, bash and fish wrappers apply those values to manually typed agent commands; `command <agent>` bypasses them. The same Rust policy builds structured launch arguments, with a bounded CLI help probe that retries inconclusive checks.
+PTY identity applies Claude's primary-screen environment control only while that agent's `prevent_alt_screen` setting is enabled. `apply_agent_screen_env` covers IPC, HTTP and MCP spawns before explicit caller environment values are installed. Rust also probes Codex, Grok and OpenCode when creating a shell PTY and exports supported flags and Codex’s `exec` exclusion into its environment. OpenCode wrappers apply `--mini` only to the interactive TUI: recorded subcommands and aliases bypass it, including after root options. Option values and project paths retain the interactive policy. For a CLI with the `mini` subcommand instead of the flag (2.5.1), Rust and the wrappers put `mini` first only when `opencode mini` accepts all arguments: no project directory, no `--`, no other subcommand and no option in `OPENCODE_ROOT_ONLY_OPTIONS`. Goose wrappers omit TUIC session naming for `--no-session`, `--name NAME`, `--name=NAME`, `-n NAME`, `-nNAME`, `--path PATH`, `--path=PATH`, `--resume` or `-r`. The zsh, bash and fish wrappers apply those values to manually typed agent commands; `command <agent>` bypasses them. The same Rust policy builds structured launch arguments, with a bounded CLI help probe that retries inconclusive checks.
 
 Grid WebSocket attachment sends the existing viewport as a full frame, including history metadata, without waiting for new PTY output. If a live grid watch has no available frame, the server sends `{"type":"grid-replay-empty"}` so an idle empty session completes replay explicitly. The client bounds initial replay to 15 seconds and reconnects with a persistent error toast when replay stalls or decoding fails. Healthy idle sessions have no subsequent-output deadline.
 
@@ -501,7 +530,7 @@ structured intent titles may update it. An independent
 frontend reconnection. `display_name_from_spawn` records that `agent action=spawn`
 named the session, so a reloaded tab still refuses the agent's OSC 0/2 title; a
 non-custom `set_session_name` (an OSC or intent title synced back) keeps it, and
-only a user rename clears it. Session snapshots also carry `is_remote`, so reconnecting
+only a user rename clears it. A restored tab sends its spawn name with `fromSpawn: true`. Session snapshots also carry `is_remote`, so reconnecting
 an HTTP/MCP-created PTY does not lose orchestration-only notification muting.
 
 ## Shell Resolution
@@ -632,8 +661,9 @@ Shells that emit OSC 7 (`\x1b]7;file://hostname/path\x07`) report the current wo
 1. **Backend handler:** the VT parser surfaces `TermEvent::Osc7(url)`, and `parse_osc7_cwd()` decodes the `file://` URL (`pty.rs`).
 2. **Session update:** `PtySession.cwd` is written on the Rust side directly — the frontend is not in this path and has no IPC command to call.
 3. **Push to clients:** the new cwd is dual-emitted as `pty-cwd-{session_id}` (desktop) and `AppEvent::PtyCwd` (bus → SSE/WS), both carrying `{ cwd }` so `CanvasTerminal` needs no per-transport branch. The frontend updates `terminalsStore` from that event and re-runs `reconcileTerminalOwnership`.
-4. **Restart recovery:** The persisted cwd is used during session restore so reopened terminals start in the correct directory.
-5. **Worktree reassignment:** When the cwd changes to a path inside a different worktree, the terminal tab is reassigned to the corresponding branch in the sidebar.
+4. **Start in a linked folder:** `register_pty_session` gives the folder of a new session the registered name of its project (`registered_folder_name()` in `progress/ownership.rs`), so a symbolic link does not take the session out of it. A later `cd` does not use this rule: it resolves folders on disk, which must not run on the reader thread (#3929-60a8).
+5. **Restart recovery:** The persisted cwd is used during session restore so reopened terminals start in the correct directory.
+6. **Worktree reassignment:** When the cwd changes to a path inside a different worktree, the terminal tab is reassigned to the corresponding branch in the sidebar.
 
 ## Shell Environment Variables
 
@@ -688,7 +718,7 @@ Single-key PTY writes that should clear the current input line prepend `\x15` (C
 
 Frontend input helpers route through `src/utils/sendCommand.ts`:
 - `sendCommand(fn, text)` — full command: `Ctrl-U` (family-gated) + text + `\r`. With an agent attached, Ctrl-U precedes text by 50 ms. Enter follows text by 200 ms for Codex and 50 ms for other known agents. If the type is unknown but a non-shell process owns the foreground, the frontend uses agent framing and the 200 ms gap; a failed foreground probe keeps shell framing and delays Enter. Claude Code strips a Ctrl-U inside a long pasted text; Codex suppresses Enter for 120 ms after a paste burst.
-- `sendPtyKey(fn, key)` — pass-through single key/escape sequence. No prefix, no trailing CR. Use for `ChoicePrompt` option keys, TUI app navigation, and any raw-stdin interaction.
+- `sendNativeChoice(fn, prompt, agentType, key)` — send the key of the tapped option as one guarded `write_pty_parts` request; the host turns it into arrows from the live selection where the agent does not take that key. No composer prefix or command framing; each agent keeps its native answer protocol.
 
 `agentInputPayload` and Rust's agent submission profile frame Claude text above
 500 UTF-8 bytes as bracketed paste. This prevents Claude Code 2.1.311 from
@@ -737,6 +767,17 @@ The reader thread tracks output silence to detect unanswered agent prompts. When
 
 **Codex approval cancellation:** An `Action Required` title raises a confident question. If Codex then paints `You canceled the request` after that approval, shows its ready or interrupted composer, and drops the title, the PTY reader clears the matching question. The clear carries the originating question text and turn epoch; an older cancellation in scrollback or a newer, different question cannot clear the current wait.
 
+**Codex MCP approvals:** The native `Field N/M` selector uses the shared native
+answer-frame readout, also used by chrome trimming and answer bookkeeping.
+Its real question and option columns become a `ChoicePrompt`; tool arguments
+are not answer labels. The existing active-dialog lifecycle rejects a delayed
+idle while these controls remain unanswered, and input or removal of the
+selector retires them. Title-derived questions are a fallback after the shared
+question readout, including when a title arrives after the dialog paint. Native
+controls own the question text instead of being overwritten by that title. Both two-option and
+four-option policies use this path. Captured Escape, Cancel and Allow sequences
+are described in `codex-0.180.0-mcp-incident-3723.md` beside the fixtures.
+
 **Echo suppression:** When the user submits a line — including bare Enter — the shared desktop/HTTP bookkeeping advances the turn, clears the current wait, and activates a 500ms suppression window (`suppress_user_input`). During this window, matching PTY echo is ignored for question detection.
 
 **Single threshold:** All silence-based questions use a uniform 10-second timeout regardless of whether new output has arrived since the question was detected.
@@ -760,6 +801,8 @@ strand the sticky awaiting/idle state.
 - **→ busy:** A submitted agent prompt, real output, an animated spinner, or an agent-specific `Working` screen transitions via atomic CAS (`try_shell_transition`). Every successful CAS writes a `Shell state →` trace, including injection claims and rollbacks. Positive screen evidence is evaluated even while the stored state is idle, so false-idle is self-healing.
 - **→ idle:** The 1s silence timer is the sole heuristic idle path. Plain shells use 500ms; agents use 2.5s and must have no active sub-tasks. Agents with ready-screen adapters require the ready prompt to remain stable for 1.5s.
 - **Interrupts:** Ctrl-C and bare Escape record `interrupt pending` but never force idle. Idle follows only after an interrupted/ready screen, explicit Stop, or process exit.
+- **Working ego steer:** Urgent mail and queued Send now share the reserved steer path. With negotiated Kitty disambiguation, the composer claim writes Ctrl-U, the full payload, the existing submit gap, then Ctrl+Enter (`CSI 13;5u`). It does not send Escape or arm `interrupt pending`. Commit and uncertain-write handling remain shared; an uncertain payload is never replayed. A ready ego uses ordinary submission, and a working ego without negotiated disambiguation keeps Escape and confirmed-idle submission. A written-input receipt is not an ego acknowledgement. The turn-end race relies on ego submitting a nonempty idle Ctrl+Enter. Older ego versions insert a newline and can leave the text in the composer; TUIC neither version-checks nor retries it. A trailing Enter could answer a queued permission dialog, so it is not appended.
+
 - **Nested prompts (plain shells only):** an interactive subshell — `sh`, `bash -l`, `su`, `sudo su` — is one OSC 133 command that never ends, because the inner shell has no integration of its own and so never emits the closing marker. The outer shell stayed latched `busy` for the subshell's whole life while the user looked at an idle prompt. A plain shell (no `agent_type`) that has been silent for 3s therefore has its foreground process group inspected: if that group and everything under it are shells and privilege wrappers, the explicit busy marker is overruled and the silence path may idle it. Any non-shell descendant (`dd` under `sudo`, a `-c` script) keeps it busy, and the reader still relatches busy on the next byte of output, so this only ever moves an idle prompt. Agents are excluded — their ready-screen adapters already own this. The probe reads the app-wide process snapshot, whose 1s refresher now counts these sessions as demand.
 
 Goose appends its reply below the submitted `> prompt`, so the reader does not apply the fixed input-area chrome cutoff to Goose. Its reply supplies the real activity required to release `user-submit` busy at a stable Ready composer. Protocol ranks and hook-held turns keep their existing rules (#1812-022d).
@@ -771,7 +814,7 @@ Goose appends its reply below the submitted `> prompt`, so the reader does not a
 
 **Signal precedence and confirmation:** Explicit hook busy > current Claude/Codex/Grok semantic Working marker > movement (real output / animated spinner) > silence. A ready prompt visible from the previous turn cannot cancel a newly submitted prompt until real activity has been observed; after activity, a stable ready composer can repair a missed hook idle. A current-turn completion marker prevents a stale static Codex Working row from relatching BUSY; movement of that exact semantic row can reopen a Codex internal continuation that starts without PTY input. Claude's current live phase marker can supersede a premature completion from a blocking Stop hook. That reopen is provisional when TUIC's own Stop hook was the last protocol fact (#2837-df6a): Claude keeps its spinner row (`running Stop hooks… n/7`) on screen until its last Stop hook returns, so every Claude turn end reopens. For Claude only, once the timer sees no Working row and no newer hook, submitted line or busy evidence, it restores the Protocol `hook-idle`. Codex internal continuations do not use this recovery: their semantic Working movement can reopen a completed turn, but an Unknown screen must not restore its previous completion. Confirmation then does not depend on a composer the Ready adapter can read, and status-line repaints cannot demote it to Silence rank. A tool-using continuation still reports `state=busy` from PreToolUse; a text-only one ends with another Stop hook. A pending process probe or confirmed meaningful descendant still owns the task lifecycle. Hook-based question suppression activates only after an OSC 7770 state marker is actually received.
 
-**Native v2 plugin lifecycle:** OpenCode 2.2.3 uses the managed default `{id, setup}` plugin and `context.event.subscribe()`. Only a TUIC private `--standalone` launch (native server `--stdio`) may emit to its controlling tty; a shared service stays inactive. Native session/request sets keep a form or permission wait across unrelated activity and duplicate replies. Matching answer/cancel/reject restores current execution activity. Execution settlement, session deletion and location/plugin shutdown retire the owned waits. The existing OSC 7770 consumer and state accumulator remain unchanged.
+**Native v2 plugin lifecycle:** OpenCode 2.2.3 and 2.5.1 use the managed default `{id, setup}` plugin and `context.event.subscribe()`. Only a TUIC private `--standalone` launch (native server `--stdio`) may emit; a shared service stays inactive. The plugin writes to `/dev/tty`. When that open fails, because 2.5.1 starts the private server without a controlling tty, it writes to the tty that `ps` reports for the parent process. Native session/request sets keep a form or permission wait across unrelated activity and duplicate replies. Matching answer/cancel/reject restores current execution activity. Execution settlement, session deletion and location/plugin shutdown retire the owned waits. The existing OSC 7770 consumer and state accumulator remain unchanged.
 
 **Ego native approval lifecycle:** Each empty-title OSC 7770 awaiting marker is authoritative independently of selector repaint bookkeeping. A hard-wrapped MCP approval may not yet have a parsed title when its marker arrives. Screen-text dedup must not swallow the next marker after protocol busy clears the prior wait. The full-screen approval parser joins contiguous hard title rows before `Risk:` and publishes the native controls through the shared session-state accumulator.
 
@@ -807,12 +850,22 @@ PTY is quiet; it does not prove that the assigned task finished. An agent's
 `agent_state=completed` plus a `state_change: completed` parent notification.
 A refused turn (OSC 7770 `state=error`) produces `agent_state=error` and a
 `state_change: error` parent notification that carries the agent's `error`
-message, never `idle`. A refused child holds no running turn: owned close may
+message, never `idle`. An OSC 7501 `error` report gives the same state, with its
+`msg` as the message. A refused child holds no running turn: owned close may
 stop it.
 Likewise, a visible ready composer may coexist with an autonomous background
 command. While a meaningful descendant of the agent is alive, session state
 reports `background_work=true` and keeps `agent_state=working`; `shell_state`
 remains `idle` because terminal input readiness is a separate fact.
+
+An agent with native turn hooks (Claude, Codex) keeps its hook state: after a
+turn-end hook, `agent_state` is `idle` while the job runs, and
+`background_work=true` is published from the same process probe. The visible
+`activity` stays `idle` or `completed` and the completion receipt is issued as
+usual; only ego shows `background` beside an idle turn. Idle close, suspend and
+hibernation wait for the flag. So does the deferred close of an automation run
+that finished with a live child; the run's completion does not. When the job
+ends the flag clears and the idle limit starts again (#3783-f7a5).
 
 Ego is turn-scoped: once its shell state is `idle`, a descendant or pending
 process probe does not promote `agent_state` to `working`. Its OSC 7770 idle
@@ -950,7 +1003,9 @@ conversational wait. A direct answer does not flush automated notices into that
 wait. Ranked native dialog ownership still wins over a later progress report;
 selectors, approvals and free-text modal questions remain protected.
 
-Mobile Queue supplies `expectedDraft` to validate the live InputLineBuffer before a server-side Ctrl-U and enqueue on this same FIFO. Preflight rejections leave the draft untouched. A write failure may have cleared it already; the caller reports uncertainty and does not retry automatically. Concurrent producers are not transactionally isolated.
+Phone composer operations use `/sessions/:id/submit` with a host `expected_revision` and the full replacement text. The existing per-session input transaction covers the revision comparison, clear, replacement and queue/submit claim. Every input writer advances the monotonic revision, including raw desktop/HTTP keys and automated command/startup writers. A mismatch writes nothing; empty → submit → empty cannot admit an old operation. Session teardown removes the revision/known entry.
+
+`InputLineBuffer` tracks writes, not native completion/history. Tab, history keys, bracketed pastes and untracked modified Enter therefore mark the host composer unknown until submit/clear. Mid-cursor and multiline native text also refuse line replacement. No screen extractor upgrades this state. The phone retains its local draft and reads the host after uncertainty; it does not persist a native baseline. Legacy `/queue` clients may still supply `expectedDraft`, but phone transfers use the revision-checked operation. A write failure can leave partial native changes and is reported as uncertain, never automatically replayed.
 
 An automatic completion held for Codex is listed as a `notice` with
 `held_reason: "codex_verified_thread_unavailable"` and no `send_now` in both
@@ -976,15 +1031,23 @@ clear removes the whole pending queue. Each user command
 carries a process-unique id so the Compose panel can delete a single entry —
 a queue position would shift under the caller as the FIFO drains.
 
-A queued user command at the FIFO head can answer an idle session's
-`progress-blocked` wait. The gate reads the ranked awaiting source; native
-questions and approval dialogs still block delivery. The accumulator does not
-let a late blocked progress report replace a native dialog's awaiting source.
-Server-authored notices
-and initial prompts cannot use this exception or be overtaken. Confirmed idle,
-foreground ownership, an empty composer and certain delivery remain required.
-Successful submission emits `progress-superseded`, which retracts only a
-progress-owned wait, not a native dialog that replaced it.
+A question that the agent declared with `progress blocked` is a separate fact
+(`SessionState.declared_question`), not the wait of a dialog. It closes no delivery gate:
+queued user commands, server notices, mail wakes, urgent mail, voice turns and `tuic bg`
+results pass as usual, so an orchestrator hears its children while it waits for the user.
+Native questions and approval dialogs still block delivery. Confirmed idle, foreground
+ownership, an empty composer and certain delivery remain required.
+
+Only an answer, a later `done` or `delegated` report, or the end of the agent closes the
+declared question. These are answers: a line with text that the user submits, a queued
+user command, a voice turn, `session action=submit`, and mail from the user or from the
+parent. These are not: mail from another peer, the end of a `tuic bg` job, an automatic
+`continue`, the answer to a native dialog, and the agent's own hooks. An answer that the
+user recalls from the history or accepts with Tab reaches TUIC as an empty line, and a line
+that starts with `/` can be a path or a command. For both, the native `prompt` hook within
+5 seconds confirms the answer: a path or a skill starts a turn, a command of the client
+such as `/model` does not. An agent without that hook leaves the question open until the
+next typed line that has text and does not start with `/`.
 
 Queue requests may include `idempotencyKey`. A per-PTY bounded recent-key set
 reserves acceptance atomically with FIFO append, before the blocking flush. The
@@ -1189,6 +1252,12 @@ fresh recent-day scans rather than serving stale entries. A replaced watched day
 
 Candidates still require a readable recorded cwd, an age of at most five minutes
 and an unclaimed session ID. Age and claimed IDs are checked for each lookup.
+Codex keeps its rollout open, and macOS reports a write only when the file is
+closed. So a lookup reads the real file time of an indexed rollout of the same
+folder before it treats the rollout as old. An old rollout stays in the index and
+is found again when Codex writes to it after a pause. An index rebuild drops a
+rollout that is old at that moment. A tab with an exact hook binding does not use
+this search.
 Replacement and deletion events revoke prior candidates. This optimization does
 not make heuristic discovery an exact PID binding or change native Chat binding.
 
@@ -1275,7 +1344,11 @@ Each Resume allocates a fresh PTY key and binds the saved TUIC identity before s
 
 ### Shared session wake
 
-`session_wake::ensure_live` checks the live identity map under the suspend lock. Live standby sessions receive SIGCONT; retained sessions resume from the durable record with the same TUIC identity. Concurrent callers receive the same PTY. Creation or storage failure returns a reason and retains the record. Submit uses the existing pending-injection ready gate; mail remains in the inbox and queues only a payload-free wake notice.
+`session_wake::ensure_live` checks the live identity map under the suspend lock. Live standby sessions receive SIGCONT; retained sessions resume from the durable record with the same TUIC identity. Concurrent callers receive the same PTY. A creation failure returns a reason and retains the record. After the spawn the record stays until the session tick sees the readiness signal (the ready screen or native state of an agent, the idle state of a shell) while the process still runs. A process that ends earlier leaves the record in place, and `session-suspended` is published again before the exit events. An explicit close of the resumed session removes the record.
+
+A directly spawned agent has its own binary in the record's `shell`. Resume then uses the configured shell as host, also for records from older versions, and starts the saved agent with its resume command. The task given at spawn is removed from that command. A suspend is not an exit: the parent gets no `exited` notice, and an unfinished task follows the session to its new PTY. When the user closes the suspended tab, or an agent closes the session with MCP `session action=close`, `forget` ends the task and sends one `exited` notice to the parent saved in the record.
+
+Submit uses the existing pending-injection ready gate; mail remains in the inbox and queues only a payload-free wake notice.
 
 Backend wake creation events include `tuic_session` alongside the fresh PTY id. Clients reattach the existing suspended tab by that identity; cwd never identifies a tab. Retained aliases resolve to the saved peer identity before mail validation.
 
@@ -1464,9 +1537,11 @@ Native Windows does not install or inject POSIX status hooks. When the owning ba
 
 ### Claude permission hook ownership
 
-Claude launch and installed hooks carry native stdin as base64 JSON: `OSC 7770;claude-hook=<TUIC_SESSION>:<hook pid>:<base64> ST`, then `OSC 7770;claude-hook=<TUIC_SESSION>:<hook pid>: ST` ends the receipt; the hook pid keeps concurrent hooks apart. Like every generated hook (Claude, agy, Codex and its notify script, Grok), the hook posts its frames to `POST /sessions/$TUIC_SESSION/hook` on the local socket `$TUIC_SOCKET` (#2749-bee7). The route feeds them to the session's PTY reader between two reads, so they never share the tty with the agent redraw and never reach the grid. The reader keeps at most 1 MB of base64 for each receipt and drops a `tool_input` over 16 KB. When the socket is missing, the HTTP client is missing or TUIC refuses the post, the hook falls back to the tty: frames of at most 768 base64 bytes, each a separate printf, because `sh` printf writes in 1024-byte pieces and a redraw escape cut one large frame (#2747-636f). A fallback receipt over 32 KB of base64 is not sent, because a macOS pty writer sleeps mid-write under backpressure and another writer gets in. A client timeout does not fall back, because TUIC may have processed the frames already. The reader accepts the frames only for the owning Claude terminal. `UserPromptSubmit` scopes pending tools by native session and prompt; `PermissionRequest` matches tool name/input to an unresolved `PreToolUse`, because the recorded CLI omits the request's tool id. Only `Notification(permission_prompt)` can create this wait. Broad tool success/failure clears its matching owner. Other tool activity cannot clear an open permission, question, plan or elicitation dialog.
+Claude launch and installed hooks carry native stdin as base64 JSON: `OSC 7770;claude-hook=<TUIC_SESSION>:<hook pid>:<base64> ST`, then `OSC 7770;claude-hook=<TUIC_SESSION>:<hook pid>: ST` ends the receipt; the hook pid keeps concurrent hooks apart. Like every generated hook (Claude, agy, Codex and its notify script, Grok), the hook posts its frames to `POST /sessions/$TUIC_SESSION/hook` on the local socket `$TUIC_SOCKET` (#2749-bee7). The route feeds them to the session's PTY reader between two reads, so they never share the tty with the agent redraw and never reach the grid. The reader keeps at most 1 MB of base64 for each receipt and drops a `tool_input` over 16 KB. When the socket is missing, the HTTP client is missing or TUIC refuses the post, the hook falls back to the tty: frames of at most 768 base64 bytes, each a separate printf, because `sh` printf writes in 1024-byte pieces and a redraw escape cut one large frame (#2747-636f). A fallback receipt over 32 KB of base64 is not sent, because a macOS pty writer sleeps mid-write under backpressure and another writer gets in. A client timeout does not fall back, because TUIC may have processed the frames already. The reader accepts the frames only for the owning Claude terminal. `UserPromptSubmit` scopes pending tools by native session and prompt; `PermissionRequest` matches tool name/input to an unresolved `PreToolUse`, because the recorded CLI omits the request's tool id. Among Notification receipts, only `permission_prompt` can create this wait. Tool success/failure and `PostToolBatch.tool_calls[].tool_use_id` settle only their matching pending owner; a refused tool may have only the batch receipt. Other tool activity cannot clear an open permission, question, plan or elicitation dialog.
 
 On POSIX hosts the generated `claude.json` also sets `statusLine` to `agent-hooks/claude-statusline.sh`, with only `type` and `command`, so the user's `padding` and `refreshInterval` still apply (Claude merges the object field by field; spike S5 in `quota-source-spikes.md`). The relay posts the status line stdin, with `CLAUDE_CONFIG_DIR` and `HOME` as `x-claude-config-dir` / `x-home`, to `POST /sessions/$TUIC_SESSION/claude-status-line` on the local socket. TUIC stores the `rate_limits.five_hour` / `seven_day` windows for that credential, which the `claude-code` quota owner returns from `observed()`, and answers with the user's own command: the first `statusLine.command` of `<project>/.claude/settings.local.json`, `<project>/.claude/settings.json`, `<config dir>/settings.json`. The relay runs it under `/bin/sh` with the same stdin and prints its output. A repeated identical payload keeps its first arrival time. Without a socket answer the relay prints nothing. Windows does not get the relay.
+
+`StopFailure` carries its receipt before `state=idle`. Only its `error` kind is read, into `turn_failure`: every kind fails an owned automation run, and `authentication_failed` also names the refused login (#3780-f90b, #3814-5cfb). `Stop` carries its receipt too: a `running` task of type `subagent` in `background_tasks` keeps the run open.
 
 The Claude permission adapter joins wrapped option labels beneath the exact permission heading and footer. The normal native choice-input path then clears accepted, refused and cancelled permissions even when the CLI emits no post-tool hook. Prompt submission, Stop, StopFailure, SessionEnd and confirmed foreground exit retain their existing retraction paths. Duplicate completed tools cannot recreate a request. Bookkeeping retains at most 64 pending and 64 retired tool ids; stored tool input is capped at 16 KiB. The lifecycle envelope is capped at 1 MiB encoded. Invalid/oversized receipts leave screen recovery available. Both desktop and HTTP/SSE clients consume the existing session-state accumulator; no transport fields change. Native ego PTY OSC and AI Chat ACP owners remain separate and unchanged.
 
@@ -1482,3 +1557,13 @@ When a session is removed for an immediate kill, teardown records an exit-code
 fallback before the reader can publish the exit event. Unix uses `128 + SIGKILL`
 (137). Windows uses 1, the termination code passed by portable-pty to
 `TerminateProcess`. The reaped child status replaces this fallback when available.
+
+### Managed provider-outage reporting
+
+The existing `ego-recovery` snapshot accepts an optional bounded provider `cause`;
+numeric-only snapshots remain valid. The session accumulator retains the last
+cause through retry dispatch and clears it with recovery. The maintenance sweep
+sends one existing `child_report` parent mail after five continuous minutes,
+including child identity, the host-observed start and latest cause. Supervisor
+stage is `recovering`; native turn ownership, retry scheduling and the RESULT
+obligation do not change. A recovery clear re-arms a later outage (#3671-caaa).

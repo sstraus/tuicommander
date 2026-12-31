@@ -205,11 +205,7 @@ pub fn build_menu(app: &App) -> Result<tauri::menu::Menu<Wry>, tauri::Error> {
             "CmdOrCtrl+B"
         ))
         .separator()
-        .item(&item!(
-            "activity-dashboard",
-            "Activity Dashboard",
-            "CmdOrCtrl+Shift+A"
-        ))
+        .item(&item!("activity-dashboard", "Agents", "CmdOrCtrl+Shift+A"))
         .item(&item!("mcp-popup", "MCP Servers", "CmdOrCtrl+Shift+I"))
         .item(&item!("error-log", "Error Log", "CmdOrCtrl+Shift+E"))
         .item(&item!("task-queue", "Task Queue", "CmdOrCtrl+J"))

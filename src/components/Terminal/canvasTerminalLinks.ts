@@ -1,3 +1,62 @@
+import { ATTR_DEFAULT_FG, type DecodedRow, rowText, utf16SpanToCellRange } from "./canvasTerminalUtils";
+import { filePathRegex, isWholeFilePath } from "./linkProvider";
+
+export interface HardWrappedFileCandidate {
+	candidate: string;
+	parts: { row: number; colStart: number; colEnd: number; text: string }[];
+}
+
+/** Inline-code paths can be hard-wrapped by the writer, without the terminal's wrap flag. */
+export function hardWrappedFileCandidates(rows: ReadonlyMap<number, DecodedRow>): HardWrappedFileCandidate[] {
+	const candidates: HardWrappedFileCandidate[] = [];
+	const consumed = new Set<number>();
+	for (const [index, row] of [...rows].sort(([left], [right]) => left - right)) {
+		if (row.wrapped || consumed.has(index)) continue;
+		const text = rowText(row);
+		for (const match of text.matchAll(filePathRegex())) {
+			const start = match.index + match[0].indexOf(match[1]);
+			const end = start + match[1].length;
+			if (text.slice(end).trim()) continue;
+			const span = utf16SpanToCellRange(row, start, end);
+			if (!span || row.attrs[span[0]] & ATTR_DEFAULT_FG) continue;
+			const [colStart, colEnd] = span;
+			const sameStyle = (other: DecodedRow, first: number, last: number) => {
+				for (let col = first; col < last; col++) {
+					if (
+						other.fg[col] !== row.fg[colStart] ||
+						other.bg[col] !== row.bg[colStart] ||
+						other.attrs[col] !== row.attrs[colStart]
+					)
+						return false;
+				}
+				return true;
+			};
+			// The code style continues through the right edge, not just through a complete short path.
+			if (!sameStyle(row, colStart, row.count)) continue;
+			const parts = [{ row: index, colStart, colEnd, text: match[1] }];
+			let candidate = match[1];
+			for (let nextIndex = index + 1; ; nextIndex++) {
+				const next = rows.get(nextIndex);
+				if (!next || next.wrapped) break;
+				const nextText = rowText(next);
+				const continuation = /^( +)([\w./@-]+(?::\d+(?::\d+)?)?)(?=\s|$)/.exec(nextText);
+				if (!continuation || /^(?:\/|\.{1,2}\/)/.test(continuation[2])) break;
+				const offset = continuation[1].length;
+				const nextSpan = utf16SpanToCellRange(next, offset, offset + continuation[2].length);
+				if (!nextSpan || nextSpan[0] !== colStart || !sameStyle(next, ...nextSpan)) break;
+				candidate += continuation[2];
+				parts.push({ row: nextIndex, colStart: nextSpan[0], colEnd: nextSpan[1], text: continuation[2] });
+				if (nextText.slice(offset + continuation[2].length).trim() || !sameStyle(next, nextSpan[1], next.count)) break;
+			}
+			if (parts.length > 1 && isWholeFilePath(candidate)) {
+				candidates.push({ candidate, parts });
+				for (const part of parts.slice(1)) consumed.add(part.row);
+			}
+		}
+	}
+	return candidates;
+}
+
 export interface LinkSpan {
 	colStart: number;
 	colEnd: number;

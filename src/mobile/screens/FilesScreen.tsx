@@ -129,21 +129,27 @@ export function FilesScreen(props: FilesScreenProps) {
 	const reviewComments = createMemo(() => parseTweakComments(content()));
 	const hasReviewChanges = () =>
 		editedSinceSend() || reviewComments().some((comment) => !sentCommentIds().has(comment.id));
+	const hasReviewRepository = createMemo(() => {
+		const root = repo();
+		return !!root && [props.initialRepo?.worktreePath, ...repos()].some((path) => !!path && withinRoot(root, path));
+	});
 	const reviewAgents = createMemo(() =>
 		(props.sessions ?? []).filter(
 			(session) =>
 				!!session.state?.agent_type &&
 				!!repo() &&
-				(session.worktree_path
-					? normalizedPath(session.worktree_path) === normalizedPath(repo()!)
-					: !!session.cwd &&
-						withinRoot(session.cwd, repo()!) &&
-						!repos().some(
-							(root) =>
-								normalizedPath(root) !== normalizedPath(repo()!) &&
-								withinRoot(root, repo()!) &&
-								withinRoot(session.cwd!, root),
-						)),
+				((!!props.openerTuicSession && session.tuic_session === props.openerTuicSession) ||
+					!hasReviewRepository() ||
+					(session.worktree_path
+						? normalizedPath(session.worktree_path) === normalizedPath(repo()!)
+						: !!session.cwd &&
+							withinRoot(session.cwd, repo()!) &&
+							!repos().some(
+								(root) =>
+									normalizedPath(root) !== normalizedPath(repo()!) &&
+									withinRoot(root, repo()!) &&
+									withinRoot(session.cwd!, root),
+							))),
 		),
 	);
 	createEffect(() => {

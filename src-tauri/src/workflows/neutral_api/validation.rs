@@ -24,6 +24,7 @@ pub(crate) fn validate(
     catalog: &WorkflowCatalog,
     handlers: &BTreeSet<HandlerRef>,
 ) -> Validation {
+    let catalog = &catalog.for_draft(definition);
     let mut diagnostics = Vec::new();
     for (path, result) in [
         ("/definition", definition.validate_schema()),
@@ -111,6 +112,7 @@ pub(crate) fn preview(
     if !validation.valid {
         return Ok(json!({"validation":validation,"activities":[],"outputs":definition.outputs}));
     }
+    let catalog = &catalog.for_draft(&definition);
     let (inputs, subject) = definition.validate_values(&inputs, subject.as_ref())?;
     let workflow = workflow_input_data(&inputs);
     let publication = crate::workflows::neutral_publication::preview_publication(

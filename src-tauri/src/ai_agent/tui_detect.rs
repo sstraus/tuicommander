@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Describes the current terminal mode — plain shell vs fullscreen TUI app.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "mode")]
 #[derive(Default)]
 pub enum TerminalMode {

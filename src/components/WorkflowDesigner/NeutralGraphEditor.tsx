@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show } from "solid-js";
+import { registerModal } from "../../stores/modalStack";
 import { Button } from "../ui/Button";
 import type { ActivityDescriptor } from "./catalogTypes";
 import { NeutralScopeGraph } from "./NeutralScopeGraph";
@@ -75,6 +76,10 @@ export function NeutralGraphEditor(props: {
 				))
 		)
 			setConnecting(undefined);
+	});
+	// Escape cancels a pending route before it closes the window around the editor.
+	createEffect(() => {
+		if (connecting()) registerModal(() => setConnecting(undefined));
 	});
 	const title = (id: string) => nodeTitle(id, props.definition, props.labels);
 	const edges = () =>
@@ -165,9 +170,6 @@ export function NeutralGraphEditor(props: {
 						}}
 						tabIndex={0}
 						aria-label="Scrollable workflow canvas"
-						onKeyDown={(event) => {
-							if (event.key === "Escape") setConnecting(undefined);
-						}}
 					>
 						<div style={{ width: `${layout().width * scale()}px`, height: `${layout().height * scale()}px` }}>
 							<div

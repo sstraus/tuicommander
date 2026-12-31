@@ -12,7 +12,7 @@ import { navigateToTerminal } from "../../utils/navigateToTerminal";
 import { pathBasename } from "../../utils/pathUtils";
 import { type RepoAction, ToastList } from "./ToastList";
 
-/** Closing the toast never navigates; the explicit repo action owns navigation. */
+/** Closing the toast never navigates; the explicit action owns navigation. */
 function dismiss(toast: Toast): void {
 	toastsStore.remove(toast.id);
 }
@@ -29,36 +29,43 @@ function toastRepoName(toast: Toast): string | null {
 	return repoPath ? pathBasename(repoPath) : null;
 }
 
+function toastOriginTerminal(toast: Toast): string | undefined {
+	const id = toast.sessionId ? terminalsStore.findBySessionId(toast.sessionId) : undefined;
+	return id && !terminalsStore.isDetached(id) ? id : undefined;
+}
+
+function canNavigateToRepo(repoPath: string | undefined): repoPath is string {
+	return !!repoPath && repoPath !== repositoriesStore.state.activeRepoPath && !!repositoriesStore.get(repoPath);
+}
+
 const repoActions = new WeakMap<Toast, RepoAction>();
 
 function toastRepoAction(toast: Toast): RepoAction | null {
 	const repoPath = toast.repoPath;
-	if (!repoPath || repoPath === repositoriesStore.state.activeRepoPath || !repositoriesStore.get(repoPath)) {
+	const terminalId = toastOriginTerminal(toast);
+	if (terminalId) {
+		if (terminalId === terminalsStore.state.activeId) return null;
+	} else if (!canNavigateToRepo(repoPath)) {
 		return null;
 	}
 
 	let action = repoActions.get(toast);
 	if (!action) {
 		action = {
-			label: "Go to repo",
+			get label() {
+				return toastOriginTerminal(toast) ? "Go to terminal" : "Go to repo";
+			},
 			onClick: () => {
-				// The repository can disappear while the toast is visible. Re-check at
-				// activation time so the button never selects a stale path. Returning
-				// false keeps the toast visible so the failed navigation is not silent.
-				if (!repositoriesStore.get(repoPath)) {
-					appLogger.warn("app", "Go to repo: the repository is no longer registered", { repoPath });
-					return false;
+				const terminalId = toastOriginTerminal(toast);
+				if (terminalId) {
+					navigateToTerminal(terminalId);
+					return true;
 				}
-				if (toast.sessionId) {
-					const terminalId = terminalsStore.findBySessionId(toast.sessionId);
-					if (terminalId) {
-						navigateToTerminal(terminalId);
-						return true;
-					}
-					appLogger.warn("app", "Go to repo: the originating terminal is no longer open", {
-						repoPath,
-						sessionId: toast.sessionId,
-					});
+				// Re-check the fallback at activation time: origins can close and repos
+				// can disappear while a toast is visible. Refusal keeps the toast visible.
+				if (!canNavigateToRepo(repoPath)) {
+					appLogger.warn("app", "Toast navigation: no available destination", { repoPath, sessionId: toast.sessionId });
+					return false;
 				}
 				// A repo-only switch must not leave a foreign terminal (and its Chat
 				// composer) active. Reuse terminal navigation for a surviving tab.

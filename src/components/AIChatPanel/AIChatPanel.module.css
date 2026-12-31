@@ -43,14 +43,6 @@
   color: var(--error);
 }
 
-.attachIndicator {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--font-sm);
-  color: var(--fg-secondary);
-}
-
 .statusDot {
   width: 6px;
   height: 6px;
@@ -97,9 +89,21 @@
 .chatTabs {
   composes: toolbar from "../ui/FormControls.module.css";
   display: flex;
+  flex: 1;
   gap: 2px;
   overflow-x: auto;
   padding: 4px 8px;
+  scrollbar-width: none;
+}
+
+.chatTabs::-webkit-scrollbar {
+  display: none;
+}
+
+/* The arrows of the main tab bar replace the horizontal scroll bar. */
+.chatTabRegion {
+  composes: toolbar from "../ui/FormControls.module.css";
+  flex: none;
   border-bottom: 1px solid var(--border);
 }
 
@@ -526,94 +530,6 @@
 }
 
 
-/* ── Input area ─────────────────────────────────────────── */
-.inputArea {
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 6px;
-}
-
-.inputBody {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-
-
-.filePreviews {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.filePreview {
-  padding: 4px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-tertiary);
-  color: var(--fg-primary);
-  font-size: var(--font-xs);
-}
-
-.filePreview button {
-  margin-left: 6px;
-}
-
-.imagePreviews {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.imagePreview {
-  position: relative;
-  width: 56px;
-  height: 56px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-
-.imagePreview img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.imagePreview button {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-}
-
-.pasteError {
-  color: var(--error);
-  font-size: var(--font-xs);
-}
-
-.inputArea:not(.mobileComposer) .textarea {
-  flex: 0 0 auto;
-  resize: none;
-  overflow-y: hidden;
-  transition: height 0.12s ease;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .inputArea:not(.mobileComposer) .textarea {
-    transition: none;
-  }
-}
-
-
-.textarea::placeholder {
-  color: var(--fg-muted);
-  opacity: 1;
-}
-
-
 /* ── Agent mode ────────────────────────────────────────── */
 .agentBanner {
   display: flex;
@@ -834,6 +750,17 @@
   overflow-y: auto;
 }
 
+.toolCallCommand {
+  color: var(--fg-primary);
+}
+
+.toolCallCut {
+  padding: 4px 8px;
+  border-top: 1px solid var(--border);
+  font-size: var(--font-xs);
+  color: var(--fg-muted);
+}
+
 .toolCallResultHeader {
   display: flex;
   align-items: center;
@@ -919,6 +846,27 @@
   overflow-wrap: anywhere;
 }
 
+/* The arguments belong to the question above them: no paragraph gap between the two. */
+.approvalDescription:has(+ .approvalArguments) :global(#markdown-content) p:last-child {
+  margin-bottom: 0;
+}
+
+/* A long call scrolls here, so the answers stay in view. */
+.approvalArguments {
+  max-height: 300px;
+  overflow-y: auto;
+  margin-bottom: 8px;
+  color: var(--fg-primary);
+  font: var(--font-sm)/1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+/* A wrapped line is indented, so a long value cannot look like another argument. */
+.approvalArguments > div {
+  padding-left: 2ch;
+  text-indent: -2ch;
+}
+
 .approvalSubjectCwd {
   color: var(--fg-muted);
 }
@@ -935,20 +883,9 @@
   gap: 8px;
 }
 
-
-.approveBtn {
-  background: var(--success);
-  color: var(--text-on-accent);
-}
-
-.denyBtn {
-  background: var(--error);
-  color: var(--text-on-error);
-}
-
+/* Only the outline: `Button` owns background and text, and the build repeats its rules in
+   several chunks, so a fill set here would show or not by load order. */
 .alwaysAllowBtn {
-  background: color-mix(in srgb, var(--success) 18%, var(--bg-primary));
-  color: var(--success);
   box-shadow: inset 0 0 0 1px var(--success);
 }
 
@@ -1064,75 +1001,6 @@
   line-height: 1.4;
 }
 
-
-/* Retained thought disclosure. */
-.reasoningDisclosure {
-  margin: 4px 0;
-  border-left: 2px solid var(--border);
-  padding-left: 8px;
-}
-
-.reasoningSummary {
-  cursor: pointer;
-  font-size: var(--font-sm);
-  color: var(--fg-secondary);
-  user-select: none;
-  list-style: none;
-}
-
-.reasoningSummary::before {
-  content: "▸";
-  display: inline-block;
-  margin-right: 6px;
-  transition: transform var(--t-norm, 0.15s);
-}
-
-.reasoningDisclosure[open] > .reasoningSummary::before {
-  transform: rotate(90deg);
-}
-
-.reasoningBody {
-  margin-top: 4px;
-  font-size: var(--font-sm);
-  color: var(--fg-muted);
-  opacity: 0.85;
-}
-
-/* --- The ego panel (#785-58ca) --------------------------------------------
-   Everything above is the frame the embedded engine left behind and is reused
-   as-is. What follows is only what the ACP conversation added and had no home:
-   the agent's plan, an elicitation form, and the row of session controls. */
-
-.controlBar {
-  composes: toolbar from "../ui/FormControls.module.css";
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: nowrap;
-  padding: 4px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-secondary);
-}
-
-.controlSpacer {
-  flex: 1;
-  min-width: 0;
-}
-
-.controlBar .headerBtn {
-  flex-shrink: 0;
-}
-
-.sessionSettingsSummary {
-  color: var(--fg-secondary);
-  font-size: var(--font-xs);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 220px;
-  min-width: 0;
-}
-
 .sessionSettingsDialog {
   width: min(420px, calc(100vw - 32px));
 }
@@ -1156,6 +1024,14 @@
 }
 
 .sessionSettingSelect { width: 100%; }
+
+.sessionSettingSwitch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--fg-primary);
+  font-size: var(--font-md);
+}
 
 
 .planList {
@@ -1276,23 +1152,6 @@
   font-size: var(--font-xs);
 }
 
-/* Mobile shares the session input contract, including native field sizing. */
-.inputArea.mobileComposer {
-  position: relative;
-  padding: 4px 2px;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
-.mobileComposer .inputBody { flex: 1; min-width: 0; }
-.mobileComposer textarea { min-width: 0; }
-.composerActions { display: contents; }
-
-
-/* Keep Park and Stop beside the input instead of reserving another row. */
-.mobileComposerActions { display: contents; }
-.mobileComposer .filePreview { max-width: 100%; overflow-wrap: anywhere; }
-
 /* A flex item's automatic minimum must never widen the phone transcript. */
 .mobileTranscript { min-width: 0; }
 /* Phone reading size applies to earlier explanatory blocks as well as final answers. */
@@ -1321,18 +1180,25 @@
   padding: 12px 16px;
 }
 
-/* Hover-only actions must not reserve a blank row under every one-line status message. */
-.messageList[data-terminal-chat]:not(.mobileTranscript) .assistantMsg > .replyActions {
-  position: absolute;
-  top: 0;
-  right: 0;
+/* All message menus follow their content at its left edge, including user bubbles. */
+.messageList[data-terminal-chat] .messageMenu {
+  position: static;
+  display: flex;
+  margin: 0;
 }
 
-.messageList[data-terminal-chat]:not(.mobileTranscript) [data-answer-card] .replyActions {
-  position: absolute;
-  top: 4px;
-  right: 8px;
-  left: auto;
+.messageList[data-terminal-chat] .messageMenu .copyAction {
+  position: static;
+  margin: 0;
+  justify-content: flex-start;
+  color: var(--fg-muted);
+  opacity: 0.6;
+}
+
+.messageList[data-terminal-chat] .messageMenu .copyAction:hover,
+.messageList[data-terminal-chat] .messageMenu .copyAction:focus-visible,
+.messageList[data-terminal-chat] .messageMenu .copyAction[aria-expanded="true"] {
+  opacity: 1;
 }
 
 .messageList[data-terminal-chat] .systemNotice {
@@ -1395,65 +1261,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
-
-.mobileComposerContainer { display: contents; }
-
-.composerCard {
-  flex-shrink: 0;
-  margin: 6px 8px 8px;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--bg-secondary);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-/* Actions keep their shared control size at the bottom of the growing editor. */
-.composerCard .composerActions {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-}
-.composerCard .composerActions .textarea {
-  flex: 1;
-}
-.composerHeader {
-  composes: toolbar from "../ui/FormControls.module.css";
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  min-width: 0;
-}
-.composerHeader > button { margin-left: auto; }
-.repoContext { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--fg-secondary); font-size: var(--font-xs); }
-.repoContext > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.repoContext strong { color: var(--fg-primary); font-weight: 600; }
-.contextDisclosure { position: relative; }
-.contextDisclosure > summary { cursor: pointer; list-style: none; }
-.contextDisclosure > summary::-webkit-details-marker { display: none; }
-.contextPopup {
-  position: absolute;
-  inset-inline-start: 0;
-  bottom: calc(100% + 4px);
-  z-index: 3;
-  display: grid;
-  gap: 8px;
-  box-sizing: border-box;
-  width: min(250px, 62vw);
-  padding: 12px;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--fg-primary);
-}
-.contextFigures { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.contextPopup progress { width: 100%; accent-color: var(--accent); }
-.contextActions { display: grid; padding-top: 6px; border-top: 1px solid var(--border); }
-.contextActions button { justify-content: flex-start; }
 .goalBanner { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; text-align: start; }
 .goalDetails { min-width: 0; overflow-wrap: anywhere; max-height: 7em; overflow-y: auto; }
 
@@ -1483,14 +1290,6 @@
 .menuSeparator { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
 .menuHint { margin-left: auto; font-size: 10px; color: var(--fg-muted); white-space: nowrap; }
 .actionsMenuItems .conversationRows { position: static; box-shadow: none; border: none; }
-.composerMeta { composes: toolbar from "../ui/FormControls.module.css"; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: 11px; color: var(--fg-secondary); min-width: 0; }
-.composerMeta .sessionSettingsSummary { margin-left: auto; font-size: inherit; }
-.composerMeta .mobileSessionSummary {
-  max-width: 100%;
-  white-space: normal;
-  overflow: visible;
-  overflow-wrap: anywhere;
-}
 .stepTitle { color: var(--accent); font-weight: 600; white-space: nowrap; max-width: 35%; overflow: hidden; text-overflow: ellipsis; }
 .stepDescription { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-secondary); }
 .toolActivitySummary { white-space: nowrap; }
@@ -1498,7 +1297,9 @@
 .mobileTranscript .toolActivitySummary { flex-wrap: nowrap; }
 
 .panel .messageList { padding: 12px; gap: 6px; }
-.panel .assistantMsg { margin-bottom: 4px; }
+/* The host scrolls and pads the conversation; only the message spacing is the same. */
+.embeddedConversation .messageList { padding: 12px 0; gap: 6px; }
+.panel .assistantMsg, .embeddedConversation .assistantMsg { margin-bottom: 4px; }
 .panel .assistantMsg :global(#markdown-content ul), .panel .assistantMsg :global(#markdown-content ol) { padding-left: 20px; margin-bottom: 8px; }
 .assistantMsg :global(#markdown-content .chat-table-source) { white-space: pre; overflow-x: auto; word-break: normal; }
 
@@ -1572,52 +1373,10 @@ summary.headerBtn[data-control-layout="disclosure"] {
 }
 summary.headerBtn[data-control-layout="disclosure"]:hover { background: var(--bg-highlight); }
 summary.headerBtn[data-control-layout="disclosure"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-/* Preserve the tested panel-relative editor cap and one-line reset on shared Textarea. */
-.textarea[data-control-layout="composer-editor"] { min-height: var(--control-height, 36px); }
 @media (max-width: 600px) {
   .conversationLabel { height: max(44px, var(--control-height, 36px)); }
   summary.headerBtn[data-control-layout="disclosure"] { height: max(44px, var(--control-height, 36px)); }
   .actionsMenu > summary.headerBtn[data-control-layout="disclosure"] { width: max(44px, var(--control-height, 36px)); }
-  .textarea[data-control-layout="composer-editor"] { min-height: max(44px, var(--control-height, 36px)); }
-}
-
-
-/* Slash offers share the composer's width and stay scrollable on small screens. */
-.slashCommands {
-  max-height: 240px;
-  overflow-y: auto;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-primary);
-}
-
-button[data-control-layout="row"].slashCommand {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  width: 100%;
-  padding: 8px 10px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--fg-primary);
-  text-align: left;
-  gap: 3px;
-  cursor: pointer;
-}
-
-button[data-control-layout="row"].slashCommand[aria-selected="true"],
-button[data-control-layout="row"].slashCommand:hover {
-  background: var(--bg-highlight);
-}
-
-.slashCommand span,
-.slashCommand code,
-.commandNotice {
-  color: var(--fg-secondary);
-  font-size: 11px;
-  overflow-wrap: anywhere;
 }
 
 /* Pending receipts and host-owned queued prompts share the muted palette. */

@@ -68,7 +68,7 @@ pub(crate) fn secret_form_bootstrap(
     {
         return Err("Secret bootstrap requires the private native window".into());
     }
-    Ok(pending.form.clone())
+    Ok(pending.shown_form())
 }
 
 #[cfg(feature = "desktop")]
@@ -92,16 +92,16 @@ pub(super) async fn ask(state: &Arc<AppState>, form: Form) -> Result<Status, Str
 pub(super) async fn ask_with_sink(
     state: &Arc<AppState>,
     form: Form,
-    sink: Option<account_sink::Request>,
+    sink: Option<Sink>,
 ) -> Result<Status, String> {
     #[cfg(feature = "desktop")]
     if state.app_handle.read().is_some() {
         return ask_native(state, form, sink).await;
     }
     // A headless host has no private window: only the phone link can collect a
-    // generic form. Account vault entry stays native-only.
+    // generic form. Accounts and saved keys stay native-only.
     if sink.is_some() {
-        return Err("Account entry requires the private native window of a desktop host".into());
+        return Err("This entry requires the private native window of a desktop host".into());
     }
     let address = phone_entry_address(state);
     ask_headless(state, form, address, tuic_ipc::SECRET_FORM_TIMEOUT).await
@@ -149,11 +149,16 @@ async fn ask_headless(
     }
 }
 
+/// While the vault window is open, agent inspection and other forms are refused, so
+/// a forgotten window must close by itself.
+#[cfg(feature = "desktop")]
+const VAULT_WINDOW_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 #[cfg(feature = "desktop")]
 async fn ask_native(
     state: &Arc<AppState>,
     form: Form,
-    sink: Option<account_sink::Request>,
+    sink: Option<Sink>,
 ) -> Result<Status, String> {
     {
         tracing::info!(source = "secrets", "Opening private secret form");
@@ -162,6 +167,15 @@ async fn ask_native(
             .read()
             .clone()
             .ok_or("Secret entry requires a desktop host")?;
+        let (title, width, limit) = if matches!(sink, Some(Sink::Vault)) {
+            ("TUICommander — Vault", 860.0, VAULT_WINDOW_LIMIT)
+        } else {
+            (
+                "TUICommander — Private secret form",
+                540.0,
+                tuic_ipc::SECRET_FORM_TIMEOUT,
+            )
+        };
         let form = state.secrets.open_with_sink(form, sink)?;
         // Account vault entry remains native-only. Generic forms use the same
         // address/TLS policy as RemoteQrDialog, without its session token.
@@ -186,8 +200,8 @@ async fn ask_native(
             &label,
             tauri::WebviewUrl::App("index.html#/secret-form".into()),
         )
-        .title("TUICommander — Private secret form")
-        .inner_size(540.0, 620.0)
+        .title(title)
+        .inner_size(width, 620.0)
         .resizable(true)
         .devtools(false)
         .on_navigation(|url| {
@@ -242,7 +256,7 @@ async fn ask_native(
             id: form.id,
         };
         let _ = window.set_focus();
-        match tokio::time::timeout(tuic_ipc::SECRET_FORM_TIMEOUT, rx).await {
+        match tokio::time::timeout(limit, rx).await {
             Ok(Ok(status)) => Ok(status),
             _ => Err("Secret form expired or was closed".into()),
         }
@@ -486,7 +500,9 @@ mod tests {
         let error = ask_with_sink(
             &state,
             test_form(),
-            Some(account_sink::Request::Rotate { id: "a".into() }),
+            Some(Sink::Account(account_sink::Request::Rotate {
+                id: "a".into(),
+            })),
         )
         .await
         .err()

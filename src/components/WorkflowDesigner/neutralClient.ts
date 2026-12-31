@@ -89,7 +89,9 @@ export interface Diagnostic {
 }
 export interface Catalog {
 	activities: ActivityDescriptor[];
+	latest_activities: ActivityDescriptor[];
 	metanodes: NeutralPublication[];
+	unreadable_metanodes: { id: string; revision: number; reason: string }[];
 }
 export interface ActivityPreset {
 	format_version: number;

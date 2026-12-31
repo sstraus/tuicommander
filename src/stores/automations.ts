@@ -71,6 +71,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 	const [items, setItems] = createSignal<AutomationListItem[]>([]);
 	const [editorErrors, setEditorErrors] = createSignal<Record<string, string>>({});
 	const [draft, setDraft] = createSignal<AutomationDefinition>();
+	const [openedRun, setOpenedRun] = createSignal<AutomationRun>();
 	const [isNew, setIsNew] = createSignal(false);
 	const [loading, setLoading] = createSignal(false);
 	const [busy, setBusy] = createSignal(false);
@@ -124,6 +125,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		selectionEpoch++;
 		historyEpoch++;
 		invalidatePreview();
+		setOpenedRun(undefined);
 		setDraft(structuredClone(value));
 		setEditorErrors({});
 		setIsNew(creating);
@@ -142,8 +144,10 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		historyEpoch++;
 		invalidatePreview();
 		setDraft(undefined);
+		setOpenedRun(undefined);
+		setIsNew(false);
 		setRuns([]);
-		setHistoryLoading(false);
+		setHistoryLoading(true);
 		setError("");
 		setNotice("");
 		try {
@@ -151,10 +155,16 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 			const current = await adapter.list(automationsUi.botFilter());
 			if (epoch !== selectionEpoch) return;
 			// A run's snapshot is history, never an editable replacement definition.
+			setItems(current);
 			select(current.find((item) => item.definition.id === run.definition.id)?.definition);
+			setOpenedRun(run);
 			setRuns([run]);
+			await loadHistory();
 		} catch (cause) {
-			if (epoch === selectionEpoch) setError(message(cause));
+			if (epoch === selectionEpoch) {
+				setError(message(cause));
+				setHistoryLoading(false);
+			}
 		}
 	}
 	async function refresh() {
@@ -207,13 +217,31 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		}
 	}
 	async function loadHistory() {
-		const value = draft();
+		const value = draft() ?? openedRun()?.definition;
 		if (!value || isNew()) return;
 		const epoch = ++historyEpoch;
 		setHistoryLoading(true);
 		try {
-			const reply = await adapter.history(value.id);
-			if (epoch === historyEpoch) setRuns(reply);
+			const reply: AutomationRun[] = [];
+			const limit = 100;
+			for (let offset = 0; ; offset += limit) {
+				const page = await adapter.history(value.id, offset, limit);
+				if (epoch !== historyEpoch) return;
+				reply.push(...page);
+				if (page.length < limit) break;
+			}
+			const selected = openedRun();
+			const selectedEpoch = selectionEpoch;
+			const refreshed = selected ? await adapter.run(selected.id) : undefined;
+			if (epoch !== historyEpoch || selectedEpoch !== selectionEpoch) return;
+			if (refreshed) setOpenedRun(refreshed);
+			// Backend pages are newest first. Replace only the matching excerpt,
+			// never move the opened run ahead of newer occurrences.
+			setRuns(
+				reply.length === 0 && refreshed
+					? [refreshed]
+					: reply.map((run) => (run.id === refreshed?.id ? refreshed : run)),
+			);
 		} catch (cause) {
 			if (epoch === historyEpoch) setError(message(cause));
 		} finally {
@@ -232,6 +260,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 			historyEpoch++;
 			invalidatePreview();
 			setDraft(undefined);
+			setOpenedRun(undefined);
 			setRuns([]);
 			setHistoryLoading(false);
 			setError("");
@@ -268,6 +297,7 @@ export function createAutomationsStore(adapter: AutomationAdapter) {
 		loadRuns,
 		items,
 		draft,
+		openedRun,
 		isNew,
 		loading,
 		busy,

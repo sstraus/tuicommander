@@ -105,6 +105,7 @@ const BaseRefDropdown: Component<{
 };
 
 export const CreateWorktreeDialog: Component<CreateWorktreeDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [branchName, setBranchName] = createSignal("");
 	const [baseRef, setBaseRef] = createSignal("");
 	const [error, setError] = createSignal<string | null>(null);
@@ -157,7 +158,7 @@ export const CreateWorktreeDialog: Component<CreateWorktreeDialogProps> = (props
 
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to props.onClose AND stops it reaching the terminal underneath.
-		registerModal(props.onClose);
+		registerModal(props.onClose, () => modalRoot);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (e.key === "Enter" && !isImeComposing(e)) {
@@ -227,7 +228,7 @@ export const CreateWorktreeDialog: Component<CreateWorktreeDialogProps> = (props
 	return (
 		<Show when={props.visible}>
 			<div class={d.overlay} onClick={props.onClose}>
-				<div class={d.popover} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={d.popover} onClick={(e) => e.stopPropagation()}>
 					<div class={d.header}>
 						<span class={d.headerIcon}>+</span>
 						<h4>{t("createWorktree.title", "New Worktree")}</h4>

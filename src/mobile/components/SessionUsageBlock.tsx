@@ -1,11 +1,9 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { QuotaWindowRow } from "../../components/StatusBar/QuotaWindowRow";
+import quotaStyles from "../../components/StatusBar/StatusBar.module.css";
 import { rpc } from "../../transport";
-import {
-	formatQuotaPlan,
-	formatQuotaWindowDetails,
-	formatUsageTime,
-	type QuotaWindow,
-} from "../../utils/sessionUsageFormatting";
+import { formatQuotaPlan, formatUsageTime, type QuotaWindow } from "../../utils/sessionUsageFormatting";
+import { formatTimeUntil } from "../../utils/time";
 import styles from "../screens/SessionDetailScreen.module.css";
 
 /** Rust owns selection and cost semantics; the shared presenter owns local display. */
@@ -25,6 +23,9 @@ export function SessionUsageBlock(props: { sessionId: string }) {
 	const sessionId = createMemo(() => props.sessionId);
 	const [usage, setUsage] = createSignal<SessionUsage | null>(null);
 	const [loading, setLoading] = createSignal(true);
+	const [now, setNow] = createSignal(Date.now());
+	const clock = setInterval(() => setNow(Date.now()), 30_000);
+	onCleanup(() => clearInterval(clock));
 	createEffect(() => {
 		const id = sessionId();
 		let active = true;
@@ -63,7 +64,21 @@ export function SessionUsageBlock(props: { sessionId: string }) {
 						<div>Last known usage (stale)</div>
 					</Show>
 					<Show when={usage()?.quota_windows?.[0]}>{(quota) => <div>{formatQuotaPlan(quota())}</div>}</Show>
-					<For each={usage()?.quota_windows}>{(quota) => <div>{formatQuotaWindowDetails(quota)}</div>}</For>
+					<div class={quotaStyles.quotaWindows}>
+						<For each={usage()?.quota_windows}>
+							{(quota) => (
+								<QuotaWindowRow
+									window={quota}
+									label={
+										quota.window_seconds && quota.window_seconds > 0
+											? formatTimeUntil(quota.window_seconds * 1000)
+											: quota.window_name
+									}
+									now={now()}
+								/>
+							)}
+						</For>
+					</div>
 					<Show when={usage()?.observed_at_ms && formatUsageTime(usage()!.observed_at_ms!)}>
 						{(time) => <div>Report as of: {time()} local</div>}
 					</Show>

@@ -18,6 +18,8 @@ fn settings_state_reports_only_pending_field_names_without_runtime_mutation() {
     }
     let path = crate::db::path(crate::db::TUIC_DB);
     let mut definition = super::super::tests::input(BotType::Architect);
+    definition.notes_folder = root.path().join("notes").to_string_lossy().into_owned();
+    definition.working_folder = first_root.to_string_lossy().into_owned();
     definition
         .run_config
         .env
@@ -30,6 +32,7 @@ fn settings_state_reports_only_pending_field_names_without_runtime_mutation() {
             "hasLaunchSnapshot":false, "pendingSettings":[], "comparisonAvailable":true
         })
     );
+    assert!(!Path::new(&definition.notes_folder).exists());
     let conn = connect(&path).unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM bot_runtime", [], |row| row
@@ -37,14 +40,8 @@ fn settings_state_reports_only_pending_field_names_without_runtime_mutation() {
             .unwrap(),
         0
     );
-    saved_launch(&path, &bot.id, || {
-        proposed_launch(
-            &path,
-            root.path(),
-            &bot,
-            tuic_ipc::paths::canonical_path(&first_root).unwrap(),
-            "/first/ego",
-        )
+    saved_launch(&path, root.path(), &bot.id, |_| {
+        proposed_launch(&path, root.path(), &bot, "/first/ego")
     })
     .unwrap();
     let recipe = || {
@@ -77,7 +74,7 @@ fn settings_state_reports_only_pending_field_names_without_runtime_mutation() {
             config.ego_executable = "/first/ego".into();
             match field {
                 "workspaceRoot" => {
-                    config.ai_chat_workspace = second_root.to_string_lossy().into_owned()
+                    changed.working_folder = second_root.to_string_lossy().into_owned()
                 }
                 "executable" => config.ego_executable = "/second/ego".into(),
                 "arguments" => changed.run_config.args.push("--private-argument".into()),
@@ -117,9 +114,10 @@ fn settings_state_reports_only_pending_field_names_without_runtime_mutation() {
         })
     );
     let missing_root = root.path().join("must-not-be-created");
-    state.config.write().ai_chat_workspace = missing_root.to_string_lossy().into_owned();
+    let mut unavailable = equivalent.clone();
+    unavailable.definition.working_folder = missing_root.to_string_lossy().into_owned();
     assert_eq!(
-        project(&equivalent),
+        project(&unavailable),
         serde_json::json!({
             "hasLaunchSnapshot":true, "pendingSettings":[], "comparisonAvailable":false
         })
@@ -134,7 +132,10 @@ fn settings_state_reports_only_pending_field_names_without_runtime_mutation() {
             .as_deref(),
         Some("session-1")
     );
-    assert_eq!(history_at(&path, &bot.id).unwrap().entries.len(), 0);
+    assert_eq!(
+        history_at(&path, &bot.id, Some(1)).unwrap().entries.len(),
+        0
+    );
     assert_eq!(state.acp.chat_snapshots(), []);
     state.config.write().ai_chat_workspace = first_root.to_string_lossy().into_owned();
     conn.execute(

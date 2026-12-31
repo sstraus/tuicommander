@@ -1,0 +1,26 @@
+[
+  {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "msg_011CiJjoxcvjkjeBkXyeU6s2",
+    "content": {
+      "type": "text",
+      "text": "Retained "
+    }
+  },
+  {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "msg_011CiJjoxcvjkjeBkXyeU6s2",
+    "content": {
+      "type": "text",
+      "text": "bot "
+    }
+  },
+  {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "msg_011CiJjoxcvjkjeBkXyeU6s2",
+    "content": {
+      "type": "text",
+      "text": "reply."
+    }
+  }
+]

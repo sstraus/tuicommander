@@ -44,6 +44,7 @@ import {
 	SmartPromptsTab,
 	TelegramTab,
 	TerminalTab,
+	VaultTab,
 } from "./tabs";
 
 /** Context for initial selection when opening the panel */
@@ -93,6 +94,7 @@ const GLOBAL_TAB_GROUPS: { key: string; label: string; tabs: SettingsShellTab[] 
 		key: "integrations",
 		label: t("settings.group.integrations", "Integrations"),
 		tabs: [
+			{ key: "vault", label: t("settings.vault", "Vault") },
 			{ key: "mcp", label: t("settings.mcp", "MCP") },
 			{ key: "remote-access", label: t("settings.remoteAccess", "Remote Access") },
 			{ key: "remote-machines", label: t("settings.remoteMachines", "Remote Machines") },
@@ -410,6 +412,11 @@ export const SettingsPanel: Component<SettingsPanelProps> = (props) => {
 				<Show when={activeTab() === "github"}>
 					<SettingsHelpScope page="github">
 						<GitHubTab />
+					</SettingsHelpScope>
+				</Show>
+				<Show when={activeTab() === "vault"}>
+					<SettingsHelpScope page="vault">
+						<VaultTab />
 					</SettingsHelpScope>
 				</Show>
 				<Show when={activeTab() === "mcp"}>

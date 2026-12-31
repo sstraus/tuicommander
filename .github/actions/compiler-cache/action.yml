@@ -2,7 +2,7 @@ name: Bounded default branch compiler cache
 description: One immutable local sccache seed per native lane and compiler version
 inputs:
   operation:
-    description: restore or save
+    description: restore, probe (existence check only) or save
     default: restore
   slot:
     description: Stable lane name, independent of branch and source hash
@@ -11,14 +11,18 @@ outputs:
   hit:
     description: Whether the compiler seed was restored
     value: ${{ steps.restore.outputs.cache-hit }}
+  missing:
+    description: True on the default branch when no seed exists, so the caller must compile and save one
+    value: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.restore.outputs.cache-hit != 'true' }}
 runs:
   using: composite
   steps:
     - name: Restore default branch seed
       id: restore
-      if: inputs.operation == 'restore'
+      if: inputs.operation != 'save'
       uses: actions/cache/restore@v4
       with:
+        lookup-only: ${{ inputs.operation == 'probe' }}
         path: ${{ env.SCCACHE_DIR }}
         key: tuic-compiler-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.slot }}-${{ env.RUST_VERSION }}
     - name: Stop compiler cache before saving

@@ -266,7 +266,7 @@ export const devScenarios = {
     const base = commits(repo.path);
     const done = await runToEnd(repo.path, pub.value, "s13", { repo: repo.path, message: "chore: mcp pipeline" });
     assert.deepEqual(done.snapshot.status, { type: "completed", outcome: "committed" });
-    const viaM = await viaMcp({ action: "inspect", run_id: done.snapshot.run.id, after_sequence: 0, limit: 500 });
+    const viaM = await viaMcp({ action: "inspect", run_id: done.snapshot.run.id, full: true, after_sequence: 0, limit: 500 });
     assert.deepEqual(viaM.value.snapshot.status, done.snapshot.status, "MCP inspect sees the same terminal state");
     assert.equal(commits(repo.path), base + 1);
     const runs = await neutralRaw(repo.path, { action: "list_runs" });

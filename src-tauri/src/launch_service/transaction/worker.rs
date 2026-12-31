@@ -51,6 +51,8 @@ pub(super) struct WorkerEvidence {
     pub closed: bool,
     #[serde(default)]
     pub stopped: bool,
+    #[serde(default, skip_serializing_if = "WorkerTransport::is_pty")]
+    pub transport: WorkerTransport,
 }
 
 impl WorkerEvidence {
@@ -61,6 +63,7 @@ impl WorkerEvidence {
             idle_since_ms: None,
             closed: false,
             stopped: false,
+            transport: WorkerTransport::Pty,
         }
     }
 }
@@ -95,7 +98,10 @@ pub(crate) async fn launch_worker(
         spawn: json!({"agent_type":profile,"prompt":brief,"print_mode":false}),
         spawn_request: crate::launch_service::spawn::SpawnRequest {
             agent_type: Some(profile.into()),
-            ..crate::launch_service::spawn::SpawnRequest::new(brief)
+            ..crate::launch_service::spawn::SpawnRequest::new(
+                crate::launch_service::spawn::SpawnOrigin::Managed,
+                brief,
+            )
         },
     };
     execute_request(
@@ -110,7 +116,38 @@ pub(crate) async fn launch_worker(
     Ok(())
 }
 
+/// A pending ACP launch is not a PTY merely because its attachment is not bound yet.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum WorkerTransport {
+    #[default]
+    Pty,
+    Acp {
+        attachment: Option<AcpWorkerAttachment>,
+    },
+}
+
+impl WorkerTransport {
+    fn is_pty(&self) -> bool {
+        matches!(self, Self::Pty)
+    }
+
+    pub(super) fn is_acp(&self) -> bool {
+        !self.is_pty()
+    }
+}
+
+/// Connection, generation and attachment are one immutable stop/report owner.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct AcpWorkerAttachment {
+    pub connection_id: crate::acp::AcpConnectionId,
+    pub generation: u64,
+    pub session_id: String,
+}
+
 pub(crate) struct WorkerReceipt {
+    pub acp: bool,
+    pub stopped: bool,
     pub session_id: String,
     pub tuic_session: String,
     pub live: bool,
@@ -122,7 +159,13 @@ pub(crate) struct WorkerReceipt {
     pub report: Option<WorkerReport>,
 }
 
-fn report(db: &Connection, key: &str) -> Result<Option<WorkerReport>, String> {
+impl WorkerReceipt {
+    pub(crate) fn stop_proven(&self) -> bool {
+        self.stopped || (!self.acp && !self.live)
+    }
+}
+
+pub(super) fn report(db: &Connection, key: &str) -> Result<Option<WorkerReport>, String> {
     let text: Option<String> = db
         .query_row(
             "SELECT report FROM workflow_worker_reports WHERE launch_key=?1",
@@ -208,6 +251,33 @@ pub(crate) async fn stop_worker(
 ) -> Result<Option<Value>, String> {
     let key = launch_key(false, OWNER, attempt);
     let guard = state.launch_transaction_locks.lock(&key).await;
+    let journal = Journal(state.data_dir.join(crate::db::TUIC_DB));
+    let acp = {
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok::<_, String>(journal.by_key(&key)?.is_some_and(|record| {
+                record
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.transport.is_acp())
+            }))
+        })
+        .await
+        .map_err(|error| format!("worker transport lookup: {error}"))??
+    };
+    if acp {
+        // The workflow observer has a shorter deadline than supervised shutdown.
+        // Its cancellation must not drop the task that owns stop and its checkpoint.
+        let state = Arc::clone(state);
+        let run = run.to_owned();
+        let attempt = attempt.to_owned();
+        return tokio::spawn(async move {
+            let _guard = guard;
+            super::worker_acp::stop_locked(&state, &run, &attempt, &key).await
+        })
+        .await
+        .map_err(|error| format!("worker ACP stop task: {error}"))?;
+    }
     let state = Arc::clone(state);
     let run = run.to_owned();
     let attempt = attempt.to_owned();
@@ -303,6 +373,13 @@ fn worker_receipt_blocking(
         let Some(mut record) = journal.by_key(&key)? else {
             return Ok(None);
         };
+        if record
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.transport.is_acp())
+        {
+            return super::worker_acp::receipt(state, &journal, &key, record, now, close);
+        }
         let live = state.session_maps.sessions.contains_key(&record.session_id);
         let exited = !live
             && state
@@ -336,6 +413,8 @@ fn worker_receipt_blocking(
         }
         let report = report(&journal.open()?, &key)?;
         return Ok(Some(WorkerReceipt {
+            acp: false,
+            stopped: record.worker.as_ref().is_some_and(|worker| worker.stopped),
             tuic_session: record.session_id.clone(),
             session_id: record.session_id,
             live,

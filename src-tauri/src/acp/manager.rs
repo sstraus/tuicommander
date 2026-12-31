@@ -24,18 +24,19 @@ use futures_util::{
 type ChatOpenFlight =
     Shared<BoxFuture<'static, Result<crate::acp_chat::ChatOpened, AcpClientError>>>;
 
+use super::bot_forks::BotForks;
 use super::connection::{
     Accepted, Answer, Command, ConnectionActor, InFlight, Inbound, Interaction, Publish, TurnMarks,
 };
 use super::events::{AcpEventJournal, AcpEventStream};
 use super::mcp_over_acp::AcpMcpChannel;
 use super::{
-    AcpAttachKind, AcpAttachmentSnapshot, AcpCapabilitySnapshot, AcpClientError, AcpClientEvent,
-    AcpConnectRequest, AcpConnectionId, AcpConnectionSettlement, AcpConnectionSettlementReason,
-    AcpConnectionSnapshot, AcpConnectionState, AcpDetachKind, AcpEventPage, AcpHostRequestId,
-    AcpInteractionSettlement, AcpNotice, AcpPendingInteraction, AcpReconnectRequest,
-    AcpSessionAuthority, AcpTurnId, AcpTurnState, EgoAcpConfig, EgoCompactRequest,
-    EgoCompactResponse, EgoHoldRequest, EgoHoldResponse, McpBridgeHost, StdioBridge,
+    AcceptedPrompts, AcpAttachKind, AcpAttachmentSnapshot, AcpCapabilitySnapshot, AcpClientError,
+    AcpClientEvent, AcpConnectRequest, AcpConnectionId, AcpConnectionSettlement,
+    AcpConnectionSettlementReason, AcpConnectionSnapshot, AcpConnectionState, AcpDetachKind,
+    AcpEventPage, AcpHostRequestId, AcpInteractionSettlement, AcpNotice, AcpPendingInteraction,
+    AcpReconnectRequest, AcpSessionAuthority, AcpTurnId, AcpTurnState, EgoAcpConfig,
+    EgoCompactRequest, EgoHoldRequest, EgoHoldResponse, McpBridgeHost, StdioBridge,
     build_initialize_request, capability_snapshot, launch_spec, tuicommander_acp_mcp_server,
     tuicommander_stdio_mcp_server,
 };
@@ -55,6 +56,10 @@ pub const VIEWED_REPO_META_KEY: &str = "it.straus.tuicommander/viewedRepo";
 /// subscriber that fell behind can read the connection snapshot and the
 /// pending interactions and know everything the notices would have told it.
 const NOTICE_CAPACITY: usize = 64;
+
+/// How long the quit waits for all agents together. Longer than the SDK's own shutdown:
+/// 1 s after stdin EOF, then 2 s after SIGTERM, then SIGKILL.
+const QUIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How many settled connections stay readable.
 ///
@@ -124,6 +129,8 @@ pub struct AcpClientManager {
     /// from, once the application can say: read at each session, because the
     /// bridge is installed and the socket bound after the manager exists.
     stdio_bridge: Mutex<Option<StdioBridgeSource>>,
+    /// Set before `shutdown_all` ends the first process. No process starts after that.
+    quitting: AtomicBool,
 }
 
 impl Default for AcpClientManager {
@@ -141,6 +148,12 @@ struct ConnectionHandle {
     /// The agent advertised `session.mcp.acp` and a host serves it: sessions
     /// get `tuicommander` over MCP-over-ACP and nothing else.
     mcp_acp: bool,
+    /// The name of that server in the sessions of this connection.
+    mcp_server_name: &'static str,
+    mcp_channel: Option<Arc<AcpMcpChannel>>,
+    /// Set on the connection of a bot.
+    bot_forks: Option<Arc<BotForks>>,
+    mail_watch: Option<JoinHandle<()>>,
     root: PathBuf,
     attachment_directories: HashMap<String, (PathBuf, String)>,
     viewed_repos: HashMap<String, String>,
@@ -148,6 +161,29 @@ struct ConnectionHandle {
     journal: Arc<AcpEventJournal>,
     shutdown: Option<oneshot::Sender<()>>,
     supervisor: Option<JoinHandle<()>>,
+}
+
+impl ConnectionHandle {
+    fn is_bot_fork(&self, session: &acp::SessionId) -> bool {
+        self.bot_forks
+            .as_ref()
+            .is_some_and(|forks| forks.contains(session.0.as_ref()))
+    }
+
+    /// The conversations that the peer's mail, wakes and interruptions belong to.
+    fn own_attachments(&self) -> impl DoubleEndedIterator<Item = &AcpAttachmentSnapshot> {
+        self.snapshot
+            .attachments
+            .iter()
+            .filter(|attachment| !self.is_bot_fork(&attachment.session_id))
+    }
+}
+
+/// What the start of a bot adds to the start of its program.
+struct BotLaunch {
+    arguments: Vec<String>,
+    engagement: crate::bots::contracts::LaunchContract,
+    program: crate::acp_chat::ChatAgent,
 }
 
 struct InitializedConnection {
@@ -197,6 +233,7 @@ impl AcpClientManager {
             notices,
             mcp_host: Mutex::new(None),
             stdio_bridge: Mutex::new(None),
+            quitting: AtomicBool::new(false),
         }
     }
 
@@ -253,6 +290,19 @@ impl AcpClientManager {
             .is_some_and(|host| host.has_inbox_subscriber(peer_id))
     }
 
+    /// Whether a live conversation of this peer starts a turn for new mail, whatever program
+    /// runs it: its connection owns the mail watch, not a subscription of the program.
+    pub(crate) fn wakes_for_mail(&self, peer_id: &str) -> bool {
+        self.connections.lock().values().any(|connection| {
+            connection.peer_id.as_deref() == Some(peer_id)
+                && connection.snapshot.settlement.is_none()
+                && connection
+                    .mail_watch
+                    .as_ref()
+                    .is_some_and(|watch| !watch.is_finished())
+        })
+    }
+
     /// Replace whatever a caller put in `mcp_servers` with what this process
     /// actually serves.
     ///
@@ -273,15 +323,23 @@ impl AcpClientManager {
         &self,
         connection_id: AcpConnectionId,
         mut authority: AcpSessionAuthority,
+        fork: bool,
     ) -> AcpSessionAuthority {
-        let (stdio_peer, mcp_acp) = self
+        let (stdio_peer, mcp_acp, name, bot) = self
             .connections
             .lock()
             .get(&connection_id)
-            .map(|handle| (handle.stdio_peer.clone(), handle.mcp_acp))
+            .map(|handle| {
+                (
+                    handle.stdio_peer.clone(),
+                    handle.mcp_acp,
+                    handle.mcp_server_name,
+                    handle.bot_forks.is_some(),
+                )
+            })
             .unwrap_or_default();
         if mcp_acp {
-            authority.mcp_servers = vec![tuicommander_acp_mcp_server()];
+            authority.mcp_servers = vec![tuicommander_acp_mcp_server(name)];
             return authority;
         }
         authority.mcp_servers = match stdio_peer {
@@ -289,7 +347,14 @@ impl AcpClientManager {
                 let source = self.stdio_bridge.lock().clone();
                 source
                     .and_then(|source| source())
-                    .map(|bridge| vec![tuicommander_stdio_mcp_server(&bridge, &peer)])
+                    .map(|bridge| {
+                        vec![tuicommander_stdio_mcp_server(
+                            &bridge,
+                            &peer,
+                            name,
+                            bot && fork,
+                        )]
+                    })
                     .unwrap_or_default()
             }
             None => Vec::new(),
@@ -319,8 +384,15 @@ impl AcpClientManager {
         config: &EgoAcpConfig,
         request: AcpConnectRequest,
     ) -> Result<AcpConnectionSnapshot, AcpClientError> {
-        self.connect_within_with_peer(config, request, INITIALIZE_TIMEOUT, None, None, None)
-            .await
+        self.connect_within_with_peer(
+            super::AcpLaunch::Ego(config),
+            request,
+            INITIALIZE_TIMEOUT,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn connect_with_peer(
@@ -330,7 +402,7 @@ impl AcpClientManager {
         peer_id: String,
     ) -> Result<AcpConnectionSnapshot, AcpClientError> {
         self.connect_within_with_peer(
-            config,
+            super::AcpLaunch::Ego(config),
             request,
             INITIALIZE_TIMEOUT,
             Some(peer_id),
@@ -353,8 +425,15 @@ impl AcpClientManager {
         request: AcpConnectRequest,
         initialize_timeout: std::time::Duration,
     ) -> Result<AcpConnectionSnapshot, AcpClientError> {
-        self.connect_within_with_peer(config, request, initialize_timeout, None, None, None)
-            .await
+        self.connect_within_with_peer(
+            super::AcpLaunch::Ego(config),
+            request,
+            initialize_timeout,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Fresh, isolated host catalogue for one kernel-mediated model activity.
@@ -367,7 +446,7 @@ impl AcpClientManager {
         host: Arc<dyn McpBridgeHost>,
     ) -> Result<AcpConnectionSnapshot, AcpClientError> {
         self.connect_within_with_peer(
-            config,
+            super::AcpLaunch::Ego(config),
             request,
             initialize_timeout,
             Some(peer_id),
@@ -380,31 +459,69 @@ impl AcpClientManager {
     /// Bot launch arguments come from the persisted run configuration, not a request body.
     pub(crate) async fn connect_bot(
         &self,
-        config: &EgoAcpConfig,
+        agent: crate::acp_chat::ChatAgent,
+        definition: &super::AcpAgentDefinition,
         request: AcpConnectRequest,
         peer_id: String,
-        arguments: Vec<String>,
         engagement: crate::bots::contracts::LaunchContract,
     ) -> Result<AcpConnectionSnapshot, AcpClientError> {
+        let ego = EgoAcpConfig {
+            executable: definition.executable.clone(),
+            profile: String::new(),
+            master_prompt: String::new(),
+            ai_chat: false,
+        };
+        let (launch, arguments) = if agent == crate::acp_chat::ChatAgent::Ego {
+            (super::AcpLaunch::Ego(&ego), definition.args.clone())
+        } else {
+            (super::AcpLaunch::Agent(definition), vec![])
+        };
+        let mut environment = definition.env.clone();
+        agent
+            .prepare_bot_environment(&mut environment)
+            .map_err(AcpClientError::invalid_input)?;
+        let mut request = request;
+        request.env.get_or_insert_default().extend(environment);
         self.connect_within_with_peer(
-            config,
+            launch,
             request,
             INITIALIZE_TIMEOUT,
             Some(peer_id),
             None,
-            Some((arguments, engagement)),
+            Some(BotLaunch {
+                arguments,
+                engagement,
+                program: agent,
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_agent_with_peer(
+        &self,
+        agent: &super::AcpAgentDefinition,
+        request: AcpConnectRequest,
+        peer_id: String,
+    ) -> Result<AcpConnectionSnapshot, AcpClientError> {
+        self.connect_within_with_peer(
+            super::AcpLaunch::Agent(agent),
+            request,
+            INITIALIZE_TIMEOUT,
+            Some(peer_id),
+            None,
+            None,
         )
         .await
     }
 
     async fn connect_within_with_peer(
         &self,
-        config: &EgoAcpConfig,
+        config: super::AcpLaunch<'_>,
         request: AcpConnectRequest,
         initialize_timeout: std::time::Duration,
         peer_id: Option<String>,
         mediated_host: Option<Arc<dyn McpBridgeHost>>,
-        arguments: Option<(Vec<String>, crate::bots::contracts::LaunchContract)>,
+        bot: Option<BotLaunch>,
     ) -> Result<AcpConnectionSnapshot, AcpClientError> {
         let peer_lock = if let Some(peer_id) = peer_id.as_deref() {
             validate_peer_id(peer_id)?;
@@ -427,6 +544,10 @@ impl AcpClientManager {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        // Work that waited for the process that the quit ended would start it again.
+        if self.is_quitting() {
+            return Err(AcpClientError::invalid_input("TUICommander is quitting"));
+        }
         if let Some(peer_id) = peer_id.as_deref() {
             // One identity is one process. A reloaded webview or a second
             // client asking again gets the ego this peer already has; `reconnect`
@@ -445,8 +566,20 @@ impl AcpClientManager {
                 return self.snapshot(connection_id);
             }
         }
-        let engagement = if let Some((_, contract)) = &arguments {
-            Some(contract.clone())
+        let mcp_server_name = bot
+            .as_ref()
+            .map_or(super::TUICOMMANDER_MCP_SERVER_NAME, |bot| {
+                bot.program.bot_mcp_server_name()
+            });
+        // Only ego's isolated session registry proves that a same-named local
+        // configuration cannot replace the entry supplied by this connection.
+        let bot_permission = bot
+            .as_ref()
+            .filter(|bot| bot.program == crate::acp_chat::ChatAgent::Ego)
+            .and(peer_id.as_ref())
+            .map(|id| (id.clone(), mcp_server_name.to_owned()));
+        let engagement = if let Some(bot) = &bot {
+            Some(bot.engagement.clone())
         } else {
             peer_id
                 .as_deref()
@@ -462,23 +595,26 @@ impl AcpClientManager {
                 .transpose()?
                 .flatten()
         };
-        let executable = canonical_executable(&config.executable).await?;
+        let executable = canonical_executable(config.executable()).await?;
         let root = canonical_root(&request.root).await?;
-        let mut spec = launch_spec(
-            &EgoAcpConfig {
-                executable,
-                profile: config.profile.clone(),
-                master_prompt: config.master_prompt.clone(),
-                ai_chat: config.ai_chat,
-            },
-            &root,
-        )?;
-        if let Some((arguments, _)) = arguments {
-            spec.args.extend(arguments);
+        let mut spec = config.spec(&root)?;
+        spec.program = executable;
+        let program = bot.as_ref().map(|bot| bot.program);
+        if let Some(bot) = bot {
+            spec.args.extend(bot.arguments);
         }
-        if let Some(contract) = &engagement {
-            contract.apply_acp(&mut spec);
-        }
+        let system_prompt = match (&engagement, &config) {
+            (Some(contract), super::AcpLaunch::Ego(_)) => {
+                contract.apply_acp(&mut spec);
+                None
+            }
+            (Some(contract), super::AcpLaunch::Agent(_)) => {
+                Some(acp::SystemPrompt::new(vec![acp::ContentBlock::Text(
+                    acp::TextContent::new(contract.text.clone()),
+                )]))
+            }
+            (None, _) => None,
+        };
         if let Some(host) = &mediated_host {
             spec.args
                 .extend(["--no-tools", "--no-hooks", "--bare"].map(str::to_owned));
@@ -499,7 +635,12 @@ impl AcpClientManager {
             }
         }
         let mut agent_config = AcpAgentConfig::new(spec.program).args(spec.args);
-        for (key, value) in request.env.into_iter().flatten() {
+        let mut environment = match &config {
+            super::AcpLaunch::Agent(agent) => agent.env.clone(),
+            super::AcpLaunch::Ego(_) => Default::default(),
+        };
+        environment.extend(request.env.into_iter().flatten());
+        for (key, value) in environment {
             if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
                 return Err(AcpClientError::invalid_input(
                     "ACP env requires nonempty names without '=' or NUL and values without NUL",
@@ -517,8 +658,12 @@ impl AcpClientManager {
         if let Some(peer_id) = &peer_id {
             agent_config = agent_config.env("TUIC_SESSION", peer_id);
         }
-        let agent = AcpAgent::new(agent_config);
         let connection_id = AcpConnectionId::new();
+        agent_config = agent_config.env(
+            super::leftover::CONNECTION_ENV,
+            super::leftover::connection_env_value(connection_id),
+        );
+        let agent = AcpAgent::new(agent_config);
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (initialized_tx, initialized_rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -532,16 +677,18 @@ impl AcpClientManager {
         ));
         let mediated = mediated_host.is_some();
         let mcp_host = mediated_host.or_else(|| self.mcp_host.lock().clone());
+        let bot_forks = program.map(|_| Arc::<BotForks>::default());
         let origin = super::AcpMcpOrigin {
             peer_id: peer_id.clone(),
             connection_id,
             generation,
+            bot_fork: false,
         };
         // The host and identity over the ACP connection itself, served only if
         // the agent advertises it.
         let mcp_channel = mcp_host
             .clone()
-            .map(|host| AcpMcpChannel::new(host, peer_id.clone(), origin));
+            .map(|host| AcpMcpChannel::new(host, peer_id.clone(), origin, bot_forks.clone()));
         let serves_mcp_acp = mcp_channel.is_some();
 
         let supervisor = tokio::spawn(supervise_connection(
@@ -557,7 +704,11 @@ impl AcpClientManager {
                 updates: updates_rx,
                 shutdown: shutdown_rx,
                 journal: Arc::clone(&journal),
-                mcp_channel,
+                mcp_channel: mcp_channel.clone(),
+                system_prompt,
+                program,
+                bot_forks: bot_forks.clone(),
+                bot_permission,
             },
             Arc::clone(&self.connections),
         ));
@@ -610,7 +761,11 @@ impl AcpClientManager {
                 snapshot: snapshot.clone(),
                 stdio_peer: if mediated { None } else { peer_id.clone() },
                 mcp_acp,
-                peer_id,
+                mcp_server_name,
+                mcp_channel,
+                bot_forks,
+                mail_watch: None,
+                peer_id: peer_id.clone(),
                 root,
                 attachment_directories: HashMap::new(),
                 viewed_repos: HashMap::new(),
@@ -620,6 +775,17 @@ impl AcpClientManager {
                 supervisor: Some(supervisor),
             },
         );
+        // Register after insertion so the watcher sees this connection's journal.
+        // Mediated workflow connections have no attended peer inbox.
+        if !mediated
+            && let Some(peer) = peer_id.as_deref()
+            && let Some(host) = mcp_host
+        {
+            let watch = host.watch_peer(peer);
+            if let Some(connection) = self.connections.lock().get_mut(&connection_id) {
+                connection.mail_watch = watch;
+            }
+        }
         let _ = registered_tx.send(());
 
         Ok(snapshot)
@@ -663,7 +829,7 @@ impl AcpClientManager {
 
         self.disconnect(request.connection_id).await?;
         self.connect_within_with_peer(
-            config,
+            super::AcpLaunch::Ego(config),
             AcpConnectRequest { root, env: None },
             INITIALIZE_TIMEOUT,
             peer_id,
@@ -683,7 +849,7 @@ impl AcpClientManager {
         connection_id: AcpConnectionId,
         authority: AcpSessionAuthority,
     ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
-        let authority = self.granted(connection_id, authority);
+        let authority = self.granted(connection_id, authority, false);
         self.dispatch(connection_id, |reply| Command::NewSession {
             authority,
             profiles: None,
@@ -717,7 +883,7 @@ impl AcpClientManager {
             ));
         }
         let profiles = serde_json::json!({"profile": profile, "ceilingProfile": machine_profile});
-        let authority = self.granted(connection_id, authority);
+        let authority = self.granted(connection_id, authority, false);
         self.dispatch(connection_id, |reply| Command::NewSession {
             authority,
             profiles: Some(profiles),
@@ -775,10 +941,36 @@ impl AcpClientManager {
         authority: AcpSessionAuthority,
         at_message_id: Option<String>,
     ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
-        let authority = self.granted(connection_id, authority);
+        let authority = self.granted(
+            connection_id,
+            authority,
+            matches!(kind, AcpAttachKind::Fork),
+        );
         self.dispatch(connection_id, |reply| Command::Attach {
             at_message_id,
+            accepted_prompts: AcceptedPrompts::default(),
             kind,
+            session_id,
+            authority,
+            reply,
+        })
+        .await
+    }
+
+    /// Resume a session whose accepted prompts the caller saved. The agent remembers
+    /// them across its restart, so a retry of one opens no turn.
+    pub(crate) async fn resume_with_accepted(
+        &self,
+        connection_id: AcpConnectionId,
+        session_id: acp::SessionId,
+        authority: AcpSessionAuthority,
+        accepted_prompts: AcceptedPrompts,
+    ) -> Result<AcpAttachmentSnapshot, AcpClientError> {
+        let authority = self.granted(connection_id, authority, false);
+        self.dispatch(connection_id, |reply| Command::Attach {
+            at_message_id: None,
+            accepted_prompts,
+            kind: AcpAttachKind::Resume,
             session_id,
             authority,
             reply,
@@ -1080,6 +1272,9 @@ impl AcpClientManager {
     }
 
     /// Release a hold. Not `session/resume`, which attaches a session.
+    ///
+    /// While the pause is still pending the answer is `pending`: the actor
+    /// sends the resume at the boundary and reports a failure on the stream.
     pub async fn resume_turn(
         &self,
         connection_id: AcpConnectionId,
@@ -1106,16 +1301,17 @@ impl AcpClientManager {
         .await
     }
 
-    /// Compact a session into a successor.
+    /// Compact a session with the extension of the agent, or with the `/compact` command
+    /// that the session announces.
     ///
-    /// The receipt's publication is the part that matters: a target that may
+    /// The publication of an extension receipt is the part that matters: a target that may
     /// have been published is never retried as a new compaction, because that
     /// risks a second successor for one source.
     pub async fn compact(
         &self,
         connection_id: AcpConnectionId,
         request: EgoCompactRequest,
-    ) -> Result<EgoCompactResponse, AcpClientError> {
+    ) -> Result<super::AcpCompactReceipt, AcpClientError> {
         self.dispatch(connection_id, |reply| Command::Compact { request, reply })
             .await
     }
@@ -1253,6 +1449,10 @@ impl AcpClientManager {
                 peer_id: Some(peer.into()),
                 stdio_peer: None,
                 mcp_acp: false,
+                mcp_server_name: super::TUICOMMANDER_MCP_SERVER_NAME,
+                mcp_channel: None,
+                bot_forks: None,
+                mail_watch: None,
                 root,
                 attachment_directories: HashMap::new(),
                 viewed_repos: HashMap::new(),
@@ -1368,7 +1568,15 @@ impl AcpClientManager {
                 // with it: the bounds move with every event, and a copy would
                 // have to be republished on each one just to stay true.
                 let (earliest, latest) = connection.journal.bounds();
+                let mut capabilities = connection.snapshot.capabilities.clone();
+                if let Some(capabilities) = &mut capabilities {
+                    capabilities.mcp_missing_session_id = connection
+                        .mcp_channel
+                        .as_ref()
+                        .is_some_and(|channel| channel.missing_session_id());
+                }
                 AcpConnectionSnapshot {
+                    capabilities,
                     earliest_sequence: earliest,
                     latest_sequence: latest,
                     ..connection.snapshot.clone()
@@ -1406,6 +1614,32 @@ impl AcpClientManager {
             .collect()
     }
 
+    /// The peer that owns this attached conversation; none for a fork of a bot's conversation,
+    /// where a message of the user answers nothing that the bot asked.
+    pub(crate) fn conversation_peer(
+        &self,
+        id: AcpConnectionId,
+        session: &acp::SessionId,
+    ) -> Option<String> {
+        self.connections
+            .lock()
+            .get(&id)
+            .filter(|connection| {
+                connection
+                    .own_attachments()
+                    .any(|attachment| &attachment.session_id == session)
+            })
+            .and_then(|connection| connection.peer_id.clone())
+    }
+
+    /// Whether `session` is a fork of the bot's conversation on this connection.
+    pub(crate) fn is_bot_fork(&self, id: AcpConnectionId, session: &acp::SessionId) -> bool {
+        self.connections
+            .lock()
+            .get(&id)
+            .is_some_and(|connection| connection.is_bot_fork(session))
+    }
+
     /// Resolve only live ACP connections. A settled connection must never
     /// route a blocked report to a conversation that no longer has a seat.
     pub fn peer_conversation(&self, peer_id: &str) -> Option<(PathBuf, acp::SessionId)> {
@@ -1420,17 +1654,15 @@ impl AcpClientManager {
             .max_by_key(|connection| connection.snapshot.generation)
             .and_then(|connection| {
                 connection
-                    .snapshot
-                    .attachments
-                    .iter()
+                    .own_attachments()
                     .rev()
                     .find(|attachment| attachment.active_turn.is_some())
-                    .or_else(|| connection.snapshot.attachments.last())
+                    .or_else(|| connection.own_attachments().next_back())
                     .map(|attachment| (connection.root.clone(), attachment.session_id.clone()))
             })
     }
 
-    /// What the inbox forwarder sees before it reads the peer's unread mail:
+    /// What the connection's mail watcher sees before it reads unread mail:
     /// the peer's newest live conversation and every turn on it.
     pub fn wake_ticket(&self, peer_id: &str) -> Option<AcpWakeTicket> {
         self.connections
@@ -1442,30 +1674,29 @@ impl AcpClientManager {
             })
             .max_by_key(|(_, connection)| connection.snapshot.generation)
             .and_then(|(connection_id, connection)| {
-                let attachments = &connection.snapshot.attachments;
                 Some(AcpWakeTicket {
                     connection_id: *connection_id,
-                    session_id: attachments.last()?.session_id.clone(),
-                    observed: TurnMarks::of(attachments),
+                    session_id: connection.own_attachments().next_back()?.session_id.clone(),
+                    observed: TurnMarks::of(connection.own_attachments()),
                 })
             })
     }
 
     /// Start a turn carrying `notice` in the ticket's conversation, only when
     /// no turn is running on its connection and no turn moved since the
-    /// ticket. The inbox forwarder rechecks unread mail when a turn settles.
+    /// ticket. The connection's mail watcher rechecks unread mail when a turn settles.
     pub async fn wake_idle_peer(
         &self,
         ticket: Option<AcpWakeTicket>,
         notice: &str,
     ) -> Result<Option<AcpTurnId>, AcpClientError> {
-        // No live conversation when the forwarder looked: nothing to wake.
+        // No live conversation when the mail watcher looked: nothing to wake.
         let Some(ticket) = ticket else {
             return Ok(None);
         };
         let notice = acp::ContentBlock::Text(acp::TextContent::new(notice));
         // Admission belongs to the actor: a snapshot can still look idle
-        // while an owner prompt or another forwarder's wake is in its mailbox,
+        // while an owner prompt or another mail watcher's wake is in its mailbox,
         // and a turn that settled after the unread check may have read the mail.
         self.dispatch(ticket.connection_id, |reply| Command::WakeIdle {
             session_id: ticket.session_id,
@@ -1490,6 +1721,9 @@ impl AcpClientManager {
         let snapshot = self.snapshot(connection).map_err(|_| "recipient_exited")?;
         let mut active = snapshot.attachments.iter().filter_map(|attachment| {
             let turn = attachment.active_turn.as_ref()?;
+            if self.is_bot_fork(connection, &attachment.session_id) {
+                return None;
+            }
             (turn.state != AcpTurnState::Settled).then_some((attachment, turn))
         });
         let (attachment, turn) = active.next().ok_or("no_active_acp_turn")?;
@@ -1668,12 +1902,39 @@ impl AcpClientManager {
     /// End every connection, for the app quitting.
     ///
     /// The process exits without running the destructors that kill each ego's
-    /// process group, so an ego left to them would outlive the app. Killed
-    /// rather than disconnected: nobody is left to read a graceful goodbye.
+    /// process group, so an ego left to them would outlive the app.
+    /// Disconnected rather than killed: an agent stops its own commands when it
+    /// can, and [`super::leftover`] ends those that it leaves running.
+    /// The SDK ends an agent that does not exit; [`QUIT_LIMIT`] covers the rest.
     pub async fn shutdown_all(&self) {
-        for connection_id in self.connection_ids() {
-            let _ = self.kill(connection_id).await;
+        self.quitting.store(true, Ordering::Release);
+        let ids = self.connection_ids();
+        let supervisors: Vec<_> = {
+            let connections = self.connections.lock();
+            ids.iter()
+                .filter_map(|id| connections.get(id)?.supervisor.as_ref())
+                .map(JoinHandle::abort_handle)
+                .collect()
+        };
+        let mut ended = std::pin::pin!(futures_util::future::join_all(
+            ids.into_iter().map(|id| self.disconnect(id))
+        ));
+        if tokio::time::timeout(QUIT_LIMIT, &mut ended).await.is_err() {
+            tracing::warn!(
+                source = "acp",
+                "Agents still running at the quit are killed"
+            );
+            for supervisor in supervisors {
+                supervisor.abort();
+            }
+            ended.await;
         }
+    }
+
+    /// The app is quitting: a process that ends now did not fail.
+    #[must_use]
+    pub(crate) fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -1705,11 +1966,17 @@ impl AcpClientManager {
             return Ok(settlement);
         }
 
+        let commands = supervisor
+            .is_some()
+            .then(|| super::leftover::Commands::of(connection_id));
         if let Some(shutdown) = shutdown {
             let _ = shutdown.send(());
         }
         if let Some(supervisor) = supervisor {
             let _ = supervisor.await;
+            if let Some(commands) = commands {
+                commands.end().await;
+            }
         } else {
             // A concurrent disconnect owns the supervisor: wait for its settlement
             // instead of reporting a failure it did not have (review #135).
@@ -1750,8 +2017,10 @@ impl AcpClientManager {
         }
 
         if let Some(supervisor) = supervisor {
+            let commands = super::leftover::Commands::of(connection_id);
             supervisor.abort();
             let _ = supervisor.await;
+            commands.end().await;
         } else {
             // A concurrent disconnect owns the join. Absence of the handle is
             // not evidence that its transport has stopped.
@@ -1827,6 +2096,10 @@ struct SupervisorWiring {
     journal: Arc<AcpEventJournal>,
     /// `tuicommander` over MCP-over-ACP, when a host serves MCP at all.
     mcp_channel: Option<Arc<AcpMcpChannel>>,
+    system_prompt: Option<acp::SystemPrompt>,
+    program: Option<crate::acp_chat::ChatAgent>,
+    bot_forks: Option<Arc<BotForks>>,
+    bot_permission: Option<(String, String)>,
 }
 
 /// The supervisor owns cleanup even when calls still hold their own channel clones.
@@ -1857,6 +2130,10 @@ async fn supervise_connection(
         shutdown,
         journal,
         mcp_channel,
+        system_prompt,
+        program,
+        bot_forks,
+        bot_permission,
     } = wiring;
     let mcp_cleanup = CloseMcpChannel(mcp_channel.clone());
     let ready = Arc::new(AtomicBool::new(false));
@@ -1952,7 +2229,7 @@ async fn supervise_connection(
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .connect_with(agent, move |connection: ConnectionTo<Agent>| async move {
+        .connect_with(super::compat::CompatibleAgent { agent, program }, move |connection: ConnectionTo<Agent>| async move {
             // Budgeted here rather than at the caller, because only here can
             // expiry do anything: returning from this closure ends the
             // supervisor and stops the child, while a deadline outside would
@@ -1966,8 +2243,8 @@ async fn supervise_connection(
             .await;
             let response = match initialize {
                 Ok(Ok(InitializeOutcome::Initialized(response))) => *response,
-                // The client is v2 only (plan acp-v2-client): an agent that
-                // answers a lower version is refused, never spoken to in it.
+                // The boundary translates v1 before it reaches this v2 client.
+                // Any other version still follows the SDK mismatch path.
                 Ok(Ok(outcome)) => {
                     let version = match &outcome {
                         InitializeOutcome::LowerVersion(mismatch) => {
@@ -2003,13 +2280,36 @@ async fn supervise_connection(
                 }
             };
 
-            let capabilities = match capability_snapshot(&response) {
-                Ok(capabilities) => Arc::new(capabilities),
+            if system_prompt.is_some()
+                && response.capabilities.session.as_ref().and_then(|session| session.system_prompt.as_ref()).is_none()
+            {
+                let _ = initialized.send(Err(AcpClientError::invalid_input(
+                    "ACP bot launch refused: adapter does not advertise session.systemPrompt; the engagement contract cannot be delivered",
+                )));
+                return Ok(SupervisorExit::NotReady);
+            }
+            let mut capabilities = match capability_snapshot(&response) {
+                Ok(capabilities) => capabilities,
                 Err(error) => {
                     let _ = initialized.send(Err(error.with_connection_id(connection_id)));
                     return Ok(SupervisorExit::NotReady);
                 }
             };
+            // Read-only, advertised auth query; never initiate login or infer success
+            // from an empty authMethods list or successful session creation.
+            if response.capabilities.auth.as_ref().is_some_and(|auth| auth.status.is_some())
+                && let Ok(Ok(status)) = tokio::time::timeout(
+                    initialize_timeout,
+                    connection.send_request(acp::AuthStatusRequest::default()).block_task(),
+                ).await
+            {
+                capabilities.authentication = match status.state {
+                    acp::AuthState::Authenticated => super::AcpAuthentication::Authenticated,
+                    acp::AuthState::Unauthenticated => super::AcpAuthentication::NeedsLogin,
+                    _ => super::AcpAuthentication::Unknown,
+                };
+            }
+            let capabilities = Arc::new(capabilities);
             if let Some(channel) = &mcp_ready
                 && capabilities.mcp_acp
             {
@@ -2041,6 +2341,16 @@ async fn supervise_connection(
                 })
             };
             let mut actor = ConnectionActor::new(connection_id, capabilities, journal, publish);
+            actor.system_prompt = system_prompt;
+            actor.bot_forks = bot_forks;
+            // The granted path supplies this server to every attachment only
+            // when the connection has an installed MCP-over-ACP host.
+            actor.bot_permission = bot_permission.filter(|_| {
+                actor_connections
+                    .lock()
+                    .get(&connection_id)
+                    .is_some_and(|handle| handle.mcp_acp)
+            });
             let mut shutdown = shutdown;
             let mut in_flight = InFlight::new();
             loop {
@@ -2087,6 +2397,7 @@ async fn supervise_connection(
                     }
                     Step::Accept(accepted) => actor.accept(accepted, &connection, &in_flight),
                 }
+                actor.send_due_resumes(&connection, &in_flight);
                 actor.flush_activity();
                 // Checked here rather than in the select, because the caller
                 // whose request uncovered the contradiction has just been
@@ -2188,6 +2499,9 @@ fn settle_connection(
         | AcpConnectionSettlementReason::TransportError
         | AcpConnectionSettlementReason::ProtocolViolation => AcpConnectionState::Failed,
     };
+    if let Some(watch) = connection.mail_watch.take() {
+        watch.abort();
+    }
     connection.snapshot.settlement = Some(AcpConnectionSettlement {
         connection_id,
         generation,
@@ -2233,18 +2547,18 @@ fn settle_connection(
 async fn canonical_executable(path: &Path) -> Result<std::path::PathBuf, AcpClientError> {
     if !path.is_absolute() {
         return Err(AcpClientError::invalid_input(
-            "ego executable must be an absolute path",
+            "ACP executable must be an absolute path",
         ));
     }
     let executable = crate::acp::program_path(path).await.map_err(|error| {
-        AcpClientError::invalid_input(format!("invalid ego executable: {error}"))
+        AcpClientError::invalid_input(format!("invalid ACP executable: {error}"))
     })?;
     let metadata = tokio::fs::metadata(&executable).await.map_err(|error| {
-        AcpClientError::invalid_input(format!("invalid ego executable: {error}"))
+        AcpClientError::invalid_input(format!("invalid ACP executable: {error}"))
     })?;
     if !metadata.is_file() {
         return Err(AcpClientError::invalid_input(
-            "ego executable must be a regular file",
+            "ACP executable must be a regular file",
         ));
     }
     Ok(executable)
@@ -2314,6 +2628,7 @@ mod tests {
             pending_permission_ids: vec![],
             pending_elicitation_ids: vec![],
             activity: Default::default(),
+            open_prompts: Default::default(),
         };
         state
             .acp
@@ -2369,6 +2684,7 @@ mod tests {
                 pending_permission_ids: vec![],
                 pending_elicitation_ids: vec![],
                 activity: Default::default(),
+                open_prompts: Default::default(),
             });
         }
         (state, snapshot, receiver)
@@ -2470,6 +2786,7 @@ mod tests {
             peer_id: Some("voice-chat-peer".into()),
             connection_id: snapshot.connection_id,
             generation: snapshot.generation,
+            bot_fork: false,
         };
         assert!(crate::dictation::adapters::chat_caller(
             &state, &origin, &target
@@ -2498,6 +2815,7 @@ mod tests {
             peer_id: Some("voice-chat-peer".into()),
             connection_id: snapshot.connection_id,
             generation: snapshot.generation,
+            bot_fork: false,
         };
         {
             let mut connections = state.acp.connections.lock();
@@ -2584,7 +2902,9 @@ mod tests {
             additional_directories: vec![PathBuf::from("/repo/docs")],
             // The real one, built the way `granted` builds it — an invented
             // server would prove only that some list was emptied.
-            mcp_servers: vec![tuicommander_acp_mcp_server()],
+            mcp_servers: vec![tuicommander_acp_mcp_server(
+                super::super::TUICOMMANDER_MCP_SERVER_NAME,
+            )],
         };
         assert_eq!(
             authority.mcp_servers.len(),

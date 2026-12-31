@@ -37,6 +37,18 @@
   white-space: pre-line;
 }
 
+.command {
+  max-height: 9em;
+  line-height: 1.5;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  margin: 8px 16px;
+  color: var(--fg-secondary);
+  font-size: var(--font-sm);
+  font-family: var(--font-mono);
+}
+
 button.item[data-control-layout="row"] {
   display: flex;
   align-items: center;

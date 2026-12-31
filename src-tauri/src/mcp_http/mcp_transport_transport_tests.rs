@@ -1165,7 +1165,6 @@ const TEST_SPAWN_CWD: &str = "C:\\Windows";
 const TEST_UUID_A: &str = "550e8400-e29b-41d4-a716-446655440a01";
 const TEST_UUID_B: &str = "550e8400-e29b-41d4-a716-446655440a02";
 
-#[cfg(unix)]
 fn insert_managed_test_session(state: &Arc<AppState>, session_id: &str, cwd: &str) {
     use crate::state::PtySession;
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -1180,7 +1179,7 @@ fn insert_managed_test_session(state: &Arc<AppState>, session_id: &str, cwd: &st
         .expect("open test PTY");
     let child = pair
         .slave
-        .spawn_command(CommandBuilder::new("true"))
+        .spawn_command(CommandBuilder::new(SHORT_LIVED_TEST_BINARY))
         .expect("spawn test PTY child");
     let writer = pair.master.take_writer().expect("open test PTY writer");
     state.session_maps.sessions.insert(
@@ -1198,7 +1197,7 @@ fn insert_managed_test_session(state: &Arc<AppState>, session_id: &str, cwd: &st
             display_name_is_custom: false,
             display_name_from_spawn: false,
             is_remote: false,
-            shell: "true".to_string(),
+            shell: SHORT_LIVED_TEST_BINARY.to_string(),
         }),
     );
 }
@@ -1484,14 +1483,34 @@ fn parked_codex_completion_cannot_drain_or_steer_after_foreground_replacement() 
 #[cfg(unix)]
 #[tokio::test]
 async fn session_submit_to_a_blocked_child_releases_its_idle_close_hold() {
-    let state = test_state();
-    let session_id = "submit-blocked";
-    let bytes = install_atomic_submit_test_session(&state, session_id);
-    state.blocked_children.insert(session_id.to_string());
+    for peer in ["submit-blocked", "stable-submit-child"] {
+        let state = test_state();
+        let session_id = "submit-blocked";
+        let bytes = install_atomic_submit_test_session(&state, session_id);
+        state.bind_live_pty(peer, session_id);
+        state
+            .session_maps
+            .session_parent
+            .insert(peer.into(), "parent".into());
+        let mut obligation = crate::agent_health::Obligation::open("fixture");
+        obligation.status = crate::agent_health::Owed::Blocked;
+        state.child_obligations.insert(peer.into(), obligation);
 
-    submit_with_child_movement(&state, session_id, "the box is back", &bytes).await;
+        submit_with_child_movement(&state, session_id, "the box is back", &bytes).await;
 
-    assert!(!state.blocked_children.contains(session_id));
+        assert!(
+            !state
+                .child_obligations
+                .get(session_id)
+                .is_some_and(|o| o.status == crate::agent_health::Owed::Blocked)
+        );
+        assert!(
+            !state
+                .child_obligations
+                .get(peer)
+                .is_some_and(|o| o.status == crate::agent_health::Owed::Blocked)
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -3437,7 +3456,7 @@ async fn settled_session(state: &Arc<AppState>, id: &str) -> crate::state::Sessi
     })
     .await
     .expect("the session state accumulator did not drain its lane");
-    state.session_maps.session_states.get(id).unwrap().clone()
+    state.session_state_with_shell(id).unwrap()
 }
 
 // Catches: a blocked report latching the badge after the agent reported
@@ -3571,10 +3590,9 @@ async fn blocked_progress_badge_still_clears_on_a_typed_answer() {
         "Should I deploy now?",
         "codex-pty",
     );
-    state.emit_pty_event(crate::state::AppEvent::PtyParsed {
-        session_id: "codex-pty".to_string(),
-        parsed: serde_json::json!({"type": "user-input", "content": "yes deploy"}).into(),
-    });
+    let row = settled_session(&state, "codex-pty").await;
+    assert_eq!(row.question_text.as_deref(), Some("Should I deploy now?"));
+    crate::pty::record_submitted_line(&state, "codex-pty", "yes deploy".into(), -1);
     let row = settled_session(&state, "codex-pty").await;
     assert!(!row.awaiting_input && !row.question_confident);
 }
@@ -5990,6 +6008,7 @@ fn provider_recovery_force_retry_targets_only_recovering_ego() {
             phase: "waiting".into(),
             next_attempt_ms: Some(1792100000000),
             attempt: 1,
+            cause: None,
         });
     }
     crate::mcp_http::session::write_pty_input(
@@ -7526,7 +7545,7 @@ async fn cancellation_notification_http_ack_leaves_original_upstream_call_intact
     assert_eq!((status, body.as_ref()), (StatusCode::ACCEPTED, &b""[..]));
 
     // An id, even explicit null, is not a notification. Do not swallow a
-    // request with this method or change responses to unrelated notifications.
+    // request with this method.
     for (message, id) in [
         (
             json!({"jsonrpc":"2.0","id":null,"method":"notifications/cancelled"}),
@@ -7537,8 +7556,8 @@ async fn cancellation_notification_http_ack_leaves_original_upstream_call_intact
             json!(44),
         ),
         (
-            json!({"jsonrpc":"2.0","method":"notifications/unknown"}),
-            Value::Null,
+            json!({"jsonrpc":"2.0","id":45,"method":"notifications/unknown"}),
+            json!(45),
         ),
     ] {
         let response = app.clone().oneshot(request(message)).await.unwrap();
@@ -7549,6 +7568,25 @@ async fn cancellation_notification_http_ack_leaves_original_upstream_call_intact
         assert_eq!(response["id"], id);
         assert_eq!(response["error"]["code"], -32601);
     }
+    // Every notification is silent, including methods normally used as requests.
+    for message in [
+        json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
+        json!({"jsonrpc":"2.0","method":"notifications/unknown"}),
+        json!({"jsonrpc":"2.0","method":"ping"}),
+        json!({"jsonrpc":"2.0","method":"initialize"}),
+        json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"fixture__probe","arguments":{}}}),
+    ] {
+        let response = app.clone().oneshot(request(message)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap()
+                .as_ref(),
+            b""
+        );
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
     server.abort();
 }
 
@@ -7690,4 +7728,657 @@ for line in sys.stdin:
         frames[1],
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":frames[0]["id"]}})
     );
+}
+
+// Catches a stale phone dialog answer reaching a replacement dialog or its composer.
+#[cfg(unix)]
+#[tokio::test]
+async fn choice_signature_refuses_stale_bytes_and_preserves_matching_and_raw_writes() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let state = test_state();
+    let bytes = install_atomic_submit_test_session(&state, TEST_UUID_A);
+    crate::state::AppState::spawn_session_state_accumulator(state.clone());
+    // Recorded Yes/No approval: claude-draft-permission-3427.tcap, record 317.
+    let approval = serde_json::json!({"type":"choice-prompt", "title":"Do you want to proceed?",
+        "dismiss_key":"cancel", "amend_key":"amend", "options":[
+            {"key":"1", "label":"Yes", "highlighted":true, "destructive":false},
+            {"key":"2", "label":"No", "highlighted":false, "destructive":true}]});
+    let mut moved = approval.clone();
+    moved["options"][0]["highlighted"] = false.into();
+    moved["options"][1]["highlighted"] = true.into();
+    let first = r#"["1","Do you want to proceed?",null,"cancel",[["1","Yes"],["2","No"]]]"#;
+    let second = r#"["2","Do you want to proceed?",null,"cancel",[["1","Yes"],["2","No"]]]"#;
+    for (event, id) in [
+        (approval.clone(), "1"),
+        (moved, "1"), // Cursor movement/repaint is not a new opened dialog.
+        (serde_json::json!({"type":"choice-cleared"}), ""),
+        (approval, "2"),
+    ] {
+        state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+            session_id: TEST_UUID_A.into(),
+            parsed: Arc::new(event),
+        });
+        let snapshot = settled_session(&state, TEST_UUID_A).await;
+        let snapshot = serde_json::to_value(snapshot).unwrap();
+        if id.is_empty() {
+            assert!(snapshot.get("choice_prompt").is_none());
+        } else {
+            assert_eq!(snapshot["choice_prompt"]["dialog_id"], id);
+            if id == "1" {
+                state
+                    .write_pty_parts_expected(TEST_UUID_A, &[], Some(first))
+                    .unwrap();
+            }
+        }
+    }
+    assert_eq!(
+        state.write_pty_parts_expected(TEST_UUID_A, &[b"1"], Some(first)),
+        Err("choice_changed".into())
+    );
+    assert_eq!(bytes.lock().unwrap().as_slice(), b"");
+    state
+        .write_pty_parts_expected(TEST_UUID_A, &[b"2"], Some(second))
+        .unwrap();
+    assert_eq!(bytes.lock().unwrap().as_slice(), b"2");
+    let state = test_state();
+    let bytes = install_atomic_submit_test_session(&state, TEST_UUID_A);
+    state.session_maps.session_states.get_mut(TEST_UUID_A).unwrap().choice_prompt = Some(
+        serde_json::from_value(serde_json::json!({
+            "title": "Current question", "selection_mode": "navigate-enter", "dismiss_key": "cancel",
+            "options": [
+                {"key":"1", "label":"Allow", "highlighted":true, "destructive":false},
+                {"key":"2", "label":"Deny", "highlighted":false, "destructive":false}
+            ]
+        })).unwrap()
+    );
+    let app = crate::mcp_http::build_router(state.clone(), false, true);
+    // These are wire literals, independent of the production signature builder.
+    let matching =
+        r#"[null,"Current question","navigate-enter","cancel",[["1","Allow"],["2","Deny"]]]"#;
+    let stale =
+        r#"[null,"Previous question","navigate-enter","cancel",[["1","Allow"],["2","Deny"]]]"#;
+    for (signature, input, expected_bytes, expected_error) in [
+        (Some(stale), "1", "", Some("choice_changed")),
+        (Some(matching), "\x1b[B", "\x1b[B", None),
+        (Some(matching), "\r", "\x1b[B\r", None),
+        (Some(matching), "1", "\x1b[B\r", Some("choice_changed")),
+        (None, "x", "\x1b[B\rx", None),
+    ] {
+        if input == "\r" {
+            let mut session = state
+                .session_maps
+                .session_states
+                .get_mut(TEST_UUID_A)
+                .unwrap();
+            let options = &mut session.choice_prompt.as_mut().unwrap().options;
+            options[0].highlighted = false;
+            options[1].highlighted = true;
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/sessions/{TEST_UUID_A}/write"))
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .body(Body::from(
+                        serde_json::json!({"data":input, "expected_choice_signature":signature})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            reply.get("error").and_then(|v| v.as_str()),
+            expected_error,
+            "{reply}"
+        );
+        assert_eq!(bytes.lock().unwrap().as_slice(), expected_bytes.as_bytes());
+    }
+    // Same recorded normalized modal data as agent_hook_payload::tests::recorded_ego_modal_and_permission.
+    let data = serde_json::json!({"kind":"question", "question":{"prompt":"Choose readiness", "mode":"single",
+        "options":[{"id":"ready","label":"Ready"},{"id":"wait","label":"Wait"}], "free_text":false}});
+    {
+        let mut session = state
+            .session_maps
+            .session_states
+            .get_mut(TEST_UUID_A)
+            .unwrap();
+        session.agent_type = Some("ego".into());
+        session.awaiting_input = true;
+        session.wait_request = Some("recorded-ego-question".into());
+        session.wait_card = Some(Arc::new(
+            crate::agent_hook_payload::ego_card("recorded-ego-question", &data).unwrap(),
+        ));
+    }
+    let snapshot = state.session_state_with_shell(TEST_UUID_A).unwrap();
+    assert!(snapshot.choice_prompt.is_none());
+    assert!(snapshot.awaiting_input);
+    assert_eq!(
+        snapshot.phone_choice_prompt.unwrap().title,
+        "Choose readiness"
+    );
+    let phone_signature = r#"["recorded-ego-question","Choose readiness","navigate-enter","cancel",[["1","Ready"],["2","Wait"]]]"#;
+    state
+        .write_pty_parts_expected(TEST_UUID_A, &[b"2"], Some(phone_signature))
+        .unwrap();
+    assert_eq!(bytes.lock().unwrap().as_slice(), b"\x1b[B\rx2");
+    state
+        .session_maps
+        .session_states
+        .get_mut(TEST_UUID_A)
+        .unwrap()
+        .choice_prompt = Some(
+        serde_json::from_value(serde_json::json!({"title":"Terminal wins", "options":[]})).unwrap(),
+    );
+    let snapshot = state.session_state_with_shell(TEST_UUID_A).unwrap();
+    assert_eq!(snapshot.choice_prompt.unwrap().title, "Terminal wins");
+    assert!(snapshot.phone_choice_prompt.is_none());
+    assert_eq!(
+        state.write_pty_parts_expected(TEST_UUID_A, &[b"1"], Some(phone_signature)),
+        Err("choice_changed".into())
+    );
+    assert_eq!(bytes.lock().unwrap().as_slice(), b"\x1b[B\rx2");
+}
+
+/// catches: the second key of one answer is refused because the first key changed
+/// the stored prompt. Replay the clear/reopen pair observed in the real 0.5.9
+/// repaint through the accumulator while the production HTTP writer is running.
+#[cfg(unix)]
+#[tokio::test]
+async fn native_choice_answer_write_survives_repaint_without_accepting_stale_dialog() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    struct RepaintingWriter {
+        state: std::sync::Weak<AppState>,
+        bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        prompt: serde_json::Value,
+    }
+    impl std::io::Write for RepaintingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(data);
+            if data == b"\x1b[B" {
+                let state = self.state.upgrade().unwrap();
+                let previous = state
+                    .session_state_with_shell(TEST_UUID_A)
+                    .unwrap()
+                    .choice_prompt
+                    .unwrap()
+                    .dialog_id;
+                let mut events = state.event_bus.subscribe();
+                for parsed in [
+                    serde_json::json!({"type":"choice-cleared"}),
+                    self.prompt.clone(),
+                ] {
+                    state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+                        session_id: TEST_UUID_A.into(),
+                        parsed: Arc::new(parsed),
+                    });
+                }
+                tokio::runtime::Handle::current().block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        loop {
+                            events.recv().await.unwrap();
+                            if state
+                                .session_state_with_shell(TEST_UUID_A)
+                                .unwrap()
+                                .choice_prompt
+                                .is_some_and(|p| p.dialog_id != previous)
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                });
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let state = test_state();
+    let bytes = install_atomic_submit_test_session(&state, TEST_UUID_A);
+    let prompt = serde_json::json!({"type":"choice-prompt", "title":"Twelve options desktop",
+        "selection_mode":"toggle-enter", "dismiss_key":"cancel", "options":
+        (1..=12).map(|i| serde_json::json!({"key":i.to_string(), "label":format!("A{i:02}"),
+            "highlighted":i==1, "destructive":false})).collect::<Vec<_>>()});
+    // Initial parser payload; subsequent dialog IDs are assigned by the real accumulator.
+    state
+        .session_maps
+        .session_states
+        .get_mut(TEST_UUID_A)
+        .unwrap()
+        .choice_prompt = Some(serde_json::from_value(prompt.clone()).unwrap());
+    state
+        .session_maps
+        .sessions
+        .get(TEST_UUID_A)
+        .unwrap()
+        .lock()
+        .writer = Arc::new(parking_lot::Mutex::new(Box::new(RepaintingWriter {
+        state: Arc::downgrade(&state),
+        bytes: bytes.clone(),
+        prompt,
+    })));
+    AppState::spawn_session_state_accumulator(state.clone());
+    let app = crate::mcp_http::build_router(state.clone(), false, true);
+    let signature = |id: serde_json::Value| {
+        serde_json::json!([
+            id,
+            "Twelve options desktop",
+            "toggle-enter",
+            "cancel",
+            (1..=12)
+                .map(|i| (i.to_string(), format!("A{i:02}")))
+                .collect::<Vec<_>>()
+        ])
+        .to_string()
+    };
+    let first = signature(serde_json::Value::Null);
+    let second = signature(serde_json::json!("1"));
+    // The one answer that a client still sends with arrows: Submit below the checkboxes.
+    let parts: Vec<&str> = std::iter::repeat_n("\x1b[B", 12).chain(["\r"]).collect();
+    // The old two-request loop fails on its second key; a complete answer is
+    // checked once even when every arrow repaints and changes the dialog ID.
+    for (route, body, expected_status, expected_error) in [
+        (
+            "write",
+            serde_json::json!({"data":"\u{1b}[B", "expected_choice_signature":first}),
+            200,
+            None,
+        ),
+        (
+            "write",
+            serde_json::json!({"data":"\u{1b}[B", "expected_choice_signature":first}),
+            500,
+            Some("choice_changed"),
+        ),
+        (
+            "write-parts",
+            serde_json::json!({"parts":parts, "expected_choice_signature":second}),
+            200,
+            None,
+        ),
+        (
+            "write-parts",
+            serde_json::json!({"parts":parts, "expected_choice_signature":second}),
+            500,
+            Some("choice_changed"),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/sessions/{TEST_UUID_A}/{route}"))
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                    ))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected_status);
+        let reply: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply.get("error").and_then(|v| v.as_str()), expected_error);
+    }
+    assert_eq!(
+        String::from_utf8(bytes.lock().unwrap().clone()).unwrap(),
+        "\x1b[B".repeat(13) + "\r"
+    );
+}
+
+// Catches: a lost phone receipt delivers the same answer twice; cleanup clears a
+// desktop edit rather than the revision the phone observed; a refusal burns its key.
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_composer_reply_retry_is_keyed_and_revision_checked() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+    for (sid, partial, expected, submitted) in [
+        ("phone-own", "phone part", 0, true),
+        ("phone-desktop", "desktop draft", 1, false),
+        ("phone-empty", "", 0, true),
+    ] {
+        let state = test_state();
+        let bytes = install_atomic_submit_test_session(&state, sid);
+        let mut composer = crate::input_line_buffer::InputLineBuffer::new();
+        composer.feed(partial);
+        state
+            .session_maps
+            .input_buffers
+            .insert(sid.to_string(), parking_lot::Mutex::new(composer));
+        let app = super::super::build_router(Arc::clone(&state), false, true);
+        let request = || {
+            Request::post(format!("/sessions/{sid}/submit"))
+            .header("host", "127.0.0.1:9876")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(loopback_addr()))
+            .body(Body::from(serde_json::json!({"input":"whole phone answer","idempotency_key":"phone-retry-key","composer_action":"reply","expected_revision":expected,"timeout_ms":250}).to_string()))
+            .unwrap()
+        };
+        let mut receipts = Vec::new();
+        for _ in 0..2 {
+            let response = app.clone().oneshot(request()).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            receipts.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap());
+        }
+        assert_eq!(
+            receipts
+                .iter()
+                .map(|r| r["submitted"].clone())
+                .collect::<Vec<_>>(),
+            vec![serde_json::json!(submitted); 2],
+            "{sid}: {receipts:?}"
+        );
+        if submitted {
+            // A reconnect may have changed the phone from waiting to busy.
+            // The same acceptance identity must also block a queue replay.
+            let queued = app.clone().oneshot(Request::post(format!("/sessions/{sid}/queue"))
+                .header("host", "127.0.0.1:9876")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(loopback_addr()))
+                .body(Body::from(serde_json::json!({"text":"whole phone answer","idempotencyKey":"phone-retry-key"}).to_string()))
+                .unwrap()).await.unwrap();
+            let body = axum::body::to_bytes(queued.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let receipt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(receipt["accepted"], true, "{sid}: {receipt}");
+        }
+        let actual = bytes.lock().unwrap().clone();
+        let text = String::from_utf8_lossy(&actual);
+        if submitted {
+            assert_eq!(
+                text.matches("whole phone answer").count(),
+                1,
+                "{sid}: {text:?}"
+            );
+        } else {
+            assert_eq!(actual, b"", "desktop draft must not be changed");
+            assert_eq!(
+                state
+                    .session_maps
+                    .input_buffers
+                    .get(sid)
+                    .unwrap()
+                    .lock()
+                    .content(),
+                "desktop draft"
+            );
+        }
+    }
+}
+// A paired native submission is an intervening write even when it leaves an empty line.
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_composer_rejects_revision_before_paired_native_submission() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+    let state = test_state();
+    let sid = "phone-paired-aba";
+    let bytes = install_atomic_submit_test_session(&state, sid);
+    super::super::session::write_pty_input_pair(
+        &state,
+        sid,
+        "desktop command",
+        "\r",
+        Some("codex"),
+    )
+    .unwrap();
+    let before = bytes.lock().unwrap().clone();
+    let app = super::super::build_router(Arc::clone(&state), false, true);
+    let response = app
+        .oneshot(
+            Request::post(format!("/sessions/{sid}/submit"))
+                .header("host", "127.0.0.1:9876")
+                .header("content-type", "application/json")
+                .extension(ConnectInfo(loopback_addr()))
+                .body(Body::from(
+                    r#"{"input":"/old","composer_action":"replace","expected_revision":0}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["reason"], "composer_changed");
+    assert_eq!(*bytes.lock().unwrap(), before);
+}
+
+// A delayed replace must not land after a newer Send was accepted into a busy queue.
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_composer_queued_acceptance_invalidates_delayed_replace() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+    let state = test_state();
+    let sid = "phone-queue-late-replace";
+    let bytes = install_atomic_submit_test_session(&state, sid);
+    state
+        .session_maps
+        .shell_states
+        .get(sid)
+        .unwrap()
+        .store(crate::pty::SHELL_BUSY, std::sync::atomic::Ordering::Release);
+    let app = super::super::build_router(Arc::clone(&state), false, true);
+    let operation = |input: &str, action: &str| {
+        Request::post(format!("/sessions/{sid}/submit"))
+            .header("host", "127.0.0.1:9876")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(loopback_addr()))
+            .body(Body::from(
+                serde_json::json!({"input":input,"composer_action":action,"expected_revision":0})
+                    .to_string(),
+            ))
+            .unwrap()
+    };
+    let read = |response: axum::response::Response| async move {
+        serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let queued = read(
+        app.clone()
+            .oneshot(operation("new prompt", "queue"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(queued["accepted"], true);
+    assert_eq!(queued["typed"], false);
+    let before = bytes.lock().unwrap().clone();
+    let late = read(app.oneshot(operation("/old", "replace")).await.unwrap()).await;
+    assert_eq!(late["reason"], "composer_changed");
+    assert_eq!(*bytes.lock().unwrap(), before);
+}
+
+// A stale phone operation must never erase another client's composer, including
+// empty -> submitted -> empty ABA. Navigation cannot establish a text baseline.
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_composer_revision_refuses_stale_and_unknown_input_without_writing() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+    let state = test_state();
+    let sid = "revision-phone";
+    let bytes = install_atomic_submit_test_session(&state, sid);
+    // A fresh live session has no input buffer until its first input write.
+    let app = super::super::build_router(Arc::clone(&state), false, true);
+    let operation = |input: &str, action: &str, revision: Option<u64>| {
+        Request::post(format!("/sessions/{sid}/submit"))
+        .header("host", "127.0.0.1:9876").header("content-type", "application/json")
+        .extension(ConnectInfo(loopback_addr()))
+        .body(Body::from(serde_json::json!({"input":input,"composer_action":action,"expected_revision":revision}).to_string())).unwrap()
+    };
+    let read = |response: axum::response::Response| async move {
+        serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let initial = read(
+        app.clone()
+            .oneshot(operation("", "snapshot", None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        initial["composer"],
+        serde_json::json!({"text":"","revision":0,"known":true})
+    );
+    let invalid = read(
+        app.clone()
+            .oneshot(operation("", "queue", Some(0)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(invalid["reason"], "empty_input");
+    assert_eq!(*bytes.lock().unwrap(), b"");
+    super::super::session::write_pty_input(&state, sid, "desktop").unwrap();
+    let before = bytes.lock().unwrap().clone();
+    let stale = read(
+        app.clone()
+            .oneshot(operation("/help", "replace", Some(0)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(stale["reason"], "composer_changed");
+    assert_eq!(
+        stale["composer"],
+        serde_json::json!({"text":"desktop","revision":1,"known":true})
+    );
+    assert_eq!(*bytes.lock().unwrap(), before);
+    super::super::session::write_pty_input(&state, sid, "\r").unwrap();
+    let before = bytes.lock().unwrap().clone();
+    let aba = read(
+        app.clone()
+            .oneshot(operation("/old", "replace", Some(0)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(aba["reason"], "composer_changed");
+    assert_eq!(
+        aba["composer"],
+        serde_json::json!({"text":"","revision":2,"known":true})
+    );
+    assert_eq!(*bytes.lock().unwrap(), before);
+    super::super::session::write_pty_input(&state, sid, "\t").unwrap();
+    let before = bytes.lock().unwrap().clone();
+    let unknown = read(
+        app.clone()
+            .oneshot(operation("phone", "replace", Some(3)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unknown["reason"], "composer_unknown");
+    assert_eq!(unknown["composer"]["known"], false);
+    assert_eq!(*bytes.lock().unwrap(), before);
+    super::super::session::write_pty_input(&state, sid, "\x15").unwrap();
+    let known = read(
+        app.clone()
+            .oneshot(operation("/help", "replace", Some(4)))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        known["composer"],
+        serde_json::json!({"text":"/help","revision":6,"known":true})
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_composer_refuses_untrackable_keys_midcursor_and_multiline() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+    for (index, input) in [
+        "\t",
+        "\x1b[A",
+        "\x1b[B",
+        "\x1bOA",
+        "\x1bOB",
+        "\x10",
+        "\x0e",
+        "\x12",
+        "\x1b[13;5u",
+        "text\x01",
+        "\x1b[200~single paste\x1b[201~",
+        "\x1b[200~first\rsecond\x1b[201~",
+        "\x1b[200~first\nsecond\x1b[201~",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let state = test_state();
+        let sid = format!("unknown-key-{index}");
+        let bytes = install_atomic_submit_test_session(&state, &sid);
+        state.session_maps.input_buffers.insert(
+            sid.clone(),
+            parking_lot::Mutex::new(crate::input_line_buffer::InputLineBuffer::new()),
+        );
+        super::super::session::write_pty_input(&state, &sid, input).unwrap();
+        let before = bytes.lock().unwrap().clone();
+        let app = super::super::build_router(Arc::clone(&state), false, true);
+        let result = app
+            .oneshot(
+                Request::post(format!("/sessions/{sid}/submit"))
+                    .header("host", "127.0.0.1:9876")
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(loopback_addr()))
+                    .body(Body::from(
+                        r#"{"input":"phone","composer_action":"replace","expected_revision":1}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(result.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt["reason"], "composer_unknown",
+            "{input:?}: {receipt}"
+        );
+        assert_eq!(*bytes.lock().unwrap(), before, "{input:?}");
+    }
 }

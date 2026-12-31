@@ -351,6 +351,7 @@ mod tests {
             NeutralAction::StartFactory {
                 request: run.run.request.clone(),
                 credential_reference: reference,
+                merge_grant: None,
             },
             Some(super::super::NativeCaller::Agent("trusted".into())),
         )
@@ -550,6 +551,7 @@ mod tests {
             NeutralAction::StartFactory {
                 request: run.run.request.clone(),
                 credential_reference: reference.clone(),
+                merge_grant: None,
             },
             Some(super::super::NativeCaller::Agent("trusted".into())),
         )
@@ -669,7 +671,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(all(test, unix, not(feature = "desktop")))]
-#[path = "factory_connection_env_tests.rs"]
-mod connection_env_tests;

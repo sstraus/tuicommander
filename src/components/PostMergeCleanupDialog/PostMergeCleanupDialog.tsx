@@ -96,6 +96,7 @@ function buildInitialSteps(
 }
 
 export const PostMergeCleanupDialog: Component<PostMergeCleanupDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [steps, setSteps] = createSignal<CleanupStep[]>(
 		buildInitialSteps(
 			props.baseBranch,
@@ -126,11 +127,11 @@ export const PostMergeCleanupDialog: Component<PostMergeCleanupDialogProps> = (p
 
 	// Escape-to-close is handled centrally (stores/modalStack): registering routes
 	// Escape to dismiss AND stops it reaching the terminal underneath.
-	registerModal(dismiss);
+	registerModal(dismiss, () => modalRoot);
 
 	return (
 		<div class={d.overlay} onClick={dismiss}>
-			<div class={d.popover} onClick={(e) => e.stopPropagation()}>
+			<div ref={modalRoot} class={d.popover} onClick={(e) => e.stopPropagation()}>
 				<div class={d.header}>
 					<h4>Post-merge cleanup</h4>
 				</div>

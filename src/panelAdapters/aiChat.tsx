@@ -32,7 +32,7 @@ const DetachedAIChatPanel: Component<{ params: URLSearchParams }> = (props) => {
 	// Each WebView owns its DOM and captured target. Main-window hooks cannot
 	// insert into this composer, even though both windows share the microphone.
 	const dictation = useDictation({
-		fallbackInput: () => document.querySelector<HTMLTextAreaElement>("#ai-chat-panel textarea"),
+		fallbackInput: () => document.querySelector<HTMLElement>('#ai-chat-panel .cm-content[aria-label="Message"]'),
 		pty: {
 			write: async () => {
 				throw new Error("Detached AI Chat has no PTY");

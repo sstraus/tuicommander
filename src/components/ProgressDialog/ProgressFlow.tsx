@@ -87,7 +87,8 @@ export const ProgressFlow: Component<ProgressFlowProps> = (props) => {
 			setFetched(new Map(fetched()).set(event.id, text));
 		} catch (error) {
 			appLogger.warn("store", "Progress Flow: full text unavailable", { error: String(error) });
-			setFetched(new Map(fetched()).set(event.id, "Full text unavailable."));
+			const reason = error instanceof Error ? error.message : String(error);
+			setFetched(new Map(fetched()).set(event.id, `Full text unavailable: ${reason}`));
 		}
 	}
 

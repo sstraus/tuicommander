@@ -6,12 +6,54 @@ use tauri::{Emitter, Manager};
 
 const PANEL_GEOMETRY_FILE: &str = "panel-geometry.json";
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// A closed panel window in logical units, the units of the window builder.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct PanelGeometry {
     x: i32,
     y: i32,
     width: u32,
     height: u32,
+    /// Scale of the window at the save. Entries without it come from versions that
+    /// stored physical pixels without their scale, so they are ignored: the panel
+    /// opens once at its default size and the next close replaces the entry.
+    #[serde(default)]
+    scale: Option<f64>,
+}
+
+impl PanelGeometry {
+    fn from_physical(position: (i32, i32), size: (u32, u32), scale: f64) -> Self {
+        Self {
+            x: (f64::from(position.0) / scale).round() as i32,
+            y: (f64::from(position.1) / scale).round() as i32,
+            width: (f64::from(size.0) / scale).round() as u32,
+            height: (f64::from(size.1) / scale).round() as u32,
+            scale: Some(scale),
+        }
+    }
+}
+
+/// Usable part of one monitor in logical units.
+#[derive(Clone, Copy)]
+struct WorkArea {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl WorkArea {
+    fn from_physical(position: (i32, i32), size: (u32, u32), scale: f64) -> Self {
+        Self {
+            x: f64::from(position.0) / scale,
+            y: f64::from(position.1) / scale,
+            width: f64::from(size.0) / scale,
+            height: f64::from(size.1) / scale,
+        }
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
 }
 
 type PanelGeometryMap = HashMap<String, PanelGeometry>;
@@ -20,24 +62,41 @@ fn load_geometry() -> PanelGeometryMap {
     crate::config::load_json_config(PANEL_GEOMETRY_FILE)
 }
 
-fn initial_size(
-    panel_id: &str,
+/// Logical size and place to open a panel window with. A saved window stays inside
+/// the work area that holds its center, else inside the first of `areas`. Without a
+/// usable saved one, `default_size` is limited to the first of `areas` and the
+/// platform chooses the place. Without any known monitor nothing is limited.
+///
+/// The size is the content size: the title bar height is not subtracted, because the
+/// main window has an overlay title bar and cannot tell it.
+fn opening_geometry(
     saved: Option<&PanelGeometry>,
-    width: Option<f64>,
-    height: Option<f64>,
-) -> (f64, f64) {
-    let default_width = width.unwrap_or(500.0);
-    let default_height = height.unwrap_or(600.0);
-    let saved_width = saved.map_or(default_width, |g| f64::from(g.width));
-    let saved_height = saved.map_or(default_height, |g| f64::from(g.height));
-    if panel_id == "activity" {
+    default_size: (f64, f64),
+    areas: &[WorkArea],
+) -> ((f64, f64), Option<(f64, f64)>) {
+    let saved = saved.filter(|geometry| geometry.scale.is_some());
+    let (width, height) = saved.map_or(default_size, |g| (f64::from(g.width), f64::from(g.height)));
+    let place = saved.map(|g| (f64::from(g.x), f64::from(g.y)));
+    let Some(area) = place
+        .and_then(|(x, y)| {
+            areas
+                .iter()
+                .find(|area| area.contains(x + width / 2.0, y + height / 2.0))
+        })
+        .or(areas.first())
+    else {
+        return ((width, height), place);
+    };
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    let (free_x, free_y) = (area.width - width, area.height - height);
+    let place = place.map(|(x, y)| {
         (
-            saved_width.min(default_width),
-            saved_height.min(default_height),
+            area.x + (x - area.x).clamp(0.0, free_x),
+            area.y + (y - area.y).clamp(0.0, free_y),
         )
-    } else {
-        (saved_width, saved_height)
-    }
+    });
+    ((width, height), place)
 }
 
 fn validate_panel_id(id: &str) -> Result<(), String> {
@@ -46,6 +105,13 @@ fn validate_panel_id(id: &str) -> Result<(), String> {
         return Err(format!("Invalid panel_id: {id}"));
     }
     Ok(())
+}
+
+fn panel_profile_identifier(windows: &[tauri::utils::config::WindowConfig]) -> Option<[u8; 16]> {
+    windows
+        .iter()
+        .find(|window| window.label == "main")
+        .and_then(|window| window.profile_identifier)
 }
 
 #[tauri::command]
@@ -76,10 +142,27 @@ pub async fn open_panel_window(
         }
     }
 
-    let saved = load_geometry();
-    let geo = saved.get(&panel_id);
-
-    let (w, h) = initial_size(&panel_id, geo, width, height);
+    // The monitor of the main window comes first, then the primary one.
+    let areas: Vec<WorkArea> = app
+        .get_webview_window("main")
+        .and_then(|main| main.current_monitor().ok().flatten())
+        .into_iter()
+        .chain(app.primary_monitor().ok().flatten())
+        .chain(app.available_monitors().unwrap_or_default())
+        .map(|monitor| {
+            let area = monitor.work_area();
+            WorkArea::from_physical(
+                (area.position.x, area.position.y),
+                (area.size.width, area.size.height),
+                monitor.scale_factor(),
+            )
+        })
+        .collect();
+    let ((w, h), place) = opening_geometry(
+        load_geometry().get(&panel_id),
+        (width.unwrap_or(500.0), height.unwrap_or(600.0)),
+        &areas,
+    );
 
     let url = tauri::WebviewUrl::App(format!("/?{query}").into());
     let mut builder = tauri::WebviewWindowBuilder::new(&app, &label, url)
@@ -87,8 +170,12 @@ pub async fn open_panel_window(
         .inner_size(w, h)
         .min_inner_size(300.0, 300.0);
 
-    if let Some(g) = geo {
-        builder = builder.position(f64::from(g.x), f64::from(g.y));
+    if let Some((x, y)) = place {
+        builder = builder.position(x, y);
+    }
+    // Keep local storage shared with main, including isolated named profiles.
+    if let Some(profile) = panel_profile_identifier(&app.config().app.windows) {
+        builder = builder.profile_identifier(profile);
     }
 
     let window = crate::themes::window_background::configure(
@@ -128,15 +215,13 @@ fn save_window_geometry(panel_id: &str, window: &tauri::WebviewWindow) {
     let Ok(size) = window.inner_size() else {
         return;
     };
+    let Ok(scale) = window.scale_factor() else {
+        return;
+    };
     if size.width < 100 || size.height < 100 {
         return;
     }
-    let geometry = PanelGeometry {
-        x: pos.x,
-        y: pos.y,
-        width: size.width,
-        height: size.height,
-    };
+    let geometry = PanelGeometry::from_physical((pos.x, pos.y), (size.width, size.height), scale);
     let _ = crate::config::ConfigFile::<PanelGeometryMap>::new(PANEL_GEOMETRY_FILE).update(
         move |map| {
             map.insert(panel_id.to_string(), geometry.clone());
@@ -182,6 +267,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detached_panel_inherits_main_profile_without_changing_the_default_store() {
+        use tauri::utils::config::WindowConfig;
+
+        let other = WindowConfig {
+            label: "other".into(),
+            profile_identifier: Some([9; 16]),
+            ..Default::default()
+        };
+        let mut main = WindowConfig {
+            label: "main".into(),
+            profile_identifier: Some([7; 16]),
+            ..Default::default()
+        };
+        assert_eq!(
+            panel_profile_identifier(&[other.clone(), main.clone()]),
+            Some([7; 16])
+        );
+        main.profile_identifier = None;
+        assert_eq!(panel_profile_identifier(&[other.clone(), main]), None);
+        assert_eq!(panel_profile_identifier(&[other]), None);
+        assert_eq!(panel_profile_identifier(&[]), None);
+    }
+
+    #[test]
     fn test_validate_panel_id_rejects_invalid() {
         assert!(validate_panel_id("").is_err(), "empty string");
         assert!(validate_panel_id(&"a".repeat(65)).is_err(), ">64 chars");
@@ -199,7 +308,7 @@ mod tests {
     #[test]
     fn test_validate_panel_id_accepts_valid() {
         assert!(validate_panel_id("ai-chat").is_ok());
-        assert!(validate_panel_id("activity").is_ok());
+        assert!(validate_panel_id("inbox").is_ok());
         assert!(validate_panel_id("my-panel-123").is_ok());
         assert!(validate_panel_id("a").is_ok(), "single char");
         assert!(
@@ -209,38 +318,80 @@ mod tests {
         assert!(validate_panel_id("ABC-123-def").is_ok(), "mixed case");
     }
 
+    /// The size the Inbox asks for.
+    const DEFAULT_SIZE: (f64, f64) = (640.0, 760.0);
+
+    /// A 1512x944 work area below the menu bar, as the platform reports it at `scale`.
+    fn main_area(scale: f64) -> WorkArea {
+        let physical = |value: f64| (value * scale) as i32;
+        WorkArea::from_physical(
+            (0, physical(38.0)),
+            (physical(1512.0) as u32, physical(944.0) as u32),
+            scale,
+        )
+    }
+
     #[test]
-    fn restored_activity_window_stays_compact_with_saved_oversized_geometry() {
-        // The installed app saved this geometry and restores the activity panel
-        // on startup. The adapter requests a 550x650 window.
-        let saved: PanelGeometry =
-            serde_json::from_str(r#"{"x":4460,"y":612,"width":2532,"height":1898}"#).unwrap();
+    fn a_closed_panel_window_reopens_with_its_logical_size_and_place() {
+        // The same 640x760 window at (413, 81), as the platform reports it.
+        for (position, size, scale) in [
+            ((413, 81), (640, 760), 1.0),
+            ((826, 162), (1280, 1520), 2.0),
+        ] {
+            let saved = PanelGeometry::from_physical(position, size, scale);
+            let stored = serde_json::to_string(&saved).unwrap();
+            let loaded: PanelGeometry = serde_json::from_str(&stored).unwrap();
+            assert_eq!(
+                opening_geometry(Some(&loaded), DEFAULT_SIZE, &[main_area(scale)]),
+                ((640.0, 760.0), Some((413.0, 81.0))),
+                "scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_without_a_usable_entry_gets_a_default_size_that_fits_and_no_place() {
+        let old: PanelGeometry =
+            serde_json::from_str(r#"{"x":826,"y":162,"width":1280,"height":1520}"#).unwrap();
+        let small = WorkArea::from_physical((0, 25), (1280, 695), 1.0);
+        for saved in [None, Some(&old)] {
+            assert_eq!(
+                opening_geometry(saved, DEFAULT_SIZE, &[main_area(2.0)]),
+                ((640.0, 760.0), None)
+            );
+            assert_eq!(
+                opening_geometry(saved, DEFAULT_SIZE, &[small, main_area(2.0)]),
+                ((640.0, 695.0), None)
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_window_stays_inside_the_monitor_that_holds_it() {
+        // A second monitor at scale 1, right of the scale 2 one.
+        let second = WorkArea::from_physical((1512, 0), (1920, 1080), 1.0);
+        let saved = PanelGeometry::from_physical((1600, 10), (2400, 1000), 1.0);
         assert_eq!(
-            initial_size("activity", Some(&saved), Some(550.0), Some(650.0)),
-            (550.0, 650.0)
+            opening_geometry(Some(&saved), DEFAULT_SIZE, &[main_area(2.0), second]),
+            ((1920.0, 1000.0), Some((1512.0, 10.0)))
         );
     }
 
     #[test]
-    fn saved_smaller_activity_geometry_and_other_panel_sizes_survive_restore() {
-        let saved = PanelGeometry {
-            x: 0,
-            y: 0,
-            width: 420,
-            height: 500,
-        };
+    fn a_saved_window_returns_to_view_after_its_monitor_is_removed() {
+        let remaining = WorkArea::from_physical((0, 0), (1280, 720), 1.0);
+        // It spanned a removed left monitor; its center is on the remaining one.
+        let spanning = PanelGeometry::from_physical((-1400, 100), (3000, 500), 1.0);
         assert_eq!(
-            initial_size("activity", Some(&saved), Some(550.0), Some(650.0)),
-            (420.0, 500.0)
+            opening_geometry(Some(&spanning), DEFAULT_SIZE, &[remaining]),
+            ((1280.0, 500.0), Some((0.0, 100.0)))
         );
-        let large = PanelGeometry {
-            width: 2532,
-            height: 1898,
-            ..saved
-        };
+        // It was wholly on a removed right monitor: it goes to the first area.
+        let left = WorkArea::from_physical((-1920, 0), (1920, 1080), 1.0);
+        let gone = PanelGeometry::from_physical((1600, 300), (600, 500), 1.0);
         assert_eq!(
-            initial_size("ai-chat", Some(&large), Some(700.0), Some(600.0)),
-            (2532.0, 1898.0)
+            opening_geometry(Some(&gone), DEFAULT_SIZE, &[remaining, left]),
+            ((600.0, 500.0), Some((680.0, 220.0)))
         );
     }
 }

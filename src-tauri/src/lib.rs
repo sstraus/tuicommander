@@ -46,6 +46,7 @@ pub(crate) mod launch_instructions;
 pub(crate) mod mail_subscriptions;
 pub(crate) mod markdown_review;
 pub(crate) mod prompt_receipt;
+mod question_notices;
 pub(crate) mod session_resume;
 pub(crate) mod session_wake;
 pub(crate) mod sqlite_once;
@@ -101,6 +102,7 @@ mod build_sidecars;
 #[cfg(feature = "dictation")]
 mod dictation;
 pub(crate) mod dir_watcher;
+pub(crate) mod ego_accounts;
 pub(crate) mod ego_cli;
 pub(crate) mod frontend_liveness;
 pub(crate) mod fs;
@@ -185,6 +187,7 @@ pub(crate) use tuic_terminal::output_watchers;
 mod app_nap;
 #[cfg(feature = "desktop")]
 mod panel_window;
+pub(crate) mod phone_wire;
 mod plugin_content;
 pub(crate) mod plugin_credentials;
 pub(crate) mod plugin_exec;
@@ -851,6 +854,15 @@ fn get_local_ips(state: State<'_, Arc<AppState>>) -> Vec<LocalIpEntry> {
     get_local_ips_impl(&state)
 }
 
+/// Every address assigned to this machine, whatever the listener's IPv6 setting.
+#[cfg(feature = "desktop")]
+pub(crate) fn assigned_ip_addresses() -> Vec<std::net::IpAddr> {
+    get_local_ips_with_config(true)
+        .iter()
+        .filter_map(|entry| entry.ip.parse().ok())
+        .collect()
+}
+
 fn get_local_ips_with_config(ipv6_enabled: bool) -> Vec<LocalIpEntry> {
     #[cfg(unix)]
     {
@@ -1478,34 +1490,77 @@ async fn provision_tls_config(
     None
 }
 
-#[cfg(feature = "desktop")]
-/// Restart the HTTP/MCP server with fresh TLS config (reuses the shutdown/spawn pattern from save_config).
-fn restart_server(state: &Arc<AppState>, reason: &'static str) {
-    tracing::info!(
-        source = "mcp_http",
-        reason,
-        remote_enabled = state.config.read().services.server.enabled,
-        "HTTP server reconfiguration requested; local MCP IPC remains active"
-    );
-    *state.tls_listener.write() = std::sync::Weak::new();
-    // Shutdown existing server
-    if let Some(tx) = state.server_shutdown.lock().take()
-        && tx.send(()).is_err()
+#[cfg(any(feature = "desktop", test))]
+fn claim_tailscale_restart(
+    state: &AppState,
+    old_https: bool,
+    new_https: bool,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if (old_https != new_https || (new_https != (state.tls_listener.read().strong_count() > 0)))
+        && state.config.read().services.server.enabled
     {
-        tracing::warn!(
-            source = "mcp_http",
-            reason,
-            "Previous TCP server lifecycle had already stopped"
-        );
+        state.server_restart.clone().try_lock_owned().ok()
+    } else {
+        None
     }
+}
+
+#[cfg(any(feature = "desktop", test))]
+async fn complete_server_restart<P, F>(
+    state: Arc<AppState>,
+    owner: tokio::sync::OwnedMutexGuard<()>,
+    mut provision: P,
+) where
+    P: FnMut(tailscale::TailscaleState) -> F,
+    F: std::future::Future<Output = Option<axum_server::tls_rustls::RustlsConfig>>,
+{
+    *state.tls_listener.write() = std::sync::Weak::new();
+    if let Some(tx) = state.server_shutdown.lock().take() {
+        let _ = tx.send(());
+    }
+    let tls_config = loop {
+        let ts = state.tailscale_state.read().clone();
+        let tls = provision(ts.clone()).await;
+        if *state.tailscale_state.read() == ts {
+            break tls;
+        }
+    };
     let remote_enabled = state.config.read().services.server.enabled;
-    let state_arc = state.clone();
+    mcp_http::start_server_inner(state, true, remote_enabled, tls_config, Some(owner)).await;
+}
+
+#[cfg(feature = "desktop")]
+/// Configuration requests queue behind the same owner used by Tailscale refreshes.
+fn restart_server(state: &Arc<AppState>, reason: &'static str) {
+    spawn_server_restart(state, reason, None);
+}
+
+#[cfg(feature = "desktop")]
+fn spawn_server_restart(
+    state: &Arc<AppState>,
+    reason: &'static str,
+    owner: Option<tokio::sync::OwnedMutexGuard<()>>,
+) {
+    let state = state.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime for HTTP server restart");
         rt.block_on(async move {
-            let ts = state_arc.tailscale_state.read().clone();
-            let tls_config = provision_tls_config(&ts).await;
-            mcp_http::start_server(state_arc, true, remote_enabled, tls_config).await;
+            let owner = match owner {
+                Some(owner) => owner,
+                None => state.server_restart.clone().lock_owned().await,
+            };
+            tracing::info!(
+                source = "mcp_http",
+                reason,
+                remote_enabled = state.config.read().services.server.enabled,
+                "HTTP server reconfiguration requested; local MCP IPC remains active"
+            );
+            complete_server_restart(
+                state,
+                owner,
+                |ts| async move { provision_tls_config(&ts).await },
+            )
+            .await;
         });
     });
 }
@@ -1560,27 +1615,23 @@ fn apply_tailscale_status(
 
     // Restart server if HTTPS availability changed (HTTP→HTTPS or HTTPS→HTTP)
     #[cfg(feature = "desktop")]
-    if (old_https != new_https || (new_https && state.tls_listener.read().strong_count() == 0))
-        && state.config.read().services.server.enabled
-    {
+    if let Some(owner) = claim_tailscale_restart(state, old_https, new_https) {
         tracing::info!(
             source = "tailscale",
             old_https,
             new_https,
             "HTTPS state changed, restarting server"
         );
-        restart_server(state, "Tailscale HTTPS availability changed");
+        spawn_server_restart(state, "Tailscale HTTPS availability changed", Some(owner));
     }
 
     new_state
 }
 
-#[cfg(any(not(feature = "desktop"), test))]
 /// Retry often enough to recover boot ordering without continuously spawning CLI processes.
 const TAILSCALE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Refresh after boot; daemon TLS stays under its explicit manual/off configuration.
-#[cfg(any(not(feature = "desktop"), test))]
+/// Refresh after boot in desktop and daemon; daemon TLS stays under its explicit manual/off configuration.
 async fn maintain_tailscale_status<D, F>(state: Arc<AppState>, mut detect: D)
 where
     D: FnMut() -> F,
@@ -1837,6 +1888,99 @@ pub fn run_agent_test(mut context: tauri::Context<tauri::Wry>) {
     run(context);
 }
 
+/// Own every folder boot may select, including the legacy fallback on migration
+/// failure. No logger, config reader or other product writer may precede this.
+#[cfg(feature = "desktop")]
+fn claim_desktop_instance() -> std::io::Result<Vec<std::fs::File>> {
+    // Releases 2.1.4-2.1.6 start their update replacement before releasing the
+    // lock at process death; they cannot be changed, so allow that handover here.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let claim = |dir: &std::path::Path| loop {
+        match db::retention::claim_instance_lock(dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+            }
+            result => return result,
+        }
+    };
+    let initial = config::unmigrated_config_dir();
+    let mut locks = vec![claim(&initial)?];
+    // Migration writes only to the initial folder, which is now owned. If it
+    // fails, config_dir preserves the legacy-source fallback; own that too.
+    let selected = config::config_dir();
+    if selected != initial {
+        locks.push(claim(&selected)?);
+    }
+    Ok(locks)
+}
+
+/// The release plugin notifies the installed app and exits when it is present.
+/// If its listener is not ready yet, exit in setup without product startup.
+#[cfg(all(feature = "desktop", not(debug_assertions)))]
+fn notify_existing_desktop_instance(mut context: tauri::Context<tauri::Wry>) {
+    context.config_mut().app.windows.clear();
+    let _ = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            background_mode::desktop::leave_background(app);
+        }))
+        .setup(|_| std::process::exit(1))
+        .run(context);
+}
+
+#[cfg(feature = "desktop")]
+fn initialize_startup_secrets(config: &mut config::AppConfig) {
+    // Auto-generate VAPID keys and session token on first run
+    let mut config_dirty = false;
+    if config.services.push.vapid_private_key.is_empty()
+        && cfg!(debug_assertions)
+        && config.services.push.vapid_private_key_exists
+    {
+        tracing::warn!(
+            source = "push",
+            "Recorded VAPID key is absent from the development vault; push is unavailable for this run"
+        );
+    } else if config.services.push.vapid_private_key.is_empty() {
+        match push::generate_vapid_keys() {
+            Ok((private, public)) => {
+                tracing::info!(source = "push", "Generated VAPID key pair");
+                config.services.push.vapid_private_key = private;
+                config.services.push.vapid_private_key_exists = true;
+                config.services.push.vapid_public_key = public;
+                config_dirty = true;
+            }
+            Err(e) => {
+                tracing::error!(source = "push", "Failed to generate VAPID keys: {e}");
+            }
+        }
+    }
+    let development_token_missing = cfg!(debug_assertions)
+        && config.services.auth.session_token_exists
+        && config.services.auth.session_token.is_empty();
+    if config.services.auth.session_token.is_empty() {
+        config.services.auth.session_token = uuid::Uuid::new_v4().to_string();
+        config.services.auth.session_token_exists = true;
+        if development_token_missing {
+            tracing::info!(
+                source = "auth",
+                "Generated in-memory development session token"
+            );
+        } else {
+            tracing::info!(source = "auth", "Generated persistent session token");
+            config_dirty = true;
+        }
+    }
+    if config_dirty
+        && !development_token_missing
+        && let Err(e) = config::save_app_config(config.clone())
+    {
+        tracing::error!(source = "app", "Failed to persist config: {e}");
+    }
+}
+
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(mut context: tauri::Context<tauri::Wry>) {
@@ -1850,6 +1994,26 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
         std::process::exit(1);
     }
 
+    // Retention uses this same lock as its liveness signal. Keep the guards
+    // through Exit cleanup; a non-owner must not even initialize file logging.
+    let mut instance_locks = match claim_desktop_instance() {
+        Ok(locks) => locks,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                eprintln!(
+                    "Application instance folder is already owned by a running TUICommander: {error}"
+                );
+                #[cfg(not(debug_assertions))]
+                if !agent_test::active() {
+                    notify_existing_desktop_instance(context);
+                }
+            } else {
+                eprintln!("Cannot own application instance folder: {error}");
+            }
+            std::process::exit(1);
+        }
+    };
+
     // Install the rustls CryptoProvider before anything touches TLS.
     // With both `ring` and `aws-lc-rs` features active, rustls cannot
     // auto-detect which provider to use and panics at runtime.
@@ -1857,9 +2021,8 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
         .install_default()
         .expect("Failed to install rustls CryptoProvider");
 
-    // Create the shared log ring buffer and initialise the tracing subscriber.
-    // This must happen before any other code so all log output is captured —
-    // including config loading, migration warnings, etc.
+    // Initialize file logging only after folder ownership and directory migration.
+    // Subsequent config loading and product startup use this shared log buffer.
     let log_buffer = Arc::new(parking_lot::Mutex::new(app_logger::LogRingBuffer::new(
         app_logger::LOG_RING_CAPACITY,
     )));
@@ -1881,31 +2044,7 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
         agent_test::apply_config(&mut config, port);
     }
 
-    // Auto-generate VAPID keys and session token on first run
-    let mut config_dirty = false;
-    if config.services.push.vapid_private_key.is_empty() {
-        match push::generate_vapid_keys() {
-            Ok((private, public)) => {
-                tracing::info!(source = "push", "Generated VAPID key pair");
-                config.services.push.vapid_private_key = private;
-                config.services.push.vapid_private_key_exists = true;
-                config.services.push.vapid_public_key = public;
-                config_dirty = true;
-            }
-            Err(e) => {
-                tracing::error!(source = "push", "Failed to generate VAPID keys: {e}");
-            }
-        }
-    }
-    if config.services.auth.session_token.is_empty() {
-        config.services.auth.session_token = uuid::Uuid::new_v4().to_string();
-        config.services.auth.session_token_exists = true;
-        tracing::info!(source = "auth", "Generated persistent session token");
-        config_dirty = true;
-    }
-    if config_dirty && let Err(e) = config::save_app_config(config.clone()) {
-        tracing::error!(source = "app", "Failed to persist config: {e}");
-    }
+    initialize_startup_secrets(&mut config);
 
     // Boot reads the environment and nothing else. The other token source reads
     // the OS credential store, which is not guaranteed to answer, and this runs
@@ -1965,6 +2104,14 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
                 } else {
                     None
                 };
+
+                if remote_enabled && !agent_test::active() {
+                    tokio::spawn(maintain_tailscale_status(server_state.clone(), || async {
+                        tokio::task::spawn_blocking(tailscale::detect)
+                            .await
+                            .unwrap_or(tailscale::TailscaleState::NotInstalled)
+                    }));
+                }
 
                 // `start_server` binds the IPC socket and then parks on the
                 // shutdown signal — it only returns on save_config/restart, so
@@ -2168,8 +2315,8 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
     #[cfg(feature = "dictation")]
     let builder = builder.manage(dictation::DictationState::new());
 
-    // Single-instance lock only in release builds — allows tauri dev to run
-    // alongside the installed TUIC-preview.app (they share the same identifier).
+    // Release notification/focus transport. Folder ownership was decided before
+    // product boot in both debug and release builds.
     #[cfg(not(debug_assertions))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
         background_mode::desktop::leave_background(app);
@@ -2477,6 +2624,8 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             ai_chat_selection::select_ai_chat_conversation,
             open_markdown_tabs::sync_open_markdown_tabs,
             open_markdown_tabs::list_open_markdown_tabs,
+            open_markdown_tabs::close::close_open_markdown_tab,
+            open_markdown_tabs::close::resolve_open_markdown_tab_close,
             pty::get_session_foreground_process,
             pty::get_session_leaf_pid,
             pty::has_foreground_process,
@@ -2501,7 +2650,6 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             agent::detect_agent_binary,
             agent_hook_launch::prepare_agent_launch_args,
             agent::detect_all_agent_binaries,
-            agent::spawn_agent,
             mcp_http::launch_transaction::managed_agent_launch,
             agent_session::discover_agent_session,
             agent_session::verify_agent_session,
@@ -2572,23 +2720,28 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             github_review_threads::submit_pr_draft_review,
             work_item_visits::visit_work_item,
             bots::create_bot,
+            bots::bot_contract,
             bots::get_bot,
             bots::suggest_bot_notes_folder,
             bots::bot_workspace,
-            bots::bot_cutover,
             bots::bot_hand,
             bots::list_bots,
             bots::bot_request,
             bots::bot_question,
+            bots::bot_model_settings,
             bots::update_bot,
             bots::delete_bot,
             bots::bot_session,
             bots::bot_submit,
             bots::bot_rotate,
+            bots::bot_fork,
+            bots::bot_fork_history,
+            bots::bot_fork_close,
             bots::bot_pause,
             bots::bot_stop_children,
             bots::bot_history,
             bots::bot_mark_read,
+            bots::bot_check_setup,
             review_suggestion::apply_review_suggestion,
             review_suggestion::pr_thread_agent_prompt,
             pr_conversation::pr_conversation_view,
@@ -2912,6 +3065,9 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
             screenshot_response,
             secrets::forms::secret_form_bootstrap,
             secrets::forms::secret_form_submit,
+            secrets::vault_window::vault_overview,
+            secrets::vault_window::vault_open,
+            secrets::vault_window::vault_change,
             mcp_confirm_response,
             mcp_http::suspended_routes::suspended_session_action,
             mcp_http::suspended_routes::resume_session,
@@ -3001,10 +3157,12 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
         .build(context)
         .map(agent_test::without_launch_activation)
         .expect("error while building tauri application")
-        .run(|app_handle, event| {
+        .run(move |app_handle, event| {
             match &event {
                 tauri::RunEvent::ExitRequested { code, api, .. } => {
-                    if background_mode::prevent_exit(*code, background_mode::desktop::is_hidden(app_handle)) {
+                    let prevented = background_mode::prevent_exit(*code, background_mode::desktop::is_hidden(app_handle));
+                    tracing::info!(source = "app", ?code, prevented, "Exit requested");
+                    if prevented {
                         api.prevent_exit();
                     }
                 }
@@ -3013,12 +3171,9 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
                 // not in setup() which fires before the plugin applies its state.
                 tauri::RunEvent::Ready => {
                     if let Some(window) = app_handle.get_webview_window("main") {
-                        if agent_test::active() {
-                            #[cfg(target_os = "macos")]
-                            if let Err(error) = agent_test::present_without_focus(&window) {
-                                tracing::warn!(%error, "Failed to present agent-test window");
-                            }
-                        } else {
+                        // Agent-test stays hidden: agents drive it through its
+                        // socket and served frontend, never on Boss's screen (3606).
+                        if !agent_test::active() {
                             ensure_window_visible(&window);
                         }
                     }
@@ -3090,6 +3245,8 @@ pub fn run(mut context: tauri::Context<tauri::Wry>) {
                     // process exits (story #672-c1a3) — the lines a shutdown
                     // bug needs most.
                     app_logger::flush_logs_on_exit();
+                    // Tauri starts the replacement process after this callback.
+                    instance_locks.clear();
                 }
                 _ => {}
             }
@@ -3162,6 +3319,9 @@ const fn service(
 /// the machine's native power assertion; the daemon's lifetime is not a desktop
 /// sleep policy).
 const BACKGROUND_SERVICES: &[BackgroundService] = &[
+    // Connections capture their MCP host once. Install it before any service
+    // can restore a bot and open an ACP connection.
+    service("acp_mcp_install", RunsOn::Both, mcp_http::acp_mcp::install),
     service("stories_ingest", RunsOn::Both, |_| stories::ingest::spawn()),
     service("gateway_maintenance", RunsOn::Both, |s| {
         s.gateway.spawn_maintenance()
@@ -3245,11 +3405,6 @@ const BACKGROUND_SERVICES: &[BackgroundService] = &[
     service("fabbrica_attention_poller", RunsOn::DaemonOnly, |s| {
         crate::fabbrica_attention::spawn_poller(s.clone())
     }),
-    service(
-        "acp_mcp_install",
-        RunsOn::DaemonOnly,
-        mcp_http::acp_mcp::install,
-    ),
     service("telegram", RunsOn::Both, telegram::start),
     service("mcp_maintenance_sweep", RunsOn::DaemonOnly, |s| {
         mcp_http::spawn_maintenance_sweep(s)
@@ -3569,18 +3724,22 @@ pub async fn run_remote(mut options: RemoteOptions) -> anyhow::Result<()> {
     crate::db::retention::start(&state);
     // The Host guard trusts the Tailscale FQDN only while the state is Running, so
     // the daemon must detect it like the desktop boot does (#1535).
+    let tailnet_bind = options.bind;
     let detected = detect_tailscale_bounded(async {
-        tokio::task::spawn_blocking(tailscale::detect)
+        tokio::task::spawn_blocking(move || tailscale::detect_for_bind(tailnet_bind))
             .await
             .unwrap_or(tailscale::TailscaleState::NotInstalled)
     })
     .await;
     apply_tailscale_status(&state, detected);
-    tokio::spawn(maintain_tailscale_status(state.clone(), || async {
-        tokio::task::spawn_blocking(tailscale::detect)
-            .await
-            .unwrap_or(tailscale::TailscaleState::NotInstalled)
-    }));
+    tokio::spawn(maintain_tailscale_status(
+        state.clone(),
+        move || async move {
+            tokio::task::spawn_blocking(move || tailscale::detect_for_bind(tailnet_bind))
+                .await
+                .unwrap_or(tailscale::TailscaleState::NotInstalled)
+        },
+    ));
     state.wire_event_bus();
     crate::github_auth::spawn_deferred_token_resolution(state.clone());
 
@@ -3813,6 +3972,178 @@ mod github_http_guard_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: an empty development vault replacing a release-written push key at boot
+    // or dropping its presence marker on a later settings save.
+    #[test]
+    #[cfg(all(debug_assertions, feature = "desktop"))]
+    #[serial_test::serial]
+    fn development_start_preserves_release_push_key_and_defers_token_save() {
+        use crate::credentials::Credential::{PushVapidPrivateKey, RelayToken, RemoteSessionToken};
+
+        let dir = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+        let _guard = config::set_config_dir_override(dir.path().to_path_buf());
+        crate::credentials::reset_test_faults();
+        for credential in [PushVapidPrivateKey, RelayToken, RemoteSessionToken] {
+            crate::credentials::delete(credential).unwrap();
+        }
+        let mut released = config::AppConfig::default();
+        released.services.push.vapid_public_key = "released-public-key".into();
+        released.services.push.vapid_private_key_exists = true;
+        released.services.auth.session_token_exists = true;
+        released.services.relay.token_exists = Some(true);
+        config::save_app_config(released).unwrap();
+        let path = dir.path().join("config.json");
+        let before = std::fs::read(&path).unwrap();
+
+        let mut development = config::load_app_config();
+        initialize_startup_secrets(&mut development);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            development.services.push.vapid_public_key,
+            "released-public-key"
+        );
+        assert_eq!(development.services.push.vapid_private_key, "");
+        assert!(development.services.push.vapid_private_key_exists);
+        assert!(development.services.auth.session_token_exists);
+        assert_eq!(development.services.relay.token_exists, Some(true));
+        assert!(uuid::Uuid::parse_str(&development.services.auth.session_token).is_ok());
+        assert_eq!(crate::credentials::get(RemoteSessionToken).unwrap(), None);
+        assert_eq!(crate::credentials::get(PushVapidPrivateKey).unwrap(), None);
+
+        let state = crate::state::tests_support::make_test_app_state();
+        *state.config.write() = development.clone();
+        config::commit_config_change(&state, |current| {
+            let mut next = current.clone();
+            next.theme = "light".into();
+            Ok(next)
+        })
+        .unwrap();
+        assert_eq!(state.config.read().theme, "light");
+        assert_eq!(
+            state.config.read().services.auth.session_token,
+            development.services.auth.session_token
+        );
+        assert_eq!(
+            crate::credentials::get(RemoteSessionToken).unwrap(),
+            Some(development.services.auth.session_token.clone())
+        );
+        assert_eq!(crate::credentials::get(PushVapidPrivateKey).unwrap(), None);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            saved["services"]["push"]["vapid_public_key"],
+            "released-public-key"
+        );
+        assert_eq!(saved["services"]["push"]["vapid_private_key_exists"], true);
+        assert_eq!(saved["services"]["auth"]["session_token_exists"], true);
+        assert_eq!(saved["services"]["relay"]["token_exists"], true);
+        assert_eq!(saved["services"]["auth"].get("session_token"), None);
+        let mut restarted = config::load_app_config();
+        initialize_startup_secrets(&mut restarted);
+        assert_eq!(
+            restarted.services.push.vapid_public_key,
+            "released-public-key"
+        );
+        assert_eq!(
+            restarted.services.auth.session_token,
+            development.services.auth.session_token
+        );
+    }
+
+    // Catches: the next refresh starting a second restart while provisioning
+    // still owns the first, causing the port sweep to bind a second port.
+    #[tokio::test(start_paused = true)]
+    async fn tls_restart_provisioning_outlasts_refresh_binds_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = Arc::new(crate::state::tests_support::make_test_app_state());
+        // Skip process-lifetime IPC/background services, not the TCP listener.
+        state.ipc_started.store(true, Ordering::Release);
+        // Match the server's wildcard bind: macOS permits a loopback
+        // listener to bind the same port without displacing a wildcard listener.
+        let host = "0.0.0.0";
+        let reservation = std::net::TcpListener::bind((host, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        let next_port = port.checked_add(1).unwrap();
+        let next_reservation = std::net::TcpListener::bind((host, next_port)).unwrap();
+        {
+            let mut config = state.config.write();
+            config.services.server.enabled = true;
+            config.services.server.port = port;
+            config.services.server.ipv6_enabled = false;
+        }
+        *state.tailscale_state.write() = tailscale::TailscaleState::Running {
+            fqdn: "host.tail.example".into(),
+            https_enabled: true,
+        };
+        drop(reservation);
+        drop(next_reservation);
+
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provision = {
+            let restarts = restarts.clone();
+            let started = started.clone();
+            move |_| {
+                restarts.fetch_add(1, Ordering::Relaxed);
+                let started = started.clone();
+                async move {
+                    started.notify_one();
+                    tokio::time::sleep(TAILSCALE_REFRESH_INTERVAL * 2).await;
+                    // A failed provisioning still starts the HTTP fallback.
+                    None
+                }
+            }
+        };
+        let first = tokio::spawn(complete_server_restart(
+            state.clone(),
+            claim_tailscale_restart(&state, false, true).unwrap(),
+            provision.clone(),
+        ));
+        started.notified().await;
+        tokio::time::sleep(TAILSCALE_REFRESH_INTERVAL).await;
+        // Same state as the next successful refresh: HTTPS enabled but no
+        // listener yet. Use the same claim boundary as apply_tailscale_status.
+        let second = claim_tailscale_restart(&state, true, true)
+            .map(|owner| tokio::spawn(complete_server_restart(state.clone(), owner, provision)));
+        tokio::time::sleep(TAILSCALE_REFRESH_INTERVAL * 2).await;
+        tokio::task::yield_now().await;
+
+        // Wait for bind setup, independently of the provisioning deadline.
+        let ready = state.server_restart.clone().lock_owned().await;
+        let bound_ports: Vec<_> = [port, next_port]
+            .into_iter()
+            .filter(|port| std::net::TcpListener::bind((host, *port)).is_err())
+            .collect();
+        let observed = (restarts.load(Ordering::Relaxed), bound_ports);
+        if let Some(tx) = state.server_shutdown.lock().take() {
+            let _ = tx.send(());
+        }
+        drop(ready);
+        if let Some(second) = second {
+            // In the regression case the second lifecycle replaced the first
+            // shutdown sender, so neither task may be awaited without cancellation.
+            first.abort();
+            second.abort();
+            let _ = first.await;
+            let _ = second.await;
+        } else {
+            first.await.unwrap();
+        }
+        assert_eq!(observed, (1, vec![port]));
+
+        // Disabled remote access and unchanged usable HTTPS do not request a restart.
+        state.config.write().services.server.enabled = false;
+        assert!(claim_tailscale_restart(&state, true, true).is_none());
+        state.config.write().services.server.enabled = true;
+        let tls = Arc::new(());
+        *state.tls_listener.write() = Arc::downgrade(&tls);
+        assert!(claim_tailscale_restart(&state, true, true).is_none());
+        // A downgrade detected during the bind must remain recoverable on the
+        // next refresh even though the recorded status is already downgraded.
+        assert!(claim_tailscale_restart(&state, false, false).is_some());
+    }
 
     // Catches: one unreadable directory or a symlink loop failing the whole Markdown
     // listing instead of skipping what it cannot walk.

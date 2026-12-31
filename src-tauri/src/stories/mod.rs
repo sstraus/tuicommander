@@ -19,9 +19,11 @@ mod sources;
 mod store;
 
 pub use api::*;
+#[cfg(test)]
+pub use backend::story_backend;
 pub use backend::{
     NATIVE_CAPABILITIES, StoryBackend, StoryCapabilities, StoryOperations, execution_ledger,
-    story_backend, story_backend_for, story_capabilities_for,
+    story_backend_for, story_capabilities_for,
 };
 pub use model::*;
 pub use store::StoryStore;

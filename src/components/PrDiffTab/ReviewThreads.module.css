@@ -19,8 +19,8 @@
 .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .thread :focus-visible, .composer :focus-visible, .submitBar :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .submitBar { padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg-secondary); font-family: var(--font-ui); font-size: var(--font-sm); }
-.submitBar input { flex: 1; min-width: 120px; }
 .submitBar .row { justify-content: flex-start; }
+.submitBar input { flex: 1; min-width: 120px; }
 .pendingCount { color: var(--fg-secondary); }
 .alert { margin: 0 0 8px; color: var(--error); overflow-wrap: anywhere; }
 
@@ -46,7 +46,6 @@
 .comment :global(#markdown-content :is(p, ul, ol, pre, blockquote, table)) { margin-bottom: 6px; }
 .comment :global(#markdown-content :is(ul, ol)) { padding-left: 1.4em; }
 .comment :global(#markdown-content li + li) { margin-top: 2px; }
-.comment :global(#markdown-content li:has(> input[type="checkbox"])) { list-style: none; margin-left: -1.2em; }
 .comment :global(#markdown-content input[type="checkbox"]) {
   margin: 0 0.4em 0 0;
   vertical-align: -0.15em;

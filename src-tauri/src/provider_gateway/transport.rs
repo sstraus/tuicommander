@@ -43,7 +43,7 @@ pub(crate) struct ReqwestTransport {
 
 impl ReqwestTransport {
     pub(crate) fn new(client: reqwest::Client) -> Self {
-        let egress = reqwest::Client::builder()
+        let egress = crate::state::http_client_builder()
             .connect_timeout(EGRESS_CONNECT_TIMEOUT)
             .timeout(MAX_TIMEOUT)
             // GitHub refuses REST requests without a User-Agent (403). A plugin
@@ -52,12 +52,12 @@ impl ReqwestTransport {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to build plugin egress HTTP client");
-        let no_redirect = reqwest::Client::builder()
+        let no_redirect = crate::state::http_client_builder()
             .connect_timeout(crate::state::HTTP_CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to build no-redirect HTTP client");
-        let limited = reqwest::Client::builder()
+        let limited = crate::state::http_client_builder()
             .connect_timeout(crate::state::HTTP_CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::limited(LIMITED_REDIRECTS))
             .build()

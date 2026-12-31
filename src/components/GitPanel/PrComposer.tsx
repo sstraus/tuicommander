@@ -1,6 +1,7 @@
 import { type Component, createSignal, For, Show } from "solid-js";
 import { t } from "../../i18n";
 import { prTabStore } from "../../stores/prTab";
+import { remainingDraft } from "../../utils/remainingDraft";
 import type { WorkItemPreview } from "../shared/WorkItemPreview";
 import { TaskMarkdown } from "../Tasks/detail/TaskMarkdown";
 import { Button } from "../ui/Button";
@@ -16,11 +17,11 @@ export interface PrComposerProps {
 	view?: ConversationView | null;
 }
 
-/** New PR comment, pinned under the tab body. The draft lives per PR in the store. */
+/** New PR comment, pinned under the tab body. The draft and the state of its send live per PR in the store. */
 export const PrComposer: Component<PrComposerProps> = (props) => {
 	const [previewing, setPreviewing] = createSignal(false);
-	const [busy, setBusy] = createSignal(false);
-	const [error, setError] = createSignal("");
+	const busy = () => prTabStore.sending(props.repoPath, props.prNumber);
+	const error = () => prTabStore.sendError(props.repoPath, props.prNumber);
 	const draft = () => prTabStore.draft(props.repoPath, props.prNumber);
 	const setDraft = (text: string) => prTabStore.setDraft(props.repoPath, props.prNumber, text);
 	const canComment = () => props.preview.offers("comment");
@@ -31,18 +32,17 @@ export const PrComposer: Component<PrComposerProps> = (props) => {
 	};
 	const send = async () => {
 		const body = draft();
-		if (!body.trim() || busy()) return;
-		setBusy(true);
-		setError("");
+		if (!body.trim() || busy() || !canComment()) return;
+		// The panel can show another PR before the request ends.
+		const { repoPath, prNumber } = props;
+		prTabStore.setSend(repoPath, prNumber, { busy: true });
 		try {
 			await props.preview.act({ kind: "comment", value: body });
-			// A draft typed while the request ran is not the one that was sent.
-			if (draft() === body) setDraft("");
-			setPreviewing(false);
+			prTabStore.setSend(repoPath, prNumber, undefined);
+			prTabStore.setDraft(repoPath, prNumber, remainingDraft(prTabStore.draft(repoPath, prNumber), body));
+			if (props.repoPath === repoPath && props.prNumber === prNumber) setPreviewing(false);
 		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
-		} finally {
-			setBusy(false);
+			prTabStore.setSend(repoPath, prNumber, { error: cause instanceof Error ? cause.message : String(cause) });
 		}
 	};
 	return (
@@ -88,13 +88,20 @@ export const PrComposer: Component<PrComposerProps> = (props) => {
 				</div>
 			</Show>
 			<Show when={error()}>
-				<div class={s.error}>{error()}</div>
+				<div class={s.error} role="alert">
+					{error()}
+				</div>
 			</Show>
 			<div class={s.composerRow}>
 				<span class={s.muted}>
 					{canComment() ? "" : t("prTab.connectToComment", "Connect GitHub in Tasks to comment here.")}
 				</span>
-				<Button size="compact" variant="ghost" disabled={!draft()} onClick={() => setPreviewing(!previewing())}>
+				<Button
+					size="compact"
+					variant="ghost"
+					disabled={!draft() && !previewing()}
+					onClick={() => setPreviewing(!previewing())}
+				>
 					{previewing() ? t("prTab.edit", "Edit") : t("prTab.preview", "Preview")}
 				</Button>
 				<Button

@@ -228,7 +228,7 @@ async fn manual_review_start_provenance_preserves_exact_terminal_receipt() {
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let path = project.path().canonical_path().unwrap();
+    let path = project.path().canonicalize_verbatim().unwrap();
     let f = super::pr_review_workflow_tests::manual_start_fixture(path.to_str().unwrap());
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
     f.attach_native_provenance(&state);
@@ -288,7 +288,11 @@ async fn manual_review_start_provenance_preserves_exact_terminal_receipt() {
             outcome: "published".into()
         }
     );
-    let terminal = f.owner.store.neutral_inspection_view(id, 0, 500).unwrap();
+    let terminal = f
+        .owner
+        .store
+        .neutral_inspection_view(id, 0, 500, None, None)
+        .unwrap();
     let exact = request(&f).await.unwrap();
     let NeutralReply::Inspection(replay) = start(exact.clone(), "managed").unwrap() else {
         panic!("expected inspection");
@@ -316,7 +320,7 @@ async fn manual_review_start_provenance_types_resolved_mcp_without_capability() 
     let config = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
     let _guard = crate::config::set_config_dir_override(config.path().into());
     let project = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
-    let path = project.path().canonical_path().unwrap();
+    let path = project.path().canonicalize_verbatim().unwrap();
     super::check::git_output(&path, &["init", "-q"]).unwrap();
     super::check::git_output(
         &path,

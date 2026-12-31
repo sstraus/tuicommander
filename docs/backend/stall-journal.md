@@ -61,10 +61,12 @@ return window.__TUIC__.frameWorkload.enable(true);
 `frameWorkload.status()` returns enabled state, retained bytes/events and dropped
 count. `frameWorkload.enable(false)` clears retained data. No per-frame JSON,
 base64, disk or IPC work runs: arrivals copy binary bytes, and paint entries retain
-an immutable row-map snapshot plus font/weight, DPR, canvas geometry, colors,
-damage rows, full-repaint and projection flags. Binary arrivals include hidden
-state; visibility observer transitions are separate events. The decoder creates
-new immutable row arrays, so later deltas cannot change retained paint inputs.
+an independent row snapshot (copied cell arrays and sparse cell extras) plus
+font/weight, DPR, canvas geometry, colors, damage rows, full-repaint and projection
+flags. Binary arrivals include hidden state; visibility observer transitions are
+separate events. Live decoded cell stores can be reused after their readers release
+them; recorder snapshots own their cells, so later frames cannot change retained
+paint inputs.
 
 Retention is global across terminals: at most 256 events, approximately 4 MiB of
 conservatively accounted payload, and ten seconds relative to the latest admitted event.

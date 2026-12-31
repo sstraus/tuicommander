@@ -37,6 +37,9 @@ impl NativeHost {
                 {
                     return Err("worker launch requires the exact live dispatched attempt".into());
                 }
+                if let Some(runtime) = &request.runtime {
+                    runtime.refuse_worker_start()?;
+                }
                 let workspace = request.workspace(bound.context.workspace_path())?;
                 let prompt = execution
                     .run

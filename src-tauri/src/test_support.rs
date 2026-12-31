@@ -461,6 +461,7 @@ impl ForegroundIdentityProbe {
             crate::state::SpawnRootRole::DirectProgram,
             false,
             false,
+            tuic_test_support::install_identity_probe,
         )
     }
 
@@ -476,6 +477,7 @@ impl ForegroundIdentityProbe {
             crate::state::SpawnRootRole::Shell,
             false,
             false,
+            tuic_test_support::install_identity_probe,
         )
     }
 
@@ -491,6 +493,7 @@ impl ForegroundIdentityProbe {
             crate::state::SpawnRootRole::Shell,
             true,
             false,
+            tuic_test_support::install_identity_probe,
         )
     }
 
@@ -499,7 +502,34 @@ impl ForegroundIdentityProbe {
         sid: &str,
         role: crate::state::SpawnRootRole,
     ) -> Self {
-        Self::spawn(state, sid, "bash", role, true, true)
+        Self::spawn(
+            state,
+            sid,
+            "bash",
+            role,
+            true,
+            true,
+            tuic_test_support::install_identity_probe,
+        )
+    }
+
+    /// Own the executable only when the test's subject removes its running image.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn disposable(
+        state: std::sync::Arc<crate::state::AppState>,
+        sid: &str,
+        name: &str,
+        role: crate::state::SpawnRootRole,
+    ) -> Self {
+        Self::spawn(
+            state,
+            sid,
+            name,
+            role,
+            false,
+            false,
+            tuic_test_support::copy_identity_probe,
+        )
     }
 
     /// Model an updater removing the running image without ending its process.
@@ -570,6 +600,7 @@ impl ForegroundIdentityProbe {
         role: crate::state::SpawnRootRole,
         shell_parent: bool,
         bash_script: bool,
+        install_probe: fn(&std::path::Path, &str) -> std::path::PathBuf,
     ) -> Self {
         use parking_lot::Mutex;
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -578,7 +609,7 @@ impl ForegroundIdentityProbe {
         let scratch = tempfile::tempdir_in(test_temp_root()).unwrap();
         // A compiled probe, not a copy of /bin/cat: the sandbox SIGKILLs a
         // relocated Apple platform binary. It blocks on its PTY stdin like cat.
-        let executable = tuic_test_support::install_identity_probe(scratch.path(), name);
+        let executable = install_probe(scratch.path(), name);
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,

@@ -90,8 +90,7 @@ async fn run_with_short_option_reaches_consent_not_a_lexical_refusal() {
     let cwd = tuic_ipc::paths::canonical_path(crate::test_support::test_temp_root()).unwrap();
     let result = run::handle_secret(
         &state,
-        &serde_json::json!({"action": "run", "names": ["PASS"], "argv": [exe, "-c", "color.ui=false"], "cwd": cwd}),
-    )
+        &serde_json::json!({"action": "run", "names": ["PASS"], "argv": [exe, "-c", "color.ui=false"], "cwd": cwd}), None, true)
     .await;
     let error = result["error"].as_str().unwrap_or_default();
     assert!(error.contains("Remote Access is off"), "{result}");

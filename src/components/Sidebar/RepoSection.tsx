@@ -9,7 +9,7 @@ import type { RepositoryState, WorkspaceState } from "../../stores/repositories"
 import { repositoriesStore } from "../../stores/repositories";
 import { type TerminalState, terminalsStore } from "../../stores/terminals";
 import { writeClipboard } from "../../utils/clipboard";
-import { _resetMergedActivityAccum, activePrStatus } from "../../utils/mergedPrGrace";
+import { activePrStatus } from "../../utils/mergedPrGrace";
 import { effectiveMergeMethod } from "../../utils/prMerge";
 import { revealRepoInSidebar } from "../../utils/revealRepoInSidebar";
 import { HandReceiptChip, handToSubmenu } from "../Bots/HandTo";
@@ -275,13 +275,17 @@ export const StatsBadge: Component<{
 			onKeyDown={props.onClick ? onClickKeyDown((e) => props.onClick!(e)) : undefined}
 			style={props.onClick ? { cursor: "pointer" } : undefined}
 		>
-			<span class={s.statAdd}>+{compactStat(props.additions)}</span>
-			<span class={s.statDel}>-{compactStat(props.deletions)}</span>
+			<Show when={props.additions > 0}>
+				<span class={s.statAdd}>+{compactStat(props.additions)}</span>
+			</Show>
+			<Show when={props.deletions > 0}>
+				<span class={s.statDel}>-{compactStat(props.deletions)}</span>
+			</Show>
 		</div>
 	</Show>
 );
 
-export { _resetMergedActivityAccum };
+export { _resetMergedActivityAccum } from "../../stores/mergedPrActivity";
 
 /**
  * Whether a branch shows its nested terminal-tab list. Single source of truth for

@@ -54,6 +54,16 @@ fn replay_native_question_with_hooks(
     fixture: &str,
     agent: &str,
     native_hooks: bool,
+    observe: impl FnMut(&tuic_terminal::pty_capture::CaptureRecord, &crate::state::SessionState),
+) {
+    replay_native_question_with_writer(fixture, agent, native_hooks, false, observe);
+}
+
+fn replay_native_question_with_writer(
+    fixture: &str,
+    agent: &str,
+    native_hooks: bool,
+    upgraded_owner: bool,
     mut observe: impl FnMut(&tuic_terminal::pty_capture::CaptureRecord, &crate::state::SessionState),
 ) {
     let capture = crate::pty_capture::decode_capture(&agent_prompt_fixture(fixture)).unwrap();
@@ -76,6 +86,20 @@ fn replay_native_question_with_hooks(
         .agent_type = Some(agent.into());
     let mut rx = state.event_bus.subscribe();
     let mut processor = ChunkProcessor::new(None, native_hooks.then(|| "grok-test-owner".into()));
+    if upgraded_owner {
+        // Independent OS inputs, not an incoming session ID or hand-set owner.
+        // The birth tokens here are test inputs, not historical capture facts.
+        processor.writer_processes = Some(writer::RecordedProcesses::new(
+            10,
+            Some(20),
+            true,
+            vec![
+                (10, 1, 100, false),
+                (20, 10, 200, true),
+                (30, 20, 300, true),
+            ],
+        ));
+    }
     if native_hooks {
         let receipts = if fixture == "grok-hook-ask-2624.tcap" {
             recorded_grok_hooks("ask")
@@ -95,10 +119,7 @@ fn replay_native_question_with_hooks(
         // Observe immediately before input too: the visible question is what
         // the human actually answered, even if its paint spans several chunks.
         if record.direction == crate::pty_capture::CaptureDirection::Input {
-            observe(
-                &record,
-                &state.session_maps.session_states.get(sid).unwrap(),
-            );
+            observe(&record, &state.session_state_with_shell(sid).unwrap());
             crate::mcp_http::session::apply_input_bookkeeping(
                 &state,
                 sid,
@@ -106,19 +127,93 @@ fn replay_native_question_with_hooks(
             );
         } else {
             let data = escapes.push(utf8.push(&record.data));
-            let clean: &str = &data;
-            processor.process_chunk(clean, &silence, sid, &state);
+            // The preserved capture is legacy wire. Model the coordinated ego
+            // producer only for its root-attributed frames (proven timeline in
+            // the reproduction report); never label captured nested hook bytes.
+            let upgraded = if upgraded_owner && record.elapsed_us <= 16_175_494 {
+                Some(
+                    data.replace(
+                        "\x1b]7770;agent-event=",
+                        "\x1b]7770;writer=1:20:agent-event:",
+                    )
+                    .replace("\x1b]7770;state=", "\x1b]7770;writer=1:20:state:"),
+                )
+            } else {
+                None
+            };
+            if upgraded_owner && record.elapsed_us >= 90_709_975 {
+                processor.writer_processes.as_mut().unwrap().foreground = Some(30);
+            }
+            processor.process_chunk(upgraded.as_deref().unwrap_or(&data), &silence, sid, &state);
         }
         while let Ok(event) = rx.try_recv() {
             crate::state::tests_support::apply_replay_event(&state, &event);
         }
         if record.direction == crate::pty_capture::CaptureDirection::Output {
-            observe(
-                &record,
-                &state.session_maps.session_states.get(sid).unwrap(),
-            );
+            observe(&record, &state.session_state_with_shell(sid).unwrap());
         }
     }
+}
+
+/// Catches: the text row of a Claude question that hides the whole question, so that the
+/// agent shows as working while it still waits (#3897-57d6).
+#[tokio::test]
+async fn captured_claude_question_keeps_waiting_on_its_text_row() {
+    let mut shown_us = None;
+    let mut last_us = 0;
+    replay_native_question(
+        "claude-2.1.358-question-text-row-3897.tcap",
+        "claude",
+        |record, session| {
+            if session.choice_prompt.is_some() {
+                shown_us.get_or_insert(record.elapsed_us);
+            }
+            if shown_us.is_some() {
+                let labels = session.choice_prompt.as_ref().map(|prompt| {
+                    let options = prompt.options.iter();
+                    options
+                        .map(|option| option.label.as_str())
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(
+                    (session.awaiting_input, labels),
+                    (true, Some(vec!["Small", "Large", "Type something else"])),
+                    "at {}us",
+                    record.elapsed_us
+                );
+            }
+            last_us = record.elapsed_us;
+        },
+    );
+    // The text row is selected from 31.29 s to 34.41 s.
+    assert!(shown_us.is_some_and(|us| us < 10_000_000), "{shown_us:?}");
+    assert!(last_us > 37_000_000, "{last_us}");
+}
+
+/// Catches: the digit of the text row that ends the wait, although it only selects that
+/// row, and a footer on two rows that nobody reads (#3897-57d6).
+#[tokio::test]
+async fn captured_claude_question_waits_after_the_digit_of_its_text_row() {
+    let mut waits = Vec::new();
+    let mut last = None;
+    replay_native_question(
+        "claude-2.1.358-question-text-row-60-columns-3897.tcap",
+        "claude",
+        |record, session| {
+            let options = session
+                .choice_prompt
+                .as_ref()
+                .map(|prompt| prompt.options.len());
+            let wait = (session.awaiting_input, options);
+            if record.direction == crate::pty_capture::CaptureDirection::Input {
+                waits.push(wait);
+            }
+            last = Some(wait);
+        },
+    );
+    // Inputs: 3 selects the text row, 1 goes into the text.
+    waits.extend(last);
+    assert_eq!(waits, [(true, Some(3)); 3]);
 }
 
 /// Catches: retained Ink footer bytes re-arm awaiting after Claude exits to zsh.

@@ -257,8 +257,10 @@ pub(super) struct Request {
     pub chat: i64,
     pub message: Option<i64>,
     pub peer: String,
+    /// Name of `peer` at delivery; an ended agent has none any more.
+    pub name: String,
+    pub coordinator: Option<String>,
     pub recipient: Recipient,
-    pub cursor: u64,
     pub turn: Option<crate::acp::AcpTurnId>,
     pub final_error: Option<Error>,
     pub final_epoch: Option<u64>,
@@ -273,6 +275,26 @@ pub(super) struct Request {
     pub completed: Option<Vec<i64>>,
     pub reaction: usize,
     pub reaction_sent: Option<usize>,
+}
+impl Request {
+    /// Position of this message in the recipient's inbox, while it is there.
+    pub fn stored(&self, state: &AppState) -> Option<u64> {
+        let inbox = state.agent_inbox.get(&self.peer)?;
+        let mail = inbox.iter().find(|mail| mail.id == self.id)?;
+        Some(mail.timestamp)
+    }
+
+    /// The cursor alone is no proof: an agent that ended and returned has a new
+    /// inbox without this message, and moves its cursor with newer mail.
+    pub fn was_read(&self, state: &AppState) -> bool {
+        self.read.is_some()
+            || self.stored(state).is_some_and(|stored| {
+                state
+                    .agent_read_cursor
+                    .get(&self.peer)
+                    .is_some_and(|cursor| *cursor >= stored)
+            })
+    }
 }
 impl Runtime {
     pub(super) async fn reaction(&mut self, index: usize) {
@@ -329,14 +351,12 @@ impl Runtime {
         // owned it. Recreate the oldest remaining request on the next tick.
         self.outbound.active = None;
         self.callbacks.clear();
+        // An answered message was read, also when no tick saw the read yet.
+        self.forget_kept(id);
         if let Some(index) = index {
             let claimed: Vec<_> = self.requests.iter().filter_map(|r| r.turn).collect();
             let request = &mut self.requests[index];
-            let read = self
-                .state
-                .agent_read_cursor
-                .get(&request.peer)
-                .is_some_and(|cursor| *cursor >= request.cursor);
+            let read = request.was_read(&self.state);
             if read
                 && request.turn.is_none()
                 && let Recipient::Acp { observation, .. } = &request.recipient
@@ -374,6 +394,8 @@ impl Runtime {
             self.requests[index].completed = Some(ids.clone());
             self.requests[index].reaction = 3;
             self.requests[index].recipient = Recipient::Peer;
+            let peer = self.requests[index].peer.clone();
+            self.remember_sender(&peer);
             self.stage("answered");
             self.reaction(index).await;
         }
@@ -395,14 +417,14 @@ impl Runtime {
             }
             let state = self.state.clone();
             let claimed: Vec<_> = self.requests.iter().filter_map(|r| r.turn).collect();
-            let request = &mut self.requests[i];
-            let read = state
-                .agent_read_cursor
-                .get(&request.peer)
-                .is_some_and(|cursor| *cursor >= request.cursor);
-            if read && request.read.is_none() {
-                request.read = Some(Instant::now());
+            let read = self.requests[i].was_read(&state);
+            if read && self.requests[i].read.is_none() {
+                self.requests[i].read = Some(Instant::now());
+                // One step with the mark: the agent can read during any await here.
+                let id = self.requests[i].id.clone();
+                self.forget_kept(&id);
             }
+            let request = &mut self.requests[i];
             let mut ended = false;
             let mut auto_final = None;
             match &request.recipient {

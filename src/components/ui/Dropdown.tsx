@@ -11,6 +11,8 @@ export interface DropdownItem {
 	icon?: JSX.Element;
 	divider?: boolean;
 	disabled?: boolean;
+	/** For example the reason why the item is disabled. */
+	tooltip?: string;
 }
 
 export interface DropdownProps {
@@ -192,6 +194,7 @@ export const Dropdown: Component<DropdownProps> = (props) => {
 								data-testid="dropdown-item"
 								data-selected={item.id === props.selected || undefined}
 								data-disabled={item.disabled || undefined}
+								data-tooltip={item.tooltip}
 								onClick={() => !item.disabled && props.onSelect(item.id)}
 							>
 								<Show when={item.icon}>

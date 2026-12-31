@@ -1,10 +1,7 @@
 /* The dialog is the whole Progress UI. It is wider than the shared .popover
-   because its content is one list of prose lines, not a form. */
+   because its content is one list of prose lines, not a form. Every view keeps
+   this width, so the view switch stays under the pointer; Flow scrolls sideways. */
 .dialog { display: flex; flex-direction: column; width: min(680px, calc(100vw - 48px)); max-height: min(72vh, 720px); background: var(--bg-secondary); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-popup); overflow: hidden; }
-
-/* The Flow view is a row of columns, not a column of prose. */
-.wide { width: min(1120px, calc(100vw - 48px)); }
-
 
 .embedded { width: 100%; max-width: none; max-height: none; height: 100%; border: 0; border-radius: 0; box-shadow: none; }
 

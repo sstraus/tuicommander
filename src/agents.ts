@@ -68,7 +68,7 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		interactivePromptArg: true,
 		defaultHeadlessTemplate:
 			'claude --bare --print --output-format text --no-session-persistence --system-prompt "Output only the raw requested text. No explanations, no markdown fences, no commentary." -p "{prompt}"',
-		resumeCommand: "claude --continue",
+		resumeCommand: "claude --resume",
 		ctrlEnterSequence: "\x1b[13;5u",
 		sessionDiscovery: { resumeWithId: (id) => `claude --resume ${id}` },
 	},
@@ -79,7 +79,7 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		description: "Google's Antigravity CLI (agy)",
 		interactivePromptArg: true,
 		defaultHeadlessTemplate: 'agy -p "{prompt}"',
-		resumeCommand: "agy --continue",
+		resumeCommand: "agy",
 		ctrlEnterSequence: "\x1b[13;5u",
 		sessionDiscovery: { resumeWithId: (id) => `agy --conversation ${id}` },
 	},
@@ -100,7 +100,7 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		description: "OpenAI Codex CLI",
 		interactivePromptArg: true,
 		defaultHeadlessTemplate: 'codex "{prompt}"',
-		resumeCommand: "codex resume --last",
+		resumeCommand: "codex resume",
 		ctrlEnterSequence: "\n",
 		sessionDiscovery: { resumeWithId: (id) => `codex resume ${id}` },
 	},
@@ -141,7 +141,7 @@ export const AGENTS: Record<AgentType, AgentConfig> = {
 		description: "xAI's Grok coding CLI (Grok Build)",
 		interactivePromptArg: true,
 		defaultHeadlessTemplate: 'grok --single "{prompt}"',
-		resumeCommand: "grok --continue",
+		resumeCommand: "grok",
 		ctrlEnterSequence: "\n",
 		sessionDiscovery: { resumeWithId: (id) => `grok --resume ${id}` },
 	},
@@ -360,3 +360,16 @@ export function getCtrlEnterSequence(agentType?: string | null): string {
 		? AGENTS[agentType as AgentType].ctrlEnterSequence
 		: "\x1b[13;5u";
 }
+
+/** ACP-only adapters are discovered beside terminal CLIs, never parsed as PTYs. */
+export const ACP_AGENTS = [
+	{ id: "ego", name: "ego", binary: "ego", plainChat: true },
+	{ id: "codex", name: "Codex (ACP v2)", binary: "codex-acp", plainChat: true },
+	{ id: "claude", name: "Claude (ACP v2)", binary: "claude-agent-acp", plainChat: true },
+	{ id: "agy", name: "agy (ACP v1)", binary: "agy", plainChat: true },
+	{ id: "grok", name: "Grok (ACP v1)", binary: "grok", plainChat: true },
+] as const;
+export type AcpChatAgent = (typeof ACP_AGENTS)[number]["id"];
+
+export const GROK_APPROVAL_NOTICE =
+	"Grok may be set to approve every action. Then it does not ask, and you cannot refuse an action in TUICommander.";

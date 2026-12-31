@@ -191,7 +191,7 @@
         "descriptor": {
           "namespace": "github",
           "name": "pull_request.review",
-          "version": 1
+          "version": 2
         },
         "config": {},
         "execution_policy": "local"

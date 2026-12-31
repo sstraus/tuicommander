@@ -69,6 +69,23 @@ fn is_question_boundary(row: &str) -> bool {
         || (row.chars().count() >= 3 && row.chars().all(|ch| matches!(ch, '─' | '━' | '═' | '-')))
 }
 
+/// Whether the last of the rows belongs to a startup notice of ego, for example `! mcp
+/// 1 server needs attention`. Ego indents the further rows of a notice by 11 columns.
+fn ends_with_notice(rows: &[String]) -> bool {
+    rows.iter()
+        .rfind(|row| !row.starts_with("           "))
+        .is_some_and(|row| row.starts_with("! "))
+}
+
+const YES_NO_SUFFIXES: [&str; 3] = ["[y/N]", "[Y/n]", "(y/n)"];
+
+/// Whether the question of a dialog without options takes a yes or a no.
+pub fn asks_yes_or_no(question: &str) -> bool {
+    YES_NO_SUFFIXES
+        .iter()
+        .any(|suffix| question.trim_end().ends_with(suffix))
+}
+
 /// Ego's startup trust modal uses a line editor, not the numbered selector.
 /// Its final ? [y/N] is outside the silence detector's question grammar. Require
 /// the native offer context and the active tail so retained answers stay history.
@@ -93,7 +110,7 @@ fn parse_ego_trust_question(rows: &[String]) -> Option<ParsedEvent> {
         }
         tail.push_str(row.trim());
     }
-    let suffix = ["[y/N]", "[Y/n]", "(y/n)"]
+    let suffix = YES_NO_SUFFIXES
         .into_iter()
         .find(|suffix| tail.ends_with(suffix))?;
     let path = tail.strip_suffix(suffix)?.trim_end().strip_suffix('?')?;
@@ -165,6 +182,7 @@ pub fn parse_ego_question(rows: &[String]) -> Option<ParsedEvent> {
     // the new title. Those numbered rows are history, not title continuation.
     while start > 0
         && !is_question_boundary(&rows[start - 1])
+        && !ends_with_notice(&rows[..start])
         && option_text(&rows[start - 1], multiple).is_none()
     {
         start -= 1;
@@ -190,8 +208,41 @@ pub fn parse_ego_question(rows: &[String]) -> Option<ParsedEvent> {
     })
 }
 
+/// The approval title that ends the given rows. The request of a child agent starts with
+/// `Child <name>: `, and the name can wrap away from `Allow`.
+fn approval_title(rows: &[String]) -> Option<String> {
+    lazy_static::lazy_static! {
+        static ref CHILD_RE: regex::Regex = regex::Regex::new(r"^Child .+?: Allow ").unwrap();
+    }
+    let mut own = None;
+    for start in (0..rows.len()).rev() {
+        let row = rows[start].trim();
+        if !row.starts_with("Allow ") && is_question_boundary(row) {
+            break;
+        }
+        let title = || {
+            rows[start..]
+                .iter()
+                .map(|row| row.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if row.starts_with("Child ") {
+            let title = title();
+            if CHILD_RE.is_match(&title) {
+                return Some(title);
+            }
+        }
+        if own.is_none() && row.starts_with("Allow ") {
+            own = Some(title());
+        }
+    }
+    own
+}
+
 /// CLI-enforced default-mode tool approval, distinct from ask_question.
-/// The five exact key markers and Risk row anchor the native surface.
+/// The key markers in their fixed order and the Risk row anchor the native surface.
+/// `[g]`, `[a]` and `[k]` are there only when ego can save the rule that they name.
 pub fn parse_ego_approval(rows: &[String]) -> Option<ParsedEvent> {
     const REFUSAL: &str = "What should it do instead? (Enter alone just says no)";
     let end = rows.iter().rposition(|row| !row.trim().is_empty())? + 1;
@@ -204,42 +255,54 @@ pub fn parse_ego_approval(rows: &[String]) -> Option<ParsedEvent> {
     let title_end = rows[..end]
         .iter()
         .rposition(|row| row.trim().starts_with("Risk: "))?;
-    if title_end == 0 || title_end + 1 == end {
+    if title_end == 0 {
+        return None;
+    }
+    // The Risk row wraps in a narrow terminal, and a notice can stand below it.
+    let keys_start =
+        (title_end + 1..end).find(|&index| rows[index].trim_start().starts_with("[y] "))?;
+    if rows[title_end + 1..keys_start]
+        .iter()
+        .any(|row| is_question_boundary(row))
+    {
         return None;
     }
     // Ego explicitly hard-wraps long approval titles with CRLF, so grid
     // soft-wrap joining cannot recover them. Read the contiguous title back
     // from Risk, without crossing a blank or another native surface.
-    let mut title_start = title_end - 1;
-    while !rows[title_start].trim().starts_with("Allow ") {
-        if title_start == 0 || is_question_boundary(&rows[title_start]) {
-            return None;
-        }
-        title_start -= 1;
-    }
-    let title = rows[title_start..title_end]
-        .iter()
-        .map(|row| row.trim())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let title = approval_title(&rows[..title_end])?;
     if !title.ends_with('?') {
         return None;
     }
     lazy_static::lazy_static! {
-        static ref KEY_RE: regex::Regex = regex::Regex::new(r"(?:^|\s)\[([yaned])\]\s+").unwrap();
+        static ref KEY_RE: regex::Regex = regex::Regex::new(r"(?:^|\s)\[([yganked])\]\s+").unwrap();
     }
     // Approval labels can contain explicit newlines as well as terminal wraps.
     // Risk anchors the start; the exact final control keeps history fail-closed.
-    let footer = rows[title_end + 1..end]
+    let footer = rows[keys_start..end]
         .iter()
         .map(|row| row.trim())
         .collect::<Vec<_>>()
         .join(" ");
-    if !footer.starts_with("[y] ") || !footer.ends_with("[d] details") {
+    if !footer.ends_with("[d] details") {
         return None;
     }
     let keys: Vec<_> = KEY_RE.captures_iter(&footer).collect();
-    if keys.iter().map(|key| &key[1]).collect::<Vec<_>>() != ["y", "a", "n", "e", "d"] {
+    let mut shown = keys.iter().map(|key| key[1].to_owned()).peekable();
+    for (key, required) in [
+        ("y", true),
+        ("g", false),
+        ("a", false),
+        ("n", true),
+        ("k", false),
+        ("e", true),
+        ("d", true),
+    ] {
+        if shown.next_if(|found| found == key).is_none() && required {
+            return None;
+        }
+    }
+    if shown.next().is_some() {
         return None;
     }
     let mut options = Vec::new();
@@ -277,7 +340,8 @@ pub fn parse_ego_free_text_question(rows: &[String]) -> Option<ParsedEvent> {
         return None;
     }
     let mut start = end;
-    while start > 0 && !is_question_boundary(&rows[start - 1]) {
+    while start > 0 && !is_question_boundary(&rows[start - 1]) && !ends_with_notice(&rows[..start])
+    {
         start -= 1;
     }
     let prompt_text = rows[start..end]
@@ -483,6 +547,29 @@ mod tests {
         );
         assert!(options[0].highlighted);
         assert!(options[2].destructive);
+    }
+
+    /// Catches: a startup notice above the question becoming a part of its text.
+    #[test]
+    fn ego_question_leaves_out_a_startup_notice() {
+        // A narrow terminal wraps the notice; constructed from ego's row layout.
+        let notice = [
+            "! mcp      1 server needs attention:",
+            "           fixture-server · /mcp",
+        ];
+        let choice = [&notice[..], &["Which size?", "> 1. Small", FOOTER]].concat();
+        let Some(ParsedEvent::ChoicePrompt { title, .. }) = parse_ego_question(&rows(&choice))
+        else {
+            panic!("the selector was lost")
+        };
+        assert_eq!(title, "Which size?");
+        let text = [&notice[..], &["Which size?", ">"]].concat();
+        let Some(ParsedEvent::Question { prompt_text, .. }) =
+            parse_ego_free_text_question(&rows(&text))
+        else {
+            panic!("the text question was lost")
+        };
+        assert_eq!(prompt_text, "Which size?");
     }
 
     #[test]

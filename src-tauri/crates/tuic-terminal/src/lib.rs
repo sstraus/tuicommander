@@ -1,8 +1,10 @@
 mod agy_dialog;
 pub mod chrome;
-mod ego_question;
+pub mod ego_question;
 pub mod grid_gate;
 pub mod input_line_buffer;
+pub mod native_dialog;
+mod opencode_dialog;
 pub mod output_parser;
 pub mod output_watchers;
 mod program_status;

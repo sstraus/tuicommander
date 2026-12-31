@@ -22,6 +22,7 @@ const TAB_SOURCES: Record<string, string[]> = {
 	"keyboard-shortcuts": ["tabs/KeyboardShortcutsTab.tsx"],
 	dictation: ["DictationSettings.tsx"],
 	github: ["tabs/GitHubTab.tsx"],
+	vault: ["tabs/VaultTab.tsx"],
 	mcp: ["tabs/services/LocalMcpPanel.tsx", "tabs/services/UpstreamMcpPanel.tsx"],
 	"remote-access": ["tabs/services/RemoteAccessPanel.tsx"],
 	"remote-machines": ["tabs/RemoteMachinesTab.tsx", "tabs/services/RemoteMachinesPanel.tsx"],
@@ -54,6 +55,7 @@ const UNINDEXABLE: Record<string, { dynamic: number; orphans: number }> = {
 	"keyboard-shortcuts": { dynamic: 1, orphans: 0 },
 	dictation: { dynamic: 0, orphans: 0 },
 	github: { dynamic: 0, orphans: 0 },
+	vault: { dynamic: 0, orphans: 0 },
 	// UpstreamMcpPanel: the "Discovered tools ({count})" label, whose rendered
 	// text includes a runtime count.
 	mcp: { dynamic: 2, orphans: 0 },

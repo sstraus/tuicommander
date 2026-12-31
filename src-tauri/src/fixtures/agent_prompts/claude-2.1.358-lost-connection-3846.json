@@ -1,0 +1,9 @@
+{
+  "geometry": [
+    40,
+    80
+  ],
+  "last_working_frame": "\u001b[?2026h\u001b[2D\u001b[6B\r\u001b[9A\u001b[38;2;215;119;87m✳\u001b[19G\u001b[38;2;168;168;168m9\u001b[39m\r\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\u001b[2C\u001b[6A\u001b[?2026l",
+  "report": "\u001b]7501;state=error:app=claude-code:msg=QVBJIEVycm9yOiBDb25uZWN0aW9uIGxvc3QgbWlkLXJlc3BvbnNlLiBUaGUgcmVzcG9uc2UgYWJvdmUgbWF5IGJlIGluY29tcGxldGUu\u0007",
+  "error_row": "\u001b[?2026h\u001b[2D\u001b[6B\r\u001b[9A\u001b[38;2;255;107;128m∷\u001b[3G\u001b[3mAPI Error: Connection lost mid-response. The response above may be \r\u001b[2C\u001b[1Bincomplete.\r\u001b[1B\u001b[23m\u001b[39m\u001b[K\u001b[?2026l"
+}

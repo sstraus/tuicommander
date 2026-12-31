@@ -70,7 +70,7 @@ export interface ShortcutHandlers {
 	askSideQuestion: () => void;
 	findInTerminal: () => void;
 	toggleCommandPalette: () => void;
-	toggleActivityDashboard: () => void;
+	toggleAgentsTab: () => void;
 	toggleWorktreeManager: () => void;
 	toggleBranchSwitcher: () => void;
 	toggleErrorLog: () => void;
@@ -98,7 +98,7 @@ export interface ShortcutHandlers {
 	openTasks: () => void;
 	openBrowser: () => void;
 	toggleComposePanel: () => void;
-	detachActivityDashboard: () => void;
+	detachAgentsTab: () => void;
 	toggleProcessManager: () => void;
 	toggleGenerators: () => void;
 	showRemoteQr: () => void;
@@ -289,7 +289,7 @@ function dispatchAction(action: ActionName, handlers: ShortcutHandlers): boolean
 			progressStore.toggle();
 			return true;
 		case "activity-dashboard":
-			handlers.toggleActivityDashboard();
+			handlers.toggleAgentsTab();
 			return true;
 		case "worktree-manager":
 			handlers.toggleWorktreeManager();
@@ -373,7 +373,7 @@ function dispatchAction(action: ActionName, handlers: ShortcutHandlers): boolean
 			if (dictationStore.state.enabled) void toggleHandsFreeConversation();
 			return true;
 		case "detach-activity-dashboard":
-			handlers.detachActivityDashboard();
+			handlers.detachAgentsTab();
 			return true;
 		case "block-fold-toggle":
 			handlers.blockFoldToggle();
@@ -482,8 +482,8 @@ export function useKeyboardShortcuts(handlers: ShortcutHandlers): () => void {
 
 		// Navigate between split panes (Alt+Arrow) — layout-dependent, not configurable
 		// Skip when focus is in an input field (Alt+Arrow = move cursor by word on macOS)
-		const activeTag = (e.target as HTMLElement)?.tagName;
-		const inInputField = activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT";
+		const target = e.target instanceof Element ? e.target : null;
+		const inInputField = !!target?.closest("input, textarea, select, .cm-editor");
 		if (e.altKey && !(e.metaKey || e.ctrlKey) && !e.shiftKey && !inInputField) {
 			if (paneLayoutStore.isSplit()) {
 				const arrowMap: Record<string, "left" | "right" | "up" | "down"> = {

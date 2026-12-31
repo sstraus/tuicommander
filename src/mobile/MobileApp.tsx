@@ -13,6 +13,7 @@ import {
 	Switch,
 } from "solid-js";
 import type { AcpChat } from "../components/AIChatPanel/useAcpChat";
+import { AutomationsHost } from "../components/AutomationsDialog/AutomationsHost";
 import { McpConfirmHost } from "../components/McpConfirmHost/McpConfirmHost";
 import { invoke } from "../invoke";
 import { appLogger } from "../stores/appLogger";
@@ -22,8 +23,12 @@ import { ConnectionBanner } from "./components/ConnectionBanner";
 import { MobileToastContainer } from "./components/MobileToastContainer";
 import { TopBar } from "./components/TopBar";
 import styles from "./MobileApp.module.css";
+import { restorePushSubscription } from "./pushSubscription";
 import { SessionsScreen } from "./screens/SessionsScreen";
+import { trackShellViewport } from "./shellViewport";
+import { installMobileTouchRecovery } from "./touchRecovery";
 import { useMobileNotifications } from "./useMobileNotifications";
+import { useRepoTextColor } from "./useRepoTextColor";
 import { useSessions } from "./useSessions";
 import { useVersionCheck } from "./useVersionCheck";
 import { recordSessionOpened } from "./utils/recentSessions";
@@ -31,7 +36,12 @@ import { recordSessionOpened } from "./utils/recentSessions";
 // Screens behind a bottom-tab tap stay out of the initial mobile graph.
 // Eager imports dragged the settings store and the whole i18n string table into
 // the initial mobile graph, which is what pushed mobile.html over its gzip budget.
+void restorePushSubscription().catch((error: unknown) =>
+	appLogger.warn("push", "Could not restore phone subscription", error),
+);
+
 const NeedsYou = lazy(() => import("./components/NeedsYou").then((m) => ({ default: m.NeedsYou })));
+const NeedsYouChip = lazy(() => import("./components/NeedsYou").then((m) => ({ default: m.NeedsYouChip })));
 const ActivityScreen = lazy(() => import("./screens/ActivityScreen").then((m) => ({ default: m.ActivityScreen })));
 const MobileChatScreen = lazy(() =>
 	import("./screens/MobileChatScreen").then((m) => ({ default: m.MobileChatScreen })),
@@ -66,48 +76,12 @@ function sessionIdFromUrl(): string | null {
 }
 
 export default function MobileApp() {
-	// iOS Safari/PWA keyboard handling.
-	// Track visualViewport height and offsetTop to resize and reposition
-	// the fixed shell. html/body are height:auto so the document has no
-	// scrollable content — iOS can't scroll the page on keyboard open.
 	onMount(() => {
 		void import("./mobileTheme")
 			.then(({ loadMobileTheme }) => loadMobileTheme())
 			.catch((error: unknown) => appLogger.warn("app", "Could not load mobile theme", error));
-		const vv = window.visualViewport;
-		if (!vv) return;
-		let raf = 0;
-		const update = () => {
-			cancelAnimationFrame(raf);
-			raf = requestAnimationFrame(() => {
-				document.documentElement.style.setProperty("--app-height", `${vv.height}px`);
-				document.documentElement.style.setProperty("--app-top", `${vv.offsetTop}px`);
-			});
-		};
-		const onVisible = () => {
-			if (document.visibilityState === "visible") update();
-		};
-		const pinScroll = () => {
-			window.scrollTo(0, 0);
-		};
-
-		update();
-		vv.addEventListener("resize", update);
-		vv.addEventListener("scroll", update);
-		// A restored document may have new geometry without a viewport event.
-		window.addEventListener("pageshow", update);
-		document.addEventListener("visibilitychange", onVisible);
-		document.addEventListener("resume", update);
-		window.addEventListener("scroll", pinScroll);
-		onCleanup(() => {
-			vv.removeEventListener("resize", update);
-			vv.removeEventListener("scroll", update);
-			window.removeEventListener("pageshow", update);
-			document.removeEventListener("visibilitychange", onVisible);
-			document.removeEventListener("resume", update);
-			window.removeEventListener("scroll", pinScroll);
-			cancelAnimationFrame(raf);
-		});
+		onCleanup(trackShellViewport());
+		onCleanup(installMobileTouchRecovery());
 	});
 
 	const [streamError, setStreamError] = createSignal<string | null>(null);
@@ -116,7 +90,9 @@ export default function MobileApp() {
 		(new URLSearchParams(location.search).has("session") || new URLSearchParams(location.search).has("bot")) &&
 		!sessionIdFromUrl();
 	const [activeTab, setActiveTab] = createSignal<TabId>(linkedChat ? "chat" : "sessions");
+	const [botConversation, setBotConversation] = createSignal(new URLSearchParams(location.search).has("bot"));
 	const [chatFileLink, setChatFileLink] = createSignal<{ candidate: string; cwd: string } | null>(null);
+	const [needsYouOpen, setNeedsYouOpen] = createSignal(false);
 	const [recoveryRevision, setRecoveryRevision] = createSignal(0);
 	const [progressProjects, setProgressProjects] = createSignal<string[] | undefined>();
 	const [progressProjectsError, setProgressProjectsError] = createSignal<string | null>(null);
@@ -153,6 +129,8 @@ export default function MobileApp() {
 		if (aiChatAvailable() === false && activeTab() === "chat") setActiveTab("sessions");
 	});
 	const { updateAvailable, applyUpdate } = useVersionCheck();
+	// Held here, not in the list: the list unmounts while a session is open.
+	const repoTextColor = useRepoTextColor();
 	ideasStore.hydrate();
 
 	// Keep the last known session data so the detail screen stays mounted
@@ -184,11 +162,13 @@ export default function MobileApp() {
 	});
 
 	const openAiChat = () => {
+		setNeedsYouOpen(false);
 		setSessionFilesOpen(false);
 		setSelectedSessionId(null);
 		setActiveTab("chat");
 	};
 	function navigateToSession(id: string) {
+		setNeedsYouOpen(false);
 		markSeen(id);
 		setSelectedSessionId(id);
 	}
@@ -235,9 +215,15 @@ export default function MobileApp() {
 				when={showDetail()}
 				fallback={
 					<>
-						<TopBar isConnected={error() === null} onOpenSettings={() => setActiveTab("settings")} />
+						<Show when={!chatActive() || !botConversation()}>
+							<TopBar isConnected={error() === null} onOpenSettings={() => setActiveTab("settings")}>
+								<NeedsYouChip open={needsYouOpen()} onOpen={() => setNeedsYouOpen(true)} />
+							</TopBar>
+						</Show>
 						{updateBanner()}
 						<NeedsYou
+							open={needsYouOpen()}
+							onClose={() => setNeedsYouOpen(false)}
 							sessions={sessions()}
 							onNavigate={navigateToSession}
 							onProgress={() => setActiveTab("progress")}
@@ -248,6 +234,10 @@ export default function MobileApp() {
 								<Switch>
 									<Match when={chatActive()}>
 										<MobileChatScreen
+											onBotConversationChange={setBotConversation}
+											needsYou={
+												<NeedsYouChip hideWhenEmpty open={needsYouOpen()} onOpen={() => setNeedsYouOpen(true)} />
+											}
 											retainChat={retainChat}
 											onOpenTerminal={(id) => {
 												if (!sessions().some((session) => session.session_id === id)) return false;
@@ -269,6 +259,7 @@ export default function MobileApp() {
 											error={error()}
 											onRefresh={refresh}
 											onSelectSession={navigateToSession}
+											repoTextColor={repoTextColor}
 										/>
 									</Match>
 									<Match when={activeTab() === "activity"}>
@@ -307,6 +298,11 @@ export default function MobileApp() {
 									<Match when={activeTab() === "progress"}>
 										<ProgressDialog
 											embedded
+											sessions={sessions().map((session) => ({
+												sessionId: session.session_id,
+												agentType: session.state?.agent_type,
+												isRemote: Boolean(session.connection_id),
+											}))}
 											projects={progressProjects()}
 											projectsError={progressProjectsError() ?? undefined}
 										/>
@@ -359,7 +355,7 @@ export default function MobileApp() {
 							openerTuicSession={sessionFileLink()?.openerTuicSession}
 							initialLink={sessionFileLink() ?? undefined}
 							initialRepo={{
-								worktreePath: sessionFileLink()?.root ?? lastKnownSession()!.worktree_path,
+								worktreePath: lastKnownSession()!.worktree_path,
 								cwd: lastKnownSession()!.cwd,
 							}}
 							onExit={() => {
@@ -371,8 +367,9 @@ export default function MobileApp() {
 				</Show>
 			</Show>
 			<MobileToastContainer />
+			<AutomationsHost />
 			<McpConfirmHost />
-			<WorkflowApprovalHost hideInbox={!showDetail()} />
+			<WorkflowApprovalHost />
 		</div>
 	);
 }

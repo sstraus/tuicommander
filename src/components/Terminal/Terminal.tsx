@@ -29,10 +29,12 @@ import { HttpRpcError, isTauri, subscribePty, type Unsubscribe } from "../../tra
 import { getSessionConnection } from "../../transportRuntime";
 import { onClickKeyDown } from "../../utils/a11y";
 import { writeClipboard } from "../../utils/clipboard";
+import { takeDraft } from "../../utils/endedTabDrafts";
 import { keyFor } from "../../utils/hotkey";
 import { isPerfDebug } from "../../utils/perfDebug";
 import { randomUuid } from "../../utils/randomId";
 import { safeUnlisten } from "../../utils/safeUnlisten";
+import { acceptResumeOffer, dismissResumeOffer, resumeOfferStartsNew } from "../../utils/savedTabs";
 import { isSuspendingOrSuspended, resumeTerminal } from "../../utils/suspendTerminal";
 import type { TranscriptSearchRef } from "../AIChatPanel/Transcript";
 import { createSearchVisibility } from "../shared/SearchBar";
@@ -48,7 +50,6 @@ import { focusIsInsideOwnInput } from "./focusGuards";
 import { getSharedMetrics } from "./glyphCache";
 import { handleIntentEvent, shouldApplyOscTitle } from "./intentTitle";
 import { LastPromptBar } from "./LastPromptBar";
-import { trackQuestionReminder } from "./questionReminder";
 import s from "./Terminal.module.css";
 import { ChatViewFallbackBanner, TerminalChatView, ViewModeToggle } from "./TerminalChatView";
 import { TerminalSearch } from "./TerminalSearch";
@@ -114,8 +115,10 @@ export interface TerminalProps {
 }
 
 /** Strip common shell prompt patterns from a raw terminal line. */
-function stripPrompt(line: string): string {
-	return line.replace(/^.*[$%#❯→>]\s/, "").trimEnd();
+export function stripPrompt(line: string): string {
+	const sign = /^.*[$%#❯→>]\s/;
+	// A row without a draft arrives trimmed: its sign ends the row, with no space after it.
+	return line.replace(sign.test(line) ? sign : /^.*[$%#❯→>]$/, "").trimEnd();
 }
 
 /** Shell control flow pattern — titles containing these are cryptic scripts, not useful names */
@@ -257,6 +260,19 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	// Chat owns its input slot without changing this tab's CLI Compose preferences.
 	const composeVisible = () => chatActive() || composeOpen();
 	const composeDocked = () => chatActive() || composePinned();
+	// The agent of a tab that an app restart removed returns here: so does its unsent text.
+	createEffect(
+		on(
+			() => terminalsStore.get(props.id)?.tuicSession,
+			(tuicSession) => {
+				const draft = tuicSession && !pendingComposeText() ? takeDraft(tuicSession) : undefined;
+				if (!draft) return;
+				setPendingComposeText(draft.text);
+				if (draft.open) setComposeOpen(true);
+				setComposeTextRequest((n) => n + 1);
+			},
+		),
+	);
 	createEffect(
 		on(chatActive, (active, wasActive) => {
 			closeSearchBar();
@@ -282,6 +298,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	};
 	const [reconnecting, setReconnecting] = createSignal<{ attempt: number; max: number } | null>(null);
 	let sessionInitialized = false;
+	let creatingSession = false;
 	let disposed = false;
 	let unsubscribePty: Unsubscribe | undefined;
 	// Tauri's `listen()` resolves to `async () => _unlisten(...)`: calling these
@@ -317,46 +334,12 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	let lastDataAtTimestamp = 0;
 	let planFileNotified = false;
 
-	// Edge-detection for notification sounds: play once per backend activity transition.
-	// Low-confidence questions are debounced to avoid phantom notifications when the
-	// user is already typing (question activity set then cleared within milliseconds).
 	let prevAwaitingInput: AwaitingInputType = null;
-	let questionDebounceTimer = 0;
 	createEffect(() => {
-		const term = terminalsStore.get(props.id);
-		const activity = term?.sessionActivity;
-		const current = activity === "question" || activity === "error" ? activity : null;
-		const confident = term?.awaitingInputConfident ?? false;
-		const sound = getAwaitingInputSound(prevAwaitingInput, current);
+		const current = terminalsStore.get(props.id)?.sessionActivity === "error" ? "error" : null;
+		if (getAwaitingInputSound(prevAwaitingInput, current) === "error") notificationsStore.playError(props.id);
 		prevAwaitingInput = current;
-
-		// Clear any pending debounced question notification on state change
-		if (questionDebounceTimer) {
-			clearTimeout(questionDebounceTimer);
-			questionDebounceTimer = 0;
-		}
-
-		if (sound === "error") {
-			appLogger.info("terminal", `[Notify] ${props.id} error — awaitingInput transition`);
-			notificationsStore.playError(props.id);
-		} else if (sound === "question") {
-			if (confident) {
-				appLogger.info("terminal", `[Notify] ${props.id} question — awaitingInput transition`);
-				notificationsStore.playQuestion(props.id);
-			} else {
-				// Debounce low-confidence questions: if cleared within 500ms, skip notification
-				questionDebounceTimer = setTimeout(() => {
-					questionDebounceTimer = 0;
-					if (terminalsStore.get(props.id)?.sessionActivity === "question") {
-						appLogger.info("terminal", `[Notify] ${props.id} question — awaitingInput transition (debounced)`);
-						notificationsStore.playQuestion(props.id);
-					}
-				}, 500) as unknown as number;
-			}
-		}
 	});
-
-	trackQuestionReminder(props.id);
 
 	// Original tab name before any OSC title overwrote it
 	let originalName: string | null = null;
@@ -753,9 +736,9 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				},
 			},
 		);
-		// The terminal was closed while the subscription was being set up: nothing
-		// else owns this handle (cleanup already ran), so release it here.
-		if (disposed) {
+		// The terminal was closed, or took another session, while the subscription was being
+		// set up: nothing else owns this handle (cleanup already ran), so release it here.
+		if (disposed || sessionId !== targetSessionId) {
 			safeUnlisten(unsubscribeNew);
 			return;
 		}
@@ -914,6 +897,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 				const termData = terminalsStore.get(props.id);
 				// The env flags describe the agent binary on the machine that will run
 				// it. Local resolves without a round trip — it is loaded at boot.
+				creatingSession = true;
 				const machineConfigs = await ensureAgentConfigsForRepo(props.cwd);
 				sessionId = await pty.createSession({
 					rows: grid.rows,
@@ -962,6 +946,8 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			appLogger.error("terminal", `Failed to create PTY: ${err}`);
 			if (!disposed)
 				setSpawnError(err instanceof HttpRpcError ? err.detail : err instanceof Error ? err.message : String(err));
+		} finally {
+			creatingSession = false;
 		}
 	};
 
@@ -1039,33 +1025,55 @@ export const Terminal: Component<TerminalProps> = (props) => {
 		}),
 	);
 
+	const releaseSession = () => {
+		if (sessionId) pluginRegistry.removeSession(sessionId);
+		detachSessionListeners();
+		sessionId = null;
+		setCurrentSessionId(null);
+		sessionInitialized = false;
+	};
+	/** Attach the session the store holds for this tab, opened by someone else. */
+	const attachStoredSession = () => {
+		sessionId = terminalsStore.get(props.id)?.sessionId ?? null;
+		setCurrentSessionId(sessionId);
+		if (sessionId)
+			sessionListenersReady = attachSessionListeners(sessionId).then(
+				() => true,
+				(err) => {
+					appLogger.error("terminal", "Failed to attach resumed session listeners", err);
+					return false;
+				},
+			);
+		if (isVisible())
+			initSession().catch((e) => appLogger.error("terminal", "initSession failed after resume", { error: String(e) }));
+	};
+
 	// Suspend detaches the PTY; resume attaches the replacement already opened by Rust.
 	createEffect(
 		on(
 			() => terminalsStore.get(props.id)?.suspended ?? false,
 			(suspended) => {
-				if (suspended) {
-					if (sessionId) pluginRegistry.removeSession(sessionId);
-					detachSessionListeners();
-					sessionId = null;
-					setCurrentSessionId(null);
-					sessionInitialized = false;
-				} else {
-					sessionId = terminalsStore.get(props.id)?.sessionId ?? null;
-					setCurrentSessionId(sessionId);
-					if (sessionId)
-						sessionListenersReady = attachSessionListeners(sessionId).then(
-							() => true,
-							(err) => {
-								appLogger.error("terminal", "Failed to attach resumed session listeners", err);
-								return false;
-							},
-						);
-					if (isVisible())
-						initSession().catch((e) =>
-							appLogger.error("terminal", "initSession failed after resume", { error: String(e) }),
-						);
-				}
+				if (suspended) releaseSession();
+				else attachStoredSession();
+			},
+			{ defer: true },
+		),
+	);
+
+	// The app restarted behind an open page and the same agent runs in a new PTY: the store
+	// binds this tab to it. Staying on the old session would show its grid, send input to it,
+	// and let its late exit end the new one.
+	createEffect(
+		on(
+			() => terminalsStore.get(props.id)?.sessionId ?? null,
+			(stored) => {
+				if (!stored || stored === sessionId || creatingSession) return;
+				if (terminalsStore.get(props.id)?.suspended) return;
+				// A view that never had a session adopts the live one when it becomes visible.
+				if (!sessionId && !sessionInitialized) return;
+				releaseSession();
+				setReconnecting(null);
+				attachStoredSession();
 			},
 			{ defer: true },
 		),
@@ -1095,7 +1103,6 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	onCleanup(() => {
 		disposed = true;
 		clearTimeout(agentDetectTimer);
-		clearTimeout(questionDebounceTimer);
 		detachSessionListeners();
 
 		if (sessionId) pluginRegistry.removeSession(sessionId);
@@ -1171,6 +1178,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 			}
 		},
 		sendComposeText,
+		composeDraft: () => ({ text: pendingComposeText(), open: composeOpen() }),
 		openComposeWithText: (text: string) => {
 			setPendingComposeText(text);
 			if (!chatActive()) setComposeOpen(true);
@@ -1297,9 +1305,8 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	};
 
 	const handleResume = () => {
-		const cmd = terminalsStore.get(props.id)?.pendingResumeCommand;
+		const cmd = sessionId && acceptResumeOffer(props.id);
 		if (cmd && sessionId) {
-			terminalsStore.update(props.id, { pendingResumeCommand: null });
 			pty
 				.sendCommand(sessionId, cmd, null)
 				.catch((e) => appLogger.error("terminal", "Failed to write resume command", { error: String(e) }));
@@ -1319,7 +1326,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 	const handleDismissResume = (e: MouseEvent) => {
 		e.preventDefault();
 		e.stopPropagation();
-		terminalsStore.update(props.id, { pendingResumeCommand: null });
+		dismissResumeOffer(props.id);
 		canvasTerminalRef()?.focus();
 	};
 
@@ -1463,7 +1470,9 @@ export const Terminal: Component<TerminalProps> = (props) => {
 					onClick={handleResume}
 					onKeyDown={onClickKeyDown(handleResume)}
 				>
-					<span>Agent session was active — click to resume</span>
+					<span>
+						Agent session was active — {resumeOfferStartsNew(props.id) ? "click to start a new one" : "click to resume"}
+					</span>
 					<Show when={resumeContext()}>
 						{(ctx) => (
 							<span class={s.resumeContext} title={ctx()}>
@@ -1562,7 +1571,7 @@ export const Terminal: Component<TerminalProps> = (props) => {
 							onSearchClose={() => closeSearchBar()}
 							searchVisible={searchVisible()}
 							onResume={handleResume}
-							onResumeDismiss={() => terminalsStore.update(props.id, { pendingResumeCommand: null })}
+							onResumeDismiss={() => dismissResumeOffer(props.id)}
 							hasPendingResume={!!terminalsStore.get(props.id)?.pendingResumeCommand}
 							onFocus={() => props.onFocus?.(props.id)}
 							onCwdChange={props.onCwdChange}

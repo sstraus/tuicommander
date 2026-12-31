@@ -383,7 +383,10 @@ async fn an_agent_without_mcp_acp_keeps_the_stdio_bridge() {
     let fixture = Fixture::with("session-new-stdio-mcp");
     let bridge = installed_bridge();
     let expected = serde_json::to_string(&tuicommander_lib::acp::tuicommander_stdio_mcp_server(
-        &bridge, PEER,
+        &bridge,
+        PEER,
+        "tuicommander",
+        false,
     ))
     .unwrap();
     let scenario = fixture.root().join("scenario.jsonl");

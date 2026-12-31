@@ -151,11 +151,68 @@ They pin both values rather than inheriting a per-agent instance override. This
 keeps the existing login available across worktrees and rebuilds without copying
 credentials or changing generic verification defaults. Only one coordinated owner
 may run this instance at a time. Its debug vault is stored in
-`~/.tuicommander-dev/instances/agent-test-ghlive/credentials.json`; configuration
+`~/.tuicommander-dev/instances/agent-test-ghlive/credentials.enc` (encrypted as below); configuration
 and account metadata stay in the platform config directory. Stop removes runtime
 PID/FIFO files only. A different instance name selects a different vault, not a
 fresh build of the same login. See the development guide's
 [persistent login procedure](../guides/development-setup.md#persistent-github-live-check-login).
+
+### Development credential file
+
+`tuic-core::credentials::dev_file` owns the development file format. Debug builds
+install this adapter only; release builds keep their existing OS keyring adapter.
+The default path is `~/.tuicommander-dev/credentials.enc`; named instances use
+`~/.tuicommander-dev/instances/<id>/credentials.enc`. The headless
+`--credential-file` input is a separate, read-only string map and does not change.
+`scripts/dev-exe-copy.py` copies executables, not credentials.
+
+The binary v1 layout is:
+
+| Offset | Bytes | Content |
+|---|---:|---|
+| 0 | 8 | `TUICDEV` followed by byte `01` |
+| 8 | 32 | Random HKDF salt |
+| 40 | 12 | Random AES-GCM nonce |
+| 52 | variable | Encrypted UTF-8 JSON string map |
+| end - 16 | 16 | AES-256-GCM authentication tag |
+
+HKDF-SHA-256 derives the 256-bit key from the normalized machine identifier,
+with info `it.straus.tuicommander/dev-credentials/v1`. The complete 52-byte header
+is authenticated as associated data. `ring` provides both primitives and OS
+randomness; every write generates a fresh salt and nonce. Format overhead is
+68 bytes. Neither the identifier nor the derived key is stored in this file.
+
+The machine identifier is `IOPlatformUUID` from `/usr/sbin/ioreg` on macOS,
+`/etc/machine-id` on Linux, and the 64-bit registry view's
+`HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` on Windows. The adapter rejects
+missing, zero or malformed identifiers. macOS hardware/VM identity changes,
+Linux machine-ID regeneration and Windows reinstall/registry reset can change
+these inputs. They are identifiers, not secrets: intentional same-user decryption
+is outside this protection.
+
+An empty `credentials.lock` serializes file access and conversion across processes.
+If `credentials.enc` exists, only it is read. Otherwise an existing plaintext
+`credentials.json` string map is converted on first credential access. The different
+filename prevents older development builds from overwriting converted keys.
+Only encrypted bytes are written to a same-directory `.credentials-*` staging file;
+TUIC syncs it. Conversion verifies the staged bytes by decrypting them before atomic
+persist, then removes `credentials.json`. Routine encrypted writes need no extra
+read-back. New staging files are mode 0600 on Unix; rename retains that mode.
+Windows uses the user's directory ACLs (POSIX mode bits do not apply).
+
+A crash before encrypted persist retains the plaintext source. If a crash leaves
+both files, the encrypted file is the only source. TUIC never reads, merges or
+deletes a JSON file found alongside an existing encrypted store: it could belong
+to an older build. One content-free warning is logged per process, not per access.
+The operator can stop that older build and remove an unwanted legacy JSON file. A crash can
+leave encrypted staging, never a new plaintext copy. Normal failure cleans its
+staging file.
+
+Decryption and parse failures return a content-free error and retain the file.
+Recovery is explicit: stop the affected development instance, delete its
+`credentials.enc` and any legacy `credentials.json`, restart, and re-enter its keys. No fallback to plaintext and
+no automatic reset is permitted. See [Vault](../user-guide/secrets.md#vault).
+
 
 Which target defaults to what is deliberate and guarded. `make test` is the
 throwaway verification launch and defaults to `instances/tuic-test/`; `make dev`
@@ -175,6 +232,20 @@ selection through `tuic-ipc`. Both accept `--instance <id>`, which takes
 precedence over `TUIC_APP_INSTANCE`. The CLI's background runner inherits that
 selection, so wake markers stay in the same instance directory. On Unix,
 `TUIC_SOCKET` takes precedence over automatic endpoint resolution.
+
+Development builds use their own credential store. If `config.json` records a secret
+but that store has no value, the recorded presence marker stays set. At desktop
+startup, a recorded push key missing from the development store is not regenerated;
+push is unavailable for that run and startup logs one warning. A missing recorded
+session token gets an in-memory value without saving the file at startup. A later
+save through the app-config commit path stores that token in the development store
+and preserves the recorded push key and public key. In development builds, the
+typed `app` settings store also keeps recorded presence markers on save and allows
+unrelated settings to be read and saved. Reading a recorded secret whose value is
+absent still reports `secret_unreadable`. If the development session token exists
+only in memory, a typed app-settings save clears the cached token, so the next
+development start generates a new token and phones paired with that development
+copy must pair again; release builds are not affected.
 
 The credential namespace follows the same immutable selection. The default
 vault remains keyring service `tuicommander`, user `vault`; a named instance
@@ -1123,9 +1194,9 @@ On Unix, the shared PATH shim consumes `TUIC_CLAUDE_SETTINGS` and adds Claude ho
 
 Each agent entry may contain `native_status_signals: boolean`. For Claude and Codex, an absent value means `true`; `false` disables launch argument injection. `hook_instrumentation` controls only explicit global installation and remains off when absent.
 
-Each agent entry may also contain `prevent_alt_screen: boolean`. An absent value means `true`. When true, TUIC uses a verified control where one exists: Claude's environment variable, Codex and Grok's `--no-alt-screen`, or OpenCode's `--mini`. A false value suppresses TUIC's screen control for that agent on new structured and shell launches. An agent without a verified control remains unaffected.
+Each agent entry may also contain `prevent_alt_screen: boolean`. An absent value means `true`. When true, TUIC uses a verified control where one exists: Claude's environment variable, Codex and Grok's `--no-alt-screen`, or OpenCode's `--mini` flag or `mini` subcommand. A false value suppresses TUIC's screen control for that agent on new structured and shell launches. An agent without a verified control remains unaffected.
 
-Claude, Codex and ego entries may contain `skip_trust_dialog: boolean`. An absent value means `true`. The setting applies only to MCP `agent spawn`: Codex receives a launch-only project trust override for the canonical working directory, including through custom launchers that forward arguments, while Claude's first exact startup picker is answered through the managed PTY. An ego child receives `--trust-workspace`, which ego remembers for that workspace. A false value leaves the CLI's normal trust question in place. TUICommander does not modify either CLI's saved trust file.
+Claude, Codex and ego entries may contain `skip_trust_dialog: boolean`. An absent value means `true`. The setting applies to MCP `agent spawn` and, for ego, to the resume of a spawned child in the folder where its conversation ran: Codex receives a launch-only project trust override for the canonical working directory, including through custom launchers that forward arguments, while Claude's first exact startup picker is answered through the managed PTY. An ego child receives `--trust-workspace`, which ego remembers for that workspace. A false value leaves the CLI's normal trust question in place. TUICommander does not modify either CLI's saved trust file.
 
 **Type:** `AgentsConfig`
 
@@ -1181,7 +1252,7 @@ an overrideable default.
 
 `idle_close_minutes` is per agent type. Only orchestrator-spawned children use it;
 user-created terminals are never candidates. The idle window restarts on input,
-output, mail, or agent-state changes. Unread mail, background work, a running
+output, mail, or agent-state changes. Unread mail, an unsent draft, background work, a running
 `tuic bg` job, a failed, uncertain or retrying background wake, and a per-session keep-open
 mark prevent closure.
 The latest background-wake status for each session is stored atomically at
@@ -1484,7 +1555,7 @@ Runtime reconciliation refreshes integrated dependency projections without inter
 
 ### Telegram setup files
 
-Telegram Settings uses `~/.config/tuic-telegram/`: `bot.token`, `allowed_chat_ids` (positive private-chat IDs, one per line), and `config.json` (`enabled`, `bot_alias`). TUIC creates the directory as 0700 and files as 0600 on Unix, refuses secret-file symlinks, and atomically replaces files. A separate `setup.lock` serializes cross-process setup and pairing writes. No token is serialized by the read API.
+Telegram Settings of the default instance uses `~/.config/tuic-telegram/`, shared by desktop and daemon. A named instance uses `telegram/` in its own config directory and never reads or writes the default setup. The directory holds `bot.token`, `allowed_chat_ids` (positive private-chat IDs, one per line), and `config.json` (`enabled`, `bot_alias`). TUIC creates the directory as 0700 and files as 0600 on Unix, refuses secret-file symlinks, and atomically replaces files. A separate `setup.lock` serializes cross-process setup and pairing writes. No token is serialized by the read API.
 
 The runtime keeps an opt-in snapshot and refreshes it on configuration or allowlist file events. Both configuration watchers also accept pathless lost-event rescan notifications before filtering access events or file names. Idle checks do not reopen those files. Setup and token changes use a nonrecursive file watcher instead of a one-second metadata poll. Actual send and delivery authorization still reads the current allowlist; a cached runtime opt-in is not an authorization grant. If a setup watcher cannot start, the adapter logs an error and waits for an explicit Settings change instead of polling.
 
@@ -1914,7 +1985,7 @@ B0 measured WebContent exiting and about 1,090 MB released from a synthetic 1 Gi
 
 ### Rust-owned suspended tabs
 
-`suspended-sessions.json` stores an object keyed by stable `tuic_session`, with agent type, cwd/worktree, agent session id, launch command, alias, pane slot, reason, name and shell. It uses the config directory (including instance isolation), strict loading, cross-process locking and atomic updates. A failed/corrupt write leaves the live PTY intact. Frontends restore these records independently of their tab snapshot; resume removes a record after PTY creation.
+`suspended-sessions.json` stores an object keyed by stable `tuic_session`, with agent type, cwd/worktree, agent session id, launch command, alias, pane slot, reason, name and shell. It uses the config directory (including instance isolation), strict loading, cross-process locking and atomic updates. A failed/corrupt write leaves the live PTY intact. Frontends restore these records independently of their tab snapshot; a record is removed when the resumed session is ready, or when that session or the suspended tab is closed.
 
 ## Plugin settings UI
 
@@ -2125,10 +2196,9 @@ The agent silence rule (every agent session; parent mail and nudge for managed P
 ### Backend continuity and approval identity
 
 A project without Wiz markers reports **Plans and stories are stored in
-TUICommander. Create a plan to begin.** This text names no internal tool. For a marked
-project, automatic detection selects Wiz even when native plans are unfinished.
+TUICommander. Create a plan to begin.** This text names no internal tool. Automatic detection follows the [native continuity rule](story-backend-protocol.md#automatic-selection-and-explicit-bindings).
 Expand backend details to choose **Use TUIC native** for retained native records
-or **Use automatic selection** to return to the connector.
+or **Use automatic selection** to return to detection.
 Registry scopes resolve local > project > user for the canonical owning project;
 remove duplicate winning-scope installations in the plugin manager if requested.
 Approval binds the displayed installation and entry/version identity. Dependencies

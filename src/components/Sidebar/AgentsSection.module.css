@@ -15,31 +15,55 @@
   --agent-delivered: var(--unseen);
 }
 
-button[data-control-layout="row"].header {
+.header {
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
   padding: 8px 10px 4px;
+  color: var(--fg-muted);
+}
+
+button[data-control-layout="row"].headerToggle {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
   border: none;
   background: none;
-  color: var(--fg-muted);
+  color: inherit;
   font: inherit;
   cursor: pointer;
   text-align: left;
 }
 
+.warning {
+  display: inline-flex;
+  flex: none;
+}
+
+.warning svg {
+  width: 12px;
+  height: 12px;
+}
+
 .headerChevron,
+.blockChevron {
+  display: inline-flex;
+  flex: none;
+}
+
+.headerChevron svg,
+.blockChevron svg,
 .chevron svg {
-  width: 10px;
-  height: 10px;
   flex: none;
   transition: transform 0.12s ease;
 }
 
 /* Only the arrow turns: on the coordinator button the class sits on the button and
    rotating both the button and its arrow pointed the arrow left (90° + 90°). */
-svg.chevronOpen,
 .chevronOpen > svg {
   transform: rotate(90deg);
 }
@@ -50,6 +74,8 @@ svg.chevronOpen,
   text-transform: uppercase;
   letter-spacing: 0.12em;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .rule {
@@ -95,16 +121,8 @@ svg.chevronOpen,
   color: var(--fg-muted);
 }
 
-.pin {
-  width: 11px;
-  height: 11px;
-  flex: none;
-  opacity: 0.7;
-}
-
 /* Block headings fold their block; the scroller keeps them pinned while rows scroll under. */
-button[data-control-layout="row"].blockLabel,
-summary.blockHeading {
+button[data-control-layout="row"].blockLabel {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -127,20 +145,12 @@ summary.blockHeading {
   cursor: pointer;
 }
 
-button[data-control-layout="row"].blockLabel:hover,
-summary.blockHeading:hover {
+button[data-control-layout="row"].blockLabel:hover {
   color: var(--fg-primary);
 }
 
 .blockRows {
   padding-inline-start: 12px;
-}
-
-.blockChevron {
-  width: 10px;
-  height: 10px;
-  flex: none;
-  transition: transform 0.12s ease;
 }
 
 .blockSummary {
@@ -194,15 +204,20 @@ summary.blockHeading:hover {
   color: var(--agent-waiting);
 }
 
-.plain {
-  font-style: normal;
+/* One-line idle row: place and age are secondary to the name. */
+.line1 > .where,
+.line1 > .age {
+  font-size: var(--font-2xs);
   color: var(--fg-secondary);
 }
 
-.notice {
-  margin: 2px 10px 2px 26px;
-  font-size: var(--font-2xs);
+.line1 > .age {
   color: var(--fg-muted);
+}
+
+.plain {
+  font-style: normal;
+  color: var(--fg-secondary);
 }
 
 .scroll {
@@ -266,6 +281,16 @@ summary.blockHeading:hover {
   display: flex;
   flex-direction: column;
 }
+
+/* The mark sits on the second line; the Dismiss button takes the place of the state label. */
+.agent[data-dismiss-row] {
+  position: relative;
+  --dismiss-top: calc(20px - 9px * var(--dismiss-shown, 0));
+  --dismiss-right: 10px;
+}
+.agent[data-dismiss-row] .pill { opacity: calc(1 - var(--dismiss-shown, 0)); }
+.agent[data-dismiss-row] .line2 { padding-right: calc(18px + 48px * var(--dismiss-shown, 0)); }
+.agent[data-dismiss-row]:hover > button[data-control-layout="row"].row { background: var(--bg-tertiary); }
 
 .faded {
   opacity: 0.55;
@@ -535,7 +560,14 @@ button[data-control-layout="row"].prNested {
   gap: 6px;
   padding: 0 10px 4px 34px;
   min-width: 0;
+  font-size: var(--font-sm);
   overflow-wrap: anywhere;
+}
+
+/* The block rows are already indented; the text starts at the names of the other blocks. */
+.answered {
+  composes: questionAnswer;
+  padding: 4px 10px 4px 22px;
 }
 
 button[data-control-layout="row"].botMain,
@@ -604,56 +636,57 @@ button[data-control-layout="row"].botMain.selected {
   background: color-mix(in srgb, var(--fg-primary) 12%, transparent);
 }
 
-summary.blockHeading {
-  display: list-item;
-}
-
-/* The Inbox entry stays reachable even when the agents section is folded or empty. */
-button.inboxEntry[data-control-layout="row"] {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  width: 100%;
-  min-height: 32px;
-  padding: 6px 10px;
-  border: none;
+/* The header counter stays reachable when the section is folded or empty. */
+.header .inboxEntry {
+  color: var(--fg-muted);
   background: transparent;
-  color: var(--agent-waiting);
-  font: inherit;
-  font-size: var(--font-xs);
-  text-align: left;
-  cursor: pointer;
 }
-button.inboxEntry[data-control-layout="row"]:hover,
-button.inboxEntryOpen[data-control-layout="row"] {
+.header .inboxAttention {
+  color: var(--attention);
+  background: color-mix(in srgb, var(--attention) 18%, transparent);
+}
+.header .inboxEntry:hover,
+.header .inboxEntryOpen {
   background: var(--bg-highlight);
 }
-button.inboxEntry[data-control-layout="row"]:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
+
+/* Agents tab of the right panel: the same rows with more lines. */
+.tree {
+  --agent-waiting: var(--attention);
+  --agent-blocked: var(--error);
+  --agent-working: var(--activity);
+  --agent-idle: var(--success);
+  --agent-delivered: var(--unseen);
+  padding-block: 4px;
 }
-.inboxLabel {
-  flex: 1;
-  min-width: 0;
-  font-weight: 600;
-}
-.inboxUnread {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--unseen);
-  font-size: var(--font-2xs);
-}
-.inboxUnreadDot {
-  width: 6px;
-  height: 6px;
+
+.agentType { color: var(--fg-muted); }
+.dot.shellDot { background: var(--fg-muted); }
+.line3.lastError { color: var(--error); }
+
+.taskGlyph {
+  width: 10px;
+  height: 10px;
   flex: none;
-  border-radius: 50%;
-  background: var(--unseen);
+  opacity: 0.6;
 }
-.inboxCount {
-  min-width: 18px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
+
+/* The globe sits on the second line, beside the row button: a button cannot hold a button.
+   Its icon ends where the state labels end. */
+.treeAgent > .agentHead { position: relative; }
+.treeAgent > .agentHead:has(> .globe) .line2 { padding-right: 18px; }
+
+.globe {
+  composes: toolbar from "../ui/FormControls.module.css";
+  position: absolute;
+  top: 27px;
+  right: 4px;
+  display: flex;
+  transform: translateY(-50%);
 }
+
+.globe .promote { color: var(--fg-muted); opacity: 0.45; }
+.globe .promote:hover,
+.globe .promote:focus-visible,
+.globe .promoted { opacity: 1; }
+.globe .promoted { color: var(--accent); }

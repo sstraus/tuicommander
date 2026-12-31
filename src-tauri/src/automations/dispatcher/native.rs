@@ -15,6 +15,13 @@ fn destination(path: &str) -> Result<String, String> {
 }
 
 impl DispatchEffects for NativeEffects {
+    fn validate_run_config(&self, definition: &AutomationDefinition) -> Result<(), String> {
+        if definition.target.is_agent() {
+            crate::config::load_agents_config().require_named_run_config(&definition.run_config)?;
+        }
+        Ok(())
+    }
+
     async fn workspace(
         &self,
         definition: &AutomationDefinition,

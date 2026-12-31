@@ -17,12 +17,13 @@ export interface WhatsNewDialogProps {
 }
 
 export const WhatsNewDialog: Component<WhatsNewDialogProps> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	createEffect(() => {
 		if (!props.visible) return;
 
 		// Escape-to-close is handled centrally (stores/modalStack): registering routes
 		// Escape to props.onClose AND stops it reaching the terminal underneath.
-		registerModal(props.onClose);
+		registerModal(props.onClose, () => modalRoot);
 
 		const handleKeydown = (e: KeyboardEvent) => {
 			if (e.key === "Enter") {
@@ -38,7 +39,7 @@ export const WhatsNewDialog: Component<WhatsNewDialogProps> = (props) => {
 	return (
 		<Show when={props.visible}>
 			<div class={d.overlay} onClick={props.onClose}>
-				<div class={d.popover} style={{ width: "420px" }} onClick={(e) => e.stopPropagation()}>
+				<div ref={modalRoot} class={d.popover} style={{ width: "420px" }} onClick={(e) => e.stopPropagation()}>
 					<div class={d.header}>
 						<h4>What's New in v{props.version}</h4>
 					</div>

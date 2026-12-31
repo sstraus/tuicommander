@@ -6,6 +6,7 @@ async fn captured_ego_trust_reaches_mobile_session_state() {
         awaiting |= session.awaiting_input
             && session.question_confident
             && session.choice_prompt.is_none()
+            && !session.question_takes_text
             && session.question_text.as_deref().is_some_and(|text| {
                 text.starts_with("Trust project files in ") && text.ends_with("? [y/N]")
             });
@@ -271,6 +272,10 @@ async fn captured_ego_enforced_approval_reaches_answer_controls() {
                     assert_eq!(
                         session.question_text.as_deref(),
                         Some("What should it do instead? (Enter alone just says no)")
+                    );
+                    assert!(
+                        session.question_takes_text,
+                        "a yes or no does not answer it"
                     );
                     settled = true;
                 }
@@ -824,5 +829,107 @@ async fn captured_ego_0_4_18_single_choice_reaches_mobile_state() {
     assert!(
         saw_selector,
         "recorded 0.4.18 selector must reach shared client state"
+    );
+}
+
+/// Catches: a Risk text on two rows hiding an ego permission, or `[k]` read as a part of
+/// the label of another key.
+#[tokio::test]
+async fn captured_ego_permission_with_a_wrapped_risk_shows_every_key() {
+    let mut last = None;
+    replay_native_question(
+        "ego-0.5.9-permission-50-columns-3893.tcap",
+        "ego",
+        |_, session| last = Some(session.clone()),
+    );
+    let last = last.unwrap();
+    assert!(last.awaiting_input && last.question_confident, "{last:?}");
+    let prompt = last.choice_prompt.expect("ego permission keys");
+    assert_eq!(prompt.title, "Allow run sh -c 'touch nar-50.txt'?");
+    assert_eq!(
+        prompt
+            .options
+            .iter()
+            .map(|option| (option.key.as_str(), option.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("y", "yes"),
+            (
+                "a",
+                r"yes, do not ask again for exec(sh -c touch\ nar-50.txt)"
+            ),
+            ("n", "no, say what to do instead"),
+            ("k", "keep blocked"),
+            ("e", "edit"),
+            ("d", "details"),
+        ]
+    );
+}
+
+/// Catches: the permission of a child agent, whose title starts with `Child <name>: `, not
+/// read at all, or read without the name of the child when the title wraps.
+#[tokio::test]
+async fn captured_ego_child_permission_names_the_child() {
+    for (fixture, title, always) in [
+        (
+            "ego-0.5.9-child-permission-80-columns-3893.tcap",
+            "Child tests-writer: Allow run touch out.txt?",
+            "yes, do not ask again for exec(touch out.txt)",
+        ),
+        // ego itself leaves the command out of this title; the `[a]` rule shows it.
+        (
+            "ego-0.5.9-child-permission-40-columns-3893.tcap",
+            "Child writer of the parser tests: Allow run ?",
+            r"yes, do not ask again for exec(sh -c touch\ out.txt)",
+        ),
+    ] {
+        let mut last = None;
+        replay_native_question(fixture, "ego", |_, session| last = Some(session.clone()));
+        let last = last.unwrap();
+        assert!(
+            last.awaiting_input && last.question_confident,
+            "{fixture}: {last:?}"
+        );
+        let prompt = last.choice_prompt.expect(fixture);
+        assert_eq!(prompt.title, title, "{fixture}");
+        assert_eq!(
+            prompt
+                .options
+                .iter()
+                .map(|option| (option.key.as_str(), option.label.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("y", "yes"),
+                ("a", always),
+                ("n", "no, say what to do instead"),
+                ("k", "keep blocked"),
+                ("e", "edit"),
+                ("d", "details"),
+            ],
+            "{fixture}"
+        );
+    }
+}
+
+/// Catches: a startup notice directly above an ego question becoming a part of its text.
+#[tokio::test]
+async fn captured_ego_question_below_a_notice_has_only_its_own_text() {
+    let mut last = None;
+    replay_native_question(
+        "ego-0.5.9-question-below-notice-3893.tcap",
+        "ego",
+        |_, session| last = Some(session.clone()),
+    );
+    let last = last.unwrap();
+    assert!(last.awaiting_input, "{last:?}");
+    let prompt = last.choice_prompt.expect("ego question choices");
+    assert_eq!(prompt.title, "Which size?");
+    assert_eq!(
+        prompt
+            .options
+            .iter()
+            .map(|option| (option.key.as_str(), option.label.as_str()))
+            .collect::<Vec<_>>(),
+        [("1", "Small"), ("2", "Large")]
     );
 }

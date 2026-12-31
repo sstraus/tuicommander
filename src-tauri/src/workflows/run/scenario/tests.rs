@@ -26,12 +26,11 @@ enum Group {
 /// behaviour at: the first commit (admission and claim), the middle of the graph, and
 /// the last non-terminal commit (settle); plus every known stall. A fault between two
 /// ordinary mid-graph commits repeats one of these three shapes.
-fn crash_points(commits: usize, stalls: &[usize], full: bool) -> Vec<usize> {
+fn crash_points(commits: usize, full: bool) -> Vec<usize> {
     if full {
         return (1..commits).collect();
     }
     let mut points = vec![1, commits / 2, commits.saturating_sub(1)];
-    points.extend(stalls.iter().copied());
     points.retain(|k| (1..commits).contains(k));
     points.sort_unstable();
     points.dedup();
@@ -41,15 +40,13 @@ fn crash_points(commits: usize, stalls: &[usize], full: bool) -> Vec<usize> {
 /// Returns the number of permutations executed.
 async fn sweep(scenario: Scenario, groups: &[Group], full: bool) -> usize {
     let golden = execute(&scenario, Fault::None, None).await;
-    (scenario.expect)(&golden.run);
     let commits = golden.events.len();
     let entries = dispatches(&golden);
     let mut runs = 1;
     let mut unbound = 0;
     let mut second_wake = 0;
     // Crash points: the last commit is terminal, so a fault there is a no-op.
-    for k in crash_points(commits, scenario.known_stalls, full) {
-        let stalls = scenario.known_stalls.contains(&k);
+    for k in crash_points(commits, full) {
         for group in groups {
             let fault = match group {
                 Group::Restart => Fault::Restart(k),
@@ -58,9 +55,6 @@ async fn sweep(scenario: Scenario, groups: &[Group], full: bool) -> usize {
                 Group::LateCallback => Fault::LateCallback(k),
                 Group::LostReply => continue,
             };
-            if stalls && matches!(fault, Fault::Restart(_) | Fault::Duplicate(_)) {
-                continue;
-            }
             let outcome = execute(&scenario, fault, Some(&golden)).await;
             assert!(
                 outcome.reached,
@@ -140,7 +134,7 @@ async fn restart_releases_run_database_after_effects_settle() {
     let mut rig = (scenario.build)();
     let id = (rig.start)(&rig);
     let run = rig.settle(&id, std::time::Duration::from_secs(2)).await;
-    (scenario.expect)(&run);
+    (scenario.expect)(&rig, &run);
 
     // Drain a recovery pass over the terminal ledger before giving up its owner
     // reference, even if the restart drops the rig's reference first.
@@ -378,6 +372,53 @@ async fn restart_after_a_lost_script_reply_asks_the_operator_before_any_rerun() 
     }
 }
 
+// Catches: the question about a lost script reply could not be saved once, and the
+// run then waits until its deadline without a question.
+#[tokio::test]
+async fn a_lost_script_reply_asks_after_a_transient_write_failure() {
+    let open = |run: &super::run::neutral_execution::NeutralExecution| {
+        run.effects
+            .values()
+            .any(|e| e.question.is_some() && e.answer.is_none())
+    };
+    let patience = std::time::Duration::from_millis(2500);
+    let mut rig = build_script_marker(false);
+    rig.calls
+        .lose
+        .store(1, std::sync::atomic::Ordering::Release);
+    // Before the start: the owner asks as soon as the lost reply is reconciled.
+    rig.owner
+        .store
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_question BEFORE INSERT ON neutral_workflow_events
+             WHEN NEW.command_id LIKE 'daemon:script-rerun-question:%'
+             BEGIN SELECT RAISE(FAIL, 'injected write failure'); END;",
+        )
+        .unwrap();
+    let id = (rig.start)(&rig);
+    rig.settle_unanswered(&id, patience).await;
+    rig.restart().await;
+    assert_eq!((rig.start)(&rig), id);
+    rig.wake(&id);
+    let run = rig.settle_unanswered(&id, patience).await;
+    assert!(!open(&run), "the injected failure had no effect: {run:?}");
+    rig.owner
+        .store
+        .connect()
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse_question;")
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !open(&rig.owner.store.neutral_execution(&id).unwrap()) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the actor must ask again without a wake");
+}
+
 // Catches: the model slots of a fork end uncertain and the run waits silently until its
 // deadline with nothing surfaced (run ffacdc58 on sstraus/tuicommander#166), or a slot
 // runs again without an operator decision. Each slot asks run again / abandon, naming
@@ -442,7 +483,7 @@ async fn uncertain_model_slots_of_a_fork_each_ask_the_operator() {
     let inspected = rig
         .owner
         .store
-        .neutral_inspection_view(&id, 0, 500)
+        .neutral_inspection_view(&id, 0, 500, None, None)
         .unwrap();
     assert_eq!(
         inspected["progress"]["approvals"].as_array().map(Vec::len),
@@ -481,6 +522,34 @@ async fn uncertain_model_slots_of_a_fork_each_ask_the_operator() {
     );
 }
 
+/// Wait for the prerequisite itself, not an idle interval before the runtime
+/// has dispatched an effect. The bound does not delay a ready snapshot.
+#[cfg(unix)]
+async fn wait_for_script_state(
+    rig: &Rig,
+    id: &str,
+    ready: impl Fn(&super::run::neutral_execution::NeutralExecution) -> bool,
+) -> super::run::neutral_execution::NeutralExecution {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let changed = rig.owner.neutral_effect_updates.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let run = rig.owner.store.neutral_execution(id).unwrap();
+        if ready(&run) {
+            return run;
+        }
+        if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            let run = rig.owner.store.neutral_execution(id).unwrap();
+            assert!(
+                ready(&run),
+                "script did not reach its required state: {run:?}"
+            );
+            return run;
+        }
+    }
+}
+
 // Catches: an operator "run again" starts the script while the process group of the
 // original attempt still runs (it survived a TUIC kill), so two copies run at once; or
 // the refusal leaves the run Running with no question and no failure until its deadline.
@@ -490,22 +559,37 @@ async fn uncertain_model_slots_of_a_fork_each_ask_the_operator() {
 async fn run_again_is_refused_while_the_original_process_group_survives() {
     use super::run::neutral_execution::NeutralStatus;
     use std::os::unix::process::CommandExt;
-    let patience = std::time::Duration::from_millis(2500);
     let mut rig = build_script_marker(false);
     rig.calls
         .lose
         .store(1, std::sync::atomic::Ordering::Release);
     let id = (rig.start)(&rig);
-    rig.settle_unanswered(&id, patience).await;
+    let original = wait_for_script_state(&rig, &id, |run| {
+        run.effects
+            .values()
+            .any(|effect| effect.observation.is_some())
+    })
+    .await;
+    assert_eq!(
+        runs_of(&rig),
+        1,
+        "original script did not finish: {original:?}"
+    );
     rig.restart().await;
     assert_eq!((rig.start)(&rig), id);
     rig.wake(&id);
-    let run = rig.settle_unanswered(&id, patience).await;
+    let run = wait_for_script_state(&rig, &id, |run| {
+        run.effects
+            .values()
+            .any(|effect| effect.question.is_some() && effect.answer.is_none())
+    })
+    .await;
     let effect = run
         .effects
         .values()
         .find(|e| e.question.is_some() && e.answer.is_none())
         .expect("an operator question");
+    let revision = effect.question.as_ref().unwrap().revision;
     let owner = format!("{}:script:{}", effect.key.fence.run, effect.key.digest);
     let name: String = owner
         .chars()
@@ -524,7 +608,7 @@ async fn run_again_is_refused_while_the_original_process_group_survives() {
         .with_extension("processes")
         .join(name);
     let mut survivor = tuic_ipc::process::background_command("sleep")
-        .arg("30")
+        .arg("120")
         .process_group(0)
         .spawn()
         .unwrap();
@@ -532,7 +616,16 @@ async fn run_again_is_refused_while_the_original_process_group_survives() {
     std::fs::create_dir_all(record.parent().unwrap()).unwrap();
     std::fs::write(&record, survivor_id.to_string()).unwrap();
     rig.answer_open(&id, true);
-    let run = rig.settle_unanswered(&id, patience).await;
+    let run = wait_for_script_state(&rig, &id, |run| {
+        run.effects.values().any(|effect| {
+            effect.answer.is_none()
+                && effect
+                    .question
+                    .as_ref()
+                    .is_some_and(|question| question.revision != revision)
+        })
+    })
+    .await;
     survivor.kill().unwrap();
     survivor.wait().unwrap();
     let runs = std::fs::read_to_string(std::path::Path::new(&rig.project).join("script-runs.log"))
@@ -556,7 +649,7 @@ async fn run_again_is_refused_while_the_original_process_group_survives() {
     );
     assert_eq!(run.status, NeutralStatus::Running);
     rig.answer_open(&id, false);
-    let run = rig.settle_unanswered(&id, patience).await;
+    let run = wait_for_script_state(&rig, &id, |run| run.status != NeutralStatus::Running).await;
     assert!(
         matches!(&run.status, NeutralStatus::Failed { diagnostic } if diagnostic.contains("abandoned")),
         "{:?}",
@@ -637,9 +730,7 @@ async fn script_step_tuic_reaches_its_own_instance() {
     let socket = project.join("own-instance.sock");
     *rig.state.bound_socket_path.write() = socket.clone();
     let id = (rig.start)(&rig);
-    let run = rig
-        .settle(&id, std::time::Duration::from_millis(2500))
-        .await;
+    let run = wait_for_script_state(&rig, &id, |run| run.status != NeutralStatus::Running).await;
     assert!(
         matches!(run.status, NeutralStatus::Completed { .. }),
         "{run:?}"

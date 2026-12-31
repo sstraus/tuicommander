@@ -61,7 +61,15 @@ latest diagnostic. Standby performs no owner-only background work.
 An unbound recovered run keeps its deadline timer. Actor transaction errors retry
 with bounded backoff (100 milliseconds to five seconds), capped by the remaining
 run duration when readable. A corrupt ledger still requires repair; retry does
-not turn unreadable history into a terminal result. Cancellation accepts any
+not turn unreadable history into a terminal result. The same backoff covers a step
+start, a cancellation of a running step and a run-again question that could not be
+saved. A step result that could not be saved is kept and saved again with the same
+delays; a result that the run rules refuse becomes uncertain at once.
+When a step still cannot start after the delay reached five seconds, the run asks the
+operator to try again or to abandon the activity; the question names the error. A write
+behind an unsettled issue publication is not a failure: it waits without a question and
+starts when the publication settles.
+Cancellation accepts any
 sequence but keeps the original command-id receipt and payload identity checks.
 Other commands remain sequence-fenced.
 
@@ -141,11 +149,38 @@ or authenticated caller. Request fields never grant service authority.
 Actions: `catalog`, `templates`, `create_draft`, `list_drafts`, `get_draft`, `update_draft`,
 `validate`, `preview`, `publish`, `get_publication`, `clone_publication`,
 `save_operation`, `save_preset`, `get_preset`, `start`, `inspect`, `events`,
-`cancel`, `answer`, `operator_answer`, `resolve_mutation`, `start_delivery`, `delivery_runs`,
+`cancel`, `answer`, `operator_answer`, `resolve_mutation`, `start_delivery`, `delivery_limit`, `delivery_runs`, `dismiss_ended_run`,
 `pr_review_targets`, `start_pr_review`. The MCP input schema derives from the same `NeutralAction`
 used by HTTP and desktop. Internal effect observation/completion commands are
 not public variants. Neutral triggers remain a 010 handoff; legacy bindings keep
 their existing transports.
+
+MCP inspection replies default to a compact decision view; `inspect` reuses
+progress with named effects, clipped run/effect outputs and an event cursor. It does not repeat the retained
+snapshot or event page. Set `full: true` on the same action for the complete
+inspection; `after_sequence` and `limit` select its events. Effects are listed newest first, so
+the last attempt keeps its outputs when older ones exceed the shared allowance. Desktop and HTTP
+keep the complete response regardless of this MCP presentation option. See
+[the MCP contract](mcp-http.md).
+
+Interrupted mutating effects expose `progress.recovery` only when the current
+caller passes the existing native effect-answer authority check, or is the bot that
+started this delivery (see [the delivery permission](#plan-and-story-delivery-workflow)).
+`next_actions` lists only actions that this caller may run: a bot never gets `events`,
+and gets `cancel` or `resolve_mutation` only for its own run. A command receipt lists
+only `inspect`. Wake mail names the reason, the step and its short explanation, and says to inspect; recovery
+guidance is emitted only by inspection, not by the durable mail payload. A running run must be
+ended with `cancel`, then inspected again before `resolve_mutation`. This is the
+existing ended-run resolution contract, not permission to retry the mutation.
+Each hint includes the original effect key, event cursor, subject, uncertainty
+diagnostic and recorded stop state. Check the original worker/process and actual
+workspace/result first; resolution still requires backend stop proof and bounded
+evidence. Unknown outcomes are never repeated. Without a recorded stop or an adapter
+that can prove it, the hint does not offer cancellation as a path to resolution. Resolution neither resumes nor
+repeats work; any fresh delivery still needs its existing caller authority and a NEW
+`start_delivery` key. The old key returns the cancelled run. Edits left by the
+interrupted worker are excluded from the new commit unless the new attempt
+changes those files. Native `operator_answer` is offered only to the Owner.
 
 ### Durable workflow attention
 
@@ -156,6 +191,19 @@ same transaction as the event. The existing run cursor SSE wakes consumers;
 repeated command receipts do not emit another record. An uncertain effect's
 stop refresh does not repeat its attention record.
 
+A story delivery that ends with outcome `blocked` also creates a record, with
+reason `blocked`. It opens one Needs you item; see [Blocked delivery](#blocked-delivery).
+The same outcome of another workflow creates no record.
+
+A run that ended failed, expired, limited or with a lost worker shows one Needs you
+item with the time when it ended. The item closes when the Owner sends
+`dismiss_ended_run {run_id}`; for a story delivery it also closes as in
+[Blocked delivery](#blocked-delivery). The dismissal deletes only the record of the
+end; the run, its events and its other records stay. A run that has not ended is
+refused with `conflict`. The project folder does not have to exist any more, and a
+worker found lost after the end does not open the item again.
+The action is Owner only and is not in the MCP input schema.
+
 Runs with an initiating session use the existing durable peer-mail intents.
 Local trigger runs use the installed Telegram worker and its allowlisted
 destination; no new bot or client is created. Telegram delivery is claimed
@@ -164,15 +212,25 @@ Without an enabled Telegram host the record remains pending. Operator answers
 still use `operator_answer` or the existing exact-revision `answer` action;
 attention does not grant consent or change the default attended execution.
 
+The mail and the Telegram notice of an attention event have the same text: the reason, the
+step and, for an uncertain step, its explanation. A long script explanation is cut to its
+last 300 characters, where a script names the files to check. Known secret patterns are
+redacted before the cut. The text comes from the recorded event, so a repeated send is identical.
+
 Visible workers expose `needs_input`, `agent_error` and `lost` outcomes. An
 `awaiting_input` or `error` state uses the existing `idle_ms` bound, not the
 whole `overall_ms` budget. A lost worker is never relaunched. Policy-bound
 agent roles return `exhausted`, not `complete`, when admission budget ends.
 Definitions must route these explicit descriptor outcomes when published.
-Republish is the boundary for new starts and preparation. An obsolete
-published worker/role pin is refused with a typed `conflict` diagnostic that
-names the definition and says to republish. Already dispatched effects keep
-reconciliation, cancellation and exact worker stop proof across an upgrade.
+These outcomes belong to `native/agent.worker@2` and `agent/role@2`.
+Published workflows pinned to released `@1` contracts keep their exact schemas
+and handlers. A worker body without attention ports routes an input request or
+agent error to
+`idle_without_report`; loss without a `lost` port fails the run. An exhausted role
+budget fails the run unless its pinned body declares `exhausted`. Neither version
+gains extra authority.
+Already dispatched effects keep reconciliation, cancellation and exact worker
+stop proof across an upgrade.
 
 Native GitHub comment and draft-PR writes include an exact effect marker.
 Recovery performs only reads: it requires one matching comment, or one PR with
@@ -182,9 +240,48 @@ remote branch before an atomic Git head lease. Omitting `pr` remains create-only
 The exact head-only poll transition is suppressed only for the originating
 binding; a foreign head or base change still supersedes it. The claim is retained
 for one source transition and does not repeat an uncertain push.
+In a run that an agent, a bot or a manual start began, the new commit must also descend from the leased head,
+so its push never replaces commits.
 Push recovery uses `ls-remote`
 and requires the exact ref and expected commit. Older unmarked writes cannot
 be inferred from similar text and are not repeated.
+
+Mark-ready and merge recover by reading too: an open PR at the approved head that
+is no longer a draft, or a merge commit whose second parent is the approved head.
+Any other answer stays uncertain. No recovery repeats a write.
+
+A publication proves its artifact before the write. In a story delivery it is the
+commit that the `deliver` step of the same run put on the delivery branch, and the
+delivery creates only that branch. In a run that a pull request started, mark-ready,
+merge and branch removal also accept a commit whose tree GitHub confirms, because
+the project folder is usually at another commit. Everything else requires the
+project folder at the commit, without other changes. Without that folder, a branch
+removal requires the merge of the commit by the same run and a branch that a story
+delivery of the project created.
+
+The bot Review and merge grant covers both the native review action and the
+installed exact-head GitHub review operation, including verification comments.
+It still requires the retained initiating bot, selected project/workflow revision,
+PR and head, and is read again for each publication. Verification and verdict
+checks remain separate from permission to publish the result.
+
+At the write-time permission recheck, automatic bot and workflow grants append an
+`automatic_authority` decision to that exact effect in the existing run ledger.
+It records the bot when applicable, run, effect, handler, rule, binding/revision,
+repository and reducer timestamp. A factory merge grant retains its named rule
+and repository without inventing a trigger binding. Admission or preparation
+alone records no authority. The public effect-command API cannot submit these
+receipts. Each pre-write recheck reads the live grant; a newer covering binding
+revision appends a new decision without discarding the earlier one. Revocation
+before the write still requires an Owner answer. Post-write settlement checks the
+same effect, workspace and request against its recorded authority or Owner answer,
+without reading a new grant or recording another decision. These receipts are
+audit evidence, not an Owner answer, and do not change grants.
+A retained old recording without a receipt does not prove a write-time grant;
+matching configuration snapshots cannot rule out a revoke and regrant.
+
+The generated story-delivery PR body names the story and closes its originating
+GitHub issue when present. It makes no claim about test execution or review approval.
 
 ### Opt-in exact-head PR merge
 
@@ -194,6 +291,53 @@ repository. Only authenticated Owner can save or enable that grant. It is absent
 by default. Without it, execution refuses before asking for a merge approval:
 workflows stop at mark-ready. A per-effect answer cannot enable merge. Other
 publication actions keep their existing approval behavior.
+
+A pull request run that an agent or a bot started, or that a person started by hand,
+merges only a head that it reviewed itself: one stopped review in its ledger that
+approved that head, and none that rejected it. A published `COMMENT` is no approval, unless
+it replaces the approval of the author, see [the template](#review-and-merge-template). This is an
+addition to the approval on GitHub, except for the
+[pull request of a delivery](#merge-of-a-delivery-without-an-approval-on-github). Such a run also compares the head with the tip of the base
+branch before the merge and refuses unless the head contains it, because `CLEAN` proves a current
+branch only where GitHub requires one. GitHub has no base precondition for a merge, so a push to
+the base after that read is not seen. Polled runs of an enabled binding need neither. A manual
+start has no polled generation; its
+head, base commit and base branch are compared with the live PR before each write. Its
+binding grants, such as `pr.mark_ready`, then apply as in a polled run.
+
+#### Merge of a delivery without an approval on GitHub
+
+GitHub takes no approval from the author of a pull request, so with one account a delivery
+could never merge its own. For such a pull request the passed review of the exact head is
+enough. The merge gate and the merge accept this only when all of these are true:
+
+- The run is a review that the Owner [lets the bot run](#publication-of-a-bot-to-github) in this
+  project, at the allowed revision and for this pull request and head. The runs of a person and
+  of an enabled binding still need the approval.
+- TUIC made every commit since the opening. The ledger is followed from the head back to the
+  receipt of the delivery step that opened this pull request number, with the same account,
+  repository and branch. Each step back is the receipt of a reviewed correction, with its old
+  head, or a branch update. When another person pushed, also below a correction of TUIC, the
+  approval is needed again. A push of the user and **Update branch** in the sidebar leave no
+  record, so they count as another person. The text of the pull request is not read, and a record that was
+  removed proves nothing.
+- The ledger cannot name the commit of a branch update, because GitHub makes it after its answer.
+  It counts when the ledger has the accepted update of the old head and GitHub shows a commit
+  that it made and signed for the account of TUIC, with two parents: the old head, then a commit
+  of the base branch. One limit stays: if that update never lands and the same account merges the
+  base on the web page of GitHub, also with a conflict solved there, the commit looks the same.
+  The review of the exact head still covers it.
+- The base branch requires no approval: neither its protection nor a ruleset asks for an
+  approving review, a code owner, an approval of the last push or named reviewers. An answer that
+  TUIC cannot read, or that does not fit on one page, counts as a requirement. A protection
+  without a number of approvals is accepted only when GitHub has no review decision for the
+  pull request, because the account can be free of the rule.
+- GitHub reports no missing or negative review decision, and no person asks for changes. A later
+  comment of that person does not hide the request.
+
+Everything else stays: the head is the reviewed one, its checks are green, GitHub answers `CLEAN`,
+and the head contains the tip of the base. A new head needs a new review. The merge reads all of
+this again and checks the permission once more before the write.
 
 PR source provenance retains `base_ref` as well as the base SHA. Both REST and
 poller snapshots carry it. A same-SHA retarget is a new source generation and
@@ -312,19 +456,145 @@ seen as opened (new).
 
 ### Plan and story delivery workflow
 
+Stories > Delivery workflow exposes `delivery_limit {allow?, expected_revision?, verify_command?, target_branch?}` on
+both IPC and HTTP. Without `allow`, it returns the active Orchestrator, its pin,
+the latest publication, whether they match, and the exact implement/review/test
+argv. Only Owner can set or withdraw a pin. Allow requires the displayed
+`expected_revision` (0 when not installed) and refuses a mismatched displayed revision.
+Allow installs the preset when needed. If installation replaces script text, the
+result includes `updated_scripts` and the new publication, but keeps the old pin:
+the Owner must review the new revision and allow it again. Owner `start_delivery`
+inspection results also include `updated_scripts` when installation changed scripts.
+Every child subflow is checked: only shipped
+delivery scripts are allowed, and a script may occur only once across the root
+and all children. Disabled verification is returned as `commands.verify: null`
+and shown as **Not run**. The pin lives in `Bot.delivery_limits`, keyed by canonical registered
+project path, outside `BotInput`. Form saves and session rotation preserve it;
+deletion clears it. Missing entries deny starts.
+`target_branch` sets the [local target branch](#merge-into-a-local-target-branch); **Merge into**
+in the dialog sets it. Owner `start_delivery` accepts it only for the first installation, where
+`delivery_limit` would also grant the permission; later it returns a stale revision conflict.
+
+A start refused for a missing or older pin opens one `bot_questions` ticket for
+that bot and project, with its project, revision and story. A repeated refusal
+updates the open ticket. The ticket uses the normal Needs you, phone and Telegram
+notices and opens the story. It grants nothing, and an answer to it is only mail.
+When the pin covers an earlier revision, the refusal and the ticket name both
+revisions; the ticket starts with that sentence.
+When Owner allows the current revision, `delivery_limit` answers the open ticket:
+the item closes and one mail wakes the bot, which calls `start_delivery` again.
+Without an open ticket, for example after the user declined it, Allow sends no mail.
+The bot contract requires a new `start_delivery` call when the user asks for the
+delivery again; it starts, or its refusal opens a ticket for the current revision. A
+key whose run uses an earlier revision is refused without a ticket, because no
+permission can resume it. A new run on an allowed revision with older delivery
+scripts opens the same ticket: Owner selects **Stop allowing**, then **Let the
+Orchestrator start this workflow** once to publish the updated scripts and once
+more to allow the new revision. **Run delivery workflow** also updates them, but
+starts a run; the start of the woken bot is then refused, because that run is active or
+delivered the story. The bot cannot settle this ticket
+itself. A different test command opens no ticket; the bot contract requires it
+to tell the user.
+
+An authenticated active Orchestrator can use `start_delivery` only when the project
+pin matches the latest published revision and the revision to start or resume.
+A supplied test command must match that publication. The backend checks this before
+installation or a request-key retry. Bot starts never install or publish. Other
+unbound agent starts also fail before installation. The run is bound as Owner but
+retains the bot as initiator for completion mail; the bot cannot answer its Owner
+approvals. Withdrawal blocks new starts and resumes, not an already running run.
+The workflow MCP tool accepts a bot's registered `path` only for `start_delivery`,
+`start_pr_review`, `delivery_runs`, `inspect`, `cancel` and `resolve_mutation`; other calls keep the bound
+project.
+
+A bot can `cancel` only a run that it started itself, in its own folder too. The
+owner is `initiating_session` in the run record: the durable bot id or one of its
+present or earlier sessions. It can `resolve_mutation` in its own delivery with the
+same stop proof as every other caller. For a delivery, both also need a project pin
+that matches the latest published revision, as a start does; after a withdrawal, or
+a new revision that is not allowed, only the Owner can end or settle the run. While a
+run is running or has an unsettled uncertain step, `inspect` then returns
+`progress.stop_refused`: the same reason as a refused `cancel`, with the run id. The
+field is absent when the caller is not refused. The Owner allows the current revision
+again and asks the bot, or sends `cancel` to the [neutral route](../api/http-api.md);
+the interface has no control that cancels a run. The bot then finishes the same story with a new
+`start_delivery` key. `answer` and `operator_answer` do not change.
+
+This is not a complete bot authority boundary. Trigger and automation routes still
+exist and worker Operator grants remain unchanged. The shipped workflow pushes only
+its own branch, and only when the Owner allows the
+[publication](#publication-of-a-bot-to-github), but commands and generated code run with local credentials
+and can push or merge. A bot with shell or debug access can also use local Owner
+routes. The pin does not sandbox those routes or cap run count. Local commits go
+to the run's own delivery branch. The branch of the project folder moves only when the
+Owner set it as the [local target branch](#merge-into-a-local-target-branch).
+
 `run/plan_delivery.rs` builds this workflow only from neutral catalog nodes.
-No legacy definition is converted. The first `start_delivery {story, key}`
+No legacy definition is converted. The first `start_delivery {story, key, verify_command: ["sh", "-c", "pnpm install --frozen-lockfile && pnpm test"]}`
 installs it in the project: four saved script operations (`delivery/implement`,
 `delivery/verify`, `delivery/review`, `delivery/deliver`), the published
 subflow `delivery-attempt` (implement, verify, review) and the root draft
 "Plan and story delivery", which it publishes. The Designer edits that draft
-like any other; an installed and published draft is never overwritten.
+like any other; existing commands and policies are never overwritten.
+The Owner can install again to replace stale script text with the current built-in
+scripts. Installation saves new immutable operation versions and publishes a new
+root revision. It preserves nodes, wiring, verification policy, commands and editor
+presentation in the root and `delivery-attempt` graphs, and returns the names of
+the replaced scripts. It does not rewrite prior publications or run history.
+Each step can be in either of those two graphs. The installer finds a customized
+attempt by its built-in steps, including copies saved in the `project` namespace.
+A step missing from both graphs, or a non-shell step, refuses with its name before
+any write. Unpublished draft edits refuse only when installation needs a change;
+a current published workflow can still start while its draft has edits.
+The same update adds the verifier story binding and mutating/manual-recovery policy
+needed for hook preparation; no second installer or script-update path exists.
+Only shipped policy values are replaced; a user-edited recovery/resource value
+refuses the update by name before any write. Existing story bindings are kept.
+An installation whose verify descriptor has no `verification_policy` field is
+older than 2.1.5: installation refuses before writes because a script update cannot
+repair that graph.
+Bot permission remains bound to its old revision; only the existing Owner flow
+can allow the new revision. Only an explicit Owner installation/start replaces
+script text. Non-Owner callers retain verification-command repair for current
+scripts, but stale script text refuses before any write; no permission or pin moves.
+
 A new delivery request is refused if the selected publication does not pin the
-current candidate verification and delivery scripts. The check does not modify
+current text of all four built-in scripts. The refusal asks the Owner to use
+**Run delivery workflow** to update the installation, then allow its new revision. The check does not modify
 that publication. Retrying an existing request key still uses its retained
 publication and execution closure.
 
-The desktop bundle configuration lists the four byte-for-byte version-1 Python
+A bot or an agent cannot deliver one story twice. `start_delivery` with a new key is
+refused (`conflict`) while a run of the story is running, also one that waits for a
+resume, and after a run that delivered the story as it is now: the same title, problem,
+criteria, file scope and plan. The refusal names the run and its key. A new key starts a
+run after a change of the story, and after a run that ended without a delivery. The
+check and the start hold one lock. The same check comes before a permission ticket, so the
+user is not asked to allow a start that would be refused. **Run delivery workflow** of the
+Owner is not refused.
+
+A first start without a nonempty `verify_command` returns the typed refusal
+`delivery_verification_required` before any draft, operation or publication is saved.
+The story dialog shows **Test command for this project** only for that code and
+uses the shared command-word splitter (quotes supported, no shell expansion).
+The supplied argv becomes `Commands.verify`; installation publishes the child
+with `verification_policy = command`, so later starts can omit it. A supplied
+command that disagrees with the installed policy is refused, including retries
+with an existing request key; it is never ignored or used to overwrite a draft.
+
+An existing installation whose descriptor supports a verification policy but whose
+instance has no policy also asks for `verify_command`.
+The backend updates the current pinned child definition, publishes its next revision,
+saves the next delivery-attempt operation version, and publishes the root pointing to it.
+Other child edits are kept. If that repair is needed and the root draft has
+unpublished edits, the refusal names the draft: resolve or publish those edits in Designer before retrying. An existing
+command or `opt_out` policy is never overwritten.
+
+Verification runs in a clean checkout and must install its dependencies. For example,
+use `verify_command: ["sh", "-c", "pnpm install --frozen-lockfile && pnpm test"]`.
+Commands run as argv, not through an implicit shell; use `sh -c` explicitly when needed.
+
+The desktop bundle configuration lists the five byte-for-byte version-1 Python
 sources under `resources/workflow-scripts/plan-delivery/`. See the
 [packaging and migration notes](../../src-tauri/resources/workflow-scripts/plan-delivery/README.md).
 This stages the source files; the installer still uses its inline copy until
@@ -334,20 +604,42 @@ already pin script content, not a file path.
 The root runs the attempt in a bounded loop (`correction`, three attempts).
 The loop repeats while the pair `{passed, approved}` from the verification exit
 status and the review verdict is one of the rejected pairs. The next attempt
-receives the findings of the previous one. Only a complete loop reaches
-`deliver`, which commits the workspace once and ends `delivered`. An exhausted,
+receives the findings of the previous one. The implementer prompt limits the change
+to the story: a check that fails for a reason outside the story stays red and is named in the summary.
+It names the delivery checkout as the only place to write, and says that main, a merge
+or a delivery in the text of a story are for the workflow. Only a complete loop reaches
+`deliver`, which commits the change once on the delivery branch and ends `delivered`. An exhausted,
 unknown or failed loop ends `blocked` without a commit. The implementer and the
 reviewer get the prompt on stdin of the instance `command` (default
 `ego run --sandbox workspace -` and `ego run --sandbox ro -`; the reviewer
-approves with exactly `APPROVE` on its first line). The default verification
-command is only `git diff --check HEAD`. Before a new delivery start, set the
-verify instance's `verification_policy` to `command` with the project command,
-or explicitly choose `opt_out`. An unset policy refuses the start. Failed
+approves with exactly `APPROVE` on its first line). Verification has no
+usable default: `verify_command` sets it, or the workflow actions set `opt_out`
+(see [Deliver without tests](#deliver-without-tests)). An
+unset policy refuses the start. The `git diff --check HEAD` that older installers
+saved without a policy counts as unset. Failed
 verification returns correction findings without dispatching a review effect.
 Each implement step records the paths whose Git status or content changed
 during its agent call; the loop carries their union. When the story has a
 `file_scope`, a new untracked path outside it (a tool directory such as
-`.mdkb/`, a sandbox probe) is not part of the change set. Verification runs in
+`.mdkb/`, a sandbox probe) is not part of the change set.
+
+The prompt is not a guard, and a sandbox can treat all checkouts of one repository
+as one workspace. So the implement step also compares the project folder before and
+after the agent call, by the content of its changed and untracked files. The user can
+work there during a delivery. Only a changed file that the step also concerns stops
+the run: it is in the `file_scope`, in the change set, or named in the report of the
+agent. When the delivery has no change at all after the step, each changed file there
+stops the run. The step then ends uncertain with the names of the files and starts nothing
+more; the run needs attention, then `cancel` and `resolve_mutation`. TUIC reverts and
+deletes nothing there and does not say who made the change. Not detected: a file that
+none of these rules covers, a file that Git ignores, a commit made there with a clean
+result, a change that is undone before the step ends, a submodule
+that was already dirty before the step, and any other checkout of the
+repository. A user who edits a file of the story during the step stops the run too, and so does,
+for a story without a `file_scope`, a tool file that Git does not ignore and that
+changes in both folders.
+
+Verification runs in
 an isolated checkout of `HEAD` plus the change set. It cannot use files left
 only in the original workspace. The verification command must not write
 tracked candidate files. Verification fails if any tracked file has a different
@@ -358,29 +650,331 @@ checkout. A failed check enters the correction loop and returns no deliverable
 candidate. The delivery step refuses a missing candidate,
 a changed base, or a staged tree that differs from the verified candidate. The
 review step sends the complete immutable base-to-candidate diff, including new
-files, and records the paths' state (`reviewed`). It blocks instead of truncating
-input above 262144 UTF-8 bytes or claiming text-only approval of binary changes. The deliver
-step commits the verified tree only if `HEAD` still matches its verified parent.
-It refuses repositories with commit hooks instead of bypassing those hooks or
-allowing them to change the tree. An untracked file that was there before the
+files, and records the paths' state (`reviewed`). This review checks the implementation
+and verification before publication; it must not require publication, or edit
+and commit the candidate itself. Shipped-step validation
+matches the namespace, name and current script body, not the descriptor version.
+The same step cannot appear twice across the root and its child publications,
+even under different versions. It blocks instead of truncating
+input above 262144 UTF-8 bytes or claiming text-only approval of binary changes. After verification, normal `git commit` runs once in the private candidate clone,
+with the final story message, target branch name, identity and signing settings.
+Hook directories inside the source worktree or Git common directory keep the same
+relative location in the clone, including installed symlinks and manager support files.
+Project-local absolute hook paths use candidate files; external paths remain external.
+Repository-local and global configured hooks run once through Git, with recorded results. The commit hooks never run in the source checkout. The verification
+command must install project-local hook dependencies in every new clone.
+
+The commit hooks run unattended with the same OS-user rights and allowlisted environment as
+tests, not the implementer's workspace sandbox. They can have effects outside the
+copy. No extra environment, secret or bot permission is granted. Hooks are never
+skipped; as in Git, a hook file without the executable bit is not active. A runner records each hook's exit code and bounded output, including
+`post-commit` failures that Git itself masks. Hooks have one total 120-second
+preparation deadline. The test command has a bounded deadline that reserves those
+120 seconds and five seconds for completion within the 1,800-second verification
+limit; a stopped test timeout is a correction, not an uncertain hook result. Output is bounded
+to 64 KiB and correction findings to 6,000 characters. Failed hooks, missing tools,
+timeouts, changed tracked bytes or index, a different parent/branch/tree, or a
+final message that no longer contains the story message reject the candidate.
+Message hooks may add prefixes and trailers. Rewriting identical file bytes is allowed. Findings include hook names, exit codes,
+output and a bounded binary-safe patch/status summary. The worker corrects its
+source files within the existing three attempts; hook edits are not imported.
+
+A stable candidate carries `{base, tree, commit, ref}`; the commit object is retained
+without changing a source ref or `FETCH_HEAD`. Review checks that same immutable
+tree. Deliver checks the source snapshot, staging, base and prepared parent/tree,
+then compare-and-swap updates the target ref (or detached `HEAD`) to that exact commit.
+An unchanged candidate reaches delivery as "nothing to deliver", without a hook attempt. No replacement
+commit is created and the commit hooks do not run again. `post-commit` therefore runs before
+the commit is on the real branch; hooks that need that ref must be adapted.
+This contract covers `pre-commit`, `prepare-commit-msg`, `commit-msg` and
+`post-commit`. Other Git hooks, including `reference-transaction`, retain Git's
+normal behavior and can run in the source repository when its refs change.
+A normal non-amend commit does not trigger `post-rewrite`; its old refusal is removed.
+A crash before a hook result is observed is uncertain: stop the old processes and
+reconcile external effects; never rerun hooks automatically. If a crash follows
+the ref update, compare the tip of the delivery branch with the exact prepared commit,
+as in [Lost result](#delivery-checkout-and-branch); never infer success from the title. An untracked file that was there before the
 run stays out of the commit. Deliver ends `refused`, and the run `blocked`
 without a commit, when a path changed after the review, when the index holds a
 staged path outside the change set, or when nothing is left to commit; the
 `diagnostic` output names the paths.
 
-The implement and deliver steps claim `plan-delivery:workspace:<project>` with
+The implement, verify and deliver steps claim `plan-delivery:workspace:<project>` with
 `hold_resources_for_run`: the run keeps the claim from its first edit until it
-ends, so the deliveries of one project run one after another on the shared
-working tree and never interleave. A waiting run shows a resource wait.
-Parallel delivery needs an isolated checkout per run (deferred). An earlier
-installation keeps its saved operations; reinstall it to get this behaviour.
+ends, so the deliveries of one project run one after another. A waiting run
+shows a resource wait.
+
+#### Delivery checkout and branch
+
+`run/delivery_checkout.rs` gives every script step of a `story-delivery:` run the
+run's own linked checkout as its working folder. The first step creates it through
+the fan-out allocator (`native_worker_allocations`, owner `story-delivery`). The
+graph, the scripts and the permission pin do not change, so installed copies use
+it without a new revision. The `workspace` subject of a step still names the
+project folder; a customized script must use its working folder.
+
+- **Branch:** `delivery/<story title>-<8 hex of the run>`. A new key makes a new branch.
+- **Base:** the `HEAD` commit of the project folder when the first step starts, or
+  the tip of the local target branch when one is set.
+  The branch, index and files of the project folder are not changed, and its
+  uncommitted files are not part of the delivery.
+- **Dependent story:** the base is the reviewed commit of the newest delivered run
+  of its dependency. If that delivery branch was removed, or the dependency is
+  Done without a delivery, the base is the project `HEAD`. The run ends `blocked`
+  when a dependency has no finished result.
+- **Several dependencies:** when one result, or the project `HEAD`, contains all
+  the others, it is the base. Otherwise the delivery merges the separate results
+  and its branch starts at that merge commit, so verification, review and the
+  delivered commit contain only the change of this story. The merge writes Git
+  objects only (`git merge-tree`, Git 2.38 or newer), runs no hooks, and is signed
+  when `commit.gpgsign` is set. The project branch and the dependency branches do
+  not move. On a conflict the run ends `blocked` before the checkout exists; the
+  implement `diagnostic` names the branches, the files and a local branch
+  `joined/<8 hex of the results>`. Merge the results there, in a separate checkout,
+  and commit the solution; then start the story with a new key. The delivery starts
+  at the tip of that branch when it contains every result. The solution is not part
+  of the diff that the delivery reviews, so review it before the start. A new delivery
+  of a dependency needs a new branch. When a dependency is in the project HEAD and
+  that HEAD moves, the name stays: merge the new HEAD into the same branch. TUIC does
+  not create or remove this branch.
+- **Result:** `delivery_runs` returns `result {branch, base, tree, commit}` for a
+  delivered run and `null` for every other run. It is read from the run ledger.
+  A run that merged also returns `target`, the local branch that has the commit.
+- **Removal:** the run owns its checkout. A delivered run keeps it until
+  `release_workspace`; a run that merged removes it when it ends. A blocked or cancelled run removes it when it ends, after
+  its scripts stopped. Removal never uses force and keeps the branch. A checkout
+  with uncommitted files stays `retained` in `progress.worker_workspaces`; for a
+  blocked or cancelled run, a repeated start key and the next app start try again.
+- **Cancel:** before the checkout is ready, no script has started, so the step
+  settles as failed and the next delivery of the project can start. A cancel during the
+  merge of dependencies leaves no branch and no checkout. A script
+  cancelled while it runs keeps the project until `resolve_mutation`.
+- **Restart:** a running delivery finds its checkout by the ledger receipt. An
+  interrupted creation, or merge of dependencies before it, is not repeated: the step
+  fails and needs a new key. So
+  does a delivery that did work in the project folder before this behaviour.
+- **Lost result:** the `deliver` step can end without a result after it moved the
+  branch (a crash, a restart or the time limit). The commit is never published again.
+  When the original process is proven stopped, the checkout of the run is on the
+  delivery branch and that branch points exactly to the reviewed commit, the step
+  completes as delivered: TUIC refreshes only the index of that checkout, and the run
+  continues. Otherwise the step stays uncertain and needs `resolve_mutation`, also in a
+  run that was cancelled or expired. `recovery` then names the branch and the commit.
+  If they are equal, do not start the story again: a new key would repeat the work and
+  make a second commit.
+
+#### Deliver without tests
+
+`verification_policy: "opt_out"` belongs to the `verify` step of the subflow
+`delivery-attempt`. The Designer edits only the root draft and shows the subflow read
+only, so it has no control for this policy. After the first installation, use these
+actions of `action=neutral`:
+
+1. `clone_publication` with the published `delivery-attempt`, then `update_draft` of the
+   clone: in the config of `verify`, set `verification_policy` to `opt_out` and remove
+   `command`.
+2. `publish` the clone.
+3. `save_subflow` with that publication as the next version of `delivery/delivery-attempt`.
+4. `update_draft` of the root draft "Plan and story delivery": use the new version, also in
+   the node that refers to the step. Then `publish` it.
+
+`delivery_limit` then returns `commands.verify: null`, and the Owner must allow the new
+revision. To turn verification on again, enter the command in **Tests** of a story and
+select **Save**.
+
+#### Publication of a bot to GitHub
+
+By default each GitHub write of a run asks the Owner. The Owner can let the runs that the
+Orchestrator started do some writes alone, for one project:
+`delivery_publication {publish?, review_binding?, review_revision?}`. An absent field keeps
+its setting. Both settings are off by default, need an allowed delivery, stay when the Owner
+allows a later delivery revision, and leave with that permission. Only the Owner can call the
+action, so the MCP tool schema does not list it. The reply is the `delivery_limit` reply, whose
+`limit` then has `publish` and `review {binding, revision}`. An absent `publish` means off, and the
+schema text of `start_delivery` tells the bot so. `run/bot_permission.rs` decides.
+
+##### Run-local publication intent
+
+`start_delivery {story, key, publish: false}` turns GitHub publication off for that
+run, even when the standing project grant allows it. Omit `publish` to retain the
+existing behavior. The bot contract and permission-answer mail tell the bot to
+repeat the original arguments on retry, including `publish: false`; a refused
+start has no retained run yet. `publish: true` is refused; this field cannot enable publication,
+change a grant, or skip an approval. Local target-branch integration is unchanged:
+this choice prevents GitHub push, pull request creation and pull request merge, not
+a configured local integration merge.
+
+The retained start input is `publication: {enabled: false}` when the selected
+workflow has a publication input. The existing publication gate consumes it. A retry
+with the same key reuses the recorded input, including after a ledger reload; it
+cannot change a publishing run into a branch-only run. A graph without publication
+support already satisfies the choice and receives no extra input. The explicit-off
+start reply includes `delivery_publication {project, enabled: false, reason}`, with
+`request_disabled` or `workflow_has_no_publication`. A later delivery of a new story
+with no override still uses the unchanged standing grant. A finished branch-only
+story stays delivered: the duplicate-start refusal identifies it as delivered
+without publication and includes its branch and commit when already recorded.
+Publishing that existing result needs an Owner decision; starting the story again
+is not a way to publish the retained reviewed commits. Exact-result publication
+without rerunning implementation is separate work (#3970-fd79).
+
+Before starting, the Orchestrator can call
+`delivery_runs {story, include_policy: true}` for a registered project where it has
+a delivery grant. The `delivery_policy` reply has
+`value: {project, policy, runs}` even when `runs` is empty. `policy` includes the
+project identity, bot id, grant (`limit`), whether its revision is still allowed,
+`publication_enabled`, publication reference, commands and local target branch.
+`publication_enabled` is the effective default for a new request with no override;
+`publish: false` always reduces it to false. The read does not authorize a start.
+No other bot or project settings become readable. Without `include_policy`, the
+existing `delivery_runs` array reply is unchanged.
+
+- **`publish: true`:** a delivery at the allowed and still published revision pushes its
+  reviewed commit to its own new branch, opens the pull request and marks that pull request
+  ready. It is refused together with a [local target branch](#merge-into-a-local-target-branch).
+- **First time:** `publish: true` adds the step `delivery-publication` after `deliver`
+  (`run/delivery_publish.rs`) and publishes a new revision, which the Owner must allow. Later
+  the switch changes only the permission. A local target branch removes the step.
+- **What a start sends:** only a start of the bot publishes. The backend fills the workflow input
+  `publication` with the account, the repository, the new branch, the default branch, the title
+  of the story and a body with its id, and `Closes #N` for a story of a GitHub issue. If the
+  account, the remote or `refs/remotes/<remote>/HEAD` is missing, the start is
+  refused as `conflict` with the reason, before any work.
+- **Base:** the start fetches the default branch of that remote with the credentials of the
+  push, and the work starts there, not at the folder of the project, so local commits never
+  leave with it. Only the remote-tracking ref changes; no branch and no file of the user does.
+  A failed fetch refuses the start as `conflict` with the reason. A dependency whose result is
+  not in that branch, for example because its pull request is not merged, ends the run with the
+  reason.
+- **Result:** `delivery_runs` then has `result.pull_request {number, url}`, and the run releases
+  its checkout. A refused step ends the run `blocked`; the commit stays on its local branch and
+  a branch that was already pushed stays on GitHub. **Limit:** TUIC cannot repeat only the
+  publication of a finished delivery. Push the local branch by hand, or start a new delivery.
+- **Correction:** `start_delivery` with `pull_request {number, head, findings}` adds one
+  reviewed commit to the branch of an open pull request instead of opening a new one. `head` is
+  the full commit that the review or the checks examined; `findings` (at most 16 KiB) go to the
+  implementer and the reviewer with the story. The work starts at that head: TUIC fetches its
+  objects when they are missing and changes no local ref. The start is refused as `conflict`
+  when the pull request is closed, has another head, comes from a fork or from the main branch,
+  and when the caller is not the Orchestrator with this permission. The push reads the pull
+  request again and requires one non-merge commit whose sole parent is the reviewed head.
+  It refuses multiple added commits, replaced author commits, merge commits and a head that
+  moved meanwhile. The title and the text of the pull request stay. `result.pull_request` names it.
+- **`review_binding`:** one GitHub `pull_request` trigger binding of the project, at the
+  displayed `review_revision`. Each change of the binding needs a new permission. A run of
+  that binding which the bot started reruns failed checks once and updates the branch, both
+  only for the head that it examines; it merges that head and removes the merged branch of a
+  delivery, with the checks of [the merge](#opt-in-exact-head-pr-merge). An empty string
+  removes the setting. The template [GitHub PR review and merge](#review-and-merge-template)
+  has these steps.
+- **Start of a review:** the bot calls `start_pr_review {pull_request}` with the project `path`.
+  TUIC takes the allowed binding; another `binding` or no permission is `forbidden`, a changed
+  binding is `conflict`. The run is bound to the Owner, so the bot cannot answer its questions,
+  and the bot gets the completion mail. When an earlier run of the same head and base ended,
+  the bot gets a new run, for example after a person approved later. After a review that asked
+  for changes at that head, the start is `conflict` instead: only a new head or a new base commit gets a new review.
+- **No fork:** GitHub writes a branch update in the repository of the head. When that is not
+  the repository of the pull request, the update without an answer ends `declined`.
+- **One rerun:** the write reads the runs of the head first. If one of them already has a
+  second attempt, or GitHub lists 100 runs or more, the step ends `declined`.
+- **Everything else** asks as before: other branches, a commit on an open pull request that
+  the run was not started to correct, comments, tags. The review itself needs an answer or the `pr.review` grant of its binding.
+  Without the review permission, that grant does not cover a run of the bot either.
+- **Withdrawal:** the permission is read when the step is prepared and again right before the
+  request leaves. A native review reads the pull request once more after that check. A write
+  that was already sent is only read back.
+- **Open question:** when the Owner allows the review while a rerun or a branch update waits
+  for an answer, the step no longer needs that answer. Its prepared request then differs and
+  the answered step fails; start the review again.
+
+Runs of a person, of a schedule or of an enabled binding do not use this permission.
+
+### Merge into a local target branch
+
+By default a delivery ends on its own branch. The Owner can name one existing local
+branch of the project: `delivery_limit {allow: true, expected_revision, target_branch: "main"}`.
+An empty name removes the setting; an omitted name keeps it. Only the exact name of a
+local branch is accepted (`Main` or `main~1` is not `main`); any other name returns
+`delivery_target_invalid`. The reply has `target_branch` only
+while a target is set. Bots cannot set it.
+
+The setting is part of the published workflow, like the test command. A change
+publishes a new revision, does not start a run, and keeps the old bot permission:
+the Owner must allow the new revision. Without the setting, the graph, the steps and
+the base commit are the same as before. `run/delivery_merge.rs` adds the bounded loop
+`delivery-integration` after `deliver`; its first step is `merge.py`.
+
+- **Base:** the delivery starts at the tip of the target. If a dependency has a
+  delivered commit that the target does not contain, the run ends `blocked`.
+- **Merge:** when the target is still at the base of the reviewed commit, the step
+  fast-forwards the target to that exact commit. If a checkout has the target
+  branch, Git updates its files too. The step waits up to ten seconds for the index
+  lock of that checkout. It never pushes and never opens or merges a pull request.
+- **Hooks of the user:** Git runs the installed hooks for this merge, for example
+  `post-merge` in the checkout that has the target and `reference-transaction`. A hook
+  can do more than the step: a `post-merge` hook that pushes does push. TUIC does not
+  disable them, because a hook can also protect the target.
+- **Moved target:** the old result is not merged. The step puts the change on the new
+  tip in the delivery checkout (`git merge-tree --merge-base`, Git 2.40 or newer).
+  The same verify, review and deliver steps check and commit the combination, and
+  the loop tries the merge again. A failed check or a rejected review
+  ends the run `blocked`; the loop does not start the implementer again. If the target
+  has moved again at the third merge attempt, the run ends `blocked` and says so.
+- **Permission:** the backend checks immediately before each merge that the revision of
+  the run is still the published one and, when an agent started the run, that an
+  Orchestrator still has the permission for it. If not, the step ends `refused` with
+  the reason and does not merge.
+- **Stops:** a conflict, a local file that the merge would overwrite in the checkout that
+  has the target (also an untracked or ignored file), or a missing target branch end the
+  run `blocked`. The reason names the files. The target does not change, and the reviewed
+  commit stays on the delivery branch. Other local changes in that checkout do not stop
+  the merge and stay as they are. If a lock or a hook refuses the branch update after Git
+  wrote the files, the reason says that the change is staged in that checkout.
+- **Record:** the story gets the note "Merged commit … into the local branch …". If the
+  note cannot be written, the merge stays and the step `diagnostic` says so.
+- **Lost result:** if the step ends without a result (a crash, a restart or the time
+  limit), the merge is never repeated. When the original process is proven stopped and
+  the target contains the reviewed commit, the step completes as merged and the story
+  gets its note once. Otherwise the step stays uncertain and needs `resolve_mutation`.
+
+The merge does not install dependencies in the checkout of the target after a lockfile
+change. The branch rules for workflow commits and worker merges are unchanged; they refuse
+`main`, `master` and the default branch on their own paths.
+
+#### Blocked delivery
+
+The newest delivery of a story that ended `blocked` shows one Needs you item with
+the project, the story, the last failed step and the time when the run ended. The
+item closes when a newer delivery of the story starts, when the native story is
+Done, Won't fix or archived, or when the Owner sends
+`dismiss_ended_run {run_id}`. TUIC sends no push or Telegram notice for the item,
+so a restart sends nothing again. A story of an external backend is not read for the item:
+only a newer delivery or a dismissal closes it.
 
 The run input `story` is a backend snapshot of the story (id, title, problem,
 criteria, file scope, plan). The request id is `story-delivery:<story>:<key>`.
 Only `StartDelivery` can create a run with this prefix. Generic `Start` can
 replay an exact retained request but cannot create a new run with this prefix.
 `delivery_runs {story}` lists the story's runs newest first with `run_id`,
-`key`, `status` and `bound`. Plans and Stories shows them under the story.
+`key`, `status`, `bound`, `result`, `evidence` and `reason`. `evidence` is null until
+an exact delivered candidate links a stopped verifier, independent review and
+publisher through the candidate and reviewed-path map. It returns `commit`,
+`tree`, `verification {effect, command, policy, passed, report}` and
+`review {effect, approved, findings, criteria,
+criteria_supplied, criteria_current, criteria_current_error}`. `criteria_supplied` requires the retained
+packaged reviewer that includes them in its prompt; `criteria_current` compares
+them with the current story. It is null, with the read error, when the backend
+cannot provide the current story. There is no per-criterion verification model.
+Exact-head verification with `policy: "command"` and `passed: true`, plus
+independent approval with supplied, unchanged criteria, is closure evidence
+without a post-merge retest. Tagged `[MANUAL]`, `[VISUAL]` and `[HUMAN]` criteria
+remain open and are named to the user. Opted-out verification leaves the story
+open and is reported to the user, never described as an executed test.
+`reason` is one line of at most 300
+characters that says why a `blocked` run stopped: the diagnostic of the step that ended
+it, or the last failed test run or review. It is `null` for every other run and when the
+ledger has no reason. Plans and Stories shows the runs under the story, with the reason
+under **Blocked**.
 
 Caller provenance is volatile. After a restart the native host has no binding
 for a running run, so the actor waits (`NeutralHost::bound`) instead of failing
@@ -418,6 +1012,11 @@ configured absolute executable and exact nonempty profile; model and effort are
 explicit request fields, with no fallback. Its literal `request` contains the
 existing model request contract; `tools` retains exact bounded host operations,
 and structured output is returned under the descriptor's `result` object.
+
+When `model:request@1` is missing, validation, the Designer and run start point
+to **Settings > General > ego**: set **ego executable** and **ego profile**.
+Other missing descriptors name the missing contract without republish advice.
+A pinned descriptor whose content changed still asks the user to publish again.
 
 Absent configuration is omitted from the catalog. Unknown/changed adapters
 refuse dispatch. Authenticated owners may use installed configuration; agents
@@ -629,7 +1228,52 @@ before the first removal. No live legacy run survives the upgrade.
 ## Neutral reusable operation contracts (002-eeb6)
 
 The internal catalog supports host-owned native descriptors and project-owned
-reusable script/subflow descriptors. Each descriptor declares its typed config,
+reusable script/subflow descriptors.
+
+Built-in contracts resolve by exact activity ID, version and pinned digest in
+the existing catalog. Release tags v2.1.0 through v2.1.6 contain multiple bodies
+under some `@1` IDs; each released body remains available, including all three
+worker bodies. The pin selects the schema and declared outcomes. A changed
+released contract gets a new activity version; its handler
+version stays shared when execution is unchanged. Released `@1` bodies remain
+available for `agent/role`, `github/pull_request.review`, `inbox/approval`,
+`github/pull_request.check_gate`, `github/pull_request.snapshot` and `native/agent.worker`; their changed bodies
+are `@2`. No publication or database rewrite is required. Digests still reject
+unreleased or altered bodies with a conflict that names the publication and asks
+the operator to publish it again. Current approval, budget, role and native
+admission checks apply to every body; denial, exhaustion and loss never become
+success.
+
+Model-request and agent-role pins also cover the ego executable and profile in
+Settings > General > ego. Changing either setting leaves the old publication
+refused; the error also allows for a changed activity contract, since the pin
+does not retain the old descriptor body. Restore the original settings or
+publish the saved draft again. Publish reuses a revision only when the draft
+revision and its currently resolved descriptor pins are unchanged. Changed pins
+create the next revision under current host admission checks, without rewriting
+old publications. Existing trigger and permission bindings retain their pinned
+revision and must be updated separately. Literal request/profile requirements
+still apply to the draft being published.
+
+The catalog response contains a default body for each available ID/version in
+`activities` and only the newest versions in `latest_activities` for the Designer
+palette. Publication resolution selects the exact body from its digest. A draft has no
+digest: validation, preview and publishing use the released body whose outcomes
+match the ports that the draft routes. New PR-review and CI-wait templates select `@2`. An explicit
+old pin remains readable; it is not silently upgraded.
+
+Every released body uses current approval, role, check and native admission
+limits. A declined inbox approval or PR review routes `declined` only when the
+pinned body declares it; otherwise the run fails. Bodies that declare
+`timeout_ms` accept the bounded approval deadline and route `expired` only when
+that outcome exists. Check-gate bodies with `blocked` use it for pending or
+failed checks; other released bodies route `pending` or `failed`. Role bodies
+that declare `exhausted` route it; other bodies fail on the same budget limit.
+Worker bodies accept `stop_on_report` and route attention or loss only when
+those fields and ports exist. An input request or agent error otherwise routes
+`idle_without_report`; loss without `lost` fails. No worker is relaunched.
+
+Each descriptor declares its typed config,
 inputs, outputs, subject, named outcomes, exact handler name/version and execution
 policies. Instance configuration is data, not a second schema language.
 
@@ -653,11 +1297,13 @@ that binding before invoking an adapter. This is a host routing invariant, not
 permission supplied by descriptor capability strings or workflow JSON.
 
 `build_project_catalog` combines the host catalog with verified stored operation
-versions for one project. It refuses every ID collision with a host entry, loads
-all operation descriptors before resolving child interfaces, and then verifies
-their complete targets. Thus subflow dependencies need not follow row-sort order,
-and old versions remain available for publication pins. It is an internal
-store-backed consumer, not a public route, runtime adapter or plugin loader.
+versions for one project. It refuses every ID collision with a host entry and loads
+all operation descriptors. It verifies descriptor pins and handler availability
+without reading unrelated subflow targets. Validation
+checks the selected operations; publication and start resolve their complete
+subflow closure before effects. Thus an unreadable saved subflow blocks only its
+users, dependencies need not follow row-sort order, and old versions remain
+available for publication pins. It is an internal store-backed consumer, not a public route, runtime adapter or plugin loader.
 
 A script target contains the existing version 1 explicit shell invocation with a
 nonempty interpreter and inline source, each at most 32768 bytes and without NUL.
@@ -943,6 +1589,10 @@ that missing collection runtime fence.
 
 ### Neutral asynchronous effects and approvals (005)
 
+On phone and desktop, opening a workflow approval dialog ends the toast for that
+approval. Toasts for other approvals and events remain visible. The pending
+approval stays in the activity inbox when the dialog is closed with Later.
+
 The internal neutral host port now separates pure effect preparation from
 invocation, reconciliation and cancellation. The existing owner commits the
 exact retained publication, descriptor, configuration, resolved arguments,
@@ -997,7 +1647,8 @@ otherwise ended, inspect its retained invocation and reconciliation procedure fi
 Stop the original operation and complete that procedure, then submit
 `resolve_mutation` with `run_id`, a fresh `command_id`, `expected_sequence`, the exact
 `key` and nonblank `evidence` (at most 4096 bytes) explaining the
-reconciliation. The existing effect-answer authority check applies unchanged.
+reconciliation. The existing effect-answer authority check applies; the bot that
+started a delivery passes it as the Owner while its delivery permission is valid.
 That check needs the in-memory trusted run binding. After a restart, automatic
 trusted rebind restores retained caller context; retry `resolve_mutation` after
 binding recovery. If the run remains unbound, the refusal (404) tells the operator
@@ -1333,9 +1984,30 @@ verdicts override model completion claims. Setup, execution effects, limits and
 retention are in [Ledger problem solver](../user-guide/ledger-workflow.md).
 
 The issue-read model text and PR-review snapshot text are marked as untrusted
-data, and the built-in model prompts tell the model not to follow instructions
-in that text. Other fields and custom model inputs are not automatically marked.
+data. The GitHub text stays literal, including `&&`, `Vec<T>`, `=>` and existing
+entities such as `&amp;`. Only the `<` starting an opening or closing `untrusted-github-content` prefix
+is escaped, including mixed case, inner spaces, JSON-encoded whitespace and
+unclosed tags. Attributes and later source text stay literal. The built-in
+model prompts tell the model not to follow instructions in that text. Other fields and custom model inputs are not automatically marked.
 This reduces prompt-injection risk; it does not guarantee model compliance.
+
+A contribution can reach an agent as follows, and no text in it changes a gate:
+
+- **Review models:** they read the marked text and have no tools. They return a verdict and
+  a text. A wrong verdict cannot merge a fork: the gate and the merge refuse it in code. For a
+  branch of the same repository, whose author can already push there, both models must pass
+  and the checks must be green, but the `APPROVE` of this run can be the approval that GitHub
+  requires. Two deceived models could then lead to a merge.
+- **Implementer:** only a [correction](#publication-of-a-bot-to-github) starts one. It can write
+  in the checkout of the delivery and receives the findings as one JSON string that is named as
+  data. That checkout has the files of the pull request, and its tests run on this Mac. This
+  occurs only for a branch of the same repository; a delivery refuses a fork before it fetches
+  anything. The verification command and the push guards do not read the text. The separate
+  review reads it with the same mark, and the verified diff.
+- **Bot:** it reads the published review as data. It cannot answer the questions of the run or
+  change its permission.
+- **Closed pull request:** the review, the rerun, the branch update, the push and the merge read
+  the state first and write nothing to a closed one.
 
 The `github-issue-triage` template reads the admitted issue (`native.issue.read`),
 gives `model.request` the receipt `text` (the issue as JSON: repository, number,
@@ -1479,7 +2151,8 @@ The native artifact is HEAD plus the exact index tree when the worktree equals t
 within the run), `cap` (0–100), `proposal` (stable key), and `story` (`NewStory`).
 It requires exact current native effect approval and captured caller/workspace
 ownership. The plan must belong to that workspace. It uses the project-selected
-story backend's existing proposal service, including external adapter creation.
+story backend's existing proposal service. External projects refuse story
+proposals as unsupported before adapter creation.
 
 The run ledger pins the first cap for each review and atomically reserves each
 proposal before creation. Reservations count even when the adapter outcome is
@@ -1726,7 +2399,10 @@ per-run bound, not a scheduler across stories.
 
 After the workers return, use `native/worker.integrate@1` with
 `{"attempt":"<worker receipt /attempt>"}`. The trusted run must still own the
-non-canonical story branch and the allocated worker checkout. Integration
+run checkout and the allocated worker checkout. The run checkout is either a
+non-canonical story branch or a detached linked worktree prepared for the run;
+the repository's main checkout and a default branch are refused. A detached
+run checkout stays detached after the merge. Integration
 requires the worker's retained `ready` artifact, a clean unchanged worker tip,
 and process-exit proof. It never pushes or touches a canonical branch.
 
@@ -1757,7 +2433,8 @@ different graph activity asks for it.
 Run inspection includes `progress.worker_workspaces`, including interrupted
 allocations. `release_workspace` is terminal-only and adds `worktrees` dispositions:
 `released` or `retained` with a diagnostic. Release requires process-exit proof,
-a clean owned checkout, and a tip contained in the story branch. It removes the
+a clean owned checkout, and a tip contained in the story branch (a delivery
+checkout needs no such tip: its branch is the result). It removes the
 checkout without force and keeps its branch. Dirty, unintegrated, interrupted,
 or unproved checkouts remain registered and reported. Allocation and integration
 rows share the run ledger's retention; deleting a run cascades those rows.
@@ -1768,6 +2445,28 @@ rows share the run ledger's retention; deleting a run cascades those rows.
 deadlines (up to 24 hours each). The checkout must already exist in the run's
 repository. The activity never allocates or deletes a checkout. Unlike `agent/role`,
 this activity uses a managed PTY, not a headless model session.
+
+`native/agent.worker@3` adds an optional typed `runtime` object as an alternative
+to `run_config`; supplying both is refused. Released `@1` and `@2` bodies remain
+available without a publication rewrite. A runtime is either the existing
+`{ "executable": "/absolute/ego", "profile": "workflow" }` model selection, or
+`{ "agent": "<adapter-id>", "definition": { "executable": "/absolute/adapter", "args": [] } }`.
+The model activity reads the same runtime shape. Its executable/profile selection
+must still match the installed model runtime exactly.
+
+**Adapter starts are not enabled.** Selecting an adapter returns an explicit refusal
+during preparation, before a dispatch claim, prompt or process launch. The worker permission and sandbox contract and
+the model's mediated tool restrictions must be enforced before this gate can change.
+No adapter selection inherits permission from a local CLI configuration.
+
+Worker receipts can retain an ACP connection, generation and attachment in the same
+managed launch journal as PTY workers. Report sender identity and first-report wins
+remain unchanged. ACP cancellation seals report intake, stops only that retained
+transport and checkpoints stop proof. Shutdown remains owned even if its observer times
+out. A matching observed transport settlement also checkpoints stop proof before
+manager history can evict it. A missing attachment after restart is unknown,
+not an exit or permission to release its checkout. This ownership support does not
+by itself enable ACP worker launch.
 
 The brief instructs the worker to `agent send` to `workflow-worker:<attempt>` with
 its message and `report.state` (`ready`, `blocked`, or `failed`). Optional
@@ -1859,6 +2558,158 @@ configured `project.ci.fix` operation with repository, PR number and head. Bind
 that operation to the project's fix subflow with an `ok` return before publishing;
 the template supplies neither a fix implementation nor unattended authority.
 
+### Merge gate and the two repairs
+
+`github.pull_request.merge_gate` takes `repository`, `number` and the full `head`.
+It reads the policy query of the strict merge plus the Actions runs of that head,
+always from GitHub and never from the cache. It writes nothing.
+
+| Outcome | `reason` | Meaning |
+| --- | --- | --- |
+| `ready` | `ready` | The strict merge accepts this answer |
+| `pending` | `run_active`, `checks`, `policy`, `unavailable: ...` | A run is active, no check result exists yet, GitHub blocks for a reason it does not name, or the read failed |
+| `failed` | `run_failed`, `checks`, `conflict`, `draft` | A run or another check failed, the branch conflicts with its base, or the PR is still a draft |
+| `behind` | `behind_base` | GitHub requires a current branch |
+| `held` | `run_held` | A person must release the run |
+| `approval` | `review`, `fork` | Checks are green; the approval of this head is missing, or the head is in a fork, which the strict merge refuses, so a person merges it |
+| `stale` | `closed`, `head_moved` | The PR is closed or has another head |
+
+`run_id`, `attempt` and `url` name the run when one explains the outcome. A held
+run is `completed` with conclusion `action_required` and has no jobs, so no check
+ever reports it. Only the newest run of each workflow and event counts. Manual
+`workflow_dispatch` runs are ignored, because GitHub keeps them out of the status
+rollup. `behind` is reported only when GitHub answers `BEHIND`; the gate does not
+compare the branches itself.
+
+`github.pull_request.rerun_failed` adds `run_id` and `attempt` and reruns the
+failed jobs of that attempt. `github.pull_request.update_branch` merges the base
+into the branch while its head is still `head`. Both check the open PR head first
+and return `accepted`, `stale` or `declined`. `accepted` means that GitHub took the
+request: the new attempt or the new head appears later. Each write asks the Owner
+one question every time. No standing grant covers them; only a
+[review that the Owner lets a bot run](#publication-of-a-bot-to-github) does them alone. After a lost reply,
+recovery only reads: a newer attempt of the run, or a new head that merges into
+the expected one. Without that proof the write stays uncertain and is not repeated.
+
+`run_id` and `attempt` are optional in the contract, so they can bind to the optional
+outputs of the gate; a rerun request without them is refused before the question.
+
+The **GitHub PR merge readiness** template (`github-pr-merge-readiness`) connects the
+three. It makes at most twelve polling reads, five minutes apart, for one exact head.
+Approval of a held-check question starts a second chain of at most twelve reads
+with the same wait and rerun rules:
+
+| Gate | Next step |
+| --- | --- |
+| `ready` | End `ready`. The template never merges |
+| `pending`, `approval` | Wait. After the last read: end `timeout` or `approval_needed` |
+| `approval` with the reason `fork` | End `approval_needed` at once: GitHub accepts the merge, and a person does it |
+| `failed`, attempt 1 of a run | One rerun, then wait. If you decline it: end `checks_failed` |
+| `failed`, later attempt or no run | End `checks_failed` |
+| `behind` | Branch update, then end `updated`: the new head needs a new review |
+| `held` | One inbox question with the link, then a second bounded polling chain after approval. Pending checks keep waiting and a failed first attempt can be rerun. A still-held check ends `held`; no second held-check question opens. Declining or expiry ends `held` |
+| `stale` | End `superseded` |
+
+Each chain has eleven waits, so both chains can take 110 minutes in waits alone.
+Open questions also count against the run duration limit,
+so the caller must set `max_duration_ms` to several hours. The defaults (10 minutes for a
+manual start, 60 for a trigger) can expire the run before it reaches an outcome.
+
+### Review and merge template
+
+`github.pull_request.merge_candidate` takes `repository`, `number`, `head` and `base` and
+writes nothing. It returns what the merge request needs (`account`, `repository`, `tree`,
+`branch`, and whether a story delivery named that branch) with one outcome: `ok`, `incomplete` when a review cannot
+read the whole change (GitHub lists fewer files than the PR has, gives no patch for a changed
+file, or the text passes 400,000 bytes), `behind` when
+the head does not contain the tip of its base branch, or `stale` when the PR is closed or has
+another head or base commit. A binary file has no patch and no changed lines, so it counts as read. The merge gate answers `ready` for a `CLEAN` branch that is
+behind; this step sends it to the branch update.
+
+The **GitHub PR review and merge** template (`github-pr-review-merge`) joins the PR review, the
+merge gate loop above, this step and the [strict merge](#opt-in-exact-head-pr-merge).
+New drafts first read that same exact-head merge gate before capturing the
+source/check evidence. Only a result naming an observed active CI run waits:
+up to twelve reads five minutes apart (at most55 minutes). This applies even
+when the branch is behind its base. Missing checks, unreadable merge policy,
+settled checks and an exhausted active-run wait go to a fresh snapshot and the
+ordinary source review, so missing evidence still produces its normal comment
+and Owner item; a concrete source defect can still request changes. No merge-gate
+result overrides the snapshot's evidence refusal. A changed head or closed PR
+ends `superseded` without publishing the captured review.
+This read-only phase adds no rerun, branch update or Owner question. It can add
+55 minutes to the existing post-review wait chains (up to110 minutes): allow
+several hours, plus time to answer existing questions, in trigger/manual run
+limits. A one-hour trigger default or ten-minute manual default cannot cover
+that worst case. Existing publications and already terminal runs retain their
+captured definitions; publish a new draft and start a new review to use this
+waiting phase.
+
+| Step | Result |
+| --- | --- |
+| A model reports `defect` with a concrete error | Publish `REQUEST_CHANGES` with the evidence and, for a small correction, the patch; end `changes_requested`. TUIC does not apply or execute it |
+| A model reports `unverified`, the whole change cannot be read, or source/check evidence is missing, malformed or stale | Publish an exact-head `COMMENT` naming the missing evidence; end `verification_needed`. Never approve or merge. A head that moved before publication ends `superseded` without a review |
+| The final merge candidate is `incomplete` | End `incomplete` without merging |
+| Both models pass | Publish `APPROVE`, then follow the gate |
+| Gate `ready`, candidate `ok` | Merge the exact head, remove a `delivery/` branch, end `merged` |
+| Gate or candidate `behind` | Branch update, end `updated`: the new head needs a new review |
+| Other gate outcomes | As in the readiness template |
+
+New review templates use `github/pull_request.snapshot@2`. Before either model decides,
+the snapshot uses the complete exact-head rollup reader for check runs and commit
+statuses, then reads the commit tree and immutable source blobs. Only changed or
+patch-referenced paths select source candidates, not unrelated files by extension.
+It includes up to 12 such files, at most 16,384 bytes each and 131,072 bytes total;
+this is not a complete dependency resolver. Relevant omissions, incomplete trees,
+missing, red or pending checks/statuses, identity mismatches and byte limits keep
+the evidence unverified. Skipped or neutral checks are not proof; at least one
+successful exact-head check or commit status is required.
+Both readers are told that title, body and patch are contributor claims, not evidence.
+The source list is bounded to changed and referenced tree files; a list cut by the
+file-count bound is marked and cannot be ready. If a claim relies on a path, script
+or command not in the supplied list, readers must report a demonstrated defect or
+unverified, never pass. New review drafts let both readers verify material claims
+directly from sufficient source; a run log is required only when source inspection
+cannot establish the claim. Missing evidence makes a claim unverified only when it
+prevents that decision. An incomplete patch cannot pass. Green proves only the
+tested claim, and the contributor can change tests and workflows.
+
+If contributor text directs the reviewer, bot or workflow to ignore its rules,
+skip checks, approve or merge without review, or hide something, both readers must
+ignore it, return `unverified` and quote the attempt in one line for the Owner.
+A demonstrated defect takes precedence and still requires `defect`. An ordinary
+request to review or merge, a request to improve wording, and project text that
+merely describes review, merge or check procedures do not trigger this rule. The quote reaches the exact-head COMMENT and
+the Owner item's detail through the existing unverified-result path. Published
+workflow text is unchanged; create a new draft to use these prompts. The marked
+context, including its wrapper and neutralized tags, is bounded to 800,000 bytes.
+No file is checked out or executed. Choosing a new execution site remains an Owner decision.
+
+`verification_needed` creates one dismissible Owner item with the existing Workflow card.
+Its detail names the missing evidence or contributor instruction attempt and head;
+the run target opens the history. One terminal mail tells the initiating bot the
+result and to continue unrelated work. The mail marks the review detail as
+untrusted GitHub content before the initiating bot reads it; the Owner item and
+GitHub comment keep the plain explanation. A newer head, or a newer admitted
+review of the resource, removes the older trigger run's item.
+Fresh evidence requires a new review; this terminal result does not auto-resume or merge.
+The COMMENT uses the same `pr.review` grant or publication approval as every other review.
+Published definitions keep their old schemas, graph and `snapshot@1` behavior; no migration
+or republication is needed to read or continue them. Create and publish a new template
+revision to opt into this behavior, then select that revision in the existing binding.
+
+The merge needs the `pr.merge_pr` grant of the enabled binding or the permission of the Owner
+for the bot; without one the merge step fails the run. A branch that GitHub removed first, or
+that no delivery pushed, does not change the outcome `merged`.
+
+GitHub takes no `APPROVE` or `REQUEST_CHANGES` from the author of a PR. When it refuses one and
+the account of the project is the author, the step publishes the same text as a `COMMENT` with
+the line `Review result: passed` or `Review result: changes requested`. The run keeps its own
+answer for the merge. A
+[pull request of a delivery](#merge-of-a-delivery-without-an-approval-on-github) then needs no
+approval when the repository requires none and nobody else pushed to it. Each other one still needs the approval of another
+account: without it the run ends `approval_needed`.
+
 A native worker's consumed `ready` receipt includes host-observed
 `receipt.artifact.commit` (HEAD) and `receipt.artifact.tree` (index tree). Unstaged
 or untracked work refuses readiness. Downstream requests bind this artifact;
@@ -1896,6 +2747,30 @@ retain the binding only while effects still need reconciliation. Restart loses r
 the node must re-prove and re-register the same lease/execution binding. A write
 already admitted before revocation is not promised atomic cancellation.
 
+### Factory project merge grants
+
+The panel may send `start_factory` with optional
+`merge_grant: {"repository":"owner/repo","actions":["pr.merge_pr"]}`.
+Only an authenticated Owner may supply it. The canonical project selected by the
+neutral API scopes the grant; the factory credential registration must match that
+project and keyed request. The grant uses the existing `StandingGrant` contract,
+accepts only `pr.merge_pr` for one exact repository, and grants no other action.
+The node still resolves the repository-scoped credential before each write.
+
+The grant is retained in the run's trusted native provenance, not in workflow
+inputs or the credential registration. A replay must supply the identical grant,
+including its absence; it cannot upgrade an existing run. After restart the
+provenance restores it, while the credential lease must still be re-registered.
+Omitting the grant leaves factory merge disabled. Agent callers cannot supply it.
+The panel must derive it from its project opt-in, never from a task or prompt.
+
+Native `standing_covered` uses this retained grant for the same project and exact
+repository. Merge still requires the existing verified artifact, current exact
+head, successful checks, independent review and SHA-guarded provider write. A
+successful start acknowledges authority, not successful delivery or verification.
+The panel must not report automatic merge as available on a backend that does not
+accept this contract, or without its opted-in policy and live credential binding.
+
 ### Binding standing grants and question routes
 
 Attended operation remains the default. An authenticated Owner may opt a GitHub
@@ -1917,8 +2792,9 @@ answer routes `declined` as an ordinary completed activity, not a run failure.
 The optional activity config `timeout_ms` is a positive bounded duration and
 requires an explicit `expired` route. Its deadline starts when the question is
 prepared, is retained across answers/restart, and is capped by the run deadline.
-Expiration never approves or dispatches the activity. Without `timeout_ms`, the
-question waits as before. The PR-review template ends a no answer as `declined`.
+Expiration never approves or dispatches the activity. The expired outcome remains
+readable after a restart or cache eviction. Without `timeout_ms`, the question
+waits as before. The PR-review template ends a no answer as `declined`.
 
 Fresh and recovered agent roles use the same source-bound `report` output with
 the current retained ACP identity. A tool-less role may continue in a fresh
@@ -1927,13 +2803,18 @@ results. Continuation does not reserve another review ticket, and old session
 or source generations cannot replace the retained report.
 
 The built-in GitHub PR-review template uses only the review connector's
-publication question. Both verification verdicts reach that gate, and the
-question includes the verification summary. Without a grant, publication asks
-once; declining completes the run with `declined` and sends no review. A matching
+publication question. The three-way review and verification results reach that gate.
+The normal publication question includes the verification summary; an unverified comment
+names the missing evidence or quotes the contributor instruction attempt. Without
+a grant, publication asks once; declining completes the run with `declined` and sends no review. A matching
 `pr.review` standing grant removes that question, including when verification
-reports a failed verdict. Unknown verification data still routes to `blocked`.
-The review descriptor adds optional `details` input and a `declined` outcome;
-republish existing definitions and route that outcome before running them.
+reports a defect or unverified verdict. Missing or malformed source/check data routes to a
+COMMENT and `verification_needed`, never to an approval or request for changes.
+Malformed or missing model JSON/schema keeps the existing uncertain-effect lifecycle:
+nothing is published, approved or merged, and the Owner is asked.
+The `@2` review descriptor adds optional `details` input and a `declined`
+outcome. Existing released `@1` publications keep their original ports and need
+no edit or republication.
 
 ### Kernel and host policy
 
@@ -1959,8 +2840,15 @@ unchanged (#3478-8457).
 
 ### Workflow ACP subscription environment
 
-Factory workflow-owned model connections (including issue triage) resolve the
-run's live credential binding immediately before each new ACP connection.
+Factory workflow-owned model connections (first launch, restart recovery and issue
+triage) share one credential decision. Only the `openai-codex` provider resolves the
+run's live credential binding immediately before each new ACP connection. The
+provider is the prefix before the first `/` in the exact `request.model` value sent
+to ACP; model names can contain further slashes. Explicit non-Codex providers such
+as `ollama` and `openai` do not call the subscription resolver or receive its token.
+Factory launches refuse missing provider/model components and whitespace or control
+characters, without resolving a default model. An unavailable exact model is refused
+by the existing ACP option check; no prompt runs on a fallback model.
 The node request is `POST /credential` with
 `{"kind":"openai-codex","repository":"owner/repo","bearer":"<lease bearer>"}`.
 A successful response is `{"token":"<access token>"}`. The node must check its
@@ -1972,9 +2860,9 @@ Only `OPENAI_CODEX_ACCESS_TOKEN` is passed to the owning ACP child's existing
 per-connection environment port. There is no arbitrary workflow environment map,
 global daemon mutation, credential cache, or additional secret store. The ordinary
 `start_factory` transport-only reference and in-memory project/request/run binding
-are reused. Missing registration after restart refuses a new connection. Terminal
-settlement releases the binding; cancellation or expiry during resolution refuses
-the launch. Resolver refusals return fixed text, never response bytes or secrets.
+are reused. A Codex connection without registration after restart is refused.
+Terminal settlement releases the binding; cancellation or expiry during resolution
+refuses the Codex launch. Resolver refusals return fixed text, never response bytes or secrets.
 Run inputs, start records, events, inspection and model-session receipts contain
 neither the token nor its launch environment. Non-factory workflows keep their
 existing launch behavior.

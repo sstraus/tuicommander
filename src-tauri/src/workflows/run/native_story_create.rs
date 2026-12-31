@@ -60,6 +60,11 @@ pub(super) fn create(
 ) -> Result<CreateReceipt, NativeFailure> {
     context.authorize(ledger, key, "native.story.create", request, None)?;
     validate(request)?;
+    if !backend.is_native() {
+        return Err(NativeFailure::Refused(
+            "story proposals are unsupported on external projects".into(),
+        ));
+    }
     let plan = backend.require_unarchived_plan(&request.story.plan_id)?;
     if plan.project != context.workspace_path().to_string_lossy() {
         return Err("native proposal plan belongs to another project"
@@ -81,7 +86,6 @@ pub(super) fn create(
             .into());
     }
     reserve(context, ledger, key, request)?;
-    // This service uses the configured external adapter's create_story when selected.
     // A lost reply or ledger failure is uncertain, never permission to call it again.
     let proposal = crate::workflows::catalog::content_digest(&serde_json::json!([
         request.review,

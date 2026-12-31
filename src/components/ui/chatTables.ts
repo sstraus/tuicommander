@@ -36,6 +36,13 @@ export interface ChatTableActions {
 	open?: (source: string) => void;
 }
 
+const ICONS = {
+	source:
+		"M5.72 3.72a.75.75 0 0 1 1.06 1.06L3.56 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L1.97 8.53a.75.75 0 0 1 0-1.06Zm4.56 0a.75.75 0 0 0-1.06 1.06L12.44 8l-3.22 3.22a.75.75 0 1 0 1.06 1.06l3.75-3.75a.75.75 0 0 0 0-1.06Z",
+	copy: "M0 6.75C0 5.78.78 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .14.11.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25ZM5 1.75C5 .78 5.78 0 6.75 0h7.5C15.22 0 16 .78 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .14.11.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z",
+	open: "M3.75 2h3.5a.75.75 0 0 1 0 1.5h-3.5a.25.25 0 0 0-.25.25v8.5c0 .14.11.25.25.25h8.5a.25.25 0 0 0 .25-.25v-3.5a.75.75 0 0 1 1.5 0v3.5A1.75 1.75 0 0 1 12.25 14h-8.5A1.75 1.75 0 0 1 2 12.25v-8.5C2 2.78 2.78 2 3.75 2Zm6.85-.5h3.65a.25.25 0 0 1 .25.25V5.4a.25.25 0 0 1-.43.18l-1.24-1.25-3.23 3.23a.75.75 0 1 1-1.06-1.06l3.23-3.23-1.25-1.24a.25.25 0 0 1 .18-.43Z",
+};
+
 /** Presentation-only enhancement, scoped to the AI Chat renderer's opt-in. */
 export function enhanceChatTables(container: HTMLElement, actions: ChatTableActions): () => void {
 	const observers: ResizeObserver[] = [];
@@ -61,15 +68,30 @@ export function enhanceChatTables(container: HTMLElement, actions: ChatTableActi
 		raw.className = "chat-table-source";
 		raw.textContent = source;
 		raw.hidden = true;
-		const button = (label: string, click: () => void) => {
+		const button = (label: string, icon: string, click: () => void) => {
 			const element = document.createElement("button");
 			element.type = "button";
-			element.textContent = label;
+			element.setAttribute("aria-label", label);
+			element.dataset.tooltip = label;
+			element.dataset.tooltipAlign = "right";
+			const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+			for (const [name, value] of Object.entries({
+				width: "12",
+				height: "12",
+				viewBox: "0 0 16 16",
+				fill: "currentColor",
+			}))
+				svg.setAttribute(name, value);
+			svg.setAttribute("aria-hidden", "true");
+			const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+			path.setAttribute("d", icon);
+			svg.append(path);
+			element.append(svg);
 			element.addEventListener("click", click);
 			toolbar.append(element);
 			return element;
 		};
-		const toggle = button("Markdown", () => {
+		const toggle = button("Markdown", ICONS.source, () => {
 			const showingSource = toggle.getAttribute("aria-pressed") !== "true";
 			toggle.setAttribute("aria-pressed", String(showingSource));
 			raw.hidden = !showingSource;
@@ -77,8 +99,8 @@ export function enhanceChatTables(container: HTMLElement, actions: ChatTableActi
 			hint.hidden = showingSource || viewport.scrollWidth <= viewport.clientWidth + 1;
 		});
 		toggle.setAttribute("aria-pressed", "false");
-		button("Copy as Markdown", () => actions.copy(source));
-		if (actions.open) button("Open as document", () => actions.open?.(source));
+		button("Copy as Markdown", ICONS.copy, () => actions.copy(source));
+		if (actions.open) button("Open as document", ICONS.open, () => actions.open?.(source));
 		table.before(wrapper);
 		wrapper.append(toolbar, viewport, hint, raw);
 		viewport.append(table);

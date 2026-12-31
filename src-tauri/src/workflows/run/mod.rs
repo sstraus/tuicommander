@@ -1,3 +1,4 @@
+pub(crate) mod bot_permission;
 mod bot_views;
 pub(super) mod check;
 #[cfg(test)]
@@ -32,6 +33,9 @@ mod neutral_views_tests;
 pub(crate) use neutral_effects::EffectKey as NeutralEffectKey;
 pub(crate) use neutral_runtime::NeutralHost;
 mod criterion_coverage;
+mod delivery_checkout;
+mod delivery_merge;
+mod delivery_publish;
 pub(crate) mod factory_credentials;
 mod native_agent;
 #[cfg(test)]
@@ -69,8 +73,6 @@ mod native_issue_graph;
 #[cfg(test)]
 mod native_issue_graph_tests;
 mod native_issue_handoff;
-#[cfg(test)]
-mod native_issue_live_tests;
 mod native_issue_mediated;
 mod native_issue_policy;
 mod native_issue_prepare;
@@ -101,6 +103,7 @@ mod native_review_policy;
 mod native_role_context;
 #[cfg(test)]
 mod native_role_context_tests;
+mod native_runtime;
 mod native_stage;
 mod native_worker;
 pub(crate) use native_review::{ReviewReceipt, observed_review};
@@ -229,8 +232,6 @@ mod trigger_recovery_tests;
 #[cfg(test)]
 pub(crate) use neutral_trigger_fixture::install_github_issue_binding;
 #[cfg(test)]
-mod live_connector_tests;
-#[cfg(test)]
 mod live_delivery_tests;
 #[cfg(test)]
 mod live_support;
@@ -244,6 +245,8 @@ mod neutral_triggers;
 pub(crate) mod plan_delivery;
 #[cfg(test)]
 mod plan_delivery_tests;
+#[cfg(test)]
+mod pr_review_check_wait_tests;
 #[cfg(test)]
 mod pr_review_workflow_tests;
 mod runtime;
@@ -268,5 +271,7 @@ mod native_binding_tests;
 mod native_approval_tests;
 #[cfg(test)]
 mod native_grant_tests;
+#[cfg(test)]
+pub(crate) use native_grant_tests::{NeutralRepair, unanswered_repair};
 #[cfg(test)]
 mod native_role_recovery_tests;

@@ -1,0 +1,36 @@
+.copyText {
+  display: inline-grid;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+/* The text and the confirmation share one cell. */
+.copyText > span {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.text {
+  overflow-wrap: anywhere;
+}
+
+.copyText .replaced {
+  visibility: hidden;
+}
+
+.copyText:hover {
+  text-decoration: underline;
+}
+
+.copyText:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

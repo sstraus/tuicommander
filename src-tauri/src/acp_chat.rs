@@ -1,17 +1,160 @@
-//! Durable launch authority for a conversation with its own ego process.
+//! Durable launch authority for a conversation with its own ACP process.
 use crate::{
     AppState,
     acp::{
-        AcpAttachKind, AcpClientError, AcpConnectRequest, AcpConnectionSnapshot,
-        AcpSessionAuthority, EgoAcpConfig,
+        AcpAgentDefinition, AcpAttachKind, AcpClientError, AcpConnectRequest,
+        AcpConnectionSnapshot, AcpSessionAuthority, EgoAcpConfig, TUICOMMANDER_MCP_SERVER_NAME,
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChatAgent {
+    #[default]
+    Ego,
+    Codex,
+    Claude,
+    Agy,
+    Grok,
+}
+
+impl ChatAgent {
+    /// How TUIC names the program in a sentence.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Ego => "ego",
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::Agy => "agy",
+            Self::Grok => "Grok",
+        }
+    }
+
+    pub(crate) fn binary(self) -> &'static str {
+        match self {
+            Self::Ego => "ego",
+            Self::Codex => "codex-acp",
+            Self::Claude => "claude-agent-acp",
+            Self::Agy => "agy",
+            Self::Grok => "grok",
+        }
+    }
+
+    pub(crate) fn default_args(self) -> Vec<String> {
+        match self {
+            Self::Agy => vec!["acp".into()],
+            Self::Grok => vec!["agent".into(), "--no-leader".into(), "stdio".into()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Only these programs use TUIC's ACP v1 compatibility boundary.
+    pub(crate) fn supports_acp_v1(self) -> bool {
+        matches!(self, Self::Agy | Self::Grok)
+    }
+
+    /// A documented native append channel not advertised in v1 capabilities.
+    pub(crate) fn system_prompt_metadata_path(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Grok => Some(&["rules"]),
+            _ => None,
+        }
+    }
+
+    /// The name of TUIC's MCP server in the sessions of a bot on this program.
+    ///
+    /// codex-acp drops an offered server whose name the Codex configuration already
+    /// has, and TUIC installs its bridge there as `tuicommander`. The bridge names its
+    /// own caller, so a bot on it cannot use the tools that need a proven identity.
+    pub(crate) fn bot_mcp_server_name(self) -> &'static str {
+        match self {
+            Self::Codex => "tuicommander_bot",
+            Self::Ego | Self::Claude | Self::Agy | Self::Grok => TUICOMMANDER_MCP_SERVER_NAME,
+        }
+    }
+
+    /// Switch the configured `tuicommander` server off for this Codex process, so the
+    /// bot sees TUIC's tools once. The user's Codex files are neither read nor changed.
+    ///
+    /// The entry carries a command because Codex refuses to start on an entry without a
+    /// transport, which is what remains when the user has no such server. Codex also
+    /// refuses a command on an entry that the user wrote with a `url`.
+    pub(crate) fn prepare_bot_environment(
+        self,
+        environment: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if self != Self::Codex {
+            return Ok(());
+        }
+        let own = match environment.get(CODEX_CONFIG) {
+            Some(own) => own.clone(),
+            None => match std::env::var(CODEX_CONFIG) {
+                Ok(own) => own,
+                Err(std::env::VarError::NotPresent) => String::new(),
+                Err(error) => return Err(format!("{CODEX_CONFIG}: {error}")),
+            },
+        };
+        environment.insert(CODEX_CONFIG.into(), codex_bot_config(&own)?);
+        Ok(())
+    }
+}
+
+/// Configuration overrides that codex-acp reads as one JSON object at its start.
+const CODEX_CONFIG: &str = "CODEX_CONFIG";
+
+fn codex_bot_config(own: &str) -> Result<String, String> {
+    use serde_json::{Map, Value, json};
+    // codex-acp takes an empty value as absent.
+    let mut config: Map<String, Value> = if own.is_empty() {
+        Map::new()
+    } else {
+        serde_json::from_str(own)
+            .map_err(|error| format!("{CODEX_CONFIG} is not a JSON object: {error}"))?
+    };
+    // codex-acp also accepts dotted keys and applies them over the nested table.
+    let entry = format!("mcp_servers.{TUICOMMANDER_MCP_SERVER_NAME}");
+    config.retain(|key, _| {
+        key.strip_prefix(&entry)
+            .is_none_or(|rest| !rest.is_empty() && !rest.starts_with('.'))
+    });
+    config
+        .entry("mcp_servers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| format!("mcp_servers in {CODEX_CONFIG} is not a JSON object"))?
+        .insert(
+            TUICOMMANDER_MCP_SERVER_NAME.into(),
+            json!({"command":"tuic-bridge","enabled":false}),
+        );
+    Ok(Value::Object(config).to_string())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChatLaunch {
+    #[serde(default)]
+    #[schemars(extend("x-not-setting" = "Saved ACP agent argument template; selected for a new conversation."))]
+    pub agent: ChatAgent,
+    #[serde(default)]
+    #[schemars(extend("x-not-setting" = "Saved literal ACP adapter arguments."))]
+    pub args: Vec<String>,
+    #[serde(default)]
+    #[schemars(extend("x-not-setting" = "Saved ACP adapter launch environment; never interpreted as credentials by the host."))]
+    pub env: std::collections::BTreeMap<String, String>,
     #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"next_session","effect":"Used when the next session or process starts; existing sessions retain their launch configuration.","operations":["get","set"],"confirmationClass":"execution_authority"}))]
     pub executable: String,
     #[schemars(extend("x-setting" = {"sensitivity":"private","apply":"next_session","effect":"Used when the next session or process starts; existing sessions retain their launch configuration.","operations":["get","set"],"confirmationClass":"ordinary"}))]
@@ -31,6 +174,9 @@ pub(crate) struct ChatLaunch {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ChatOpenRequest {
+    pub agent: Option<ChatAgent>,
+    pub args: Option<Vec<String>>,
+    pub env: Option<std::collections::BTreeMap<String, String>>,
     pub session_id: Option<String>,
     pub executable: Option<String>,
     pub profile: Option<String>,
@@ -47,6 +193,14 @@ pub(crate) struct ChatOpened {
 }
 
 impl ChatLaunch {
+    fn definition(&self) -> AcpAgentDefinition {
+        AcpAgentDefinition {
+            executable: self.executable.clone().into(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+        }
+    }
+
     fn ego_config(&self) -> EgoAcpConfig {
         EgoAcpConfig {
             executable: PathBuf::from(&self.executable),
@@ -57,12 +211,64 @@ impl ChatLaunch {
     }
 }
 
+/// Shared launch resolution for AI Chat and bots. Absolute user selections stay literal;
+/// command names use the existing agent discovery path on the host.
+pub(crate) fn resolve_executable(
+    agent: ChatAgent,
+    executable: &str,
+) -> Result<String, AcpClientError> {
+    let executable = named_executable(agent, executable);
+    if std::path::Path::new(executable).is_absolute() {
+        return Ok(executable.to_owned());
+    }
+    crate::agent::detect_agent_binary_sync(executable.to_owned())
+        .path
+        .ok_or_else(|| missing_executable(agent, executable))
+}
+
+/// Read-only setup check: unlike launch resolution it also looks for an absolute
+/// selection, and it never runs the file.
+pub(crate) fn find_executable(
+    agent: ChatAgent,
+    executable: &str,
+) -> Result<String, AcpClientError> {
+    let executable = named_executable(agent, executable);
+    crate::agent::detect_binary_path_only(executable)
+        .path
+        .ok_or_else(|| missing_executable(agent, executable))
+}
+
+fn named_executable(agent: ChatAgent, executable: &str) -> &str {
+    if executable.is_empty() {
+        agent.binary()
+    } else {
+        executable
+    }
+}
+
+fn missing_executable(agent: ChatAgent, executable: &str) -> AcpClientError {
+    AcpClientError::invalid_input(format!(
+        "{executable} was not found. Install {}{} or enter its absolute executable path.",
+        agent.binary(),
+        if agent == ChatAgent::Ego {
+            ""
+        } else {
+            " (ACP v2 adapter)"
+        },
+    ))
+}
+
 async fn resolve(
     state: &AppState,
     request: &ChatOpenRequest,
 ) -> Result<ChatLaunch, AcpClientError> {
     if let Some(session) = &request.session_id {
-        if request.executable.is_some() || request.profile.is_some() || request.workspace.is_some()
+        if request.agent.is_some()
+            || request.args.is_some()
+            || request.env.is_some()
+            || request.executable.is_some()
+            || request.profile.is_some()
+            || request.workspace.is_some()
         {
             return Err(AcpClientError::invalid_input(
                 "saved conversation launch options cannot be replaced",
@@ -78,19 +284,46 @@ async fn resolve(
                 AcpClientError::invalid_input("no saved launch configuration for this conversation")
             });
     }
+    let agent = request.agent.unwrap_or_default();
+    if agent == ChatAgent::Ego && (request.args.is_some() || request.env.is_some()) {
+        return Err(AcpClientError::invalid_input(
+            "ego uses its existing profile and instruction argument template",
+        ));
+    }
+    if agent != ChatAgent::Ego
+        && request
+            .profile
+            .as_ref()
+            .is_some_and(|profile| !profile.is_empty())
+    {
+        return Err(AcpClientError::invalid_input(
+            "ego profiles are not supported by ACP adapters",
+        ));
+    }
     let (executable, profile) = {
         let settings = state.config.read();
         (
-            request
-                .executable
-                .clone()
-                .unwrap_or_else(|| settings.ego_executable.clone()),
-            request
-                .profile
-                .clone()
-                .unwrap_or_else(|| settings.ego_profile.clone()),
+            request.executable.clone().unwrap_or_else(|| {
+                if agent == ChatAgent::Ego {
+                    settings.ego_executable.clone()
+                } else {
+                    agent.binary().to_owned()
+                }
+            }),
+            request.profile.clone().unwrap_or_else(|| {
+                if agent == ChatAgent::Ego {
+                    settings.ego_profile.clone()
+                } else {
+                    String::new()
+                }
+            }),
         )
     };
+    let executable = tokio::task::spawn_blocking(move || resolve_executable(agent, &executable))
+        .await
+        .map_err(|error| {
+            AcpClientError::invalid_input(format!("Cannot locate the ACP executable: {error}"))
+        })??;
     let workspace = match &request.workspace {
         Some(path) => {
             if !path.is_absolute() {
@@ -112,13 +345,27 @@ async fn resolve(
         None => crate::acp_commands::workspace_root(state).await?,
     };
     let launch = ChatLaunch {
+        agent,
+        args: request.args.clone().unwrap_or_else(|| agent.default_args()),
+        env: request.env.clone().unwrap_or_default(),
         executable,
         profile,
-        master_prompt: state.config.read().ai_chat_master_prompt.clone(),
+        master_prompt: if agent == ChatAgent::Ego {
+            state.config.read().ai_chat_master_prompt.clone()
+        } else {
+            String::new()
+        },
         workspace,
         peer_id: uuid::Uuid::new_v4().to_string(),
     };
-    crate::acp::launch_spec(&launch.ego_config(), &launch.workspace)?;
+    match launch.agent {
+        ChatAgent::Ego => {
+            crate::acp::launch_spec(&launch.ego_config(), &launch.workspace)?;
+        }
+        _ => {
+            crate::acp::AcpLaunch::Agent(&launch.definition()).spec(&launch.workspace)?;
+        }
+    }
     Ok(launch)
 }
 
@@ -146,64 +393,74 @@ async fn open_resolved(
     request: ChatOpenRequest,
     launch: ChatLaunch,
 ) -> Result<ChatOpened, AcpClientError> {
-    let connection = state
-        .acp
-        .connect_with_peer(
-            &launch.ego_config(),
-            AcpConnectRequest {
-                root: launch.workspace.clone(),
-                env: None,
-            },
-            launch.peer_id.clone(),
-        )
-        .await?;
+    let connect = AcpConnectRequest {
+        root: launch.workspace.clone(),
+        env: None,
+    };
+    let connection = match launch.agent {
+        ChatAgent::Ego => {
+            state
+                .acp
+                .connect_with_peer(&launch.ego_config(), connect, launch.peer_id.clone())
+                .await?
+        }
+        _ => {
+            state
+                .acp
+                .connect_agent_with_peer(&launch.definition(), connect, launch.peer_id.clone())
+                .await?
+        }
+    };
     let authority = AcpSessionAuthority {
         cwd: launch.workspace.clone(),
         additional_directories: vec![],
         mcp_servers: vec![],
     };
     let mut replayed = false;
-    let session_id =
-        if let Some(session) = request.session_id {
-            if !connection
-                .attachments
-                .iter()
-                .any(|attachment| attachment.session_id.to_string() == session)
+    let session_id = if let Some(session) = request.session_id {
+        if !connection
+            .attachments
+            .iter()
+            .any(|attachment| attachment.session_id.to_string() == session)
+        {
+            replayed = true;
+            if let Err(error) = state
+                .acp
+                .attach(
+                    connection.connection_id,
+                    AcpAttachKind::Load,
+                    session.clone().into(),
+                    authority,
+                )
+                .await
             {
-                replayed = true;
-                if let Err(error) = state
-                    .acp
-                    .attach(
-                        connection.connection_id,
-                        AcpAttachKind::Load,
-                        session.clone().into(),
-                        authority,
-                    )
-                    .await
-                {
-                    let _ = state.acp.disconnect(connection.connection_id).await;
-                    return Err(error);
-                }
-            }
-            session
-        } else {
-            let attachment =
-                match crate::acp_commands::session_new(state, connection.connection_id, authority)
-                    .await
-                {
-                    Ok(attachment) => attachment,
-                    Err(error) => {
-                        let _ = state.acp.disconnect(connection.connection_id).await;
-                        return Err(error);
-                    }
-                };
-            let session = attachment.session_id.to_string();
-            if let Err(error) = persist(state, &session, &launch).await {
                 let _ = state.acp.disconnect(connection.connection_id).await;
                 return Err(error);
             }
-            session
+        }
+        session
+    } else {
+        let attachment = match if launch.agent == ChatAgent::Ego {
+            crate::acp_commands::session_new(state, connection.connection_id, authority).await
+        } else {
+            state
+                .acp
+                .new_session(connection.connection_id, authority)
+                .await
+        } {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                let _ = state.acp.disconnect(connection.connection_id).await;
+                return Err(error);
+            }
         };
+        let session = attachment.session_id.to_string();
+        if let Err(error) = persist(state, &session, &launch).await {
+            let _ = state.acp.disconnect(connection.connection_id).await;
+            return Err(error);
+        }
+        session
+    };
     Ok(ChatOpened {
         connection: state.acp.snapshot(connection.connection_id)?,
         session_id,
@@ -284,7 +541,7 @@ pub(crate) async fn compact(
     connection_id: crate::acp::AcpConnectionId,
     session_id: crate::acp::schema::SessionId,
     request_id: uuid::Uuid,
-) -> Result<crate::acp::EgoCompactResponse, AcpClientError> {
+) -> Result<crate::acp::AcpCompactReceipt, AcpClientError> {
     // On ACP v2 the session keeps its id through a compaction, so its saved
     // launch already belongs to the conversation that continues.
     state
@@ -703,6 +960,9 @@ mod tests {
         let _config = crate::config::set_config_dir_override(dir.path().join("config"));
         let state = Arc::new(crate::state::tests_support::make_test_app_state());
         let launch = ChatLaunch {
+            agent: ChatAgent::Ego,
+            args: vec![],
+            env: Default::default(),
             executable: std::env::current_exe()
                 .unwrap()
                 .to_string_lossy()

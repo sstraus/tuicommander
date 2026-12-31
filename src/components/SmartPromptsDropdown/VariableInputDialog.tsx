@@ -18,6 +18,7 @@ export interface VariableInputDialogProps {
 }
 
 export const VariableInputDialog: Component<VariableInputDialogProps> = (props) => {
+	let modalRoot: HTMLFormElement | undefined;
 	const [values, setValues] = createSignal<Record<string, string>>({});
 	let firstInputRef: HTMLInputElement | undefined;
 
@@ -48,11 +49,12 @@ export const VariableInputDialog: Component<VariableInputDialogProps> = (props) 
 
 	// Escape-to-close is handled centrally (stores/modalStack): registering routes
 	// Escape to props.onCancel AND stops it reaching the terminal underneath.
-	registerModal(props.onCancel);
+	registerModal(props.onCancel, () => modalRoot);
 
 	return (
 		<div class={s.overlay} onClick={props.onCancel}>
 			<form
+				ref={modalRoot}
 				class={s.dialog}
 				role="dialog"
 				aria-modal="true"

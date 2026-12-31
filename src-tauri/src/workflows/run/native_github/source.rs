@@ -63,7 +63,9 @@ pub(super) fn current(
         GithubResource::PullRequest,
         false,
     )?;
-    let mut current_owned = false;
+    // A manual start has no polled generation. Every action above compares the live
+    // head and base of the pull request with this intent before it writes.
+    let mut current_owned = intent.event.event == "manual";
     for event in &current {
         if event.resource == intent.event.resource
             && (event.generation == intent.event.generation
@@ -89,6 +91,182 @@ pub(super) fn current(
         return Err("publication no longer owns the source resource".into());
     }
     Ok(Some(intent))
+}
+
+/// The admission that started this run, if one did.
+fn admitted(store: &RunStore, run: &str) -> Result<Option<TriggerIntent>, String> {
+    let request = store.neutral_run(run)?.request;
+    match request.request_id.strip_prefix("trigger:") {
+        Some(receipt) => store.trigger_intent(receipt),
+        None => Ok(None),
+    }
+}
+
+/// Whether a pull request admission started this run.
+pub(super) fn is_pull_request_run(store: &RunStore, run: &str) -> Result<bool, String> {
+    Ok(admitted(store, run)?.is_some_and(|intent| {
+        intent.event.source == TriggerSource::Github && intent.event.kind == "pull_request"
+    }))
+}
+
+/// Whether an agent or a bot started this run, or a person started it by hand. Such a
+/// run keeps every published commit and merges only a head that it reviewed itself.
+/// The polled runs of an enabled binding keep their rules.
+pub(super) fn is_strict(store: &RunStore, run: &str) -> Result<bool, String> {
+    Ok(
+        admitted(store, run)?.is_some_and(|intent| intent.event.event == "manual")
+            || store.neutral_run(run)?.initiating_session.is_some(),
+    )
+}
+
+/// A strict pull request run merges only a head that it reviewed itself and did not
+/// reject. The approval on GitHub is a separate requirement, see `approval`.
+pub(super) fn require_reviewed(
+    store: &RunStore,
+    run: &str,
+    request: &GitHubRequest,
+    source: Option<&TriggerIntent>,
+    number: u64,
+) -> Result<(), String> {
+    if source.is_none_or(|source| source.event.kind != "pull_request") {
+        return Ok(());
+    }
+    let snapshot = store.neutral_execution(run)?;
+    let mut reviewed = false;
+    for effect in snapshot.effects.values() {
+        match accepted(effect, request, number) {
+            Some(true) => reviewed = true,
+            Some(false) => return Err("PR merge refused: this run rejected the head".into()),
+            None => {}
+        }
+    }
+    if !reviewed {
+        return Err("PR merge requires a review of this exact head by the same run".into());
+    }
+    Ok(())
+}
+
+/// Whether this run asks for changes at `head`: in a review, published or not, or in
+/// a model answer with `passed: false` that the run did not get to publish. The same
+/// head then gets no second review, which could pass by chance.
+pub(in crate::workflows::run) fn rejected(
+    store: &RunStore,
+    run: &str,
+    head: &str,
+) -> Result<bool, String> {
+    use crate::workflows::run::{
+        neutral_effects::{EffectObservation, EffectOutcome},
+        neutral_execution::NeutralResult,
+    };
+    Ok(store
+        .neutral_execution(run)?
+        .effects
+        .values()
+        .any(|effect| {
+            let inputs = &effect.invocation.inputs;
+            let text = |name: &str| inputs.get(name).and_then(serde_json::Value::as_str);
+            let request = inputs.get("request");
+            if let Some(EffectObservation {
+                outcome:
+                    EffectOutcome::Completed {
+                        result: NeutralResult::Completed { outputs, .. },
+                    },
+                ..
+            }) = &effect.observation
+                && outputs
+                    .get("result")
+                    .is_some_and(|result| result["passed"] == false)
+            {
+                return true;
+            }
+            match effect.invocation.descriptor.handler.name.as_str() {
+                "installed.github.pull_request.review" => {
+                    text("head") == Some(head) && text("event") == Some("REQUEST_CHANGES")
+                }
+                "native.publication.github" => request.is_some_and(|request| {
+                    request["commit"] == head
+                        && request["action"]["type"] == "review"
+                        && request["action"]["verdict"] == "REQUEST_CHANGES"
+                }),
+                _ => false,
+            }
+        }))
+}
+
+/// The answer of one stopped review of this head; `None` for any other effect. A
+/// published comment is no answer: a review with open defects can also be one.
+fn accepted(
+    effect: &super::super::neutral_effects::NeutralEffect,
+    request: &GitHubRequest,
+    number: u64,
+) -> Option<bool> {
+    use super::review::ReviewVerdict;
+    use crate::workflows::review_verdict::CodeVerdict;
+    use crate::workflows::run::{
+        neutral_effects::{EffectObservation, EffectOutcome},
+        neutral_execution::NeutralResult,
+    };
+    let Some(EffectObservation {
+        stopped: true,
+        outcome:
+            EffectOutcome::Completed {
+                result: NeutralResult::Completed { outcome, outputs },
+            },
+    }) = &effect.observation
+    else {
+        return None;
+    };
+    let inputs = &effect.invocation.inputs;
+    match effect.invocation.descriptor.handler.name.as_str() {
+        "installed.github.pull_request.review" => (outcome == "published"
+            && inputs.get("number")?.as_u64() == Some(number)
+            && inputs.get("head")?.as_str() == Some(request.commit.as_str())
+            && inputs
+                .get("repository")?
+                .as_str()?
+                .eq_ignore_ascii_case(&request.repository))
+        .then(|| inputs.get("event")?.as_str())
+        .flatten()
+        .and_then(|event| match event {
+            "APPROVE" => Some(true),
+            "REQUEST_CHANGES" => Some(false),
+            _ => None,
+        }),
+        "native.publication.github" => {
+            let published: GitHubRequest =
+                serde_json::from_value(inputs.get("request")?.clone()).ok()?;
+            let GitHubAction::Review {
+                number: reviewed,
+                verdict,
+                ..
+            } = published.action
+            else {
+                return None;
+            };
+            if reviewed != number
+                || published.commit != request.commit
+                || published.repository != request.repository
+            {
+                return None;
+            }
+            match verdict {
+                ReviewVerdict::Approve => Some(true),
+                ReviewVerdict::RequestChanges => Some(false),
+                ReviewVerdict::Comment => None,
+            }
+        }
+        "native.review.change" | "native.review.bounded" => {
+            let review = inputs.get("request")?;
+            if outcome != "ok" || review["head"] != request.commit || review["tree"] != request.tree
+            {
+                return None;
+            }
+            let verdict: CodeVerdict =
+                serde_json::from_value(outputs.get("receipt")?["verdict"].clone()).ok()?;
+            Some(matches!(verdict, CodeVerdict::Pass))
+        }
+        _ => None,
+    }
 }
 
 /// An issue admission is not blanket PR authority. Ready requires this run's

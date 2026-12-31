@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { registerModal } from "../../stores/modalStack";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import type { NeutralDraft, NeutralTemplate } from "./neutralClient";
@@ -21,6 +22,7 @@ export function DraftSwitcher(props: {
 	const matches = (text: string) => text.toLowerCase().includes(query().toLowerCase());
 	createEffect(() => {
 		if (!open()) return;
+		registerModal(() => setOpen(false));
 		const outside = (event: PointerEvent) => {
 			if (root && !root.contains(event.target as Node)) setOpen(false);
 		};
@@ -33,16 +35,7 @@ export function DraftSwitcher(props: {
 		setQuery("");
 	}
 	return (
-		<div
-			class={s.switcher}
-			ref={root}
-			onKeyDown={(event) => {
-				if (event.key === "Escape" && open()) {
-					event.stopPropagation();
-					setOpen(false);
-				}
-			}}
-		>
+		<div class={s.switcher} ref={root}>
 			<Button aria-expanded={open()} title="Open another draft or start a new one" onClick={() => setOpen(!open())}>
 				Drafts
 				<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">

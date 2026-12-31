@@ -3,6 +3,17 @@ use super::super::neutral_publication::{NeutralDefinition, NeutralPublication};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A delivery that adds one reviewed commit to the branch of an open pull request.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PullRequestCorrection {
+    pub number: u64,
+    /// The full head commit that the review or the checks examined. Another head refuses the start.
+    pub head: String,
+    /// What to correct, as the review or the failed checks report it.
+    pub findings: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum NeutralAction {
@@ -134,15 +145,67 @@ pub(crate) enum NeutralAction {
     StartFactory {
         request: super::super::run::neutral::NeutralStartRequest,
         credential_reference: String,
+        /// Owner-approved merge authority for this project and exact repository.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merge_grant: Option<super::super::trigger::StandingGrant>,
     },
     /// Run the plan and story delivery workflow for one story; the same key
-    /// resumes that run instead of starting another.
+    /// resumes that run instead of starting another. The reviewed commit stays on
+    /// a new local branch: nothing is pushed and no pull request is opened,
+    /// unless the Owner turned that on for the Orchestrator in this project.
+    /// The delivery_limit reply then has `limit.publish: true`; without that
+    /// field it is off. When on, a start by the Orchestrator pushes the branch and
+    /// opens its pull request, or updates the one named in `pull_request`.
+    /// `publish: false` disables GitHub publication for this run only. Omit it to
+    /// use the standing permission; true is refused. A `target_branch` still
+    /// gets the commit by a local merge, even with `publish: false`.
     StartDelivery {
         story: String,
         key: String,
+        /// Project test command, required when verification is unconfigured and pinned for later runs. Runs in a clean checkout and must install its dependencies; for example ["sh","-c","pnpm install --frozen-lockfile && pnpm test"].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_command: Option<Vec<String>>,
+        /// Owner only, on the first start of a project: the local target branch, as in delivery_limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch: Option<String>,
+        /// Bots only, when the Owner allows the publication: correct this open pull request of the repository instead of opening a new one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_request: Option<PullRequestCorrection>,
+        /// Disable GitHub publication for this run only; never changes the standing grant or local target-branch integration. True is refused; omitted preserves existing behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publish: Option<bool>,
+    },
+    DeliveryLimit {
+        #[serde(default)]
+        allow: Option<bool>,
+        /// Displayed publication revision; 0 means not installed. Required when allowing.
+        #[serde(default)]
+        expected_revision: Option<i64>,
+        #[serde(default)]
+        verify_command: Option<Vec<String>>,
+        /// Local branch that a delivery merges its reviewed commit into; it is never pushed. Absent keeps the setting, an empty string removes it. Used with allow; publishes a new revision that the Owner must allow.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch: Option<String>,
+    },
+    /// Owner only, so agents do not see it in the tool schema. What the
+    /// Orchestrator may write to GitHub for this project; both are off by default.
+    #[schemars(skip)]
+    DeliveryPublication {
+        /// Push the commit of an allowed delivery and open its pull request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publish: Option<bool>,
+        /// Trigger binding that reviews and merges; an empty string removes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_binding: Option<String>,
+        /// Displayed revision of that binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_revision: Option<i64>,
     },
     DeliveryRuns {
         story: String,
+        /// Include project identity and the standing delivery/publication policy, even with no runs. Bots can read only their own granted project. Default keeps the run-array reply.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_policy: bool,
     },
     /// The project's GitHub pull_request bindings that can review this pull
     /// request (its web URL) by hand.
@@ -159,11 +222,19 @@ pub(crate) enum NeutralAction {
         binding: Option<String>,
     },
     ListRuns {},
+    /// Owner only, so it is not part of the agents' tool schema.
+    #[schemars(skip)]
+    DismissEndedRun {
+        run_id: String,
+    },
     ReleaseWorkspace {
         run_id: String,
     },
     Inspect {
         run_id: String,
+        /// MCP only: include the full snapshot and event page instead of progress.
+        #[serde(default)]
+        full: bool,
         /// Absent: read from the first event.
         #[serde(default)]
         after_sequence: i64,
@@ -234,9 +305,18 @@ pub(crate) struct NeutralDraft {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub(crate) struct UnreadablePublication {
+    pub id: String,
+    pub revision: i64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct CatalogView {
     pub activities: Vec<ActivityDescriptor>,
+    pub latest_activities: Vec<ActivityDescriptor>,
     pub metanodes: Vec<PublicationView>,
+    pub unreadable_metanodes: Vec<UnreadablePublication>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -274,7 +354,9 @@ pub(crate) enum NeutralReply {
     Inspection(Value),
     WorkspaceRelease(Value),
     Events(Value),
+    DeliveryLimit(Value),
     DeliveryRuns(Vec<Value>),
+    DeliveryPolicy(Value),
     PrReviewTargets(Vec<super::super::run::neutral_pr_review::PrReviewTarget>),
     Runs(Vec<Value>),
 }

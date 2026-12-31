@@ -426,6 +426,7 @@ fn report_error(state: &AppState, project: Option<&str>, error: &str) {
             urgency: "normal".into(),
             origin_repo_path: project.map(str::to_owned),
             origin_session_id: None,
+            question_id: None,
         },
     );
 }

@@ -1,5 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { type Component, createSignal, For, Show } from "solid-js";
+import { type Component, createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { t } from "../../i18n";
 import { generateId, ideasStore } from "../../stores/ideas";
 import { repositoriesStore } from "../../stores/repositories";
@@ -24,6 +24,7 @@ export interface IdeasPanelProps {
 	 *  Absent when the host cannot queue (no agent session). */
 	onQueueToTerminal?: (text: string) => unknown;
 	mode?: "inline" | "detached";
+	onRetainChange?: (retain: boolean) => void;
 }
 
 /** Extract last path segment as display name */
@@ -49,6 +50,12 @@ export const IdeasPanel: Component<IdeasPanelProps> = (props) => {
 	const [pendingImages, setPendingImages] = createSignal<string[]>([]);
 	const [pendingIdeaId, setPendingIdeaId] = createSignal<string | null>(null);
 	const [editingImages, setEditingImages] = createSignal<string[]>([]);
+	createEffect(() =>
+		props.onRetainChange?.(
+			Boolean(inputText() || editingId() || pendingImages().length || editingImages().length || pendingIdeaId()),
+		),
+	);
+	onCleanup(() => props.onRetainChange?.(false));
 	let textareaRef: HTMLTextAreaElement | undefined;
 
 	// In-memory only: the panel persists no other UI state (edit/draft/reassign are all signals).

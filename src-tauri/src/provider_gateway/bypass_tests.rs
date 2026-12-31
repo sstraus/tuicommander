@@ -94,3 +94,38 @@ fn no_production_reqwest_send_to_github_hosts_outside_the_gateway() {
         assert_ne!(reason, "", "allow-list entry {path} has no reason");
     }
 }
+
+// Catches: a rerun or a branch update that reaches GitHub without its own Owner
+// answer, or that a standing grant of every PR action would cover (#3761-7935).
+#[tokio::test]
+async fn pull_request_repairs_are_refused_without_an_owner_answer() {
+    use crate::workflows::{NeutralRepair, unanswered_repair};
+    let head = "a".repeat(40);
+    for (op, question) in [
+        (
+            NeutralRepair::RerunFailed,
+            format!("Rerun the failed jobs of run 42 (attempt 1) for owner/repo#7 at {head}?"),
+        ),
+        (
+            NeutralRepair::UpdateBranch,
+            format!("Update the branch of owner/repo#7 at {head} from its base?"),
+        ),
+    ] {
+        let seen = unanswered_repair(op).await;
+        assert_eq!(seen.question.as_deref(), Some(question.as_str()));
+        assert!(!seen.dispatched, "{question}");
+        assert_eq!(
+            seen.dispatch,
+            Err("neutral effect dispatch is not admitted by current lifecycle".into()),
+            "{question}"
+        );
+        assert_eq!(
+            seen.invoke,
+            Err("GitHub effect lacks current dispatch ownership".into()),
+            "{question}"
+        );
+        assert!(!seen.grantable, "{question}");
+        // The answer is what was missing, not another precondition.
+        assert_eq!(seen.dispatch_after_yes, Ok(()), "{question}");
+    }
+}

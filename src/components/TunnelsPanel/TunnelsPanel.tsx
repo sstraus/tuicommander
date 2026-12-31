@@ -1,6 +1,7 @@
-import { type Component, createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { type Component, createEffect, createSignal, For, onMount, Show } from "solid-js";
 import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
+import { registerModal } from "../../stores/modalStack";
 import { toastsStore } from "../../stores/toasts";
 import { tunnelPanelStore } from "../../stores/tunnelPanel";
 import type { TunnelProfile } from "../../stores/tunnels";
@@ -19,6 +20,7 @@ import { TunnelStatusBadge } from "./TunnelStatusBadge";
 import s from "./TunnelsPanel.module.css";
 
 export const TunnelsPanel: Component = () => {
+	let modalRoot: HTMLDivElement | undefined;
 	const isOpen = () => tunnelPanelStore.state.isOpen;
 	const [editorProfile, setEditorProfile] = createSignal<TunnelProfile | undefined>(undefined);
 	const [editorVisible, setEditorVisible] = createSignal(false);
@@ -51,21 +53,10 @@ export const TunnelsPanel: Component = () => {
 	// Escape to close
 	createEffect(() => {
 		if (!isOpen()) return;
-
-		const handleKeydown = (e: KeyboardEvent) => {
-			if (e.key === "Escape") {
-				e.preventDefault();
-				e.stopPropagation();
-				if (editorVisible()) {
-					setEditorVisible(false);
-				} else {
-					tunnelPanelStore.close();
-				}
-			}
-		};
-
-		document.addEventListener("keydown", handleKeydown, true);
-		onCleanup(() => document.removeEventListener("keydown", handleKeydown, true));
+		registerModal(
+			() => tunnelPanelStore.close(),
+			() => modalRoot,
+		);
 	});
 
 	const openEditor = (profile?: TunnelProfile) => {
@@ -102,7 +93,7 @@ export const TunnelsPanel: Component = () => {
 	return (
 		<Show when={isOpen()}>
 			<div class={s.overlay} onClick={(e) => e.target === e.currentTarget && tunnelPanelStore.close()}>
-				<div class={s.dashboard}>
+				<div ref={modalRoot} class={s.dashboard}>
 					{/* Header */}
 					<div class={s.header}>
 						<h3>SSH Tunnels</h3>

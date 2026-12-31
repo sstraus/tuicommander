@@ -8,6 +8,7 @@ import { githubStore } from "../../stores/github";
 import { remoteConnectionsStore } from "../../stores/remoteConnections";
 import { repositoriesStore } from "../../stores/repositories";
 import { terminalsStore } from "../../stores/terminals";
+import { workflowsUi } from "../../stores/workflowsUi";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { ContextMenu, type createContextMenu } from "../ContextMenu";
 import { CreateBranchDialog } from "../CreateBranchDialog";
@@ -283,7 +284,7 @@ export function ApplicationOverlays(props: ApplicationOverlaysProps) {
 			/>
 			<GitDialogOverlays contract={props.git} />
 			<McpConfirmHost />
-			<WorkflowApprovalHost />
+			<WorkflowApprovalHost onOpenRun={workflowsUi.openRun} />
 			<PromptDialog
 				visible={props.prompts.terminalRenameVisible()}
 				title="Terminal Title"

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useDictation } from "../../hooks/useDictation";
 import { dictationStore } from "../../stores/dictation";
+import { popModal, pushModal } from "../../stores/modalStack";
 import { terminalsStore } from "../../stores/terminals";
 import { toastsStore } from "../../stores/toasts";
 import { mockInvoke } from "../mocks/tauri";
@@ -109,6 +110,51 @@ describe("useDictation", () => {
 				expect(input.value).toBe("hello world");
 			} finally {
 				input.remove();
+			}
+		});
+
+		// Catches: a dialog opens by itself, the user dictates the answer, and the terminal behind it
+		// gets the text and Enter. The hotkey must still stop hands-free and a running recording.
+		it("does not record for the terminal behind an open dialog", async () => {
+			await setAutoSend(true);
+			terminalsStore.setActive(
+				terminalsStore.add({ sessionId: "s1", fontSize: 14, name: "Test", cwd: null, awaitingInput: null }),
+			);
+			const dialog = document.body.appendChild(document.createElement("div"));
+			dialog.innerHTML = "<button>Later</button><textarea></textarea>";
+			const shown = () => mockSetStatusInfo.mock.lastCall?.[0];
+			let modal = 0;
+			const openDialog = () => {
+				modal = pushModal(undefined, () => dialog);
+				dialog.querySelector("button")?.focus();
+			};
+			try {
+				openDialog();
+				await dictation.handleDictationStart();
+				await dictation.handleDictationStop();
+				expect(mockDictationStore.state.recording).toBe(false);
+				expect(mockPty.write.mock.calls).toEqual([]);
+				expect(shown()).toBe("Dictation: close the dialog, or click a text field in it");
+
+				mockDictationStore.state.handsFree = { armed: true };
+				await dictation.handleDictationStart();
+				expect(shown()).toBe("Hands-free: stopped");
+				mockDictationStore.state.handsFree = null;
+
+				const field = dialog.querySelector("textarea")!;
+				field.focus();
+				await dictation.handleDictationStart();
+				dialog.querySelector("button")?.focus();
+				mockDictationStore.stopRecording.mockImplementationOnce(async () => {
+					mockDictationStore.state.recording = false;
+					return transcribeOk("the main branch");
+				});
+				await dictation.handleDictationStop();
+				expect(mockDictationStore.state.recording).toBe(false);
+				expect(field.value).toBe("the main branch");
+			} finally {
+				popModal(modal);
+				dialog.remove();
 			}
 		});
 

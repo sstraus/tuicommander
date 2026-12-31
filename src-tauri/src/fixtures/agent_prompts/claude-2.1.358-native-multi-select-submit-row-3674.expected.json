@@ -1,0 +1,24 @@
+{
+  "title": "Which fruits?",
+  "options": [
+    [
+      "1",
+      "[✔] Apple"
+    ],
+    [
+      "2",
+      "[ ] Banana"
+    ],
+    [
+      "3",
+      "[ ] Cherry"
+    ],
+    [
+      "4",
+      "[ ] Type something else"
+    ]
+  ],
+  "selection_mode": "toggle-enter",
+  "dismiss_key": "cancel",
+  "amend_key": null
+}

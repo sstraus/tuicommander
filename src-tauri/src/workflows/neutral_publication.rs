@@ -408,6 +408,7 @@ impl WorkflowStore {
             .filter(|r| *r > 0)
             .ok_or("invalid neutral workflow revision")?;
         definition.validate_schema()?;
+        let catalog = &catalog.for_draft(&definition);
         let pins = CatalogClosure::from_instances(catalog, &definition.instances, handlers)?;
         definition.validate_subject_bindings(catalog)?;
         definition.validate_input_bindings(catalog)?;
@@ -435,18 +436,22 @@ impl WorkflowStore {
             if current != draft.revision {
                 return Err(super::neutral_api::refusal::DRAFT_REVISION_CHANGED.into());
             }
-            // Publishing an unchanged draft again returns its publication, not a second revision.
-            let published: Option<i64> = tx
+            // Reuse a draft publication only while its resolved descriptor pins also match.
+            let published: Option<(i64, String)> = tx
                 .query_row(
-                    "SELECT revision FROM neutral_workflow_presentation WHERE project=?1 AND id=?2 AND draft_revision=?3 ORDER BY revision DESC LIMIT 1",
+                    "SELECT p.revision,p.document FROM neutral_workflow_presentation e JOIN neutral_workflow_publications p ON p.project=e.project AND p.id=e.id AND p.revision=e.revision WHERE e.project=?1 AND e.id=?2 AND e.draft_revision=?3 ORDER BY p.revision DESC LIMIT 1",
                     params![project, id, draft.revision],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|e| format!("read publication of draft: {e}"))?;
-            if let Some(revision) = published {
-                drop(tx);
-                return self.get_neutral_publication(project, id, revision, catalog, handlers);
+            if let Some((revision, document)) = published {
+                let previous: NeutralPublication = serde_json::from_str(&document)
+                    .map_err(|e| format!("decode publication of draft: {e}"))?;
+                if previous.pins == publication.pins {
+                    drop(tx);
+                    return self.get_neutral_publication(project, id, revision, catalog, handlers);
+                }
             }
         }
         let current: i64 = tx.query_row("SELECT COALESCE(MAX(revision),0) FROM neutral_workflow_publications WHERE project=?1 AND id=?2", params![project, id], |row| row.get(0)).map_err(|e| format!("read neutral revision: {e}"))?;
@@ -606,22 +611,13 @@ fn read_verified(
             reference.id, reference.revision
         ));
     }
+    let catalog = &publication.pins.catalog(catalog, handlers).map_err(|e| {
+        format!(
+            "conflict: neutral publication {}@{}: {e}",
+            reference.id, reference.revision
+        )
+    })?;
     publication.definition.validate_schema()?;
-    for pin in publication.pins.pins() {
-        if let Some(descriptor) = catalog.get(&pin.id)
-            && matches!(
-                descriptor.handler.name.as_str(),
-                "native.agent.worker" | "host.agent.role"
-            )
-            && catalog.pin(&pin.id)?.sha256 != pin.sha256
-        {
-            return Err(super::neutral_api::refusal::descriptor_republish_required(
-                &publication.id,
-                publication.revision,
-                &pin.id,
-            ));
-        }
-    }
     publication
         .pins
         .verify_instances(catalog, &publication.definition.instances, handlers)

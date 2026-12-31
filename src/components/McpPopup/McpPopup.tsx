@@ -18,6 +18,7 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 export const McpPopup: Component<{ onOpenSettings: (tab: string, section?: string) => void }> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	let overlayRef: HTMLDivElement | undefined;
 
 	// Event-driven status refresh + fallback poll while open
@@ -47,7 +48,10 @@ export const McpPopup: Component<{ onOpenSettings: (tab: string, section?: strin
 	// Escape to the popup close AND stops it reaching the terminal underneath.
 	createEffect(() => {
 		if (!mcpPopupStore.state.isOpen) return;
-		registerModal(() => mcpPopupStore.close());
+		registerModal(
+			() => mcpPopupStore.close(),
+			() => modalRoot,
+		);
 	});
 
 	/** Get live status entry for a server by name */
@@ -94,7 +98,7 @@ export const McpPopup: Component<{ onOpenSettings: (tab: string, section?: strin
 	return (
 		<Show when={mcpPopupStore.state.isOpen}>
 			<div class={s.overlay} ref={overlayRef} onClick={handleOverlayClick}>
-				<div class={s.popup}>
+				<div ref={modalRoot} class={s.popup}>
 					<div class={s.header}>
 						<span class={s.title}>MCP Servers</span>
 					</div>

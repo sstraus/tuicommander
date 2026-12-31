@@ -1,5 +1,59 @@
 use super::*;
 
+// Catches: a test instance reads or changes the Telegram bot of the daily app (#3771).
+#[tokio::test]
+async fn named_instance_never_touches_the_setup_of_another_profile() {
+    use crate::app_instance::AppInstance;
+    let (home, _) = crate::telegram::tests::setup();
+    let profiles = home.path().join("instances");
+    let directory = |instance: &AppInstance, profile: &str| {
+        let config_dir = profiles.join(profile);
+        std::fs::create_dir_all(&config_dir).unwrap();
+        paths_for(instance, &config_dir, Some(home.path())).unwrap()
+    };
+    std::fs::create_dir(home.path().join(".config")).unwrap();
+    let daily = directory(&AppInstance::default(), "daily");
+    assert_eq!(
+        daily.directory,
+        home.path().join(".config").join("tuic-telegram")
+    );
+    write(&daily, "bot.token", b"123:daily").unwrap();
+    save_chats(&daily, &[42].into()).unwrap();
+    let config = |enabled, alias: &str| Config {
+        enabled,
+        bot_alias: alias.into(),
+    };
+    save_config(&daily, &config(true, "daily_bot")).unwrap();
+
+    let isolated = directory(&AppInstance::named("scratch").unwrap(), "scratch");
+    assert_eq!(
+        owner_read(&isolated).unwrap(),
+        json!({"token":{"status":"unset"},"chats":[]})
+    );
+    assert!(!configured_at(&isolated));
+
+    let added = Change::AddChat {
+        chat_id: "7".into(),
+    };
+    change_owner(isolated.clone(), added).await.unwrap();
+    change_owner(isolated.clone(), Change::ClearToken)
+        .await
+        .unwrap();
+    update_config(&isolated, |_, _| {
+        Ok::<_, Error>(((), Some(config(false, "scratch_bot"))))
+    })
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(read_config(&isolated).unwrap().bot_alias, "scratch_bot");
+    assert_eq!(read_config(&daily).unwrap().bot_alias, "daily_bot");
+    assert_eq!(
+        owner_read(&daily).unwrap(),
+        json!({"token":{"status":"set"},"chats":["42"]})
+    );
+    assert!(configured_at(&daily));
+}
+
 // Catches: shared status hides the polling process or reports stale/disabled connectivity.
 #[test]
 fn polling_owner_snapshot_distinguishes_this_process_remote_and_stale_status() {

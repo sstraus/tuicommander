@@ -1,4 +1,5 @@
-//! In-memory secrets. No raw-value getter, serialization, logging or persistence.
+//! In-memory form and task secrets, and the saved keys of `vault`. No value reaches
+//! a tool result, a log or a database; only `vault` writes one, to the system key store.
 pub(crate) mod account_sink;
 #[cfg(test)]
 mod account_sink_tests;
@@ -15,6 +16,9 @@ mod schema;
 mod stream_query_tests;
 mod task;
 mod terminal_queries;
+mod vault;
+pub(crate) mod vault_uses;
+pub(crate) mod vault_window;
 pub(crate) use mask::StreamMask;
 use schema::valid_name;
 
@@ -33,6 +37,8 @@ mod tests_critic1435;
 mod tests_critic1435s;
 #[cfg(test)]
 mod tests_critic1435s3;
+#[cfg(test)]
+mod vault_tests;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -81,10 +87,27 @@ pub(crate) struct Status {
     pub status: String,
 }
 
+/// Where a private window writes, when it is not a plain form. HTTP never reaches one.
+enum Sink {
+    Account(account_sink::Request),
+    Vault,
+}
+
 struct Pending {
     form: Form,
-    sink: Option<account_sink::Request>,
+    sink: Option<Sink>,
+    opened: std::time::Instant,
     response: Option<tokio::sync::oneshot::Sender<Status>>,
+}
+
+impl Pending {
+    fn shown_form(&self) -> Form {
+        let mut form = self.form.clone();
+        form.expires_in_s = tuic_ipc::SECRET_FORM_TIMEOUT
+            .saturating_sub(self.opened.elapsed())
+            .as_secs();
+        form
+    }
 }
 
 struct ApprovedTemplate {
@@ -97,6 +120,18 @@ struct ApprovedTemplate {
 struct FormValue {
     value: Zeroizing<String>,
     kind: FieldKind,
+}
+
+/// Run blocking work (key store, SQLite, a password manager) from an async handler
+/// without parking a worker of the multi-thread runtime.
+fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
 }
 
 impl FormValue {
@@ -171,11 +206,7 @@ impl SecretStore {
     pub(crate) fn open(&self, form: Form) -> Result<Form, String> {
         self.open_with_sink(form, None)
     }
-    fn open_with_sink(
-        &self,
-        form: Form,
-        sink: Option<account_sink::Request>,
-    ) -> Result<Form, String> {
+    fn open_with_sink(&self, form: Form, sink: Option<Sink>) -> Result<Form, String> {
         let mut inner = self.inner.lock();
         if inner.pending.is_some() || self.window.lock().is_some() {
             return Err("A secret form is already open".into());
@@ -183,6 +214,7 @@ impl SecretStore {
         inner.pending = Some(Pending {
             form: form.clone(),
             sink,
+            opened: std::time::Instant::now(),
             response: None,
         });
         Ok(form)
@@ -204,7 +236,7 @@ impl SecretStore {
             .pending
             .as_ref()
             .filter(|p| p.form.nonce == nonce && p.sink.is_none())
-            .map(|p| p.form.clone())
+            .map(Pending::shown_form)
             .ok_or_else(|| "Unknown or expired secret form".into())
     }
     fn form(&self, nonce: &str) -> Result<Form, String> {
@@ -219,7 +251,7 @@ impl SecretStore {
     pub(crate) fn submit(&self, nonce: &str, mut submission: Submission) -> Result<Status, String> {
         let mut inner = self.inner.lock();
         if inner.pending.as_ref().is_some_and(|p| p.sink.is_some()) {
-            return Err("Account entry requires the private native window".into());
+            return Err("This entry requires the private native window".into());
         }
         let form = &inner
             .pending
@@ -366,6 +398,15 @@ impl SecretStore {
             inner.values.remove(name);
         }
     }
+    /// Names without a form value in memory: only the vault can hold them.
+    fn not_held(&self, names: &[String]) -> Vec<String> {
+        let inner = self.inner.lock();
+        names
+            .iter()
+            .filter(|name| !inner.values.contains_key(*name))
+            .cloned()
+            .collect()
+    }
     fn environment(&self, names: &[String]) -> Result<BTreeMap<String, FormValue>, String> {
         let inner = self.inner.lock();
         names
@@ -400,10 +441,14 @@ pub(crate) fn set_terminal_literal_reads(
 }
 pub(crate) use run::handle_secret;
 
+pub(crate) fn tool_input_requirements(schema: &serde_json::Value) -> String {
+    run::input_requirements(schema)
+}
+
 pub(crate) fn tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "secret",
-        "description": "Put task-scoped write-only values with a TTL in seconds, or request a private sensitive-field form, then run a user-approved argv with named values in the child environment only. Values are never returned. An approved command can exfiltrate. On a desktop host request opens a separate native form; HTTP/mobile entry uses its private one-time capability link. run takes names, argv, cwd and an optional reason, and uses user-approved command templates or asks for exact argv consent; consent, not option or program names, decides, and the program is spawned directly without a shell. Templates match exact argv, names and directory. Username fields are injected but never registered as output masks. Password, OTP and put values remain masked. Output masks exact sensitive values, JSON-escaped values and base64, hex and URL encodings, including line wraps and embedded Basic-auth payloads. put may take op:// references instead of values: they resolve once at put time through the same scope store, and a failed resolve stores nothing. Put values are selected with agent spawn scope and injected only into child env. TTL revokes new injection; masks survive until session teardown. Form values are shared by name across callers of this backend process and survive MCP reconnects. remove clears form-store query masks; existing terminal streams retain learned masks until session teardown, and in-flight approved commands retain their captured masks until completion. Already sanitized retained output is unchanged. remove zeroizes named values and returns removed, including already absent names; it does not report prior presence. On a headless host request opens no window: Web Push sends the owner its private one-time phone link and the call waits for submission; with a desktop the phone can also submit the desktop-opened form.",
+        "description": "Put task-scoped write-only values with a TTL in seconds, or request a private sensitive-field form, then run a user-approved argv with named values in the child environment only. Values are never returned. An approved command can exfiltrate. On a desktop host request opens a separate native form; HTTP/mobile entry uses its private one-time capability link. list returns the names of the keys the person saved. run takes names, argv, cwd and an optional reason, and reads form values and saved keys. A command that uses only saved keys runs at once; a form value needs an approved command or asks for exact argv consent. Refusals are typed: missing, vault_unreadable, key_unavailable, local_only, declined. Only the person can save, replace or delete a key, in Settings > Vault: use a saved key instead of asking for a pasted value. Do not print, transform or write a value to a file. consent, not option or program names, decides, and the program is spawned directly without a shell. Approvals match exact argv, names and directory. Username fields are injected but never registered as output masks. Password, OTP and put values remain masked. Output masks exact sensitive values, JSON-escaped values and base64, hex and URL encodings, including line wraps and embedded Basic-auth payloads. Put values are selected with agent spawn scope and injected only into child env. TTL revokes new injection; masks survive until session teardown. Form values are shared by name across callers of this backend process and survive MCP reconnects. remove clears form-store query masks; existing terminal streams retain learned masks until session teardown, and in-flight approved commands retain their captured masks until completion. Already sanitized retained output is unchanged. remove zeroizes named values and returns removed, including already absent names; it does not report prior presence. On a headless host request opens no window: Web Push sends the owner its private one-time phone link and the call waits for submission; with a desktop the phone can also submit the desktop-opened form.",
         "inputSchema": run::input_schema()
     })
 }

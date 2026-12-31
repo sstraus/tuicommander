@@ -153,7 +153,7 @@ Links in rendered Markdown stay inside TUICommander: file links open a Markdown 
 
 See [ai-agents.md](ai-agents.md) for how AI-generated plan files are detected and surfaced as a one-click shortcut to open in the viewer.
 
-Browser HTML and Markdown previews load local images only from open repositories and their linked worktrees, through the authenticated repository image route. Images outside those roots show “Image unavailable: outside open repositories.” Desktop asset loading is unchanged.
+Browser and phone previews of explicitly opened HTML files load local images through the authenticated image route, including images outside open repositories. Markdown previews still load local images only from open repositories and their linked worktrees; images outside those roots show “Image unavailable: outside open repositories.” Relative CSS and nested local pages load on desktop only. In browser and phone HTML previews, relative iframes show an empty page; absolute HTTPS iframe URLs are unchanged.
 
 Filename searches share a path-only inventory per repository. Repeated queries
 filter it in memory; result sizes and timestamps are read from disk for matches.
@@ -163,3 +163,10 @@ per repository. Up to eight repository inventories are retained, with ten-minute
 idle eviction.
 
 Markdown image paths can use `.` and `..` to refer to images next to the document or in parent folders. The desktop preview resolves these segments before creating the local asset URL.
+
+### File path headers
+
+Editor, Markdown, preview, file history and blame headers use the same path display. Home
+paths use `~`. If a path does not fit, the start is hidden so the filename and last folders
+stay visible. Hover shows the complete path; Copy Path keeps the complete home-shortened
+path. Windows paths and paths outside home keep their spelling.

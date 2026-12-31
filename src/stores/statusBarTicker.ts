@@ -11,6 +11,8 @@ export interface TickerMessage {
 	pluginId: string;
 	/** Display text (short, ~40 chars max for status bar) */
 	text: string;
+	/** Shown after the text in the attention colour. */
+	attention?: string;
 	/** Optional observation provenance; defaults to the display text. */
 	tooltip?: string;
 	/** Human-readable source label shown before the text (e.g. "Usage") */

@@ -1,29 +1,16 @@
 /**
  * Types and utilities for rendering ANSI-attributed terminal log lines.
- * Matches the Rust LogLine/LogSpan/LogColor serialization format.
  */
+
+import type * as Wire from "../../types/phone.gen";
 
 // --- Types ---
 
-export interface LogColor {
-	idx?: number;
-	rgb?: [number, number, number];
-}
+export type LogColor = Wire.LogColor;
+export type LogSpan = Wire.LogSpan;
 
-export interface LogSpan {
-	text: string;
-	fg?: LogColor;
-	bg?: LogColor;
-	bold?: boolean;
-	italic?: boolean;
-	underline?: boolean;
-}
-
-export interface LogLine {
-	spans: LogSpan[];
-	cols?: number;
-	wrapped?: boolean;
-}
+/** `wrapped` is absent on a line that this client made from plain text. */
+export type LogLine = Pick<Wire.LogLine, "spans"> & Partial<Wire.LogLine>;
 
 // --- ANSI color mapping ---
 
@@ -70,11 +57,11 @@ function ansi256GrayToHex(idx: number): string {
 /** Convert a LogColor to a CSS color string, or undefined for default. */
 export function logColorToCss(color: LogColor | undefined): string | undefined {
 	if (!color) return undefined;
-	if (color.rgb) {
+	if ("rgb" in color) {
 		const [r, g, b] = color.rgb;
 		return `rgb(${r},${g},${b})`;
 	}
-	if (color.idx !== undefined) {
+	if ("idx" in color) {
 		const idx = color.idx;
 		if (idx < 16) return ANSI_16_VARS[idx];
 		if (idx < 232) return ansi256CubeToHex(idx);
@@ -219,9 +206,7 @@ export function groupLineBlocks(lines: LogLine[]): LineBlock[] {
 function sameColor(a: LogColor | undefined, b: LogColor | undefined): boolean {
 	if (a === b) return true;
 	if (!a || !b) return false;
-	if (a.idx !== b.idx) return false;
-	if (a.rgb === b.rgb) return true;
-	if (!a.rgb || !b.rgb) return false;
+	if ("idx" in a || "idx" in b) return "idx" in a && "idx" in b && a.idx === b.idx;
 	return a.rgb[0] === b.rgb[0] && a.rgb[1] === b.rgb[1] && a.rgb[2] === b.rgb[2];
 }
 
@@ -254,10 +239,7 @@ export function lineText(line: LogLine): string {
 	return d.text;
 }
 
-/** Rejoin prose rows that the agent hard-wrapped at the source PTY width.
- * The browser then gets one paragraph to wrap at its own width. Short lines,
- * lists, indented blocks and box drawings keep their original row boundaries.
- */
+/** Reuse the composed row while its source rows are unchanged. */
 const joinedLineCache = new WeakMap<LogLine, { rows: LogLine[]; line: LogLine }>();
 
 function joinedLineFor(rows: LogLine[]): LogLine {
@@ -266,11 +248,16 @@ function joinedLineFor(rows: LogLine[]): LogLine {
 	if (cached && cached.rows.length === rows.length && cached.rows.every((row, i) => row === rows[i])) {
 		return cached.line;
 	}
-	const spans: LogSpan[] = [...rows[0].spans];
+	const spans: LogSpan[] = rows[0].spans.map((span) => ({ ...span }));
 	for (const [index, row] of rows.slice(1).entries()) {
 		if (rows[index].wrapped === true) {
 			spans.push(...row.spans);
 			continue;
+		}
+		for (let last = spans.at(-1); last; last = spans.at(-1)) {
+			last.text = last.text.trimEnd();
+			if (last.text) break;
+			spans.pop();
 		}
 		spans.push({ text: " " });
 		const continuation = row.spans.map((span) => ({ ...span }));
@@ -286,9 +273,9 @@ function joinedLineFor(rows: LogLine[]): LogLine {
 	return line;
 }
 
-const codePoints = (text: string): number => [...text].length;
+const codePoints = (text: string): number => [...text.replaceAll("\uFE0E", "")].length;
 
-/** Claude paints its tool bullet as one blank cell while it pulses, so the dot
+/** The renderer paints its tool bullet as one blank cell while it pulses, so the dot
  * counts as indentation: both frames of the blink must measure the same. */
 const bulletIndent = (text: string): number => {
 	const normalized = text.replace(/^⏺\uFE0E?(?=[ \t])/, " ");
@@ -298,81 +285,112 @@ const bulletIndent = (text: string): number => {
 /** A tool result row (`⎿ …`) starts its own item and is never a wrapped continuation. */
 const TOOL_RESULT_RE = /^\s*⎿/;
 
+const PROMPT_RE = /^(\s*[❯›] )/;
+const LIST_RE = /^(\s*(?:[-*+•·]\uFE0E? |\d+[.)] ))/;
+const RESPONSE_RE = /^(?:[⏺●]\uFE0E? |\s*💬[\uFE0E\uFE0F]? )+/;
+const SHELL_PROMPT_RE = /^(?:[$%#] |\S+[@:]\S+.*[$%#] )/;
+
+/** Cells before prompt/list content also indent its browser-wrapped lines. */
+export function displayIndent(text: string): number {
+	const prefix = PROMPT_RE.exec(text)?.[0] ?? LIST_RE.exec(text)?.[0];
+	if (prefix) return codePoints(prefix);
+	let indent = 0;
+	for (const char of text.replace(/^⏺\uFE0E?(?=[ \t])/, " ")) {
+		if (char === " ") indent++;
+		else if (char === "\t") indent += 8 - (indent % 8);
+		else break;
+	}
+	return indent;
+}
+
 export function reflowDisplayLines(lines: LogLine[]): LogLine[] {
+	// First recover logical terminal rows, without inserting or deleting spaces.
+	const logical: LogLine[] = [];
+	for (let i = 0; i < lines.length; ) {
+		const group = [lines[i++]];
+		while (group.at(-1)?.wrapped && i < lines.length) group.push(lines[i++]);
+		logical.push(joinedLineFor(group));
+	}
+
 	const result: LogLine[] = [];
-	const listMarker = /^(?:[-*+•·] |\d+[.)] )/;
-	let i = 0;
-	while (i < lines.length) {
-		const first = lines[i];
-		// Current backends provide the terminal's exact boundary. Keep the
-		// heuristic below only for rows from older daemons without metadata.
-		if (first.wrapped !== undefined) {
-			const group = [first];
-			while (group.at(-1)?.wrapped && i + group.length < lines.length) {
-				group.push(lines[i + group.length]);
-			}
-			result.push(joinedLineFor(group));
-			i += group.length;
-			continue;
+	let fence: string | undefined;
+	let shell = false;
+	const structural = (line: LogLine) => {
+		const text = lineText(line);
+		return (
+			!text.trim() ||
+			hasBoxDrawing(line) ||
+			TOOL_RESULT_RE.test(text) ||
+			// Do not insert spaces into CJK text without terminal-cell measurements.
+			/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000\uff01-\uff60\uffe0-\uffe6]/u.test(
+				text.replace(PROMPT_RE, "").replace(LIST_RE, "").replace(RESPONSE_RE, ""),
+			) ||
+			/\t|^\s*```|^\s*~~~|^\s*\||^\s*[-:]+\s*\|/.test(text)
+		);
+	};
+	for (let i = 0; i < logical.length; ) {
+		const first = logical[i];
+		const text = lineText(first);
+		const delimiter = /^\s*(```+|~~~+)/.exec(text)?.[1];
+		// A new turn ends a fence whose opening or closing row fell outside the log window.
+		if (PROMPT_RE.test(text) || RESPONSE_RE.test(text)) {
+			fence = undefined;
+			shell = false;
 		}
+		const inFence = !!fence;
+		if (delimiter) fence = fence?.[0] === delimiter[0] ? undefined : (fence ?? delimiter);
+		if (SHELL_PROMPT_RE.test(text)) shell = true;
+		const prefix = PROMPT_RE.exec(text)?.[0] ?? LIST_RE.exec(text)?.[0];
+		const indent = bulletIndent(text);
+		// Two-space body rows and response markers identify agent-layout prose.
+		// Unknown unindented output remains terminal output, not a paragraph.
+		const prose = RESPONSE_RE.test(text) || indent === 2;
 		const cols = first.cols ?? 0;
-		const firstText = lineText(first);
 		if (
 			cols < 48 ||
-			!firstText.trim() ||
-			hasBoxDrawing(first) ||
-			listMarker.test(firstText.trimStart()) ||
-			/^\s{4}/.test(firstText)
+			shell ||
+			inFence ||
+			delimiter ||
+			structural(first) ||
+			(!prefix && !prose) ||
+			(indent >= 4 && !prefix)
 		) {
 			result.push(first);
 			i++;
 			continue;
 		}
+		const contentIndent = prefix ? codePoints(prefix) : /^[⏺●]/.test(text) ? 2 : indent;
 		let end = i + 1;
-		while (end < lines.length) {
-			const next = lines[end];
-			const text = lineText(next);
+		while (end < logical.length) {
+			const next = logical[end];
+			const nextText = lineText(next);
 			if (
 				next.cols !== cols ||
-				!text.trim() ||
-				hasBoxDrawing(next) ||
-				listMarker.test(text.trimStart()) ||
-				TOOL_RESULT_RE.test(text) ||
-				/^\s{4}/.test(text)
+				structural(next) ||
+				PROMPT_RE.test(nextText) ||
+				LIST_RE.test(nextText) ||
+				RESPONSE_RE.test(nextText) ||
+				SHELL_PROMPT_RE.test(nextText) ||
+				bulletIndent(nextText) !== contentIndent
 			)
 				break;
 			end++;
 		}
-		const run = lines.slice(i, end);
-		// Every length in the join test counts code points, so a surrogate pair
-		// never weighs 2 against a width that counted it as 1.
-		const width = Math.max(...run.map((line) => codePoints(lineText(line))));
-		// Claude often wraps prose near 80 even when the PTY is 200+ columns.
-		// The widest row in this run is the useful wrap width; cols only gates
-		// short deliberate lines from being treated as a wrapped paragraph.
-		const evidenceThreshold = Math.min(cols - 28, 60);
+		const run = logical.slice(i, end);
+		// A row was wrapped only if the next word would have reached the layout edge. Prompts
+		// wrap at the terminal width; agent prose can wrap near 80 columns in a wider terminal.
+		const edge = PROMPT_RE.test(text) ? cols - 4 : Math.min(cols - 4, 78);
+		const width = Math.max(edge, ...run.map((line) => codePoints(lineText(line).trimEnd())));
 		let group = [first];
-		let previous = first;
 		for (let j = 1; j < run.length; j++) {
-			const next = run[j];
-			const prevText = lineText(previous);
-			const nextText = lineText(next);
-			const prevIndent = bulletIndent(prevText);
-			const nextIndent = bulletIndent(nextText);
-			const nextWord = nextText.trimStart().split(/\s/, 1)[0];
-			const prevLength = codePoints(prevText);
-			const joins =
-				width >= evidenceThreshold &&
-				prevLength >= width - 24 &&
-				nextIndent <= prevIndent &&
-				prevLength + 1 + codePoints(nextWord) > width;
-			if (joins) {
-				group.push(next);
+			const previous = lineText(run[j - 1]).trimEnd();
+			const nextWord = lineText(run[j]).trimStart().split(/\s/, 1)[0];
+			if (codePoints(previous) + 1 + codePoints(nextWord) >= width) {
+				group.push(run[j]);
 			} else {
 				result.push(joinedLineFor(group));
-				group = [next];
+				group = [run[j]];
 			}
-			previous = next;
 		}
 		result.push(joinedLineFor(group));
 		i = end;

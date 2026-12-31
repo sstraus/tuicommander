@@ -4,6 +4,7 @@ import { invoke } from "../../invoke";
 import { appLogger } from "../../stores/appLogger";
 import { discussionStore } from "../../stores/discussion";
 import { toastsStore } from "../../stores/toasts";
+import { remainingDraft } from "../../utils/remainingDraft";
 import { Button } from "../ui/Button";
 import { ContentRenderer } from "../ui/ContentRenderer";
 import { Textarea } from "../ui/Textarea";
@@ -31,6 +32,7 @@ export const DiscussionThread: Component<DiscussionThreadProps> = (props) => {
 	/** Reading an errored resource rethrows, so every read goes through this guard. */
 	const thread = () => (resource.error ? undefined : resource());
 	const [followUp, setFollowUp] = createSignal("");
+	const [sending, setSending] = createSignal(false);
 	const lastAnswer = () => {
 		const turns = thread()?.turns ?? [];
 		return [...turns].reverse().find((turn) => turn.answer)?.answer ?? null;
@@ -39,12 +41,15 @@ export const DiscussionThread: Component<DiscussionThreadProps> = (props) => {
 
 	const send = async () => {
 		const text = followUp().trim();
-		if (!text || thread()?.running) return;
+		if (!text || sending() || thread()?.running) return;
+		setSending(true);
 		try {
 			await discussionStore.followUp(props.entryId, text);
-			setFollowUp("");
+			setFollowUp((current) => remainingDraft(current.trimStart(), text));
 		} catch (error) {
 			report(t("discussion.followUpFailed", "Cannot send the follow-up"), error);
+		} finally {
+			setSending(false);
 		}
 	};
 
@@ -85,6 +90,7 @@ export const DiscussionThread: Component<DiscussionThreadProps> = (props) => {
 			<div class={s.actions}>
 				<Show when={thread()?.running}>
 					<Button
+						size="compact"
 						onClick={() =>
 							void discussionStore
 								.cancel(props.entryId)
@@ -95,12 +101,14 @@ export const DiscussionThread: Component<DiscussionThreadProps> = (props) => {
 					</Button>
 				</Show>
 				<Show when={lastAnswer()}>
-					<Button onClick={() => void navigator.clipboard.writeText(lastAnswer()!)}>
+					<Button size="compact" onClick={() => void navigator.clipboard.writeText(lastAnswer()!)}>
 						{t("discussion.copy", "Copy")}
 					</Button>
 				</Show>
 				<Show when={lastCategory() === "action" && lastAnswer()}>
-					<Button onClick={() => void sendToAgent()}>{t("discussion.sendToAgent", "Send to agent")}</Button>
+					<Button size="compact" onClick={() => void sendToAgent()}>
+						{t("discussion.sendToAgent", "Send to agent")}
+					</Button>
 				</Show>
 				<Show when={thread()?.forkSessionId}>
 					<span class={s.hint}>
@@ -116,6 +124,7 @@ export const DiscussionThread: Component<DiscussionThreadProps> = (props) => {
 						autoGrow
 						value={followUp()}
 						disabled={thread()?.running}
+						aria-label={t("discussion.followUpPlaceholder", "Follow-up question…")}
 						placeholder={t("discussion.followUpPlaceholder", "Follow-up question…")}
 						onInput={(event) => setFollowUp(event.currentTarget.value)}
 						onKeyDown={(event) => {
@@ -125,7 +134,11 @@ export const DiscussionThread: Component<DiscussionThreadProps> = (props) => {
 							}
 						}}
 					/>
-					<Button variant="primary" disabled={!followUp().trim() || thread()?.running} onClick={() => void send()}>
+					<Button
+						variant="primary"
+						disabled={!followUp().trim() || sending() || thread()?.running}
+						onClick={() => void send()}
+					>
 						{t("discussion.send", "Send")}
 					</Button>
 				</div>

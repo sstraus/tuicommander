@@ -22,20 +22,19 @@ export function McpConfirmHost() {
 	});
 
 	return (
-		<Show when={pendingConfirm()}>
+		<Show when={pendingConfirm()} keyed>
 			{(request) => (
 				<ConfirmDialog
 					visible={true}
-					title={request().title}
-					message={request().message}
+					title={request.title}
+					message={request.message}
 					confirmLabel="Confirm"
 					cancelLabel="Cancel"
 					kind="warning"
-					// The agent is asking before something destructive, so an
-					// accidental Enter must not be the one that approves it.
-					defaultButton="cancel"
-					onConfirm={() => void answerMcpConfirm(request().requestId, true)}
-					onClose={() => void answerMcpConfirm(request().requestId, false)}
+					// It opens by itself, so an accidental Enter must not answer it.
+					defaultButton="none"
+					onConfirm={() => void answerMcpConfirm(request.requestId, true)}
+					onClose={() => void answerMcpConfirm(request.requestId, false)}
 				/>
 			)}
 		</Show>

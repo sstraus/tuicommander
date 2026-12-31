@@ -1,14 +1,13 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import { AutomationActivity } from "../../components/ActivityDashboard/AutomationActivity";
-import { AutomationsHost } from "../../components/AutomationsDialog/AutomationsHost";
 import { Button } from "../../components/ui/Button";
 import { t } from "../../i18n";
 import type { ActivityItem as ActivityItemData } from "../../plugins/types";
 import { activityStore } from "../../stores/activityStore";
-import { terminalStatusLabel } from "../../utils/activitySnapshot";
-import { toSessionActivity } from "../../utils/terminalVisualState";
+import { terminalStatusLabel } from "../../utils/displayTask";
 import { ActivityItem } from "../components/ActivityItem";
+import { AutomationActivity } from "../components/AutomationActivity";
 import type { SessionInfo } from "../useSessions";
+import { phonePresentation } from "../utils/deriveStatus";
 import { createVisibilityInterval } from "../utils/visibilityInterval";
 import styles from "./ActivityScreen.module.css";
 
@@ -99,7 +98,7 @@ export function ActivityScreen(props: ActivityScreenProps) {
 								parent.session_id === session.parent_session || parent.tuic_session === session.parent_session,
 						)?.display_name;
 					const status = () =>
-						terminalStatusLabel(toSessionActivity(session.state?.activity), {
+						terminalStatusLabel(phonePresentation(session.state).activity, {
 							error: "",
 							waiting: "",
 							working: "",
@@ -119,13 +118,12 @@ export function ActivityScreen(props: ActivityScreenProps) {
 								<span>{session.state?.last_error}</span>
 							</Show>
 							<Button onClick={() => props.onNavigateSession(session.session_id)}>
-								{t("activity.continueHere", "Continue here")}
+								{t("activity.goToAgent", "Go to agent")}
 							</Button>
 						</article>
 					);
 				}}
 			</For>
-			<AutomationsHost />
 			<Show
 				when={activeItems().length > 0}
 				fallback={

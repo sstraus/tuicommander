@@ -6,6 +6,8 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+const CERT_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Tailscale daemon state detected at runtime.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "state")]
@@ -33,6 +35,8 @@ struct StatusJson {
 struct SelfNode {
     #[serde(rename = "DNSName")]
     dns_name: String,
+    #[serde(default, rename = "TailscaleIPs")]
+    tailscale_ips: Option<Vec<std::net::IpAddr>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,18 +130,129 @@ pub(crate) fn find_binary() -> Option<PathBuf> {
     None
 }
 
-/// Detect Tailscale daemon state by running `tailscale status --json`.
+/// Measured macOS standalone backend; other platforms keep their default source.
+const SECOND_BACKEND_SOCKET: &str = "/var/run/tailscaled.socket";
+
+/// Where this process listens. It decides which addresses prove that a backend is ours.
+enum Listener {
+    /// `tuic-remote --bind <address>`.
+    #[cfg(any(not(feature = "desktop"), test))]
+    Address(std::net::IpAddr),
+    /// The desktop listens on every interface; holds the addresses assigned to them.
+    #[cfg(any(feature = "desktop", test))]
+    Wildcard(Vec<std::net::IpAddr>),
+}
+
+/// Detect the local backend for the desktop, which listens on every interface.
+#[cfg(feature = "desktop")]
 pub(crate) fn detect() -> TailscaleState {
-    let Some(mut command) = status_command() else {
+    detect_for_listener(&Listener::Wildcard(crate::assigned_ip_addresses()))
+}
+
+/// Detect the local backend that owns a specific tailnet listener address.
+#[cfg(not(feature = "desktop"))]
+pub(crate) fn detect_for_bind(bind: std::net::IpAddr) -> TailscaleState {
+    detect_for_listener(&Listener::Address(bind))
+}
+
+fn detect_for_listener(listener: &Listener) -> TailscaleState {
+    let Some(binary) = find_binary() else {
         return TailscaleState::NotInstalled;
     };
-    match command.output() {
-        Ok(output) if output.status.success() => parse_status_json(&output.stdout),
-        Err(error) => {
-            tracing::warn!(source = "tailscale", "Failed to run tailscale CLI: {error}");
-            TailscaleState::NotRunning
+    detect_for_listener_with(listener, |socket| {
+        let mut command = cli_command(&binary);
+        if let Some(socket) = socket {
+            // The CLI needs about 2 s to give up on a missing socket, longer than
+            // the whole detection may take.
+            if !cfg!(target_os = "macos") || !std::path::Path::new(socket).exists() {
+                return None;
+            }
+            command.arg(format!("--socket={socket}"));
         }
-        _ => TailscaleState::NotRunning,
+        command.args(["status", "--json"]);
+        match command.output() {
+            Ok(output) => output.status.success().then_some(output.stdout),
+            Err(error) => {
+                tracing::warn!(source = "tailscale", "Failed to run tailscale CLI: {error}");
+                None
+            }
+        }
+    })
+}
+
+/// A backend is ours when it is Running and one of its own addresses belongs to the
+/// listener; the default backend wins. Without an owner, a tailnet bind address has no
+/// identity, and every other listener keeps the default backend's answer.
+fn detect_for_listener_with(
+    listener: &Listener,
+    mut status: impl FnMut(Option<&str>) -> Option<Vec<u8>>,
+) -> TailscaleState {
+    let default = status(None);
+    let default_state = default
+        .as_deref()
+        .map_or(TailscaleState::NotRunning, parse_status_json);
+    let (addresses, unowned) = match listener {
+        #[cfg(any(not(feature = "desktop"), test))]
+        Listener::Address(bind) => {
+            if !crate::mcp_http::auth::is_tailscale_ip(&bind.to_string()) {
+                return default_state;
+            }
+            (std::slice::from_ref(bind), TailscaleState::NotRunning)
+        }
+        #[cfg(any(feature = "desktop", test))]
+        Listener::Wildcard(assigned) => (assigned.as_slice(), default_state.clone()),
+    };
+    let is_ours = |bytes: &[u8], state: &TailscaleState| {
+        matches!(state, TailscaleState::Running { .. })
+            && serde_json::from_slice::<StatusJson>(bytes)
+                .ok()
+                .and_then(|status| status.self_node?.tailscale_ips)
+                .is_some_and(|ips| ips.iter().any(|ip| addresses.contains(ip)))
+    };
+    if default
+        .as_deref()
+        .is_some_and(|bytes| is_ours(bytes, &default_state))
+    {
+        return default_state;
+    }
+    let Some(second) = status(Some(SECOND_BACKEND_SOCKET)) else {
+        return unowned;
+    };
+    let second_state = parse_status_json(&second);
+    if !is_ours(&second, &second_state) {
+        return unowned;
+    }
+    match listener {
+        #[cfg(any(not(feature = "desktop"), test))]
+        Listener::Address(_) => second_state,
+        #[cfg(any(feature = "desktop", test))]
+        Listener::Wildcard(_) => without_https(second_state),
+    }
+}
+
+/// `provision_cert` asks the default backend, which cannot issue a certificate for
+/// the name of another one. The desktop starts TLS from this flag, so it stays on HTTP.
+#[cfg(any(feature = "desktop", test))]
+fn without_https(state: TailscaleState) -> TailscaleState {
+    static REASON_LOGGED: std::sync::Once = std::sync::Once::new();
+    match state {
+        TailscaleState::Running {
+            fqdn,
+            https_enabled: true,
+        } => {
+            REASON_LOGGED.call_once(|| {
+                tracing::info!(
+                    source = "tailscale",
+                    %fqdn,
+                    "HTTPS stays off: this name comes from the second Tailscale backend, and certificates come only from the default one"
+                );
+            });
+            TailscaleState::Running {
+                fqdn,
+                https_enabled: false,
+            }
+        }
+        other => other,
     }
 }
 
@@ -244,35 +359,39 @@ async fn provision_cert_unix(fqdn: &str) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    let socket_path = "/var/run/tailscale/tailscaled.sock";
-    let mut stream = UnixStream::connect(socket_path)
-        .await
-        .map_err(|e| anyhow::anyhow!("Cannot connect to Tailscale socket at {socket_path}: {e}"))?;
+    tokio::time::timeout(CERT_IO_TIMEOUT, async {
+        let socket_path = "/var/run/tailscale/tailscaled.sock";
+        let mut stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| anyhow::anyhow!("Cannot connect to Tailscale socket at {socket_path}: {e}"))?;
 
-    // Request cert PEM
-    let cert_req = format!(
-        "GET /localapi/v0/cert/{fqdn}?type=cert HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(cert_req.as_bytes()).await?;
-    stream.shutdown().await?;
+        // Request cert PEM
+        let cert_req = format!(
+            "GET /localapi/v0/cert/{fqdn}?type=cert HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(cert_req.as_bytes()).await?;
+        stream.shutdown().await?;
 
-    let mut cert_response = Vec::new();
-    stream.read_to_end(&mut cert_response).await?;
-    let cert_pem = extract_http_body(&cert_response)?;
+        let mut cert_response = Vec::new();
+        stream.read_to_end(&mut cert_response).await?;
+        let cert_pem = extract_http_body(&cert_response)?;
 
-    // New connection for key
-    let mut stream = UnixStream::connect(socket_path).await?;
-    let key_req = format!(
-        "GET /localapi/v0/cert/{fqdn}?type=key HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(key_req.as_bytes()).await?;
-    stream.shutdown().await?;
+        // New connection for key
+        let mut stream = UnixStream::connect(socket_path).await?;
+        let key_req = format!(
+            "GET /localapi/v0/cert/{fqdn}?type=key HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(key_req.as_bytes()).await?;
+        stream.shutdown().await?;
 
-    let mut key_response = Vec::new();
-    stream.read_to_end(&mut key_response).await?;
-    let key_pem = extract_http_body(&key_response)?;
+        let mut key_response = Vec::new();
+        stream.read_to_end(&mut key_response).await?;
+        let key_pem = extract_http_body(&key_response)?;
 
-    Ok((cert_pem, key_pem))
+        Ok((cert_pem, key_pem))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Tailscale certificate socket request timed out"))?
 }
 
 /// Provision cert via `tailscale cert` CLI.
@@ -297,9 +416,11 @@ async fn cert_cli_pem(
     fqdn: &str,
     output_flag: &str,
 ) -> anyhow::Result<Vec<u8>> {
-    let output = tokio::process::Command::from(cert_command(binary, fqdn, output_flag))
-        .output()
-        .await?;
+    let mut command = tokio::process::Command::from(cert_command(binary, fqdn, output_flag));
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(CERT_IO_TIMEOUT, command.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("tailscale cert timed out"))??;
     if !output.status.success() {
         anyhow::bail!(
             "tailscale cert failed: {}",
@@ -488,6 +609,256 @@ mod tests {
             peer_fqdn_from_status(&serde_json::to_vec(&status).unwrap(), "mac-mint"),
             None
         );
+    }
+
+    /// Catches wrong-backend identity and keeps the existing exact Host boundary.
+    #[tokio::test]
+    async fn listener_backend_identity_preserves_exact_host_boundary() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let needs_login =
+            br#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":null}}"#;
+        assert_eq!(
+            serde_json::from_slice::<StatusJson>(needs_login)
+                .unwrap()
+                .self_node
+                .unwrap()
+                .tailscale_ips,
+            None
+        );
+        let inactive = br#"{"BackendState":"NeedsLogin","Self":{"DNSName":"inactive.tail911da.ts.net.","TailscaleIPs":["100.90.100.15"]}}"#;
+        let owner = br#"{"BackendState":"Running","Self":{"DNSName":"macmini.tail911da.ts.net.","TailscaleIPs":["100.90.100.15","fd7a:115c:a1e0::15"]}}"#;
+        let other = br#"{"BackendState":"Running","Self":{"DNSName":"other.tail911da.ts.net.","TailscaleIPs":["100.90.100.16"]}}"#;
+        let stopped = br#"{"BackendState":"Stopped"}"#;
+        for (case, bind, default, socket, expected_name) in [
+            (
+                "two backends",
+                "100.90.100.15",
+                &needs_login[..],
+                Some(&owner[..]),
+                Some("macmini.tail911da.ts.net"),
+            ),
+            (
+                "inactive named backend",
+                "100.90.100.15",
+                &inactive[..],
+                Some(&owner[..]),
+                Some("macmini.tail911da.ts.net"),
+            ),
+            (
+                "single default backend",
+                "100.90.100.15",
+                &owner[..],
+                None,
+                Some("macmini.tail911da.ts.net"),
+            ),
+            (
+                "single socket backend",
+                "100.90.100.15",
+                &stopped[..],
+                Some(&owner[..]),
+                Some("macmini.tail911da.ts.net"),
+            ),
+            (
+                "IPv6 owner",
+                "fd7a:115c:a1e0::15",
+                &needs_login[..],
+                Some(&owner[..]),
+                Some("macmini.tail911da.ts.net"),
+            ),
+            (
+                "non-tailnet preserves default",
+                "127.0.0.1",
+                &owner[..],
+                Some(&other[..]),
+                Some("macmini.tail911da.ts.net"),
+            ),
+            (
+                "non-tailnet does not add socket identity",
+                "192.168.1.15",
+                &needs_login[..],
+                Some(&owner[..]),
+                None,
+            ),
+            (
+                "no backend running",
+                "100.90.100.15",
+                &needs_login[..],
+                Some(&stopped[..]),
+                None,
+            ),
+            (
+                "no matching owner",
+                "100.90.100.15",
+                &other[..],
+                Some(&stopped[..]),
+                None,
+            ),
+        ] {
+            let detected =
+                detect_for_listener_with(&Listener::Address(bind.parse().unwrap()), |path| {
+                    match path {
+                        None => Some(default.to_vec()),
+                        Some("/var/run/tailscaled.socket") => socket.map(<[u8]>::to_vec),
+                        Some(path) => panic!("unexpected backend socket {path}"),
+                    }
+                });
+            assert_eq!(
+                detected,
+                expected_name.map_or(TailscaleState::NotRunning, |fqdn| TailscaleState::Running {
+                    fqdn: fqdn.into(),
+                    https_enabled: false
+                }),
+                "{case}"
+            );
+            let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
+            *state.tailscale_state.write() = detected;
+            let app = crate::mcp_http::build_remote_router(state);
+            for host in [
+                "macmini.tail911da.ts.net",
+                "inactive.tail911da.ts.net",
+                "other.tail911da.ts.net",
+                "attacker.example",
+                "*.tail911da.ts.net",
+                "alias-to-listener.example",
+            ] {
+                let request = Request::get("/health")
+                    .header("host", host)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    if Some(host) == expected_name {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    },
+                    "{case}: {host}"
+                );
+            }
+        }
+    }
+
+    /// Catches a desktop that refuses the name of its second backend, or trusts a name
+    /// whose address is not assigned to this machine.
+    #[tokio::test]
+    async fn wildcard_listener_trusts_only_a_running_backend_of_this_machine() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let needs_login =
+            br#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":null}}"#;
+        let own = br#"{"BackendState":"Running","Self":{"DNSName":"macmini.tail911da.ts.net.","TailscaleIPs":["100.90.100.15","fd7a:115c:a1e0::15"]},"CertDomains":["macmini.tail911da.ts.net"]}"#;
+        let own_stopped = br#"{"BackendState":"Stopped","Self":{"DNSName":"macmini.tail911da.ts.net.","TailscaleIPs":["100.90.100.15"]}}"#;
+        let other = br#"{"BackendState":"Running","Self":{"DNSName":"other.tail911da.ts.net.","TailscaleIPs":["100.90.100.16"]},"CertDomains":["other.tail911da.ts.net"]}"#;
+        let ipv4 = &["192.168.1.15", "100.90.100.15"][..];
+        let ipv6 = &["192.168.1.15", "fd7a:115c:a1e0::15"][..];
+        let lan = &["192.168.1.15"][..];
+        let own_name = "macmini.tail911da.ts.net";
+        let other_name = "other.tail911da.ts.net";
+        // (case, assigned addresses, default backend, second backend, name and HTTPS)
+        for (case, assigned, default, second, expected) in [
+            (
+                "second backend, IPv4",
+                ipv4,
+                &needs_login[..],
+                Some(&own[..]),
+                Some((own_name, false)),
+            ),
+            (
+                "second backend, IPv6",
+                ipv6,
+                &needs_login[..],
+                Some(&own[..]),
+                Some((own_name, false)),
+            ),
+            (
+                "second backend of another machine",
+                ipv4,
+                &needs_login[..],
+                Some(&other[..]),
+                None,
+            ),
+            (
+                "second backend without an assigned address",
+                lan,
+                &needs_login[..],
+                Some(&own[..]),
+                None,
+            ),
+            (
+                "second backend stopped",
+                ipv4,
+                &needs_login[..],
+                Some(&own_stopped[..]),
+                None,
+            ),
+            ("one backend", ipv4, &own[..], None, Some((own_name, true))),
+            (
+                "default backend wins",
+                &["100.90.100.15", "100.90.100.16"][..],
+                &own[..],
+                Some(&other[..]),
+                Some((own_name, true)),
+            ),
+            (
+                "default without an assigned address stays as before",
+                lan,
+                &own[..],
+                None,
+                Some((own_name, true)),
+            ),
+        ] {
+            let assigned = assigned.iter().map(|ip| ip.parse().unwrap()).collect();
+            let detected =
+                detect_for_listener_with(&Listener::Wildcard(assigned), |path| match path {
+                    None => Some(default.to_vec()),
+                    Some("/var/run/tailscaled.socket") => second.map(<[u8]>::to_vec),
+                    Some(path) => panic!("unexpected backend socket {path}"),
+                });
+            assert_eq!(
+                detected,
+                expected.map_or(TailscaleState::NotRunning, |(fqdn, https_enabled)| {
+                    TailscaleState::Running {
+                        fqdn: fqdn.into(),
+                        https_enabled,
+                    }
+                }),
+                "{case}"
+            );
+            let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
+            *state.tailscale_state.write() = detected;
+            let app = crate::mcp_http::build_remote_router(state);
+            for host in [
+                own_name,
+                other_name,
+                "attacker.example",
+                "*.tail911da.ts.net",
+            ] {
+                let request = Request::get("/health")
+                    .header("host", host)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    if expected.is_some_and(|(name, _)| name == host) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    },
+                    "{case}: {host}"
+                );
+            }
+        }
     }
 
     #[test]

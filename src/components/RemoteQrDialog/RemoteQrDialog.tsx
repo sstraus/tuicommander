@@ -21,6 +21,7 @@ interface LocalIpEntry {
  * renders the code large so it can be scanned at a glance from the palette.
  */
 export const RemoteQrDialog: Component<{ onClose: () => void }> = (props) => {
+	let modalRoot: HTMLDivElement | undefined;
 	const [localIps, { refetch: refetchLocalIps }] = createResource(() => rpc<LocalIpEntry[]>("get_local_ips"));
 	const availableIps = () => (localIps.error ? undefined : localIps());
 	const [selectedIp, setSelectedIp] = createSignal<string | null>(null);
@@ -72,7 +73,7 @@ export const RemoteQrDialog: Component<{ onClose: () => void }> = (props) => {
 
 	// Escape-to-close is handled centrally (stores/modalStack): registering routes
 	// Escape to props.onClose AND stops it reaching the terminal underneath.
-	registerModal(props.onClose);
+	registerModal(props.onClose, () => modalRoot);
 
 	const copyUrl = async () => {
 		const url = connectUrl();
@@ -88,7 +89,7 @@ export const RemoteQrDialog: Component<{ onClose: () => void }> = (props) => {
 
 	return (
 		<div class={d.overlay} onClick={props.onClose}>
-			<div class={`${d.popover} ${s.dialog}`} onClick={(e) => e.stopPropagation()}>
+			<div ref={modalRoot} class={`${d.popover} ${s.dialog}`} onClick={(e) => e.stopPropagation()}>
 				<div class={d.header}>
 					<span class={d.headerIcon}>
 						<QrIcon />

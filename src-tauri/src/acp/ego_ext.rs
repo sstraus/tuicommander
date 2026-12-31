@@ -44,6 +44,33 @@ pub(super) fn meta_value<'a>(
 /// `session_held`). The message is explanatory, never the signal.
 pub(super) const EGO_SESSION_HELD: i32 = 1011;
 
+/// ego's code for a turn that was cut with an unknown result (`data.kind` `uncertain`).
+const EGO_TURN_UNCERTAIN: i32 = 1020;
+/// ego's code for the refusal of a session that holds such a turn (`data.kind`
+/// `effect_uncertain`).
+const EGO_SESSION_UNCERTAIN: i32 = 1012;
+
+/// Whether the agent refuses every later prompt of the session that gave this error.
+pub(crate) fn session_uncertain(code: Option<i32>, data: Option<&serde_json::Value>) -> bool {
+    let kind = data
+        .and_then(|data| data.get("kind"))
+        .and_then(serde_json::Value::as_str);
+    matches!(
+        (code, kind),
+        (Some(EGO_TURN_UNCERTAIN), Some("uncertain"))
+            | (Some(EGO_SESSION_UNCERTAIN), Some("effect_uncertain"))
+    )
+}
+
+/// Whether the agent refused a prompt because the session holds such a turn. ego checks this
+/// before it takes the prompt in, so the prompt never ran.
+pub(crate) fn refuses_uncertain_session(
+    code: Option<i32>,
+    data: Option<&serde_json::Value>,
+) -> bool {
+    code == Some(EGO_SESSION_UNCERTAIN) && session_uncertain(code, data)
+}
+
 /// The idle stop reason ego reports when a hold reaches its boundary.
 pub(super) const EGO_PAUSED_STOP_REASON: &str = "_it.straus.ego/paused";
 

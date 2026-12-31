@@ -17,11 +17,16 @@ interface Transition {
 		| { type: "workflow"; run_id: string };
 }
 
+export interface StoryWorker {
+	tuicSession: string;
+	name: string;
+}
+
 /** The stable identity remains visible even after the claiming terminal closes. */
 export function StoryMetadata(props: {
 	project: string;
 	connectionId?: string | null;
-	story: EditableStory & { claimSession: string | null };
+	story: EditableStory & { claimSession: string | null; workers?: StoryWorker[] };
 }) {
 	const ownerArgs = props.connectionId === undefined ? ([] as const) : ([props.connectionId] as const);
 	const [history, setHistory] = createSignal<Transition[]>([]);
@@ -154,7 +159,19 @@ export function StoryMetadata(props: {
 					</dd>
 					<dt>{t("stories.metadata.claim", "Claiming session")}</dt>
 					<dd>
-						<Show when={props.story.claimSession} fallback={t("stories.metadata.unclaimed", "Unclaimed")}>
+						<Show
+							when={props.story.claimSession}
+							fallback={
+								<For each={props.story.workers} fallback={t("stories.metadata.unclaimed", "Unclaimed")}>
+									{(worker, index) => (
+										<span title={worker.tuicSession}>
+											{index() > 0 ? ", " : ""}
+											{worker.name}
+										</span>
+									)}
+								</For>
+							}
+						>
 							{(id) => (
 								<>
 									<Show when={sessionName(id())}>{(name) => <span>{name()}</span>}</Show>

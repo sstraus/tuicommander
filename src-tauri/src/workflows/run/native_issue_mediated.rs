@@ -8,6 +8,7 @@ use super::native_issue_service::{
     TriageFuture,
 };
 use super::neutral_effects::{EffectCommand, EffectKey};
+use super::neutral_model_adapter::ModelRun;
 use super::neutral_model_request::{ModelLimits, ModelRequest, UnavailablePolicy};
 use crate::workflows::catalog::{FieldSchema, ObjectSchema, ValueType};
 use crate::workflows::review_verdict::TriageDecision;
@@ -81,7 +82,7 @@ impl IssueServices for MediatedIssueServices {
             request.validate(&runtime)?;
             let owner = state.workflow_runtime.neutral_owner()?;
             let host = super::neutral_model_mcp::ModelMcpHost::new(&owner, key.clone())?;
-            let output = super::neutral_model_adapter::run_request(
+            let run = super::neutral_model_adapter::run_model_request(
                 &state.acp,
                 &request,
                 &runtime,
@@ -91,6 +92,7 @@ impl IssueServices for MediatedIssueServices {
                     &owner,
                     &key.fence.run,
                 )),
+                || true,
                 host,
                 |session| {
                     owner
@@ -106,6 +108,12 @@ impl IssueServices for MediatedIssueServices {
             )
             .await
             .map_err(NativeFailure::Uncertain)?;
+            let output = match run {
+                ModelRun::Output(output) => output,
+                ModelRun::NotLaunched { diagnostic } => {
+                    return Err(NativeFailure::Refused(diagnostic));
+                }
+            };
             let field = |name: &str| output.get(name).cloned().unwrap_or(Value::Null);
             Ok(ScopedTriage {
                 source: issue.source.clone(),

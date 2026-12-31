@@ -20,10 +20,25 @@ export interface WorkflowApproval {
 }
 const [pending, setPending] = createSignal<WorkflowApproval[]>([]);
 const [selected, setSelected] = createSignal<string>();
+/** The user asked for the selected question, so its text field may take the focus. */
+const [openedByUser, setOpenedByUser] = createSignal(false);
+/** Returns false when no pending approval matches the target. */
+function openApproval(target: string | Pick<WorkflowApproval, "project" | "run"> | undefined, byUser = true): boolean {
+	const id =
+		typeof target === "object"
+			? pending().find((q) => q.project === target.project && q.run === target.run)?.id
+			: target;
+	if (id) toastsStore.removeGroup(id);
+	setOpenedByUser(byUser);
+	setSelected(id);
+	return id !== undefined;
+}
 export const workflowApprovals = {
 	pending,
 	selected: () => pending().find((q) => q.id === selected()),
-	open: setSelected,
+	open: (target: Parameters<typeof openApproval>[0]) => openApproval(target),
+	openedByUser,
+	consumeFocus: () => setOpenedByUser(false),
 };
 let subscriptionEpoch = 0;
 /** One inspect per run at a time; events that arrive meanwhile ask for one more. */
@@ -57,9 +72,8 @@ function apply(project: string, run: string, inspection: Inspection) {
 			toastsStore.removeGroup(id);
 		}
 	setPending((all) => [...all.filter((q) => !q.id.startsWith(prefix)), ...current]);
-	if (selected() && !pending().some((q) => q.id === selected())) setSelected(pending()[0]?.id);
 	for (const question of current) {
-		const open = () => setSelected(question.id);
+		const open = () => void openApproval(question.id);
 		activityStore.addItem({
 			id: question.id,
 			pluginId: "core",
@@ -87,8 +101,9 @@ function apply(project: string, run: string, inspection: Inspection) {
 		);
 		void notificationsStore.play("attention").catch(report);
 		// A real dialog is also available when the Workflows space is closed.
-		if (!selected()) open();
+		if (!selected()) openApproval(question.id, false);
 	}
+	if (selected() && !pending().some((q) => q.id === selected())) openApproval(pending()[0]?.id, false);
 }
 /** Remove every approval, activity item and toast whose id `matches`. */
 function clearApprovals(matches: (id: string) => boolean) {
@@ -99,7 +114,7 @@ function clearApprovals(matches: (id: string) => boolean) {
 			toastsStore.removeGroup(id);
 		}
 	setPending((all) => all.filter((q) => !matches(q.id)));
-	if (selected() && !pending().some((q) => q.id === selected())) setSelected(pending()[0]?.id);
+	if (selected() && !pending().some((q) => q.id === selected())) openApproval(pending()[0]?.id, false);
 }
 export function refreshWorkflowApproval(project: string, run: string): Promise<void> {
 	const key = `${project}:${run}`;

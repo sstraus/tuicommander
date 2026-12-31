@@ -1,0 +1,21 @@
+{
+  "title": "Do you want to allow Claude to fetch this content?",
+  "options": [
+    [
+      "1",
+      "Yes"
+    ],
+    [
+      "2",
+      "Yes, and don't ask again for example.com"
+    ],
+    [
+      "3",
+      "No, and tell Claude what to do differently"
+    ]
+  ],
+  "selection_mode": null,
+  "dismiss_key": "cancel",
+  "amend_key": null,
+  "screen_observation": "Written from fetch.screen.txt before invoking the readout."
+}

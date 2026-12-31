@@ -213,11 +213,17 @@ function reduceEvent(entry: AcpConnectionEntry, frame: Extract<AcpStreamFrame, {
 
 type PromptOutcome = Extract<AcpClientEvent, { kind: "promptAccepted" | "promptRefused" | "turnFailed" }>;
 const promptOutcomeListeners = new Set<(connection: string, session: string, outcome: PromptOutcome) => void>();
+const resumeFailedListeners = new Set<(connection: string, session: string, error: AcpClientError) => void>();
 
 export const acpStore = {
 	onPromptOutcome(listener: (connection: string, session: string, outcome: PromptOutcome) => void): () => void {
 		promptOutcomeListeners.add(listener);
 		return () => promptOutcomeListeners.delete(listener);
+	},
+	/** A resume the backend kept for the pause boundary failed; its caller was answered before that. */
+	onResumeFailed(listener: (connection: string, session: string, error: AcpClientError) => void): () => void {
+		resumeFailedListeners.add(listener);
+		return () => resumeFailedListeners.delete(listener);
 	},
 	state,
 
@@ -366,6 +372,9 @@ export const acpStore = {
 			event.idempotencyKey
 		) {
 			for (const listener of promptOutcomeListeners) listener(frame.connectionId, frame.sessionId, event);
+		}
+		if (fresh && frame.sessionId && event.kind === "turnResumeFailed") {
+			for (const listener of resumeFailedListeners) listener(frame.connectionId, frame.sessionId, event.error);
 		}
 	},
 

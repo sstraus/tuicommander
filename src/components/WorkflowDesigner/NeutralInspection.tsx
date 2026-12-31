@@ -2,6 +2,7 @@ import { createEffect, createSignal, For, Match, on, onCleanup, Show, Switch } f
 import { workflowsUi } from "../../stores/workflowsUi";
 import { subscribeEvents } from "../../transport";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { Textarea } from "../ui/Textarea";
 import { RetainedCorrections } from "./CorrectionRegion";
@@ -250,11 +251,20 @@ export function NeutralInspection(props: { state: ReturnType<typeof useNeutralDr
 											<h5>Effect intents · {result().activities.length} steps</h5>
 											<For each={result().activities}>
 												{(activity) => (
-													<details open class={s.previewIntent}>
-														<summary>
-															{activityTitle(props.state.definition(), props.state.editor().labels, activity.activity)}{" "}
-															· sample input and effect intent
-														</summary>
+													<Disclosure
+														open
+														class={s.previewIntent}
+														summary={
+															<>
+																{activityTitle(
+																	props.state.definition(),
+																	props.state.editor().labels,
+																	activity.activity,
+																)}{" "}
+																· sample input and effect intent
+															</>
+														}
+													>
 														<dl class={s.runSummary}>
 															<For each={Object.entries(activity.inputs)}>
 																{([name, datum]) => (
@@ -276,7 +286,7 @@ export function NeutralInspection(props: { state: ReturnType<typeof useNeutralDr
 														<pre>{JSON.stringify(activity.effect_intent, null, 2)}</pre>
 														<h5>Output schema · {activity.outcomes.join(", ")}</h5>
 														<pre>{JSON.stringify(activity.outputs, null, 2)}</pre>
-													</details>
+													</Disclosure>
 												)}
 											</For>
 										</section>
@@ -305,12 +315,12 @@ export function NeutralInspection(props: { state: ReturnType<typeof useNeutralDr
 								<div class={s.paneBody}>
 									<RunSummary
 										inspection={result()}
+										tone={runTone(selectedRun())}
 										definition={result().progress?.publication.definition ?? props.state.definition()}
 										labels={result().progress?.publication.editor.labels ?? props.state.editor().labels}
 									/>
 									<Show when={result().progress}>{(progress) => <RunGraph progress={progress()} />}</Show>
-									<details class={s.rawRun}>
-										<summary>Raw snapshot and events · {result().events.length} events</summary>
+									<Disclosure class={s.rawRun} summary={<>Raw snapshot and events · {result().events.length} events</>}>
 										<h5>Current node and execution status</h5>
 										<pre>
 											{JSON.stringify(
@@ -355,7 +365,7 @@ export function NeutralInspection(props: { state: ReturnType<typeof useNeutralDr
 										>
 											Next retained event page
 										</Button>
-									</details>
+									</Disclosure>
 								</div>
 							</section>
 						)}

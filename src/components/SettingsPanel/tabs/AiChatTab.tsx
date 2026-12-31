@@ -2,14 +2,21 @@ import { type Component, createSignal, For, Match, onCleanup, onMount, Show, Swi
 import defaultInstructions from "../../../data/ai-chat-instructions.txt?raw";
 import { t } from "../../../i18n";
 import { type EgoCliClient, egoCli } from "../../../services/egoCli";
-import { startEgoLogin } from "../../../services/egoLogin";
+import {
+	type EgoLoginTarget,
+	egoAccessExpiredHint,
+	egoAccessExpiredLabel,
+	egoLoginLabel,
+	startEgoLogin,
+} from "../../../services/egoLogin";
 import { settingsRefresh } from "../../../services/settingsRefresh";
 import { appLogger } from "../../../stores/appLogger";
 import { settingsStore } from "../../../stores/settings";
 import { toastsStore } from "../../../stores/toasts";
-import type { EgoCliError, EgoCredential, EgoProviders } from "../../../types/ego";
+import type { EgoAccount, EgoCliError, EgoCredential, EgoProviders } from "../../../types/ego";
 import { asEgoCliError } from "../../../types/ego";
 import { Button } from "../../ui/Button";
+import { Disclosure } from "../../ui/Disclosure";
 import { Select } from "../../ui/Select";
 import { Textarea } from "../../ui/Textarea";
 import { SettingField } from "../fields/SettingField";
@@ -39,7 +46,7 @@ import { EgoPerimeterSection } from "./EgoPerimeterSection";
  */
 export const AiChatTab: Component<{
 	client?: EgoCliClient;
-	/** Runs `ego auth login PROVIDER` in a terminal tab; `onExit` fires once it ended. */
+	/** Runs `ego auth login PROVIDER [--account N] [--renew]` in a terminal tab; `onExit` fires once it ended. */
 	startLogin?: typeof startEgoLogin;
 	/** Closes Settings so the login terminal is visible. */
 	onClose?: () => void;
@@ -96,12 +103,16 @@ export const AiChatTab: Component<{
 		void attempt(() => client().providers(false));
 	});
 
-	const login = (provider: string) => {
+	const login = (provider: string, target: EgoLoginTarget = {}) => {
 		try {
-			(props.startLogin ?? startEgoLogin)(provider, () => {
-				toastsStore.add("ego login", `ego auth login ${provider} finished`, "info");
-				void attempt(() => client().providers(false));
-			});
+			(props.startLogin ?? startEgoLogin)(
+				provider,
+				() => {
+					toastsStore.add("ego login", `${egoLoginLabel(provider, target)} finished`, "info");
+					void attempt(() => client().providers(false));
+				},
+				target,
+			);
 			setLoginError(null);
 			props.onClose?.();
 		} catch (err) {
@@ -250,15 +261,21 @@ export const AiChatTab: Component<{
 					</SettingRow>
 				</Show>
 				<Show when={(data()?.providers.length ?? 0) > 0}>
-					<details>
-						<summary>Other providers and available models</summary>
+					<Disclosure summary="Other providers and available models">
 						<Show when={loginError()}>{(message) => <p class={s.warning}>{message()}</p>}</Show>
 						<For each={data()?.providers}>
 							{(provider) => (
 								<div class={s.group}>
 									<ListRow
 										name={provider.name}
-										badges={<CredentialBadge credential={provider.credential} />}
+										badges={
+											<Show
+												when={provider.accounts.length === 0}
+												fallback={<span class={s.hint}>{accountSummary(provider.accounts)}</span>}
+											>
+												<CredentialBadge credential={provider.credential} />
+											</Show>
+										}
 										actions={
 											<Button
 												data-non-setting="Open the configured Ego interactive login; the human handles authentication"
@@ -270,6 +287,30 @@ export const AiChatTab: Component<{
 											</Button>
 										}
 									/>
+									{/* One row per numbered account from `ego auth status --json`. */}
+									<For each={provider.accounts}>
+										{(account) => (
+											<ListRow
+												name={`${t("providers.account", "Account")} ${account.number}`}
+												badges={<AccountBadge account={account} />}
+												actions={
+													<Button
+														data-non-setting="Open the configured Ego interactive login for one account; the human handles authentication"
+														class={s.testBtn}
+														variant={account.state === "missing" ? "primary" : undefined}
+														aria-label={`${account.state === "missing" ? "Login" : "Renew"} ${provider.name} account ${account.number}`}
+														onClick={() =>
+															login(provider.name, { account: account.number, renew: account.state !== "missing" })
+														}
+													>
+														{account.state === "missing"
+															? t("providers.login", "Login")
+															: t("providers.renew", "Renew")}
+													</Button>
+												}
+											/>
+										)}
+									</For>
 									<p class={s.availabilityDetail}>
 										<Show
 											when={provider.models.length > 0}
@@ -294,14 +335,13 @@ export const AiChatTab: Component<{
 								</div>
 							)}
 						</For>
-					</details>
+					</Disclosure>
 				</Show>
 			</SectionCard>
 			<SectionCard title="Chat behavior">
-				<details class={layout.promptDefaults}>
-					<summary>Built-in instructions</summary>
+				<Disclosure class={layout.promptDefaults} summary="Built-in instructions">
 					<pre>{defaultInstructions.trim()}</pre>
-				</details>
+				</Disclosure>
 				<SettingField
 					label="Master prompt"
 					data-setting-id="app.ai_chat_master_prompt"
@@ -367,6 +407,35 @@ const CredentialBadge: Component<{ credential: EgoCredential }> = (props) => (
 		</Match>
 		<Match when={props.credential.state === "unknown"}>
 			<span class={s.hint}>{t("providers.credential.unknown", "ego could not read its credential store")}</span>
+		</Match>
+	</Switch>
+);
+
+/** "2 accounts · 1 needs login" — only a missing credential needs a login; ego refreshes expired access itself. */
+function accountSummary(accounts: EgoAccount[]): string {
+	const attention = accounts.filter((account) => account.state === "missing").length;
+	const count =
+		accounts.length === 1
+			? t("providers.accounts.one", "1 account")
+			: t("providers.accounts.many", "{count} accounts", { count: String(accounts.length) });
+	if (attention === 0) return count;
+	const login =
+		attention === 1
+			? t("providers.accounts.oneNeedsLogin", "1 needs login")
+			: t("providers.accounts.manyNeedLogin", "{count} need login", { count: String(attention) });
+	return `${count} · ${login}`;
+}
+
+const AccountBadge: Component<{ account: EgoAccount }> = (props) => (
+	<Switch>
+		<Match when={props.account.state === "signedIn"}>
+			<span class={s.availabilityOk}>{t("providers.account.signedIn", "signed in")}</span>
+		</Match>
+		<Match when={props.account.state === "expired"}>
+			<span class={s.hint}>{`${egoAccessExpiredLabel()} — ${egoAccessExpiredHint()}`}</span>
+		</Match>
+		<Match when={props.account.state === "missing"}>
+			<span class={s.availabilityBad}>{t("providers.account.missing", "no credential")}</span>
 		</Match>
 	</Switch>
 );

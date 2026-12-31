@@ -53,8 +53,20 @@ async fn relayed_status_line_output_matches_user_command() {
         .unwrap()
         .to_owned();
 
+    std::fs::write(
+        config.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"status-line-fixture"}}"#,
+    )
+    .unwrap();
     let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    state.provider_quota.register_owner(
+        crate::provider_quota::adapters::claude_code_with_credentials(|key| {
+            std::fs::read_to_string(Path::new(&key.credential).join(".credentials.json"))
+                .map_err(|error| crate::provider_quota::QuotaError::Contract(error.to_string()))
+        }),
+    );
     crate::provider_quota::adapters::register(&state.provider_quota);
+    let mut changes = state.provider_quota.subscribe();
     let socket = dir.path().join("q.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let router = crate::mcp_http::build_router(state.clone(), false, false);
@@ -106,8 +118,16 @@ async fn relayed_status_line_output_matches_user_command() {
     );
 
     let key = SubscriptionKey::new("claude-code", "anthropic", config.to_string_lossy());
-    let view = state.provider_quota.get(&key);
-    let snapshot = view.snapshot.expect("relayed windows reach the registry");
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(snapshot) = state.provider_quota.get(&key).snapshot {
+                break snapshot;
+            }
+            changes.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("relayed windows reach the registry asynchronously");
     let used: Vec<_> = snapshot.windows.iter().map(|w| w.used_percent).collect();
     assert_eq!(used, [11.0, 29.0]);
     assert_eq!(snapshot.source, QuotaSource::Passive);
@@ -170,4 +190,120 @@ fn stale_status_line_from_an_idle_session_does_not_roll_the_quota_back() {
         observed.windows[0].used_percent, 60.0,
         "a lower percent for the same resets_at is an older reading"
     );
+}
+
+// Catches a quota fingerprint read holding the HTTP command reply, or publishing
+// passive quota before its identity check; the gate is an owned credential socket.
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_replies_while_identity_is_blocked_then_publishes_latest_quota() {
+    use axum::{body::Body, http::Request};
+    use tokio::io::AsyncWriteExt;
+    use tower::ServiceExt;
+
+    let dir = crate::test_support::short_socket_tempdir();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"statusLine":{"command":"printf fixture-status"}}"#,
+    )
+    .unwrap();
+    let listener = tokio::net::UnixListener::bind(dir.path().join("credential.sock")).unwrap();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut first = Some((entered, released));
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            if let Some((entered, released)) = first.take() {
+                let _ = entered.send(());
+                let _ = released.await;
+            }
+            stream
+                .write_all(br#"{"claudeAiOauth":{"accessToken":"fixture-account"}}"#)
+                .await
+                .unwrap();
+        }
+    });
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    state.provider_quota.register_owner(
+        crate::provider_quota::adapters::claude_code_with_credentials(|key| {
+            use std::io::Read;
+            let mut stream = std::os::unix::net::UnixStream::connect(
+                Path::new(&key.credential).join("credential.sock"),
+            )
+            .map_err(|e| crate::provider_quota::QuotaError::Contract(e.to_string()))?;
+            let mut credential = String::new();
+            stream
+                .read_to_string(&mut credential)
+                .map_err(|e| crate::provider_quota::QuotaError::Contract(e.to_string()))?;
+            Ok(credential)
+        }),
+    );
+    let app = crate::mcp_http::build_router(state.clone(), false, false);
+    let request = |percent: u32| {
+        Request::post("/sessions/tab-fixture/claude-status-line")
+            .header("x-claude-config-dir", dir.path().to_str().unwrap())
+            .header("x-home", dir.path().to_str().unwrap())
+            .body(Body::from(stdin_for(dir.path()).replace(
+                "\"used_percentage\": 11",
+                &format!("\"used_percentage\": {percent}"),
+            )))
+            .unwrap()
+    };
+    let mut changes = state.provider_quota.subscribe();
+    let mut reply = tokio::spawn(app.clone().oneshot(request(11)));
+    tokio::time::timeout(std::time::Duration::from_secs(5), started)
+        .await
+        .expect("fixture reader must reach its gate")
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), &mut reply).await;
+    if response.is_err() {
+        drop(release);
+        let _ = reply.await;
+        server.abort();
+        panic!("the user's command reply waited for the credential gate");
+    }
+    let response = response.unwrap().unwrap().unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), b"printf fixture-status");
+    let key = SubscriptionKey::new("claude-code", "anthropic", dir.path().to_string_lossy());
+    assert!(
+        state.provider_quota.get(&key).snapshot.is_none(),
+        "quota must not be attributed before the identity check completes"
+    );
+    // Distinct observation times, rather than a sub-millisecond timestamp tie.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    for percent in 12..=20 {
+        let response = app.clone().oneshot(request(percent)).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"printf fixture-status");
+    }
+    drop(release);
+    let latest = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let view = changes.recv().await.unwrap();
+            if view.snapshot.as_ref().is_some_and(|snapshot| {
+                (snapshot.windows[0].used_percent - 20.0).abs() < f64::EPSILON
+            }) {
+                break view;
+            }
+        }
+    })
+    .await
+    .expect("coalesced quota work must publish the newest update");
+    let snapshot = latest.snapshot.unwrap();
+    assert_eq!(
+        snapshot
+            .windows
+            .iter()
+            .map(|w| w.used_percent)
+            .collect::<Vec<_>>(),
+        [20.0, 29.0]
+    );
+    assert_eq!(snapshot.source, QuotaSource::Passive);
+    server.abort();
 }

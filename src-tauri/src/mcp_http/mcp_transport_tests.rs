@@ -20,6 +20,7 @@ use crate::launch_service::description::PtyDescriptionUpdate;
 use crate::launch_service::description::resolve_spawn_pty_description;
 use crate::launch_service::session::suspend_refusal;
 use crate::launch_service::spawn::McpSpawnArgs;
+use crate::launch_service::spawn::SpawnPromptDelivery;
 use crate::launch_service::spawn::apply_managed_claude_tmpdir;
 use crate::launch_service::spawn::build_spawn_prompt;
 use crate::launch_service::spawn::compose_mcp_spawn_args;
@@ -55,6 +56,8 @@ include!("mcp_transport_session_agent_tests.rs");
 include!("mcp_transport_literal_read_tests.rs");
 #[cfg(unix)]
 include!("suspended_sessions_tests.rs");
+#[cfg(unix)]
+include!("restored_parent_tests.rs");
 include!("mcp_transport_ancillary_tests.rs");
 #[cfg(unix)]
 include!("mcp_transport_registration_tests.rs");

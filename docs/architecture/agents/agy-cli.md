@@ -24,7 +24,9 @@ Gemini CLI agent type. See [agent-ui-analysis.md](../agent-ui-analysis.md) for s
   for the whole turn, so the prompt alone never means ready.
 - **Awaiting:** three pickers, each with its own footer at column 2: workspace trust
   (`enter Confirm`), command approval (`tab Amend`), native question (`enter Select · esc Skip`).
-  TUIC publishes them as a navigate-then-Enter choice prompt. Number keys are not recorded.
+  TUIC publishes them as a navigate-then-Enter choice prompt. In a command
+  approval the digit 4 declines at once; the folder trust ignores digits. Other digits are not
+  recorded.
 - A new directory shows the workspace-trust picker before the composer. Trusting it adds the
   path to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`.
 - The default mode `auto` approves safe commands without a picker; `--mode accept-edits`

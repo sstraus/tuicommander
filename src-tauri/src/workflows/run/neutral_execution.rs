@@ -217,12 +217,9 @@ impl NeutralExecution {
             .instances
             .get(activity)
             .ok_or("neutral activity unavailable")?;
-        self.run
-            .closure
-            .descriptors
-            .iter()
-            .find(|d| d.id == instance.descriptor)
-            .ok_or_else(|| "retained neutral descriptor unavailable".into())
+        self.publication
+            .pins
+            .descriptor(&instance.descriptor, &self.run.closure.descriptors)
     }
 
     pub(super) fn current_node(&self) -> Result<&ControlNode, String> {
@@ -1154,13 +1151,6 @@ impl RuntimeOwner {
         self.store
             .remember_neutral_projection(&snapshot, content_digest(&event)?);
         self.publish_neutral_cursor(&snapshot.run.request.publication.project, run_id, sequence);
-        if let Some(question) = super::neutral_views::new_question(&event) {
-            self.publish_neutral_question(
-                &snapshot.run.request.publication.project,
-                run_id,
-                question,
-            );
-        }
         // Notify only after a new durable event. Exact receipts and unchanged
         // waits do not wake themselves into a retry loop.
         if released {
@@ -1435,7 +1425,8 @@ pub(super) fn replay_observed(
                                 current.pending_attempt(&effect.key.fence)?;
                             }
                         }
-                        EffectCommand::ResourceWait { key, .. }
+                        EffectCommand::RecordAuthority { key, .. }
+                        | EffectCommand::ResourceWait { key, .. }
                         | EffectCommand::ResolveMutation { key, .. }
                         | EffectCommand::BindModel { key, .. }
                         | EffectCommand::ResumeModel { key, .. }
@@ -1495,6 +1486,20 @@ fn retained_shape(command: &NeutralExecutionCommand, decision: &NeutralDecision)
         ) => true,
         (C::Effect { command }, D::Effect { decision }) => match (command, decision.as_ref()) {
             (EC::Prepare { effect: a }, ED::Prepare { effect: b }) => a == b,
+            (
+                EC::RecordAuthority {
+                    key: a,
+                    authority: requested,
+                },
+                ED::RecordAuthority {
+                    key: b,
+                    authority: recorded,
+                },
+            ) => {
+                let mut same = requested.clone();
+                same.at_ms = recorded.at_ms;
+                a == b && same == *recorded
+            }
             (EC::ResourceWait { key: a, .. }, ED::ResourceWait { key: b, .. })
             | (EC::ResolveMutation { key: a, .. }, ED::ResolveMutation { key: b, .. })
             | (EC::BindModel { key: a, .. }, ED::BindModel { key: b, .. })
@@ -1503,7 +1508,9 @@ fn retained_shape(command: &NeutralExecutionCommand, decision: &NeutralDecision)
             | (EC::Observe { key: a, .. }, ED::Observe { key: b, .. })
             | (EC::Question { key: a, .. }, ED::Question { key: b, .. })
             | (
-                EC::Answer { key: a, .. } | EC::AnswerRecorded { key: a, .. },
+                EC::Answer { key: a, .. }
+                | EC::AnswerRecorded { key: a, .. }
+                | EC::ExpireQuestion { key: a },
                 ED::Answer { key: b, .. },
             )
             | (EC::Cancel { key: a }, ED::Cancel { key: b }) => a == b,

@@ -18,8 +18,6 @@ interface PlayOptions {
 	terminalId?: string;
 	/** MCP notice origin: apply session policy without adding a terminal OS notice. */
 	originSessionId?: string;
-	/** A repeat of an earlier notice: the OS notice also goes out in a focused window unless the user is looking at this terminal, and is off with notifications or this sound disabled. */
-	reminder?: boolean;
 }
 
 const OS_NOTIFICATION_TITLES: Record<NotificationSound, string> = {
@@ -72,7 +70,6 @@ interface NotificationsState {
 function createNotificationsStore() {
 	const defaults = copyDefaults();
 	notificationManager.updateConfig(defaults);
-	const notifiedAcpInteractions = new Set<string>();
 
 	const [state, setState] = createStore<NotificationsState>({
 		config: defaults,
@@ -101,22 +98,6 @@ function createNotificationsStore() {
 				localStorage.setItem(AUTO_TOAST_CARDS_KEY, String(enabled));
 			} catch (err) {
 				appLogger.warn("config", "Failed to persist automatic toast cards", err);
-			}
-		},
-		/** Send one native notice per pending ACP question; a notice still in flight is dropped once the question settles. */
-		syncAcpAttention(interactions: { id: string; kind: "permission" | "elicitation" }[]): void {
-			const pending = new Set(interactions.map((interaction) => interaction.id));
-			for (const id of notifiedAcpInteractions) if (!pending.has(id)) notifiedAcpInteractions.delete(id);
-			for (const interaction of interactions) {
-				if (notifiedAcpInteractions.has(interaction.id)) continue;
-				notifiedAcpInteractions.add(interaction.id);
-				void showNativeNotice({
-					title: "AI Chat needs input",
-					body: interaction.kind === "permission" ? "Permission requested" : "Form requested",
-					key: `acp:${interaction.id}`,
-					target: { kind: "aichat", id: interaction.id },
-					isCurrent: () => notifiedAcpInteractions.has(interaction.id),
-				}).catch((error: unknown) => appLogger.warn("ai-chat", "Could not show ACP notification", error));
 			}
 		},
 		/** Load config from Rust backend; migrate from localStorage on first run */
@@ -225,22 +206,17 @@ function createNotificationsStore() {
 			await notificationManager.play(sound);
 			const unfocused = !document.hasFocus();
 			if (unfocused) actions.incrementBadge();
-			if (opts?.terminalId && (unfocused || (opts.reminder && actions.isSoundEnabled(sound)))) {
+			if (opts?.terminalId && unfocused) {
 				const terminalId = opts.terminalId;
 				void import("./terminals")
 					.then(({ terminalsStore }) => {
-						const isViewed = () =>
-							document.hasFocus() &&
-							terminalsStore.state.activeId === terminalId &&
-							!terminalsStore.isDetached(terminalId);
-						if (actions.isSessionSilenced(terminalId) || (opts.reminder && isViewed())) return;
+						if (actions.isSessionSilenced(terminalId)) return;
 						return showNativeNotice({
 							title: OS_NOTIFICATION_TITLES[sound],
 							body: terminalsStore.get(terminalId)?.name ?? terminalId,
-							key: `${opts.reminder ? "reminder:" : ""}${sound}:${terminalId}`,
+							key: `${sound}:${terminalId}`,
 							target: { kind: "terminal", id: terminalId },
-							isCurrent: () => !actions.isSessionSilenced(terminalId) && (!opts.reminder || !isViewed()),
-							...(opts.reminder ? { ignoreFocus: true } : {}),
+							isCurrent: () => !actions.isSessionSilenced(terminalId),
 						});
 					})
 					.catch((error: unknown) => appLogger.warn("app", "Could not show terminal notification", error));
@@ -250,11 +226,6 @@ function createNotificationsStore() {
 		/** Play question notification */
 		async playQuestion(terminalId?: string): Promise<void> {
 			await actions.play("question", { terminalId });
-		},
-
-		/** Repeat the question notification for a question left unanswered */
-		async playQuestionReminder(terminalId: string): Promise<void> {
-			await actions.play("question", { terminalId, reminder: true });
 		},
 
 		/** Play error notification */

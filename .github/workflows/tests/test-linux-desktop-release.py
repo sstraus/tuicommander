@@ -10,6 +10,8 @@ import copy
 import os
 import subprocess
 import textwrap
+import ast
+import shlex
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -140,12 +142,58 @@ class CandidatePackageStaging(unittest.TestCase):
                     self.assertEqual(result.stderr, "")
 
     def test_compile_job_cap_is_local_to_linux_tests(self):
-        # Catches: the exit-143 mitigation leaks to packaging or misses the Tests command.
+        # Catches: the build cap leaks to packaging or misses either Linux test command.
         source = (ROOT / ".github/workflows/ci.yml").read_text()
         linux = source.split("\n  rust:\n", 1)[1].split("\n  check-remote:\n", 1)[0]
         tests = linux.split("- name: Tests\n", 1)[1].split("\n      - name:", 1)[0]
+        remote = source.split("\n  check-remote:\n", 1)[1]
+        headless = remote.split("- name: Headless tests\n", 1)[1].split("\n      - name:", 1)[0]
         self.assertIn('CARGO_BUILD_JOBS: "1"', tests)
-        self.assertEqual(source.count("CARGO_BUILD_JOBS:"), 1)
+        self.assertIn('CARGO_BUILD_JOBS: "1"', headless)
+        self.assertEqual(source.count("CARGO_BUILD_JOBS:"), 2)
+
+
+class LinuxTestResources(unittest.TestCase):
+    @staticmethod
+    def script():
+        source = (ROOT / ".github/workflows/ci.yml").read_text()
+        linux = source.split("\n  rust:\n", 1)[1].split("\n  check-remote:\n", 1)[0]
+        tests = linux.split("- name: Tests\n", 1)[1].split("\n      - name:", 1)[0]
+        lines = []
+        for line in tests.split("        run: |\n", 1)[1].splitlines():
+            if line and not line.startswith(" " * 10):
+                break
+            lines.append(line)
+        return textwrap.dedent("\n".join(lines))
+
+    def test_swap_setup_declares_16_gib_before_starting_tests(self):
+        # Catches: a swap file is allocated but never activated, or is activated too late.
+        commands = [shlex.split(line) for line in self.script().splitlines()[:4]]
+        self.assertEqual(commands, [
+            ["sudo", "fallocate", "-l", "16G", "/swapfile-tuic-tests"],
+            ["sudo", "chmod", "600", "/swapfile-tuic-tests"],
+            ["sudo", "mkswap", "/swapfile-tuic-tests"],
+            ["sudo", "swapon", "/swapfile-tuic-tests"],
+        ])
+
+    def test_sampler_reports_five_real_processes_by_rss_with_argv(self):
+        # Catches: host totals hide the compiler/linker, or the largest process is omitted.
+        python = shlex.split(self.script().split("python3 -u -c ", 1)[1])[0]
+        tree = ast.parse(python)
+        definitions = ast.Module(body=[node for node in tree.body
+                                      if isinstance(node, (ast.Import, ast.FunctionDef))],
+                                 type_ignores=[])
+        namespace = {}
+        exec(compile(definitions, "<workflow resource sampler>", "exec"), namespace)
+        output = namespace["sample_processes"]().splitlines()
+        self.assertEqual(output[0], "runner processes (PID PPID RSS_KiB argv):")
+        self.assertEqual(len(output[1:]), 5)
+        rows = [line.split(None, 3) for line in output[1:]]
+        self.assertEqual([len(row) for row in rows], [4, 4, 4, 4, 4])
+        self.assertTrue(all(int(pid) > 0 and int(ppid) >= 0 and argv
+                            for pid, ppid, _, argv in rows))
+        rss = [int(row[2]) for row in rows]
+        self.assertEqual(rss, sorted(rss, reverse=True))
 
 
 class LinuxUpdaterSelection(unittest.TestCase):
@@ -165,9 +213,7 @@ class LinuxUpdaterSelection(unittest.TestCase):
             self.data["platforms"][f"linux-aarch64{suffix}"] = entry
 
     def verify(self, data):
-        root = ROOT / ".tmp/tuic-tests"
-        root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=root) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "latest.json"
             path.write_text(json.dumps(data))
             with redirect_stdout(io.StringIO()):

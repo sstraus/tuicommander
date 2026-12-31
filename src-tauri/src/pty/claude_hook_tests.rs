@@ -697,3 +697,199 @@ fn claude_stop_hook_reopen_managed_idle_screen_delivers_mail_and_accepts_submit(
         );
     }
 }
+
+// N2: hook receipt in, client choice payload out. Catches a missing command,
+// a command guessed without a pending tool, or a parallel call mislabeled.
+#[tokio::test]
+async fn claude_approval_command_requires_one_owned_pending_tool() {
+    use base64::Engine;
+    fn receive(processor: &mut ChunkProcessor, event: &serde_json::Value) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(event.to_string());
+        processor
+            .claude_hooks
+            .receive(&format!("owner:1:{encoded}"), Some("owner"));
+        processor.claude_hooks.receive("owner:1:", Some("owner"));
+    }
+    for (count, expected) in [
+        (0, None),
+        (1, Some("touch permission-proof.txt")),
+        (2, None),
+    ] {
+        let sid = format!("approval-command-{count}");
+        let (state, mut processor) = claude_permission_state(&sid);
+        let events = recorded_claude_permissions("accept");
+        receive(&mut processor, &events[1]);
+        for index in 0..count {
+            let mut tool = events[2].clone();
+            if index != 0 {
+                tool["tool_use_id"] = "parallel-call".into();
+            }
+            receive(&mut processor, &tool);
+        }
+        receive(&mut processor, &events[3]);
+        // The screen owns the choice shape; this test covers only its hook metadata seam.
+        {
+            let mut session = state.session_maps.session_states.get_mut(&sid).unwrap();
+            session.awaiting_input = true;
+            session.choice_prompt = Some(
+                serde_json::from_value(serde_json::json!({
+                    "title": "Do you want to proceed?", "options": []
+                }))
+                .unwrap(),
+            );
+        }
+        processor.publish_wait(&state, &sid);
+        let choice = serde_json::to_value(
+            state
+                .session_maps
+                .session_states
+                .get(&sid)
+                .unwrap()
+                .choice_prompt
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(choice.get("command").and_then(|v| v.as_str()), expected);
+        if count == 1 {
+            let mut parallel = events[2].clone();
+            parallel["tool_use_id"] = "later-parallel-call".into();
+            receive(&mut processor, &parallel);
+            processor.publish_wait(&state, &sid);
+            let choice = serde_json::to_value(
+                state
+                    .session_maps
+                    .session_states
+                    .get(&sid)
+                    .unwrap()
+                    .choice_prompt
+                    .as_ref()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                choice.get("command"),
+                None,
+                "ambiguity retracts the readout"
+            );
+        }
+    }
+}
+
+// Catches: a yes for one approval that approves the next one. Both dialogs have the same rows,
+// no event clears the first one, and the command comes after the dialog (#3895-84f0).
+#[cfg(unix)]
+#[test]
+fn claude_approval_has_another_identity_for_another_command() {
+    let sid = "approval-identity";
+    let (state, _silence, written) = first_turn_child(sid, "claude", false);
+    state.managed_first_run.remove(sid);
+    let mut processor = ChunkProcessor::new(None, Some("claude-test-owner".into()));
+    let mut events = state.event_bus.subscribe();
+    let recorded = recorded_claude_permissions("accept");
+    let receive = |processor: &mut ChunkProcessor, event: &serde_json::Value| {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(event.to_string());
+        let hooks = &mut processor.claude_hooks;
+        hooks.receive(&format!("owner:1:{encoded}"), Some("owner"));
+        hooks.receive("owner:1:", Some("owner"));
+    };
+    let mut draw = || {
+        state.emit_pty_event(crate::state::AppEvent::PtyParsed {
+            session_id: sid.into(),
+            parsed: serde_json::json!({
+                "type": "choice-prompt", "title": "Do you want to proceed?",
+                "options": [
+                    {"key": "1", "label": "Yes", "highlighted": true, "destructive": false},
+                    {"key": "2", "label": "No", "highlighted": false, "destructive": true},
+                ],
+            })
+            .into(),
+        });
+        apply_first_turn_events(&state, &mut events);
+    };
+    let signature = || {
+        let session = state.session_maps.session_states.get(sid).unwrap();
+        let id = session.choice_prompt.as_ref().unwrap().dialog_id.clone();
+        serde_json::json!([
+            id,
+            "Do you want to proceed?",
+            null,
+            null,
+            [["1", "Yes"], ["2", "No"]]
+        ])
+        .to_string()
+    };
+
+    receive(&mut processor, &recorded[1]);
+    receive(&mut processor, &recorded[2]);
+    draw();
+    let without_command = signature();
+    assert_eq!(
+        without_command,
+        r#"["1","Do you want to proceed?",null,null,[["1","Yes"],["2","No"]]]"#
+    );
+    receive(&mut processor, &recorded[3]);
+    processor.publish_wait(&state, sid);
+    let first = signature();
+
+    receive(&mut processor, &recorded[4]);
+    let mut tool = recorded[2].clone();
+    tool["tool_use_id"] = "second-call".into();
+    let mut request = recorded[3].clone();
+    for event in [&mut tool, &mut request] {
+        event["tool_input"]["command"] = "touch second.txt".into();
+    }
+    receive(&mut processor, &tool);
+    draw();
+    receive(&mut processor, &request);
+    processor.publish_wait(&state, sid);
+    let second = signature();
+
+    for stale in [without_command, first] {
+        assert_eq!(
+            state.write_pty_parts_expected(sid, &[b"1"], Some(&stale)),
+            Err("choice_changed".into()),
+            "{stale}"
+        );
+    }
+    assert_eq!(*written.lock().unwrap(), b"");
+    state
+        .write_pty_parts_expected(sid, &[b"1"], Some(&second))
+        .unwrap();
+    assert_eq!(*written.lock().unwrap(), b"1");
+    close_pty_core(&state, sid, false);
+}
+
+// N2: catches a card that names the main agent's running command for the dialog of a
+// background subagent. TUIC drops the subagent receipt; the notice alone names no tool.
+#[tokio::test]
+async fn claude_approval_command_is_absent_when_only_a_notification_opened_the_wait() {
+    let sid = "approval-command-notification-guess";
+    let (state, mut processor) = claude_permission_state(sid);
+    let events = recorded_claude_permissions("notification");
+    feed_claude_permission(&state, &mut processor, sid, &events[1]);
+    feed_claude_permission(&state, &mut processor, sid, &events[2]);
+    // Perturbed recording: another agent asks for another command.
+    let mut subagent = events[3].clone();
+    subagent["agent_id"] = "background-subagent".into();
+    subagent["tool_input"]["command"] = "rm -rf build".into();
+    feed_claude_permission(&state, &mut processor, sid, &subagent);
+    feed_claude_permission(&state, &mut processor, sid, &events[4]);
+    assert!(await_session(&state, sid, |s| s.awaiting_input).await);
+    state
+        .session_maps
+        .session_states
+        .get_mut(sid)
+        .unwrap()
+        .choice_prompt = Some(
+        serde_json::from_value(serde_json::json!({
+            "title": "Do you want to proceed?", "options": []
+        }))
+        .unwrap(),
+    );
+    processor.publish_wait(&state, sid);
+    let session = state.session_maps.session_states.get(sid).unwrap();
+    let choice = serde_json::to_value(session.choice_prompt.as_ref().unwrap()).unwrap();
+    assert_eq!(choice.get("command"), None);
+}

@@ -33,7 +33,7 @@ describe("suspendRefusal", () => {
 		[
 			"an agent with background work",
 			{ agentType: "claude", agentState: "idle", backgroundWork: true, sessionActivity: "background" },
-			"agent working",
+			"background job running",
 		],
 		[
 			"a question awaiting an answer",

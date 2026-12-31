@@ -56,6 +56,7 @@ function makeOptions(overrides: Partial<AppBootstrapOptions> = {}): AppBootstrap
 		pty: { listActiveSessions: vi.fn().mockResolvedValue([]), close: vi.fn().mockResolvedValue(undefined) },
 		setStatusInfo: vi.fn(),
 		handleBranchSelect: vi.fn().mockResolvedValue(undefined),
+		restoreTabsBesideLive: vi.fn().mockResolvedValue(undefined),
 		refreshAllBranchStats: vi.fn(),
 		getDefaultFontSize: () => 14,
 		detectAgents: vi.fn().mockResolvedValue(undefined),

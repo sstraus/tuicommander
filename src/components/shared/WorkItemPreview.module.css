@@ -64,14 +64,6 @@
   margin-top: 2px;
 }
 
-/* Loose lists wrap the task checkbox in a <p>. */
-.markdown :global(#markdown-content li:has(> input[type="checkbox"], > p > input[type="checkbox"])),
-.comments :global(#markdown-content li:has(> input[type="checkbox"], > p > input[type="checkbox"])) {
-  list-style: none;
-  margin-left: -1.2em;
-}
-
-
 .markdown :global(#markdown-content pre),
 .comments :global(#markdown-content pre) {
   padding: 6px 8px;

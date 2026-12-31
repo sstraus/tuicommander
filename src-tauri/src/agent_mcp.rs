@@ -2262,7 +2262,7 @@ mod tests {
     fn startup_root_selection_deduplicates_environment_and_run_profiles() {
         let dir = TempDir::new().unwrap();
         // Windows canonicalization adds a verbatim prefix to each selected spec.
-        let canonical_root = dir.path().canonical_path().unwrap();
+        let canonical_root = dir.path().canonicalize_verbatim().unwrap();
         let root = dir.path().to_str().unwrap();
         let config: crate::config::AgentsConfig = serde_json::from_value(serde_json::json!({
             "agents": {"claude": {

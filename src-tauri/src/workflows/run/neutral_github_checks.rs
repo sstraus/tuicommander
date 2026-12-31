@@ -176,7 +176,7 @@ pub(super) fn unavailable(
     Ok(evidence(r, &required(value)?, "unavailable", None, &[]))
 }
 
-async fn read_head(api: &impl PrApi, number: u64) -> Result<(bool, String), String> {
+pub(super) async fn read_head(api: &impl PrApi, number: u64) -> Result<(bool, String), String> {
     let pr = api.read_current(&format!("pulls/{number}")).await?;
     let head = pr["head"]["sha"]
         .as_str()
@@ -193,6 +193,7 @@ pub(super) async fn execute(
     api: &impl PrApi,
     r: &Request<'_>,
     value: &Value,
+    outcomes: &std::collections::BTreeSet<String>,
 ) -> Result<super::EffectObservation, String> {
     let required = required(value)?;
     let (owner, repo) = r
@@ -240,6 +241,9 @@ pub(super) async fn execute(
             .all(|check| matches!(check.status, Status::Success))
         {
             "passed"
+        } else if !outcomes.contains("pending") {
+            // The released legacy contract has no pending/failed branches.
+            "blocked"
         } else if checks
             .iter()
             .any(|check| matches!(check.status, Status::Failed))

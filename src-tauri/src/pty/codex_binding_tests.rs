@@ -97,6 +97,112 @@ async fn codex_hook_two_tabs_same_cwd_never_swap_conversations() {
     }
 }
 
+/// Copy the rollout of `hook` into the session store of today under `home`.
+#[cfg(unix)]
+fn codex_store_rollout(home: &std::path::Path, hook: &serde_json::Value) {
+    let day = chrono::Local::now().format("sessions/%Y/%m/%d").to_string();
+    let day = home.join(day);
+    std::fs::create_dir_all(&day).unwrap();
+    let id = hook["session_id"].as_str().unwrap();
+    std::fs::copy(
+        hook["transcript_path"].as_str().unwrap(),
+        day.join(format!("rollout-2026-12-28T02-00-00-{id}.jsonl")),
+    )
+    .unwrap();
+}
+
+// Catches: a tab whose conversation is known from its own hook losing it when the rollout
+// search finds nothing, or a tab getting the conversation of another tab in its folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_discovery_answers_with_the_conversation_the_tab_reported() {
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let cwd = scratch.path().to_str().unwrap();
+    let find_in = |sid: &str, home: &std::path::Path| {
+        crate::agent_session::discover_agent_session_blocking(
+            &state,
+            Some(sid),
+            "codex".into(),
+            cwd.into(),
+            vec![],
+            None,
+            [(
+                "CODEX_HOME".to_string(),
+                home.to_string_lossy().into_owned(),
+            )]
+            .into(),
+        )
+        .and_then(|found| found.session_id)
+    };
+    let find = |sid: &str| find_in(sid, scratch.path());
+    let first = codex_hook_rollout(scratch.path(), "first");
+    let second = codex_hook_rollout(scratch.path(), "second");
+    let mut a = CodexHookTab::new(&state, "codex-find-a", scratch.path());
+    let mut b = CodexHookTab::new(&state, "codex-find-b", scratch.path());
+    let silent = CodexHookTab::new(&state, "codex-find-silent", scratch.path());
+    a.emit(&state, &first);
+    b.emit(&state, &second);
+    // The store holds no recent rollout, as for a Codex that is idle for a long time.
+    assert_eq!(find(&a.sid).as_deref(), first["session_id"].as_str());
+    assert_eq!(find(&b.sid).as_deref(), second["session_id"].as_str());
+    assert_eq!(find(&silent.sid), None);
+
+    // The only recent rollout of the folder belongs to b.
+    codex_store_rollout(scratch.path(), &second);
+    assert_eq!(find(&silent.sid), None, "b reported it as its own");
+    // A recent rollout that no tab reported is free for the silent tab. It must not replace
+    // the conversation that a reported, also when the transcript of a is gone. A new store
+    // has no index yet, so the search does not depend on a file event.
+    let free = codex_hook_rollout(scratch.path(), "free");
+    let store = scratch.path().join("store");
+    codex_store_rollout(&store, &free);
+    std::fs::remove_file(first["transcript_path"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        find_in(&silent.sid, &store).as_deref(),
+        free["session_id"].as_str()
+    );
+    assert_eq!(find_in(&a.sid, &store), None);
+}
+
+// Catches: a suspend that keeps the older saved conversation although the Codex of the tab
+// reported a newer one, so a resume opens the wrong conversation. Both can be resumed.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_suspend_saves_the_reported_conversation_over_an_older_saved_one() {
+    let state = Arc::new(crate::state::tests_support::make_test_app_state());
+    let scratch = tempfile::tempdir_in(crate::test_support::test_temp_root()).unwrap();
+    let _config = crate::config::set_config_dir_override(scratch.path().join("config"));
+    let older = codex_hook_rollout(scratch.path(), "older");
+    let reported = codex_hook_rollout(scratch.path(), "reported");
+    codex_store_rollout(scratch.path(), &older);
+    codex_store_rollout(scratch.path(), &reported);
+    let mut tab = CodexHookTab::new(&state, "codex-suspend", scratch.path());
+    let home = crate::prompt::shell_quote(scratch.path().to_str().unwrap());
+    state.suspend_metadata.insert(
+        tab.sid.clone(),
+        serde_json::json!({
+            "agentSessionId": older["session_id"],
+            "agentLaunchCommand": format!("CODEX_HOME={home} codex"),
+        }),
+    );
+    tab.emit(&state, &reported);
+
+    crate::suspended_sessions::suspend_with_reason(
+        &state,
+        &tab.sid,
+        &serde_json::Value::Null,
+        "agent",
+        true,
+    )
+    .unwrap();
+    let saved = crate::suspended_sessions::list().unwrap();
+    assert_eq!(
+        saved[&tab.sid].agent_session_id.as_deref(),
+        reported["session_id"].as_str()
+    );
+}
+
 // Catches: heuristic-only IDs, foreign TUIC_SESSION frames, or mismatched rollout identity authorizing Chat.
 #[cfg(unix)]
 #[tokio::test]

@@ -119,7 +119,7 @@ fn encoded_and_line_wrapped_secret_cannot_escape_output_masking() {
 
 #[tokio::test]
 async fn child_environment_and_pipe_capture_do_not_echo_secret_to_result() {
-    let exe = tuic_ipc::paths::canonical_path(std::env::current_exe().unwrap()).unwrap();
+    let exe = tuic_ipc::paths::canonicalize_verbatim(std::env::current_exe().unwrap()).unwrap();
     let argv = vec![
         exe.to_string_lossy().into_owned(),
         "--exact".into(),
@@ -128,7 +128,8 @@ async fn child_environment_and_pipe_capture_do_not_echo_secret_to_result() {
         "--nocapture".into(),
     ];
     let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
-    let cwd = tuic_ipc::paths::canonical_path(crate::test_support::test_temp_root()).unwrap();
+    let cwd =
+        tuic_ipc::paths::canonicalize_verbatim(crate::test_support::test_temp_root()).unwrap();
     let opened = state
         .secrets
         .open(
@@ -169,7 +170,7 @@ async fn child_environment_and_pipe_capture_do_not_echo_secret_to_result() {
     submission.status = "approved".into();
     submission.template = Some(argv.clone());
     state.secrets.submit(&approval.nonce, submission).unwrap();
-    let result = run::handle_secret(&state, &serde_json::json!({"action": "run", "names": ["TUIC_SECRET_FIXTURE"], "argv": argv, "cwd": cwd})).await;
+    let result = run::handle_secret(&state, &serde_json::json!({"action": "run", "names": ["TUIC_SECRET_FIXTURE"], "argv": argv, "cwd": cwd}), None, true).await;
     assert!(state.session_maps.output_buffers.is_empty());
     assert!(state.log_buffer.lock().get_entries(0).is_empty());
     let stdout = result["stdout"].as_str().unwrap();
@@ -424,6 +425,16 @@ fn base64_payload_redacts_secret_at_every_alignment_without_hiding_unrelated_out
     assert_eq!(mask::mask(unrelated, &needles), unrelated);
 }
 
+// Catches: the escape list of one shell applied to both. The outputs are recorded
+// from `printf %q`: bash leaves an inner `#` or `~` bare, zsh escapes it.
+#[test]
+fn a_value_quoted_by_bash_or_zsh_is_masked() {
+    let needles = mask::representations("a$b#c~d");
+    for quoted in [r"a\$b#c~d", r"a\$b\#c\~d"] {
+        assert_eq!(mask::mask(quoted, &needles), "[REDACTED]", "{quoted}");
+    }
+}
+
 // Catches: successful deletion reported as a lookup failure, and MCP teardown
 // clearing backend-owned values before a replacement connection can remove them.
 #[tokio::test]
@@ -574,6 +585,8 @@ async fn task_secret_put_is_write_only_2319() {
             "action": "put", "names": ["TASK_TOKEN"],
             "values": ["canary-secret-2319"], "scope": "task-2319", "ttl": 60
         }),
+        None,
+        true,
     )
     .await;
     assert_eq!(
@@ -593,7 +606,7 @@ async fn task_secret_ttl_revokes_injection_not_active_session_masks_2319() {
         })
     };
     assert_eq!(
-        handle_secret(&state, &put("old-canary-2319", 2)).await["status"],
+        handle_secret(&state, &put("old-canary-2319", 2), None, true).await["status"],
         "stored"
     );
     let environment = state.secrets.scope_environment("task-a").unwrap();
@@ -602,7 +615,7 @@ async fn task_secret_ttl_revokes_injection_not_active_session_masks_2319() {
     assert!(state.secrets.scope_environment("unrelated-task").is_err());
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     assert_eq!(
-        handle_secret(&state, &put("new-canary-2319", 5)).await["status"],
+        handle_secret(&state, &put("new-canary-2319", 5), None, true).await["status"],
         "stored"
     );
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -639,7 +652,10 @@ async fn task_secret_ttl_revokes_injection_not_active_session_masks_2319() {
 async fn task_secret_put_validation_is_atomic_2319() {
     let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
     let valid = serde_json::json!({"action":"put", "names":["TOKEN"], "values":["keep-canary-2319"], "scope":"task", "ttl":60});
-    assert_eq!(handle_secret(&state, &valid).await["status"], "stored");
+    assert_eq!(
+        handle_secret(&state, &valid, None, true).await["status"],
+        "stored"
+    );
     for (key, value) in [
         ("values", serde_json::json!([])),
         ("values", serde_json::json!([""])),
@@ -652,7 +668,10 @@ async fn task_secret_put_validation_is_atomic_2319() {
         let mut invalid = valid.clone();
         invalid[key] = value;
         assert!(
-            handle_secret(&state, &invalid).await.get("error").is_some(),
+            handle_secret(&state, &invalid, None, true)
+                .await
+                .get("error")
+                .is_some(),
             "invalid {key}"
         );
         assert_eq!(
@@ -737,7 +756,7 @@ async fn task_secret_child_echo_is_masked_on_every_transport_2319() {
     };
     let stored = handle_secret(&state, &serde_json::json!({
         "action":"put", "names":["TASK_TOKEN"], "values":["canary-secret-2319"], "scope":"task-wire", "ttl":60
-    })).await;
+    }), None, true).await;
     assert_eq!(stored["status"], "stored");
     let client = reqwest::Client::new();
     let base = format!("http://{address}");
@@ -848,7 +867,7 @@ async fn secret_run_accepts_env_variable_header_for_http_api() {
         if let Some(reason) = extra {
             args["reason"] = reason.into();
         }
-        let result = run::handle_secret(&state, &args).await;
+        let result = run::handle_secret(&state, &args, None, true).await;
         assert_eq!(result["status"], "missing", "{result}");
     }
 }
@@ -867,7 +886,7 @@ async fn invalid_run_request_names_the_field_and_the_accepted_form() {
             "values",
         ),
     ] {
-        let error = run::handle_secret(&state, &args).await["error"]
+        let error = run::handle_secret(&state, &args, None, true).await["error"]
             .as_str()
             .unwrap()
             .to_string();
@@ -887,7 +906,7 @@ fn tool_description_says_which_fields_run_accepts() {
     );
 }
 
-// Catches: request and put refusals staying opaque, hiding which field is wrong.
+// Catches: opaque field refusals, including an agent-supplied reference reaching the provider.
 #[tokio::test]
 async fn invalid_request_and_put_name_the_field_and_the_accepted_form() {
     let state = std::sync::Arc::new(crate::state::tests_support::make_test_app_state());
@@ -912,8 +931,13 @@ async fn invalid_request_and_put_name_the_field_and_the_accepted_form() {
             "argv",
             "put takes names, values, scope and ttl",
         ),
+        (
+            serde_json::json!({"action": "put", "scope": "s", "ttl": 60, "references": [{"name": "T", "op": "op://v/i/f"}]}),
+            "references",
+            "put takes names, values, scope and ttl",
+        ),
     ] {
-        let error = run::handle_secret(&state, &args).await["error"]
+        let error = run::handle_secret(&state, &args, None, true).await["error"]
             .as_str()
             .unwrap()
             .to_string();

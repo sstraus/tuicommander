@@ -1,17 +1,88 @@
 .history {
-  flex: 1;
-  min-height: 0;
-  max-height: none;
-  overflow: auto;
-  padding: 16px;
+	flex: 1;
+	min-height: 0;
+	max-height: none;
+	overflow: auto;
+	padding: 6px 12px 12px;
+}
+
+header.header {
+	display: flex;
+	justify-content: space-between;
+}
+header.header > div {
+	align-items: center;
+	gap: 10px;
+}
+header.header > .tools {
+	gap: 4px;
 }
 
 .carried {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
 }
 
-.resume { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-top: 1px solid var(--border); }
-.resume p { flex: 1; margin: 0; color: var(--fg-secondary); }
+.resume {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding: 8px 16px;
+	border-top: 1px solid var(--border);
+}
+.resume p {
+	flex: 1;
+	margin: 0;
+	color: var(--fg-secondary);
+}
 
-.embedded { display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; }
+.embedded {
+	display: flex;
+	flex-direction: column;
+	flex: 1;
+	min-height: 0;
+	height: 100%;
+}
+
+.composer {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 12px 16px;
+	border-top: 1px solid var(--border);
+	--composer-menu-left: -8px;
+}
+
+.problem {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 8px;
+	margin: 12px 16px;
+	padding: 16px;
+	border: 1px solid var(--border);
+	border-left: 2px solid var(--attention);
+	border-radius: var(--radius-lg);
+	background: var(--bg-secondary);
+}
+.problem p {
+	margin: 0;
+	color: var(--fg-secondary);
+}
+.problem .command {
+	padding: 6px 10px;
+	background: var(--bg-primary);
+	border-radius: var(--radius-sm);
+	font-family: var(--font-mono);
+	overflow-wrap: anywhere;
+	user-select: text;
+}
+.problemActions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.notInstalled {
+	margin: 0;
+	color: var(--fg-secondary);
+}

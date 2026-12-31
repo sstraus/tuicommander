@@ -1,0 +1,38 @@
+  PROBE-B fenced text-first bars:
+
+  chart
+  Latency p95 (ms)
+  model-a       ████████████▌         412
+  model-b       ████████████████████  655
+  model-c       ████████████████▍     538
+
+  PROBE-C table:
+
+  ┌──────────────┬────────┬──────┐
+  │    Model     │ p95 ms │ Cost │
+  ├──────────────┼────────┼──────┤
+  │ model-a      │    412 │ 3.10 │
+  ├──────────────┼────────┼──────┤
+  │ model-b      │    655 │ 2.40 │
+  └──────────────┴────────┴──────┘
+
+  PROBE-D mermaid:
+
+  mermaid
+  xychart-beta
+    title "Latency p95 (ms)"
+    x-axis [a, b, c]
+    bar [412, 655, 538]
+
+  PROBE-E fenced long line:
+
+  chart
+  row-with-a-very-long-label-that-goes-on  █████████████████████████████████████████████████████████
+  ███████████████████████████████████████████████████████████████████████████████████  655
+
+  PROBE-F bars outside a fence:
+
+  model-a       ████████████▌ 412
+  model-b       ████████████████████ 655
+
+  PROBE-END

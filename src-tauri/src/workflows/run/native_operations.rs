@@ -31,6 +31,7 @@ pub(crate) struct NativeContext {
     project: PathBuf,
     pub(super) workspace: Option<CoarseWorkspace>,
     checks: Vec<CheckDefinition>,
+    pub(super) factory_merge_grant: Option<crate::workflows::trigger::StandingGrant>,
     /// The run this context was bound to, set only by the native host binding.
     bound: Option<(String, super::RunStore)>,
     /// Same-run creation evidence from the admission turn, if supplied.
@@ -68,7 +69,7 @@ impl NativeContext {
             .ok_or("native verification definition unavailable")?;
         // The existing runner owns cancellation/process stop and verifies that
         // the command left the same clean branch, commit and tree.
-        let receipt = execute_run_check(check, self.workspace_path(), db, run, false)?;
+        let receipt = execute_run_check(check, self.workspace_path(), db, run)?;
         if receipt.exit_code < 0 {
             return Err("native verification did not finish normally".into());
         }
@@ -182,38 +183,128 @@ impl HostContext for NativeContext {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Authorization {
+    Current,
+    RunCovered,
+    Recorded,
+}
+
 impl NativeContext {
     pub(super) fn standing_covered(
         &self,
         store: &super::RunStore,
         invocation: &super::neutral_runtime::NeutralInvocation,
     ) -> Result<bool, String> {
+        Ok(self.standing_authority(store, invocation)?.is_some())
+    }
+
+    fn standing_authority(
+        &self,
+        store: &super::RunStore,
+        invocation: &super::neutral_runtime::NeutralInvocation,
+    ) -> Result<Option<crate::bots::authority::AutomaticAuthority>, String> {
         self.current(None)?;
         if !matches!(self.caller, NativeCaller::Owner) {
-            return Ok(false);
+            return Ok(None);
         }
         let run = store.neutral_run(&invocation.fence.run)?;
+        if run.request.publication.project != invocation.publication.project {
+            return Ok(None);
+        }
+        match super::bot_permission::check(store, &run, invocation)? {
+            super::bot_permission::Permission::Covered(authority) => return Ok(Some(authority)),
+            super::bot_permission::Permission::Refused => return Ok(None),
+            super::bot_permission::Permission::Ordinary => {}
+        }
+        let authority = |rule: &str, binding, revision, repository| {
+            crate::bots::authority::AutomaticAuthority {
+                bot: None,
+                run: Some(run.id.clone()),
+                effect: None,
+                tool: invocation.descriptor.handler.name.clone(),
+                rule: rule.into(),
+                binding,
+                revision,
+                repository,
+                at_ms: 0,
+            }
+        };
+        if let Some(grant) = &self.factory_merge_grant {
+            return Ok(grant
+                .covers(&invocation.descriptor.handler.name, &invocation.inputs)
+                .then(|| {
+                    authority(
+                        "factory_merge_grant",
+                        None,
+                        None,
+                        Some(grant.repository.clone()),
+                    )
+                }));
+        }
         let Some(receipt) = run.request.request_id.strip_prefix("trigger:") else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(intent) = store.trigger_intent(receipt)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if intent.admission.run_id.as_deref() != Some(run.id.as_str())
             || intent.project != invocation.publication.project
         {
-            return Ok(false);
+            return Ok(None);
         }
         Ok(crate::workflows::WorkflowStore::open()?
             .stored_neutral_trigger_bindings(&intent.project)?
             .into_iter()
-            .any(|binding| {
-                binding.enabled
+            .find_map(|binding| {
+                let grant = binding.draft.standing_grant.as_ref()?;
+                (binding.enabled
                     && binding.draft.id == intent.admission.binding_id
-                    && binding.draft.standing_grant.as_ref().is_some_and(|grant| {
-                        grant.covers(&invocation.descriptor.handler.name, &invocation.inputs)
-                    })
+                    && grant.covers(&invocation.descriptor.handler.name, &invocation.inputs))
+                .then(|| {
+                    authority(
+                        "workflow_standing_grant",
+                        Some(binding.draft.id.clone()),
+                        Some(binding.revision),
+                        Some(grant.repository.clone()),
+                    )
+                })
             }))
+    }
+
+    /// Recheck immediately before the write, then persist its automatic authority
+    /// in the same run's effect ledger. Preparation alone records no allow.
+    pub(super) fn record_standing_authority(
+        &self,
+        store: &super::RunStore,
+        invocation: &super::neutral_runtime::NeutralInvocation,
+    ) -> Result<bool, String> {
+        let Some(mut authority) = self.standing_authority(store, invocation)? else {
+            return Ok(false);
+        };
+        let snapshot = store.neutral_execution(&invocation.fence.run)?;
+        let effect = snapshot
+            .effect_for(&invocation.fence)
+            .filter(|effect| effect.invocation == *invocation)
+            .ok_or("automatic authority has no exact prepared effect")?;
+        if snapshot.status != super::neutral_execution::NeutralStatus::Running
+            || !effect.dispatched
+            || effect.observation.is_some()
+            || effect.cancel_started
+        {
+            return Err("automatic authority has no current exact effect".into());
+        }
+        authority.effect = Some(effect.key.digest.clone());
+        let state = self.current(None)?;
+        let owner = state.workflow_runtime.neutral_owner()?;
+        owner.neutral_effect_command(
+            &invocation.fence.run,
+            super::neutral_effects::EffectCommand::RecordAuthority {
+                key: effect.key.clone(),
+                authority,
+            },
+        )?;
+        Ok(true)
     }
 
     pub(super) fn authorize(
@@ -224,7 +315,14 @@ impl NativeContext {
         request: &(impl serde::Serialize + serde::de::DeserializeOwned),
         capability: Option<Capability>,
     ) -> Result<Arc<AppState>, String> {
-        self.authorize_with(store, key, handler, request, capability, true)
+        self.authorize_with(
+            store,
+            key,
+            handler,
+            request,
+            capability,
+            Authorization::Current,
+        )
     }
 
     /// Exact ownership without an answered question; only callers that re-prove a
@@ -236,7 +334,25 @@ impl NativeContext {
         handler: &str,
         request: &(impl serde::Serialize + serde::de::DeserializeOwned),
     ) -> Result<Arc<AppState>, String> {
-        self.authorize_with(store, key, handler, request, None, false)
+        self.authorize_with(
+            store,
+            key,
+            handler,
+            request,
+            None,
+            Authorization::RunCovered,
+        )
+    }
+
+    /// Verify a completed write against its retained authority, never a new grant.
+    pub(super) fn settle_authorized(
+        &self,
+        store: &super::RunStore,
+        key: &super::neutral_effects::EffectKey,
+        handler: &str,
+        request: &(impl serde::Serialize + serde::de::DeserializeOwned),
+    ) -> Result<Arc<AppState>, String> {
+        self.authorize_with(store, key, handler, request, None, Authorization::Recorded)
     }
 
     fn authorize_with<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -246,7 +362,7 @@ impl NativeContext {
         handler: &str,
         request: &T,
         capability: Option<Capability>,
-        approval: bool,
+        authorization: Authorization,
     ) -> Result<Arc<AppState>, String> {
         let state = self.current(capability)?;
         let snapshot = store.neutral_execution(&key.fence.run)?;
@@ -266,7 +382,18 @@ impl NativeContext {
         {
             return Err("native workspace subject differs from trusted binding".into());
         }
-        let standing = self.standing_covered(store, &effect.invocation)?;
+        let standing = if authorization == Authorization::Recorded {
+            effect
+                .automatic_authority
+                .as_ref()
+                .is_some_and(|authority| {
+                    authority.run.as_deref() == Some(key.fence.run.as_str())
+                        && authority.effect.as_deref() == Some(key.digest.as_str())
+                        && authority.tool == handler
+                })
+        } else {
+            self.standing_covered(store, &effect.invocation)?
+        };
         if snapshot.status != super::neutral_execution::NeutralStatus::Running
             || !effect.dispatched
             || effect.cancel_started
@@ -280,15 +407,22 @@ impl NativeContext {
                 "native:workspace:{}",
                 self.git_workspace()?.git_dir
             ))
-            || (approval
+            || (authorization != Authorization::RunCovered
                 && !standing
                 && (effect.preparation.approval.is_none()
                     || effect.answer != Some(true)
-                    || effect
-                        .question
-                        .as_ref()
-                        .is_none_or(|q| q.deadline_ms <= super::store::now_ms())))
-            || (!approval && effect.preparation.approval.is_some())
+                    || (authorization == Authorization::Current
+                        && effect
+                            .question
+                            .as_ref()
+                            .is_none_or(|q| q.deadline_ms <= super::store::now_ms()))))
+            || (authorization == Authorization::RunCovered && effect.preparation.approval.is_some())
+        {
+            return Err("native write lacks current exact effect ownership and approval".into());
+        }
+        if authorization != Authorization::Recorded
+            && standing
+            && !self.record_standing_authority(store, &effect.invocation)?
         {
             return Err("native write lacks current exact effect ownership and approval".into());
         }

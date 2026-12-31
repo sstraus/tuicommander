@@ -28,10 +28,7 @@ async fn assert_no_agent_reply(runtime: &mut Runtime, server: &FakeServer) {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].0.ends_with("sendMessage"));
-    assert_eq!(
-        requests[1].1["text"],
-        "No agent is listening. Ask an agent in TUICommander to register for Telegram."
-    );
+    assert_eq!(requests[1].1["text"], NO_AGENT_NOTICE);
     assert_eq!(requests[1].1["chat_id"], 1111111);
 }
 
@@ -301,10 +298,7 @@ async fn inbound_without_registration_replies_and_drops_but_strangers_stay_silen
     assert_eq!(requests.len(), 3);
     assert!(requests[2].0.ends_with("sendMessage"));
     assert_eq!(requests[2].1["chat_id"], 1111111);
-    assert_eq!(
-        requests[2].1["text"],
-        "No agent is listening. Ask an agent in TUICommander to register for Telegram."
-    );
+    assert_eq!(requests[2].1["text"], NO_AGENT_NOTICE);
     assert!(
         state
             .agent_inbox
@@ -314,7 +308,7 @@ async fn inbound_without_registration_replies_and_drops_but_strangers_stay_silen
     let recent = serde_json::to_value(state.telegram_recent.lock().snapshot()).unwrap();
     assert_eq!(recent[0]["outcome"], "rejected: not authorized");
     assert_eq!(recent[1]["direction"], "out");
-    assert_eq!(recent[2]["outcome"], "dropped: no agent");
+    assert_eq!(recent[2]["outcome"], "kept: no agent");
 
     worker.abort();
 }

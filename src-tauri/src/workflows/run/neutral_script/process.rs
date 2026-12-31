@@ -85,7 +85,7 @@ impl ScriptAdapter {
         }
         let argv = invocation.argv();
         let mut command = tuic_ipc::process::background_command(&argv[0]);
-        local_environment(&mut command, false);
+        local_environment(&mut command);
         if let Some(socket) = &self.instance_socket {
             command.env("TUIC_SOCKET", socket);
         }
@@ -114,7 +114,6 @@ impl ScriptAdapter {
             command,
             Duration::from_secs(u64::from(policy.timeout_secs)),
             Some((self.runs_db.clone(), owner(effect))),
-            false,
             true,
         ) {
             Ok(output) => output,
@@ -150,10 +149,7 @@ impl ScriptAdapter {
                 return Err("script output limit exceeded".to_owned());
             }
             if output.cancelled || output.exit_code != 0 {
-                return Err(format!(
-                    "script stopped without successful result (exit {})",
-                    output.exit_code
-                ));
+                return Err(stopped_without_result(output.exit_code, &stderr));
             }
             let result = match &policy.output {
                 OutputMode::Structured => {
@@ -189,4 +185,44 @@ impl ScriptAdapter {
             }
         }
     }
+}
+
+/// Characters of the script's own explanation kept in the diagnostic.
+const MAX_EXPLANATION: usize = 2_000;
+/// Characters of it in an attention item, which is also a phone push.
+const MAX_SHORT_EXPLANATION: usize = 300;
+const STOPPED: &str = "script stopped without successful result (exit ";
+
+/// A script explains its stop at the end of stderr. The run keeps only this
+/// diagnostic, so the explanation is part of it. A tool can print a secret that
+/// the script does not declare, so the known patterns are redacted before the cut.
+fn stopped_without_result(exit_code: i32, stderr: &str) -> String {
+    let mut reason = format!("{STOPPED}{exit_code})");
+    let stderr = crate::redaction::redact_secrets(stderr.trim());
+    if !stderr.is_empty() {
+        let skipped = stderr.chars().count().saturating_sub(MAX_EXPLANATION);
+        reason.push_str(": ");
+        reason.extend(stderr.chars().skip(skipped));
+    }
+    reason
+}
+
+/// The same diagnostic with only the end of the script's explanation, where the
+/// script says why it stopped. Every other text stays whole.
+pub(in crate::workflows::run) fn short_explanation(diagnostic: &str) -> String {
+    let explanation = diagnostic
+        .split_once(STOPPED)
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .and_then(|(_, rest)| rest.strip_prefix(": "))
+        .unwrap_or_default();
+    let skipped = explanation
+        .chars()
+        .count()
+        .saturating_sub(MAX_SHORT_EXPLANATION);
+    if skipped == 0 {
+        return diagnostic.to_owned();
+    }
+    let before = &diagnostic[..diagnostic.len() - explanation.len()];
+    let end: String = explanation.chars().skip(skipped).collect();
+    format!("{before}…{end}")
 }

@@ -12,7 +12,10 @@ interface StoryNote {
 	storyId: string;
 	storyRevision: number;
 	text: string;
-	actor: { type: "human" | "local_api" } | { type: "managed_session"; session_id: string };
+	actor:
+		| { type: "human" | "local_api" }
+		| { type: "managed_session"; session_id: string }
+		| { type: "workflow"; run_id: string };
 	createdAt: number;
 	receipts: { runId: string; commandId: string }[];
 }
@@ -89,7 +92,9 @@ export function StoryNotes(props: {
 			? t("stories.notes.managed", "Managed session {id}", { id: note.actor.session_id })
 			: note.actor.type === "local_api"
 				? t("stories.notes.localApi", "Local API")
-				: t("stories.notes.human", "Human");
+				: note.actor.type === "workflow"
+					? t("stories.metadata.workflow", "Workflow")
+					: t("stories.notes.human", "Human");
 
 	return (
 		<section class={s.notes} aria-label={t("stories.notes.heading", "Notes and evidence")}>

@@ -1,0 +1,39 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/claude-2.1.358-bash-multiline-3753.tcap","agent":"claude","geometry":[24,80]}
+{"record":0,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":1,"event":{"type":"question","prompt_text":"Claude needs your permission","confident":true,"_turn_epoch":0}}
+{"record":1,"state":{"shell":0,"agent":"awaiting_input","awaiting":true,"question":"Claude needs your permission","confident":true,"last_question":"Claude needs your permission","choice_sig":null,"fullscreen":false}}
+{"record":5,"event":{"type":"choice-prompt","title":"Do you want to proceed?","options":[{"key":"1","label":"Yes","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and don't ask again for this tool in this project","highlighted":false,"destructive":false},{"key":"3","label":"No","highlighted":false,"destructive":true}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":5,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":5,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you want to proceed?","confident":true,"last_question":null,"choice_sig":"Do you want to proceed?|1,2,3","fullscreen":false}}
+{"record":7,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":7,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":254,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":255,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":259,"event":{"type":"status-line","task_name":"Crystallizing","full_line":"✢ Crystallizing… (3s · ↓ 342 tokens)","time_info":"3s","token_info":"342 tokens","_turn_epoch":0}}
+{"record":291,"event":{"type":"shell-state","state":"idle","agent_type":"claude"}}
+{"record":291,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":291,"state":{"shell":2,"agent":"idle","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":294,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":295,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":302,"event":{"type":"shell-state","state":"busy","agent_type":"claude"}}
+{"record":302,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":302,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":303,"event":{"type":"progress","state":3,"value":0,"_turn_epoch":0}}
+{"record":305,"event":{"type":"status-line","task_name":"Imagining","full_line":"✢ Imagining… (running UserPromptSubmit hooks… 0/3 · 0s)","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":307,"event":{"type":"user-input","content":"","line":1333,"_turn_epoch":0}}
+{"record":315,"event":{"type":"status-line","task_name":"ing","full_line":"✻       ing…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":316,"event":{"type":"status-line","task_name":"ning","full_line":"✽      ning…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":317,"event":{"type":"status-line","task_name":"ining","full_line":"✽     ining…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":318,"event":{"type":"status-line","task_name":"gining","full_line":"✽    gining…","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":320,"event":{"type":"status-line","task_name":"Imagining","full_line":"✢ Imagining… (running UserPromptSubmit hooks… 0/3 · 0s)","time_info":null,"token_info":null,"_turn_epoch":0}}
+{"record":320,"event":{"type":"agent-block","action":"start","line":1330,"_turn_epoch":0}}
+{"record":321,"event":{"type":"status-line","task_name":"─Imagining","full_line":"✻─Imagining…──────────────────────────────────── · ↓─25 tokens)main-typed-locket","time_info":null,"token_info":"25 tokens","_turn_epoch":0}}
+{"record":323,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":327,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":327,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":328,"event":{"type":"progress","state":0,"value":0,"_turn_epoch":0}}
+{"record":330,"event":{"type":"choice-prompt","title":"Do you want to proceed?","options":[{"key":"1","label":"Yes","highlighted":true,"destructive":false},{"key":"2","label":"Yes, and don’t ask again for: python3 *","highlighted":false,"destructive":false},{"key":"3","label":"Yes, and switch to auto mode · auto mode handles these prompts for you","highlighted":false,"destructive":false},{"key":"4","label":"No","highlighted":false,"destructive":true}],"dismiss_key":"cancel","amend_key":"amend","_turn_epoch":0}}
+{"record":330,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Do you want to proceed?","confident":true,"last_question":"","choice_sig":"Do you want to proceed?|1,2,3,4","fullscreen":false}}
+{"record":338,"event":{"type":"choice-cleared","_turn_epoch":0}}
+{"record":338,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"ring_len":60961}

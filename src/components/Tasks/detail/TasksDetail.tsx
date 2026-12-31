@@ -6,9 +6,19 @@ import { findTaskWorkspace } from "../../../services/taskWorkspace";
 import { appLogger } from "../../../stores/appLogger";
 import type { WorkItemDetail, WorkItemRef } from "../../../types/work-items.gen";
 import { writeClipboard } from "../../../utils/clipboard";
+import { cx } from "../../../utils/cx";
 import { handleOpenUrl } from "../../../utils/openUrl";
 import { PrReviewWorkflowAction } from "../../PrReviewWorkflow/PrReviewWorkflowAction";
+import {
+	PanelToolbar,
+	type PanelToolbarAction,
+	type PanelToolbarMenuItem,
+	ToolbarIcons,
+} from "../../shared/PanelToolbar";
+import preview from "../../shared/WorkItemPreview.module.css";
 import { Button } from "../../ui/Button";
+import { Disclosure } from "../../ui/Disclosure";
+import { IconClose } from "../../ui/PanelWindowControls";
 import { Textarea } from "../../ui/Textarea";
 import { START_WORK_NEEDS_REPO, suggestedBranch, useStartWork } from "../startWork";
 import { TaskComment } from "./TaskComment";
@@ -68,6 +78,75 @@ export function TasksDetail(props: TasksDetailProps) {
 		const value = model.detail();
 		if (value && props.repoPath) void start.run(props.provider, value, props.repoPath);
 	}
+	function toolbarActions(detail: WorkItemDetail): PanelToolbarAction[] {
+		const item = detail.item;
+		const followed = tasksNotifications.followed(item.reference);
+		const target = taskWorkspaceOpener() ? workspace() : undefined;
+		return [
+			...startActions().map((action) => ({
+				id: action.id,
+				label: start.pending() ? "Starting…" : action.name,
+				icon: <ToolbarIcons.checkout />,
+				disabled: busy() || !action.enabled || !props.repoPath,
+				tooltip: action.disabledReason ?? (props.repoPath ? undefined : START_WORK_NEEDS_REPO),
+				onClick: runStart,
+			})),
+			...(target
+				? [
+						{
+							id: "branch",
+							label: "Open branch",
+							icon: <ToolbarIcons.checkout />,
+							tooltip: target.branch,
+							onClick: () => taskWorkspaceOpener()?.(target.repoPath, target.workspaceId),
+						},
+					]
+				: []),
+			{
+				id: "follow",
+				label: followed ? "Unfollow" : "Follow",
+				icon: <ToolbarIcons.follow />,
+				tooltip: followed ? "Unfollow task" : "Follow task",
+				onClick: () => {
+					tasksNotifications.setFollowed(item.reference, !followed);
+					void tasksNotifications.observe(detail, true);
+				},
+			},
+			{
+				id: "provider",
+				label: "Open in provider",
+				icon: <ToolbarIcons.external />,
+				onClick: () => handleOpenUrl(item.url),
+			},
+		];
+	}
+	function menuItems(detail: WorkItemDetail): PanelToolbarMenuItem[] {
+		return [
+			{
+				id: "copy-branch",
+				label: "Copy branch name",
+				onSelect: () => {
+					writeClipboard(suggestedBranch(detail.item)).catch((cause) =>
+						appLogger.error("app", "Failed to copy branch name", cause),
+					);
+				},
+			},
+			{
+				id: "refresh",
+				label: "Refresh",
+				disabled: model.loading() || busy(),
+				onSelect: () => void model.refresh(),
+			},
+			...transitions().map((action, index) => ({
+				id: `transition:${action.id}`,
+				label: `Set status to ${action.name}`,
+				divider: index === 0,
+				disabled: busy() || !action.enabled,
+				tooltip: action.disabledReason ?? undefined,
+				onSelect: () => void model.act({ kind: "transition", value: action.id }, action.name),
+			})),
+		];
+	}
 	async function submitComment(event: SubmitEvent) {
 		event.preventDefault();
 		const body = draft();
@@ -90,48 +169,17 @@ export function TasksDetail(props: TasksDetailProps) {
 							<div class={styles.identity}>
 								<span class={styles.key}>{detail().item.key}</span>
 								<span>{detail().item.itemType}</span>
-							</div>
-							<div class={styles.toolbar}>
-								<Button
-									type="button"
-									aria-pressed={tasksNotifications.followed(detail().item.reference)}
-									onClick={() => {
-										tasksNotifications.setFollowed(
-											detail().item.reference,
-											!tasksNotifications.followed(detail().item.reference),
-										);
-										void tasksNotifications.observe(detail(), true);
-									}}
-								>
-									{tasksNotifications.followed(detail().item.reference) ? "Unfollow task" : "Follow task"}
-								</Button>
-								<Show when={taskWorkspaceOpener() && workspace()}>
-									{(target) => (
-										<Button
-											onClick={() => {
-												const current = workspace();
-												if (current) taskWorkspaceOpener()?.(current.repoPath, current.workspaceId);
-											}}
-										>
-											Open branch {target().branch}
-										</Button>
-									)}
-								</Show>
-								<Button type="button" onClick={() => handleOpenUrl(detail().item.url)}>
-									Open in provider
-								</Button>
-								<Button
-									type="button"
-									onClick={() => {
-										void model.refresh();
-									}}
-									disabled={model.loading() || busy()}
-								>
-									Refresh
-								</Button>
 								<Show when={props.onClose}>
-									<Button type="button" onClick={props.onClose}>
-										Close detail
+									<Button
+										type="button"
+										variant="ghost"
+										shape="icon"
+										class={styles.close}
+										aria-label="Close detail"
+										title="Close detail"
+										onClick={props.onClose}
+									>
+										<IconClose />
 									</Button>
 								</Show>
 							</div>
@@ -161,44 +209,7 @@ export function TasksDetail(props: TasksDetailProps) {
 								</span>
 								<span class={styles.muted}>Updated {new Date(detail().item.updatedAt).toLocaleString()}</span>
 							</div>
-							<div class={styles.actions}>
-								<For each={transitions()}>
-									{(action) => (
-										<Button
-											type="button"
-											disabled={busy() || !action.enabled}
-											title={action.disabledReason ?? undefined}
-											onClick={async () => {
-												await model.act({ kind: "transition", value: action.id }, action.name);
-											}}
-										>
-											{action.name}
-										</Button>
-									)}
-								</For>
-								<For each={startActions()}>
-									{(action) => (
-										<Button
-											type="button"
-											disabled={busy() || !action.enabled || !props.repoPath}
-											title={action.disabledReason ?? (props.repoPath ? undefined : START_WORK_NEEDS_REPO)}
-											onClick={runStart}
-										>
-											{start.pending() ? "Starting…" : action.name}
-										</Button>
-									)}
-								</For>
-								<Button
-									type="button"
-									onClick={() => {
-										writeClipboard(suggestedBranch(detail().item)).catch((cause) =>
-											appLogger.error("app", "Failed to copy branch name", cause),
-										);
-									}}
-								>
-									Copy branch name
-								</Button>
-							</div>
+							<PanelToolbar menuLabel="More actions" actions={toolbarActions(detail())} menu={menuItems(detail())} />
 							<Show when={start.startedBranch()}>
 								{(branch) => (
 									<p class={styles.muted} role="status">
@@ -218,12 +229,19 @@ export function TasksDetail(props: TasksDetailProps) {
 							</Show>
 						</header>
 						<div class={styles.content}>
-							<section class={styles.description} aria-label="Description">
+							<section
+								class={cx(styles.description, preview.comments)}
+								data-markdown-density="compact"
+								aria-label="Description"
+							>
 								<h3>Description</h3>
 								<TaskMarkdown content={detail().body} />
 							</section>
-							<details class={styles.fieldGroup} open={detail().fields.length <= INLINE_FIELD_LIMIT}>
-								<summary>Fields ({detail().fields.length})</summary>
+							<Disclosure
+								class={styles.fieldGroup}
+								open={detail().fields.length <= INLINE_FIELD_LIMIT}
+								summary={<>Fields ({detail().fields.length})</>}
+							>
 								<section class={styles.fields} aria-label="Task fields">
 									<For each={detail().fields.map((field) => field.id)}>
 										{(id) => {
@@ -249,8 +267,14 @@ export function TasksDetail(props: TasksDetailProps) {
 										}}
 									</For>
 								</section>
-							</details>
-							<section ref={commentsEl} aria-label="Comments" tabIndex={-1}>
+							</Disclosure>
+							<section
+								ref={commentsEl}
+								class={preview.comments}
+								data-markdown-density="compact"
+								aria-label="Comments"
+								tabIndex={-1}
+							>
 								<h3>Comments</h3>
 								<Show when={commentEntries().size > 0} fallback={<p class={styles.muted}>No comments yet</p>}>
 									<For each={[...commentEntries().keys()]}>
@@ -282,6 +306,7 @@ export function TasksDetail(props: TasksDetailProps) {
 												/>
 											</label>
 											<Button
+												size="compact"
 												variant="primary"
 												type="submit"
 												title={action().disabledReason ?? undefined}

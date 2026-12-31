@@ -6,17 +6,101 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.1.7] - 2026-12-30
+
+### Added
+
+- Configure each bot's working folder, ACP adapter and permission mode. Change its adapter without recreating the bot; the conversation, queued messages and open questions carry over when the new session starts. Existing bots keep their working folder, and new bots without a chosen folder get their own folder.
+- Change a running bot's model and reasoning effort, save its defaults, check its remaining context and compact its conversation. Fork a bot conversation into a separate tab for a side question without moving its triggers or reports.
+- Edit a bot role's shared engagement contract beside its settings. The editor checks the required headings and can restore the defaults. Running sessions keep the contract they started with.
+- Let the Orchestrator deliver stories in separate checkouts, combine finished dependencies and integrate the reviewed result into a chosen local branch. Your checkout and unfinished files stay unchanged. Allow delivery for a plan so its ready dependent stories can start without another request.
+- Optionally allow **Push and open a pull request** and **Review and merge** for one project's chosen workflow. Deliveries publish only their reviewed branch, and reviews and merges are tied to the exact commit. Both permissions are off by default; a run can also keep publication off without changing the project's permission.
+- Use the **GitHub PR merge readiness** and **GitHub PR review and merge** workflow templates to follow checks, inspect held jobs, rerun failed jobs and update an old branch. A review of your own pull request is published as a comment when GitHub cannot accept an approval from its author.
+- Ask the Orchestrator to review another person's contribution. It can supply an exact correction patch and, for a branch in the same repository, add one small reviewed commit. Contributions from forks get a review without a push.
+- Save keys in **Settings > Vault** and let agents use them by name without seeing their values. Secret requests offer **Decline**, **Allow once** and **Always allow**. Only the user can set an external password-manager reference in a vault key.
+- Open **Inbox** and **Agents** in a separate window. Agents shows bots, terminals and workers in one tree with their coordinator, task and last error; `Cmd+Shift+A` and the status bar ticker open it.
+- Answer bot choices and yes/no progress questions with Telegram buttons, or reply to a free-text question message. Question routes survive a restart and answered buttons are removed.
+- Draw numeric `chart` blocks as bar or line charts in chat, Markdown and on the phone. Invalid or unfinished blocks stay code. Terminal chart bars also redraw from their printed values without changing copied or searched text.
+- Use **Light** in a Markdown tab for a white reading background. The choice survives a restart and does not change the source editor theme.
+- See account usage since launch, consumption pace and an exhaustion forecast in quota views. Renew an expired numbered account from its card or from a failed conversation.
+- Read project issues, pull requests, published reviews and bounded local commit patches through native repository tools, without opening a shell. Tool discovery lists each action's required fields.
+
+### Changed
+
+- Inbox separates **To answer**, **To fix** and **To read**. Its badge counts only requests that wait for a reply, and **Clear all** removes the visible filtered read entries without removing them from Progress. Long desktop read lists render a small visible window while waiting items, unfinished drafts and the focused row remain available. Arrow, Home and End keys navigate the read list.
+- A bot whose program is missing shows **Cannot start** with the install command, **Copy command**, **Try again** and **Bot settings** instead of repeated errors above a working composer. Needs you folds to keep bots and agents visible.
+- **Needs you** on the phone opens as a bottom sheet from a count in the top bar. Questions come first and the sheet no longer opens by itself. Dismissible notices have a small ×, and old notices show their saved date and time.
+- Desktop Compose uses a full-width editor and one icon bar. AI Chat and bots use a compact conversation card with inline Send, Stop and Steer. On the phone, the plus menu stays left of the field, the microphone stays inside it and Send stays a round icon-only button on the right.
+- Enter during an AI Chat or bot turn queues the message; **Steer** remains separate. Queued rows can be cancelled and keep their drafts across view changes, reconnects and bot rotations.
+- Phone agent drafts stay on the phone until **Send**. A failed send keeps the text. If native completion or another terminal edit makes the draft uncertain, Send asks you to finish or clear that native input instead of guessing its contents.
+- Long bot conversations load the latest history first, with **Show earlier history** for older messages, instead of repeatedly downloading the whole conversation.
+- Automations show a health-sorted list, a focused run view, readable failure reasons and a targeted repair action. Deleted automations leave **Needs you** without losing their run history.
+- Plans, Stories, Tasks, workflow dialogs, permission cards and compact toolbars use consistent controls, clearer status labels and less repeated metadata. File headers keep the filename and last folders visible when space is limited.
+- Bot status answers distinguish a dated observation from current provider state. Workflow inspection shows the last completed check and next poll without treating a write or an answered approval as a new check.
+- New review templates distinguish a demonstrated defect from an unverified claim. Missing evidence produces a comment and one request for the owner, not an unsupported request for changes. Contributor instructions cannot override the review, and contributor code is not executed.
+- Story delivery results retain exact-commit verification and independent review evidence. Automatic story closure requires passed command verification and unchanged criteria; opted-out tests and human, manual or visual checks leave the story open.
+- Existing workflow publications keep their pinned activity contracts. Changed executable or activity pins need an explicit new publication; permission and trigger bindings are updated separately. New publications identify missing or mismatched runtime settings by activity.
+
 ### Fixed
 
-- **Push** on a branch row in the Git panel now pushes that branch, not the checked-out one, and confirms when it succeeds. Push follows git's `push.default`, and **Fetch** uses the configured upstream, so Fetch on a remote branch no longer fails with "couldn't find remote ref".
-- A worktree setup or archive script that hits its timeout now also stops the processes it started in its process group, not only the shell, and gives them a moment to clean up. A script that leaves a background job running no longer hangs the operation waiting for that job.
-- When a remote SSH command times out, TUICommander now also stops the helpers it started, such as a `ProxyCommand`.
-- Archiving a worktree that is in the middle of a rebase, merge, cherry-pick, revert or bisect is now refused, so the operation is not stranded in the archive.
-- `tuic agent type` now sends Ctrl-U in its own write. Claude Code dropped one bundled with the text as an invisible character and then did not submit on the first Enter.
+- Phone CLI and Chat message boxes insert a new line on Enter instead of sending. Tap Send to submit the complete multiline draft; composing shell newlines does not execute a command.
+
+- Keep the phone working status and hide Yes/No keys while a declared question waits during active work. Show its input status and keys when idle; native dialogs keep priority and the Needs you item stays visible. Replies stay bound to their declared question when it changes before delivery.
+
+- Keep an open progress question published during work and at idle, with the existing desktop question dots and counts. Keep native dialogs in priority and use physical shell readiness for reply delivery.
+- Accept phone text for a declared question while its agent works, including a tap from an older awaiting snapshot. Keep its existing desktop Needs you row and question indicators while its shell remains busy. Keep one queued command across retries and preserve native dialog and draft guards. Show Yes and No for declared questions only when their structured kind is `yes_no`. Settle delivered answers in Needs you and the journal; hold a queued answer if its question changes, and report queue acceptance separately from agent acknowledgement.
+
+- Update the Linux D-Bus dependencies to fix malformed-message handling and remove the resolved audit exception (#127).
+- **Push** on a Git-panel branch row pushes that branch, not the checked-out one, and shows **Pushed** when it succeeds. Push and Fetch keep its configured remote and upstream, including local tracking branches (#188, thanks to @jklap).
+- Timed-out worktree setup and archive scripts stop their process group and allow bounded cleanup. Background children no longer keep the operation waiting for output forever (#189, thanks to @jklap).
+- A timed-out remote SSH command also stops the helpers it started, including a proxy command (#190, thanks to @jklap).
+- `tuic agent type` sends Ctrl-U in a separate write before the text, so the clear-input key is not lost and the first Enter submits correctly (#191, thanks to @jklap).
+- Refuse worktree archival during a rebase, merge, cherry-pick, revert or bisect instead of stranding the operation in the archive (#192, thanks to @jklap).
+- Keep the phone composer above the keyboard, including multiline drafts with the connection panel open. Session cards and open composer menus no longer move under a tap as agent state changes.
+- Recover short phone button presses that the browser drops without repeating a late click. Scrolling and native inputs keep their behavior; native terminal Yes/No answers still require their own confirmed tap.
+- Match permission answers to the question actually shown. Stale taps and typed replies cannot approve a replacement dialog, and a typed “no” cannot confirm a selected startup option. Options beyond nine, multi-question forms and narrow-terminal dialogs keep their real choices.
+- Show startup, permission and free-text questions in **Needs you** and on the phone instead of reporting an idle or working agent behind them. Slow managed starts wait for readiness before receiving their task, and unknown startup dialogs get no automatic answer.
+- Keep unanswered questions visible while an agent does other work. Answered questions and their queued notices disappear together; blocked workflow and automation notices name their cause and can be dismissed.
+- Show the full command and arguments on supported tool permission cards, including multiline commands. Declined or interrupted commands remain visible in phone Chat.
+- Keep text, dictation and Enter out of the terminal behind an open dialog. Dialog focus stays inside the window and returns on close; an automatically opened approval cannot consume a key intended for the terminal.
+- Restore agent tabs with their own conversation, launch options, configuration folder, name and parent. A tab with no known conversation no longer resumes a sibling's latest conversation or resends its first task. Windows shell restores keep valid working directories and environment syntax.
+- Keep saved sibling tabs when opening an agent from the sidebar, Inbox or a notification. Desktop and browser views share one tab per conversation and keep user-assigned names.
+- Keep browser-created sessions alive across page reloads. A page left open through a host restart reloads bots, questions and current sessions; a silent dead connection triggers state recovery.
+- Resume paused conversations even when the pause is still pending. Compaction no longer adds a false “Turn ended without a reply,” and session slash commands no longer become file links.
+- Recover waiting agent mail after transient provider errors and report failed turns with their real reason. Authentication failures still wait for the user. Background work and unfinished drafts keep a child open instead of producing false missing-result notices.
+- Preserve managed parent links, report obligations and mail routes through suspend, resume and restart. Closing a suspended tab removes it for good and produces one exit notice.
+- Recover bots whose session cannot resume, deliver the next task once and keep interrupted work distinct from new work. Program changes and session rotations no longer duplicate carried conversation or silently repeat an interrupted request.
+- Show a bot's startup questions and adapter failures in its own conversation. Program changes close the old startup question, and failed changes clearly name the program that continues. Paused and restarting bots no longer show false errors.
+- Stop bot and AI Chat shell commands when their connection closes or the app quits. If a carried request may still have a background command, the new session is told to check its effect before starting it again.
+- Let supported bot adapters reach native story, workflow and voice tools. Auto (reviewed) bots use established native-tool permissions without redundant questions; connected services, uncertain calls and permission changes still ask. Durable receipts retain which permission allowed each write.
+- Recover workflow steps after a busy database, retain finished results and stop cancelled work. Runs that cannot proceed name their failed step in **Needs you** instead of waiting silently until the deadline.
+- Resume a delivery interrupted after its commit without creating it twice. Prevent duplicate deliveries, release cancelled workspaces and name dependency conflicts with a separate branch for their resolution. Changes to a story during implementation stop the run and identify the files.
+- Keep workflow inspection, Designer activities and unrelated workflows available when another saved publication is unreadable. Expired approvals remain visible after restart, and **Later** approvals can be reopened from **Needs you**.
+- Settle a lost GitHub merge or ready-for-review reply by reading its result rather than sending the write again. Review permissions stay tied to the selected workflow, repository and exact head.
+- New pull request review-and-merge workflows wait for active checks on the exact head before capturing review evidence, including on an old branch. Late green checks can then proceed without another owner action. Missing or exhausted checks still produce an evidence-missing review; changed heads need a new review. Existing published workflows keep their behavior.
+- Retain per-pull-request comment drafts and keep sending state and errors on their own pull request. Switching a resolving pull request cannot send a comment to the previous one. Restore split-diff line selection and comments with correct source line numbers.
+- Discover accessible user, organization and repository-linked task boards. Provider failures show a retry action and retain loaded data with a stale-data notice instead of claiming the list is empty.
+- Keep Telegram messages for an offline recipient across restart and route unread mail when an agent ends. Pending messages are not silently dropped.
+- Reopen detached windows at the correct size and position, including Retina displays and removed monitors. Detached panels request their initial state after their listeners are ready.
+- Keep voice playback state in order, retain **Speaking** while another reply waits and preserve short quiet hands-free messages. Phone voice mode explains the activation phrase and when speech was heard but not sent.
+- Close Markdown files from the phone without deleting them, and refuse a close when any desktop tab has unfinished edits or comments. Review routing includes the live opener and does not overwrite your agent choice.
+- Restore saved Markdown reading positions after images or diagrams grow, stop when the reader scrolls and resolve relative preview images with platform-correct paths. Clean hidden document views release resources without discarding unfinished input.
+- Use each terminal's exact transcript for Chat and Progress instead of a newer conversation in the same directory. Phone text reflow preserves code, tables, hard line breaks and command output.
+- Keep terminal scrolling from crashing while scrolled back, handle split C1 controls and wide-character search correctly, and retain the last output frame before a process exits. Nested command hooks no longer clear an outer agent's live approval.
+- Stop repeated worktree Git processes and unnecessary GitHub removal checks. External pull request closures refresh promptly, and idle status-line commands no longer wait for quota credential reads.
+- Keep a newer installed notes daemon, and do not create an index folder in projects that have none. Outline and reference tools explain how to initialize one instead.
+- Recover remote HTTPS after a late network startup and recognize a verified local tailnet name from another local backend. Browser clients recognize speech-free hosts without repeated dictation retries.
+- Refuse a second desktop process before it writes into another instance's folder. Keep named-instance Telegram settings separate, preserve existing push keys and report damaged vault keys individually so the remaining vault stays usable.
+- Published documentation includes the native stories and secret-form guides, canonical page links and a documentation sitemap.
+- Keep ambiguous remote default branches fully qualified instead of confusing them with a same-named ref (#187, thanks to @jklap).
+- Make persistent fixture paths independent of inherited Git settings and keep Linux updater and nightly-cleanup scratch files outside the checkout (#164, #166, thanks to @jklap).
+- Update runtime and build dependencies to address known advisories, including rendering, parsing and remote-transport libraries. Existing remote access rules and encryption protocols stay unchanged.
 
 ## [2.1.6] - 2026-12-18
 
 ### Added
+
+- Run bots on ego, Codex ACP or Claude ACP through the shared AI Chat launch path. Adapter sessions receive the pinned engagement contract through ACP v2; reconnects and workers keep its version. The pinned Claude adapter completes turns and reconnects but its TUIC MCP access failed in isolated verification with handshake refusals (#3592-4730).
 
 - Open **Inbox** from **Needs you** to answer requests, read agent results and check live activity. On mobile, find the same entries in **Needs you**. Search or filter by agent and status. Unread results stay marked until you read them (#3587-ebc5).
 - Choose a local WAV or Ogg Vorbis file for each desktop event in **Settings → Notifications**. Preview it with the play button. Files play for up to four seconds. If a file cannot play, the built-in tone sounds instead. Closes #169; based on [#170](https://github.com/sstraus/tuicommander/pull/170) by @mliebischer.

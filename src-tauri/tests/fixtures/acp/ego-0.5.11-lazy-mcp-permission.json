@@ -1,0 +1,70 @@
+{
+  "sessionId": "d42211da-043a-58a3-b043-8061b7327e8b",
+  "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:c8a8581d910061e1ef3daa399000719b1d312866fb849e355b4e1354deccf24c) on its own\n- invoke tuicommander/call_tool (sha256:c8a8581d910061e1ef3daa399000719b1d312866fb849e355b4e1354deccf24c) over acp:tuicommander\n- invoke tuicommander/get_tool_schema (sha256:a2e2306f4d6283083557d091ba052f054a4b7c970cf5e3bedd863c51c7862605) over acp:tuicommander\n- invoke tuicommander/repo (sha256:584e7600815c4c752e42f8f3c00aa4bf1597f13bb08ed5de443b33097e1a1751) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/get_tool_schema)\nRemembered rule: tool(tuicommander/repo)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+  "subject": {
+    "type": "tool_call",
+    "toolCall": {
+      "toolCallId": "01a2c3c5-cd11-7778-b261-126be1d79120",
+      "title": "call_tool needs permission: auto mode does not approve opaque tuicommander/call_tool (sha256:c8a8581d910061e1ef3daa399000719b1d312866fb849e355b4e1354deccf24c) on its own\n- invoke tuicommander/call_tool (sha256:c8a8581d910061e1ef3daa399000719b1d312866fb849e355b4e1354deccf24c) over acp:tuicommander\n- invoke tuicommander/get_tool_schema (sha256:a2e2306f4d6283083557d091ba052f054a4b7c970cf5e3bedd863c51c7862605) over acp:tuicommander\n- invoke tuicommander/repo (sha256:584e7600815c4c752e42f8f3c00aa4bf1597f13bb08ed5de443b33097e1a1751) over acp:tuicommander\nRemembered rule: tool(tuicommander/call_tool)\nRemembered rule: tool(tuicommander/get_tool_schema)\nRemembered rule: tool(tuicommander/repo)\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport\nRemembering omits: parametersdigest\nRemembering omits: transport",
+      "rawInput": {
+        "action": "call",
+        "tool_name": "call_tool",
+        "arguments": {
+          "tool_name": "repo",
+          "arguments": {
+            "action": "list"
+          }
+        }
+      },
+      "_meta": {
+        "it.straus.ego/mcpTool": {
+          "server": "tuicommander",
+          "tool": "call_tool"
+        }
+      }
+    }
+  },
+  "options": [
+    {
+      "optionId": "allow-once",
+      "name": "Allow once",
+      "kind": "allow_once"
+    },
+    {
+      "optionId": "reject-once",
+      "name": "Reject once",
+      "kind": "reject_once"
+    },
+    {
+      "optionId": "allow-session",
+      "name": "Allow all for this session",
+      "kind": "allow_always"
+    },
+    {
+      "optionId": "allow-always",
+      "name": "Allow always (remember displayed rules)",
+      "kind": "allow_always"
+    },
+    {
+      "optionId": "reject-always",
+      "name": "Reject always (remember displayed rules)",
+      "kind": "reject_always"
+    }
+  ],
+  "_meta": {
+    "it.straus.tuicommander/mcpCall": {
+      "server": "tuicommander",
+      "tool": "call_tool",
+      "arguments": {
+        "action": "call",
+        "tool_name": "call_tool",
+        "arguments": {
+          "tool_name": "repo",
+          "arguments": {
+            "action": "list"
+          }
+        }
+      }
+    }
+  }
+}

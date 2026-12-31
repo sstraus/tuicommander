@@ -112,6 +112,7 @@ export const ReviewThreadView: Component<ReviewThreadViewProps> = (props) => {
 				</Show>
 				<Button
 					type="button"
+					size="compact"
 					disabled={busy()}
 					onClick={() => void props.session.setResolved(props.thread.id, !props.thread.isResolved)}
 				>
@@ -120,6 +121,39 @@ export const ReviewThreadView: Component<ReviewThreadViewProps> = (props) => {
 			</header>
 			<Show when={props.showHunk && props.thread.diffHunk}>{(hunk) => <HunkExcerpt hunk={hunk()} />}</Show>
 			<Show when={props.thread.finding}>{(finding) => <ReviewFindingView finding={finding()} />}</Show>
+			<Show when={note()}>
+				{(n) => (
+					<p class={n().error ? s.alert : s.note} role="status">
+						{n().text}
+					</p>
+				)}
+			</Show>
+			<For each={props.thread.comments.nodes}>
+				{(comment, index) => (
+					<article class={s.comment}>
+						<header class={s.commentHeader}>
+							<strong>{comment.author?.login ?? t("prDiff.ghost", "ghost")}</strong>
+							<Show when={comment.author?.bot}>
+								<span class={cx(s.badge, s.badgeBot)}>{t("prDiff.bot", "bot")}</span>
+							</Show>
+							<time dateTime={comment.createdAt}>{new Date(comment.createdAt).toLocaleString()}</time>
+						</header>
+						<OriginalComment collapsed={index() === 0 && hidesOriginal(props.thread.finding)}>
+							<TaskMarkdown content={comment.body} />
+						</OriginalComment>
+					</article>
+				)}
+			</For>
+			<Show when={props.thread.comments.pageInfo.hasNextPage}>
+				<Button
+					type="button"
+					size="compact"
+					disabled={busy()}
+					onClick={() => void props.session.loadMoreComments(props.thread.id)}
+				>
+					{t("prDiff.moreReplies", "Load more replies")}
+				</Button>
+			</Show>
 			<Show when={props.onApplySuggestion && props.thread.finding?.suggestion && !props.thread.isResolved}>
 				<div class={s.row}>
 					<Show
@@ -146,46 +180,20 @@ export const ReviewThreadView: Component<ReviewThreadViewProps> = (props) => {
 					</Show>
 				</div>
 			</Show>
-			<Show when={note()}>
-				{(n) => (
-					<p class={n().error ? s.alert : s.note} role="status">
-						{n().text}
-					</p>
-				)}
-			</Show>
-			<For each={props.thread.comments.nodes}>
-				{(comment, index) => (
-					<article class={s.comment}>
-						<header class={s.commentHeader}>
-							<strong>{comment.author?.login ?? t("prDiff.ghost", "ghost")}</strong>
-							<Show when={comment.author?.bot}>
-								<span class={cx(s.badge, s.badgeBot)}>{t("prDiff.bot", "bot")}</span>
-							</Show>
-							<time dateTime={comment.createdAt}>{new Date(comment.createdAt).toLocaleString()}</time>
-						</header>
-						<OriginalComment collapsed={index() === 0 && hidesOriginal(props.thread.finding)}>
-							<TaskMarkdown content={comment.body} />
-						</OriginalComment>
-					</article>
-				)}
-			</For>
-			<Show when={props.thread.comments.pageInfo.hasNextPage}>
-				<Button type="button" disabled={busy()} onClick={() => void props.session.loadMoreComments(props.thread.id)}>
-					{t("prDiff.moreReplies", "Load more replies")}
-				</Button>
-			</Show>
 			<div class={s.composer}>
 				<Textarea
 					autoGrow
 					aria-label={t("prDiff.replyLabel", "Reply")}
 					placeholder={t("prDiff.replyPlaceholder", "Reply…")}
 					value={draft()}
+					readOnly={busy()}
 					onInput={(e) => setDraft(e.currentTarget.value)}
 				/>
 				<div class={s.row}>
 					<Show when={props.onSendToAgent}>
 						<Button
 							type="button"
+							size="compact"
 							title={t(
 								"prDiff.sendToAgentHint",
 								"Paste this thread into the focused agent as untrusted text, without Enter",
@@ -195,7 +203,13 @@ export const ReviewThreadView: Component<ReviewThreadViewProps> = (props) => {
 							{t("prDiff.sendToAgent", "Agent")}
 						</Button>
 					</Show>
-					<Button type="button" variant="primary" disabled={busy() || !draft().trim()} onClick={() => void reply()}>
+					<Button
+						type="button"
+						size="compact"
+						variant="primary"
+						disabled={busy() || !draft().trim()}
+						onClick={() => void reply()}
+					>
 						{t("prDiff.reply", "Reply")}
 					</Button>
 				</div>

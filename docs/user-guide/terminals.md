@@ -1,6 +1,14 @@
 # Terminal Features
 
+Consecutive aligned chart bars are redrawn from their printed numbers in the
+canvas terminal. This corrects inaccurate model-drawn lengths without changing
+what you copy, search or read from session output and logs. Wrapped, malformed,
+isolated or numeric-only rows remain literal. See [Numeric chart bars](../frontend/terminal-features.md#numeric-chart-bars).
+
+
 With CLI terminal input focused, **Ctrl+Enter** sends a distinct modified Enter when the program has negotiated Kitty keyboard reporting. Identified ego sessions also receive this encoding to steer a busy turn, because current ego does not negotiate the mode. Legacy shells and other nonnegotiating agents receive ordinary Enter (CR). Plain Enter submits normally; Shift+Enter keeps its multiline behavior. Browser and remote grid terminals use the same encoding. The mobile Ctrl menu uses the same Ctrl+Enter bytes for ego. Compose shortcuts remain separate.
+
+Urgent peer mail and queued **Send now** use ego's busy Ctrl+Enter action when the terminal has negotiated Kitty disambiguation. They do not send Escape first. Without that negotiation, TUIC keeps Escape followed by confirmed-idle submission. Dialogs and user drafts still block automatic delivery.
 
 Remote terminals replay their current viewport when attached or reconnected. A stream failure or stalled initial replay shows a persistent error toast; the client retries without requiring new terminal output. See [Remote Access](remote-access.md).
 
@@ -82,6 +90,10 @@ Terminals are **never unmounted** from the DOM. When you switch branches or tabs
 
 ### CLI / Chat view
 
+Each message has a quiet **…** actions button below its text, aligned to the left edge. The touch target stays the same size.
+
+Terminal Chat uses the same transcript as AI Chat: Thinking rows are hidden. The surrounding messages, tool-call rows and live working indicator stay visible.
+
 A supported transcript can show an explicitly selected image between reply paragraphs. Tap the image or press Enter with it focused to inspect it; Back or Escape returns to the reply. If only an image marker was retained, Chat shows **Image unavailable** and does not guess a file. Switching to CLI leaves the terminal session running as before.
 
 Busy Session Chat sends wait in TUIC’s idle-gate queue on desktop and mobile. Each host-owned Pending prompt has Cancel and, for Claude, Codex and ego, a Send now action. Send now forces the same steering flow for all three: interrupt the current turn with Escape, wait for its ready composer, then submit the selected prompt before queued mail. It does not background a tool or queue text inside the busy CLI. This applies while Stop hooks run too. The tooltip reads **Send now: stop the current request**. A prompt already claimed by another sender is not sent again. A refused action keeps an unwritten prompt queued and reports the error; an uncertain write requires inspection, not an automatic retry. Native CLI receipts from earlier direct sends remain read-only.
@@ -97,7 +109,7 @@ Session Chat shows a pulsing **Working…** row after Send and while the termina
 
 A terminal that runs Claude Code, Grok, Codex or ego shows a **CLI | Chat** switch in its top-right corner. **Chat** replaces the grid with the conversation read from Claude's own session file: your prompts as bubbles (including follow-ups typed while Claude is busy), Claude's replies as text, and tool calls folded into one compact card each. Plumbing (hook output, system reminders) and empty thinking blocks are left out. The desktop switch has its own row in Chat, so it does not cover the first prompt even when the context bar is hidden. Compose opens and receives focus below the conversation. Reply with **Enter**, or queue follow-up work with **Shift+Ctrl+Enter**. Active native question and permission choices appear above Compose. Select a named choice to send its native keys to that terminal, without sending or clearing your Compose draft. Questions without exported choices show **Answer in CLI**; Codex free-form alternatives also return to CLI. PTY Chat is separate from ACP AI Chat. The grid keeps running while hidden, so scrollback and selection are unchanged. Prompts have a theme-coloured background in Chat and a reading width of up to 80 characters; the CLI grid does not tint submitted prompts.
 
-Expanded tool rows use theme colours for Bash/execute commands, flags, strings and operators. Read, Edit and Write keep the tool name separate from the path; other tools retain readable text. The collapsed activity summary and row sizing are unchanged.
+Expanded tool rows use theme colours for Bash/execute commands, flags, strings and operators. Read, Edit and Write keep the tool name separate from the path; other tools retain readable text. The collapsed activity summary and row sizing are unchanged. An expanded row of a tool that ran a command shows that command with its line breaks, up to 1,000 characters. For a longer command, a line below it says how many characters are shown and how many the command has.
 
 For ego, configure an absolute **ego executable** in Settings that supports local transcript v1, including `--after`. This is the executable Chat uses, even if your shell launches a newer ego from another path. A failed export reports the configured path and exit status; check that Settings points to the transcript-capable binary. TUICommander binds the foreground ego process to the session whose lease names that PID, then reads `ego export SESSION --format transcript --after SEQ` from the same `EGO_HOME`. It does not select the newest session in the folder or read ego's private event files. The existing Chat ticker follows committed entries; message previews are omitted and completed answers appear once. Tool starts and results share a card. Goal continuations and compaction checkpoints appear as system notices, not user prompts. A new session binding resets the conversation rather than joining unrelated histories. Missing binding, unsupported export versions and unreadable sessions return to CLI with a reason. ego Chat is available immediately after a page reload, including while a native question or permission prompt is pending. It does not wait for the frontend to rediscover a session ID. The backend still checks the live process and lease before reading. ego Chat is also available on mobile through the same transcript lifecycle and existing event stream.
 
@@ -124,8 +136,8 @@ Older recorded prompts with a prompt ID also appear when Claude did not record a
 **Right-click → Suspend Tab** ends the tab's process and its agent, freeing the memory and CPU they used, and keeps the tab in the tab bar marked `zz`. It is not auto-standby: auto-standby pauses an eligible idle process, which keeps its memory, and wakes it when you focus the tab. Agents running as separate foreground jobs inside an interactive shell are not auto-stopped, because the shell would reclaim their terminal. Remote viewing and typing prevent standby for a full timeout window after the last activity or disconnect. Desktop typing also wakes an already parked shell, even if the tab did not send another visibility change. A suspended tab holds no process at all.
 
 - **Resume** — click **Resume** in the tab, or right-click → **Resume Tab**. A new session opens in the same folder. An agent tab runs the same resume command a tab gets after a TUICommander restart, so the agent continues its conversation. A plain shell tab opens a fresh shell.
-- **Restart** — Rust saves suspended tabs before ending their processes. They stay suspended after a restart or frontend recreation, even when suspension happened with no UI open; they are never resumed automatically.
-- **Refused while busy** — Suspend is disabled while the agent is working, a question waits for your answer, commands are queued, or a command runs in a plain shell, so no turn is cut. An agent tab with no resumable session is refused too.
+- **Restart** — Rust saves suspended tabs before ending their processes. They stay suspended after a restart or frontend recreation, even when suspension happened with no UI open; they are never resumed automatically. A suspended session that was closed while this client was off or disconnected does not come back: its saved tab is removed once the daemon that owns it answers with its list of suspended sessions. While that daemon cannot be read, the tab stays.
+- **Refused while busy** — Suspend is disabled while the agent is working, a question waits for your answer, commands are queued, or a command runs in a plain shell, so no turn is cut. An idle agent whose own background job still runs is refused when you select Suspend, with the notice **background job running**. An agent tab with no resumable session is refused too.
 - **MCP** — `session action=suspend session_id=<id>` does the same for a tab another agent wants to park, under the same refusals.
 
 ## Tab Management
@@ -360,7 +372,7 @@ File paths appearing in terminal output are automatically detected and become cl
 - Other source files open in the built-in editor
 - A `:line` or `:line:col` suffix opens the built-in editor at that position, including for Markdown files. Clicking another position in an already-open file moves its cursor without replacing unsaved edits
 
-Paths are validated against the filesystem before becoming clickable — existing files and directories show as links. Directory links open the File Browser at that directory; file links open the usual viewer or editor. Tilde paths expand to the home directory, and relative paths resolve from the terminal working directory. A path removed before opening shows a short notification instead of an empty tab.
+Paths are validated against the filesystem before becoming clickable — existing files and directories show as links. Directory links open the File Browser at that directory; file links open the usual viewer or editor. Tilde paths expand to the home directory of the machine running the terminal (local or remote), and relative paths resolve from that terminal's working directory. Inline-code paths that keep their text style across a hard line break are joined before filesystem validation; both rows open the complete file. A path removed before opening shows a short notification instead of an empty tab.
 Sentence periods after a printed path are not part of the link. Dots inside file and directory names remain part of the path.
 Absolute paths can point outside a registered repository, including files in hidden directories.
 An editor tab opened for one of these files stays in the repository where you opened it.
@@ -411,9 +423,9 @@ Canceling a Codex approval with Esc clears its question indicator when Codex ret
 
 Closing a reopened session before its unsent draft has loaded does not erase the saved draft.
 
-Compose starts at one line. Newlines and wrapped text grow the editor up to 96px, then the draft scrolls inside it. Clearing the draft or sending it returns the editor to one line.
+Compose starts at one line. Newlines and wrapped text grow the editor up to 96px, then the draft scrolls inside it. Clearing the draft or sending it returns the editor to one line. The bar below the editor has icons for pin, queue, attach images, send and close. Press **Cmd+S** (macOS) or **Ctrl+S** to park the draft.
 
-In Compose, paste an image, drop PNG, JPEG, WebP or GIF files on the editor, or use **Attach images** beside Send to choose several. Drops insert at the pointer; picked files replace the current selection in their chosen order. Each saved image appears as `[image: <path>]`. Other file types and failed saves show an error without inserting a tag.
+In Compose, paste an image, drop PNG, JPEG, WebP or GIF files on the editor, or use the **Attach images** icon beside Send to choose several. Drops insert at the pointer; picked files replace the current selection in their chosen order. Each saved image appears as `[image: <path>]`. Other file types and failed saves show an error without inserting a tag.
 
 The Compose panel can leave work for an agent without steering its current turn:
 
@@ -458,7 +470,13 @@ interactive keys. Its `ok:true` reports only that bytes were written.
 
 ### Session Restore
 
-On restart, only terminals that had an active agent session are restored — plain shell tabs are discarded and a fresh terminal is spawned. For restored agent tabs, a clickable banner appears: "Agent session was active — click to resume." Clicking the banner sends the agent's resume command. Press **Escape** or click the **x** button to dismiss the banner without resuming.
+
+Sessions opened from a browser page survive closing or reloading that page. They keep
+counting toward the session limit until their terminal tab is explicitly closed; closing
+the tab ends the session and removes its saved agent record. Reloading reattaches to
+surviving sessions rather than launching replacements.
+
+On restart, only terminals that had an active agent session are restored — plain shell tabs are discarded and a fresh terminal is spawned. For restored agent tabs, a clickable banner appears: "Agent session was active — click to resume." Clicking the banner sends the agent's resume command. For a Grok or Antigravity tab whose conversation is not known, the banner says "Agent session was active — click to start a new one", because the agent then starts without a conversation. Press **Escape** or click the **x** button to dismiss the banner without resuming.
 
 ### OSC 8 Hyperlinks
 
@@ -491,7 +509,7 @@ Changing focus or tabs while transcription finishes does not change the destinat
 
 ### Waking a suspended tab
 
-Open a suspended tab to resume it. A submitted command or peer message can also wake it without the desktop UI. Commands wait until the agent is ready; messages stay in its inbox. The stable peer address does not change. If resume fails, the tab stays suspended and the caller receives the reason.
+Open a suspended tab to resume it. A submitted command or peer message can also wake it without the desktop UI. Commands wait until the agent is ready; messages stay in its inbox. The stable peer address does not change. If resume fails, or the agent ends before it is ready, the tab stays suspended and can be resumed again.
 
 ### Mobile Claude Chat
 
@@ -577,3 +595,27 @@ Ordinary Session Chat binding replacement still resets its terminal view. The
 Bots conversation instead renders a bot-owned, session-attributed history across
 rotations, with a carried-memory divider and an unread cursor. It does not reopen
 the previous harness transcript to stitch history. See [Bots](bots.md#session-lifecycle-foundation).
+
+### Account quota scope
+
+The status-bar quota popover opens on **Used since launch**: accounts bound to a
+session at least once since this TUIC launch, including sessions already closed.
+Choose **All configured** to inspect the complete account inventory. Merely opening
+the popover never refreshes providers. **Check now** on an unused account uses the
+same single-account, policy-limited refresh available to bots and coordinators.
+Its result appears inside the checked account’s card, beside the action.
+
+Each proven account has one row even when several tools share it. Observation age
+is separate from expired saved access, rejected access, unsupported quota sources,
+API keys without subscription visibility and retry cooldowns. Historical numbers
+remain visibly old; an unreported window or a passed reset is not full capacity.
+The dashboard button names the current terminal's dashboard destination.
+
+### Managed provider outages
+
+A managed ego child keeps retrying during a provider outage. After five minutes
+of continuous recovery its parent receives one report naming the child, recovery
+start and latest provider error. It shows as recovering rather than plainly
+working; successful recovery clears the overlay. Older ego versions without an
+error in their recovery snapshot remain supported and report that the cause is
+unavailable. The report does not stop or restart the child.

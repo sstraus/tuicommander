@@ -26,10 +26,19 @@ export interface EgoModel {
 	unavailable: string | null;
 }
 
+/** One numbered account from `ego auth status --json`; `number` is what `--account` takes. */
+export interface EgoAccount {
+	number: number;
+	/** `expired` is ego's local expiry check: ego may still refresh it on its next run. */
+	state: "signedIn" | "expired" | "missing";
+}
+
 export interface EgoProvider {
 	name: string;
 	credential: EgoCredential;
 	models: EgoModel[];
+	/** Empty when ego could not say, which is not evidence that there are none. */
+	accounts: EgoAccount[];
 }
 
 export interface EgoProviders {

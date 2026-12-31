@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, onMount, Show } from "solid-js";
+import { createEffect, createSignal, For, type JSX, onMount, Show } from "solid-js";
 import { Composer } from "../../components/AIChatPanel/Composer";
 import { chatErrorView } from "../../components/AIChatPanel/chatError";
 import { aiChatDraft } from "../../components/AIChatPanel/draft";
@@ -7,12 +7,10 @@ import { conversationLabel, SessionSettingsDialog } from "../../components/AICha
 import { SetupChecklist } from "../../components/AIChatPanel/SetupChecklist";
 import { Transcript } from "../../components/AIChatPanel/Transcript";
 import { type AcpChat, createAcpChat } from "../../components/AIChatPanel/useAcpChat";
-import { AutomationsHost } from "../../components/AutomationsDialog/AutomationsHost";
 import { BotWorkspace } from "../../components/Bots/BotWorkspace";
 import { Button } from "../../components/ui";
 import { ContentRenderer } from "../../components/ui/ContentRenderer";
 import { Select } from "../../components/ui/Select";
-import { t } from "../../i18n";
 import { acpStore } from "../../stores/acp";
 import { acpTranscript } from "../../stores/acpTranscript";
 import { appLogger } from "../../stores/appLogger";
@@ -25,6 +23,9 @@ import { mobileChatReadingStyle } from "../mobileFontSize";
 import styles from "./MobileChatScreen.module.css";
 
 interface MobileChatScreenProps {
+	onBotConversationChange?: (active: boolean) => void;
+	/** The Needs you chip for the header of a bot conversation. */
+	needsYou?: JSX.Element;
 	retainChat?: (create: (active: () => boolean) => AcpChat) => AcpChat;
 	recoveryRevision?: number;
 	onOpenFile?: (candidate: string, cwd: string) => void;
@@ -33,6 +34,7 @@ interface MobileChatScreenProps {
 
 export function MobileChatScreen(props: MobileChatScreenProps) {
 	const [linkedBot, setLinkedBot] = createSignal(new URLSearchParams(location.search).get("bot"));
+	createEffect(() => props.onBotConversationChange?.(!!linkedBot()));
 	const returnToChat = () => {
 		const url = new URL(location.href);
 		url.searchParams.delete("bot");
@@ -43,12 +45,13 @@ export function MobileChatScreen(props: MobileChatScreenProps) {
 		<Show when={linkedBot()} fallback={<SessionChatScreen {...props} />}>
 			{(botId) => (
 				<div class={styles.screen}>
-					<AutomationsHost />
-					<div class={styles.header}>
-						<Button onClick={returnToChat}>{t("bots.backToChat", "Back to AI Chat")}</Button>
-					</div>
 					<div class={styles.reading}>
-						<BotWorkspace botId={botId()} onDeleted={returnToChat} />
+						<BotWorkspace
+							botId={botId()}
+							onDeleted={returnToChat}
+							onMobileBack={returnToChat}
+							mobileNeedsYou={props.needsYou}
+						/>
 					</div>
 				</div>
 			)}
@@ -240,6 +243,7 @@ function SessionChatScreen(props: MobileChatScreenProps) {
 					mobile
 					conversationId={chat.sessionId()}
 					entries={chat.entries}
+					commands={chat.availableCommands}
 					reasoning={chat.reasoning}
 					messageActions={chat.messageActions}
 					muteIntermediate={settingsStore.state.chatMuteIntermediateText}

@@ -1,5 +1,6 @@
 import { type Component, createSignal, Show } from "solid-js";
 import { t } from "../../i18n";
+import { remainingDraft } from "../../utils/remainingDraft";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import { Select } from "../ui/Select";
@@ -34,6 +35,7 @@ export const ReviewSubmitBar: Component<{ session: ReviewSession }> = (props) =>
 					{count()} {t("prDiff.pendingComments", "pending comments")}
 				</span>
 				<Select
+					compact
 					aria-label={t("prDiff.reviewEvent", "Review type")}
 					value={event()}
 					onChange={(e) => setEvent(e.currentTarget.value as ReviewEvent)}
@@ -43,6 +45,7 @@ export const ReviewSubmitBar: Component<{ session: ReviewSession }> = (props) =>
 					<option value="REQUEST_CHANGES">{t("prDiff.eventRequest", "Request changes")}</option>
 				</Select>
 				<Input
+					compact
 					type="text"
 					aria-label={t("prDiff.reviewBody", "Review summary")}
 					placeholder={t("prDiff.reviewBody", "Review summary")}
@@ -51,10 +54,14 @@ export const ReviewSubmitBar: Component<{ session: ReviewSession }> = (props) =>
 				/>
 				<Button
 					type="button"
+					size="compact"
 					variant="primary"
 					disabled={blocked()}
 					onClick={async () => {
-						if (await props.session.submit(body().trim(), event())) setBody("");
+						const sent = body();
+						if (!(await props.session.submit(sent.trim(), event()))) return;
+						setBody((current) => remainingDraft(current, sent));
+						setEvent("COMMENT");
 					}}
 				>
 					{t("prDiff.submitReview", "Submit review")}

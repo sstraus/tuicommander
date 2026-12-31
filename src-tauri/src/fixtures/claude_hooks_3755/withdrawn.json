@@ -1,0 +1,88 @@
+[
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "hook_event_name": "SessionStart"
+  },
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "prompt_id": "d6ba0300-14f8-412c-92ef-babdd43d203b",
+    "hook_event_name": "UserPromptSubmit"
+  },
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "prompt_id": "d6ba0300-14f8-412c-92ef-babdd43d203b",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rm -rf \"$ORANGE_PROOF_DIR\"",
+      "description": "Delete the prepared empty test directory"
+    },
+    "tool_use_id": "toolu_01PAkCueb2SLFCvTFVoMEXd5"
+  },
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "prompt_id": "d6ba0300-14f8-412c-92ef-babdd43d203b",
+    "hook_event_name": "PermissionRequest",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rm -rf \"$ORANGE_PROOF_DIR\"",
+      "description": "Delete the prepared empty test directory"
+    }
+  },
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "prompt_id": "d6ba0300-14f8-412c-92ef-babdd43d203b",
+    "hook_event_name": "PostToolBatch",
+    "tool_calls": [
+      {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "rm -rf \"$ORANGE_PROOF_DIR\"",
+          "description": "Delete the prepared empty test directory"
+        },
+        "tool_use_id": "toolu_01PAkCueb2SLFCvTFVoMEXd5",
+        "tool_response": "ORANGE_PERMISSION_WITHDRAWN: continue with the Read tool, do not retry Bash."
+      }
+    ]
+  },
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "prompt_id": "d6ba0300-14f8-412c-92ef-babdd43d203b",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_input": {
+      "file_path": "/Users/stefano.straus/Gits/.tmp/3755/native-capture/hook-deny/work/seed.txt"
+    },
+    "tool_use_id": "toolu_01QMdFXDBF5tiMpVYXnyUucf"
+  },
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "prompt_id": "d6ba0300-14f8-412c-92ef-babdd43d203b",
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Read",
+    "tool_input": {
+      "file_path": "/Users/stefano.straus/Gits/.tmp/3755/native-capture/hook-deny/work/seed.txt"
+    },
+    "tool_use_id": "toolu_01QMdFXDBF5tiMpVYXnyUucf"
+  },
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "prompt_id": "d6ba0300-14f8-412c-92ef-babdd43d203b",
+    "hook_event_name": "PostToolBatch",
+    "tool_calls": [
+      {
+        "tool_name": "Read",
+        "tool_input": {
+          "file_path": "/Users/stefano.straus/Gits/.tmp/3755/native-capture/hook-deny/work/seed.txt"
+        },
+        "tool_use_id": "toolu_01QMdFXDBF5tiMpVYXnyUucf",
+        "tool_response": "1\tORANGE_SECOND_TOOL_OK\n2\t"
+      }
+    ]
+  },
+  {
+    "session_id": "34ca5609-bc67-46ff-b41b-79fc4299fa9a",
+    "prompt_id": "d6ba0300-14f8-412c-92ef-babdd43d203b",
+    "hook_event_name": "Stop"
+  }
+]

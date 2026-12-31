@@ -7,7 +7,8 @@ geometry, original input/output chunks, directions and monotonic timestamps.
 The source capture is `3a3b033d-00f9-4293-94aa-d076ee813a73.tcap` (SHA-256
 `06bf7bcd0f4c6d5c5bd6a1e13d637e63d9dc0a7f1ff29e80344a6ceb4250fba3`).
 The fixture SHA-256 is
-`3ef4c9b9e81ed0fd6ca6db60ee732844500a2a43d9881642250599ffaacd778a`.
+`4900285e56b14e1a61152fcc75c5423ff94cf3e52d3754625a620461f40a6313`.
+The shell user and host are replaced with an example address of the same length.
 
 Record 184 carries `Claude needs your permission`; record 185 is the single
 Esc input byte. Record 188 renders `User declined to answer questions` and

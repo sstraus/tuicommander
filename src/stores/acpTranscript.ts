@@ -16,7 +16,7 @@ import type {
 import { egoMeta } from "../utils/egoMeta";
 import { type AcpProviderRetry, parseProviderRetry, type RawProviderRetry } from "./acpProviderRetry";
 import { foldTerminal } from "./acpTerminalOutput";
-import { reduceCardUpdate } from "./acpTranscriptUpdates";
+import { answeredByCompaction, reduceCardUpdate } from "./acpTranscriptUpdates";
 
 /**
  * The conversation, as a person reads it.
@@ -50,7 +50,13 @@ export type AcpNoticeAction =
 /** An image the person sent, kept as its ACP block carries it. */
 export type AcpUserImage = Pick<Extract<AcpContentBlock, { type: "image" }>, "mimeType" | "data">;
 
-export type AcpTranscriptEntry = { messageId?: string; inherited?: boolean; historical?: boolean } & (
+export type AcpTranscriptEntry = {
+	messageId?: string;
+	inherited?: boolean;
+	historical?: boolean;
+	/** Decoded source text when the backend supplies a display projection. */
+	originalText?: string;
+} & (
 	| {
 			id: string;
 			kind: "user";
@@ -86,7 +92,8 @@ export type AcpTranscriptEntry = { messageId?: string; inherited?: boolean; hist
 	| { id: string; kind: "notice"; text: string; action?: AcpNoticeAction; noticeId?: string; severity?: string }
 	/** A turn that ended as something other than a finished answer. */
 	| { id: string; kind: "settled"; stopReason: string }
-	| { id: string; kind: "failed"; message: string }
+	/** `providerFailure`: ego's turn failure code 1020 with `data.kind` `provider` (an expired login is one cause). */
+	| { id: string; kind: "failed"; message: string; providerFailure?: true }
 );
 
 export type { AcpProviderRetry };
@@ -128,27 +135,19 @@ interface TranscriptState {
 	nextId: number;
 }
 
-const [state, setState] = createStore<TranscriptState>({
-	reasoning: {},
-	sessions: {},
-	pendingCorrectionEchoes: {},
-	titles: {},
-	usage: {},
-	turnHasReply: {},
-	retries: {},
-	goals: {},
-	replayComplete: {},
-	replayHasCommittedReply: {},
-	terminals: {},
-	nextId: 1,
-});
-
 /**
  * The text inside a content block, or "" for a block that carries none.
  *
  * Images are kept apart (`imageOf`); rendering a block's JSON instead would put
  * a wall of base64 in the conversation.
  */
+/** ego's `TURN_FAILED` code; `data.kind` names the cause. Matched by code, never by message text. */
+const EGO_TURN_FAILED = 1020;
+
+function isEgoProviderFailure(code: number | undefined, data: unknown): boolean {
+	return code === EGO_TURN_FAILED && (data as { kind?: unknown } | null | undefined)?.kind === "provider";
+}
+
 function textOf(content: unknown): string {
 	if (content && typeof content === "object" && (content as { type?: string }).type === "text") {
 		return String((content as { text?: unknown }).text ?? "");
@@ -165,6 +164,13 @@ function imageOf(content: unknown): AcpUserImage[] {
 		: [];
 }
 
+function originalTextOf(record: Record<string, unknown>): string | undefined {
+	const meta = record._meta;
+	if (!meta || typeof meta !== "object") return undefined;
+	const text = (meta as Record<string, unknown>)["it.straus.tuicommander/originalText"];
+	return typeof text === "string" ? text : undefined;
+}
+
 /**
  * Append text to the last entry when it is the same kind, or start a new one.
  *
@@ -179,14 +185,18 @@ function appendChunk(
 	text: string,
 	messageId?: string,
 	inherited?: boolean,
+	originalText?: string,
 ): void {
-	if (!text) return;
+	if (!text && originalText === undefined) return;
 	const last = entries.findLast((entry) => entry.kind !== "historyMarker");
 	if (
 		last?.kind === kind &&
 		last.inherited === inherited &&
 		(!messageId || !last.messageId || last.messageId === messageId)
 	) {
+		if (last.originalText !== undefined || originalText !== undefined) {
+			last.originalText = (last.originalText ?? last.text) + (originalText ?? text);
+		}
 		last.text += text;
 		if (messageId) last.messageId = messageId;
 		return;
@@ -195,6 +205,7 @@ function appendChunk(
 		id: `e${draft.nextId}`,
 		kind,
 		text,
+		...(originalText !== undefined ? { originalText } : {}),
 		...(messageId ? { messageId } : {}),
 		...(inherited ? { inherited } : {}),
 	});
@@ -407,6 +418,7 @@ function reduceUpdate(
 				textOf(record.content),
 				typeof record.messageId === "string" ? record.messageId : undefined,
 				egoMeta(record)?.inherited === true ? true : undefined,
+				originalTextOf(record),
 			);
 			break;
 		case "user_message":
@@ -529,313 +541,341 @@ function readFirstReply(): boolean {
 	}
 }
 
-export const acpTranscript = {
-	hasSuccessfulReply,
-	state,
+/** A transcript owned by one consumer, independent of other views of the same session. */
+export function createAcpTranscript() {
+	const [state, setState] = createStore<TranscriptState>({
+		reasoning: {},
+		sessions: {},
+		pendingCorrectionEchoes: {},
+		titles: {},
+		usage: {},
+		turnHasReply: {},
+		retries: {},
+		goals: {},
+		replayComplete: {},
+		replayHasCommittedReply: {},
+		terminals: {},
+		nextId: 1,
+	});
 
-	/** Forget everything. Tests only. */
-	reset(): void {
-		setState({
-			reasoning: {},
-			sessions: {},
-			titles: {},
-			usage: {},
-			turnHasReply: {},
-			retries: {},
-			goals: {},
-			replayComplete: {},
-			replayHasCommittedReply: {},
-			terminals: {},
-			nextId: 1,
-		});
-	},
+	return {
+		hasSuccessfulReply,
+		state,
 
-	/**
-	 * Drop one session's transcript and hand back what was dropped.
-	 *
-	 * Called before a `session/load`, which replays the whole history: without
-	 * it the replay lands under what is already there and every message appears
-	 * twice. The return value is what makes that safe to do *before* the load —
-	 * a load that is refused leaves the panel live on a session whose
-	 * conversation has been erased, and only the caller knows the request failed.
-	 */
-	clear(sessionId: AcpSessionId): AcpTranscriptEntry[] {
-		// Unwrapped and copied: what comes back has to outlive the store node it
-		// came from, and handing back a live proxy to an array this call is about
-		// to delete is how a restore puts back an empty transcript.
-		const removed = [...(unwrap(state.sessions[sessionId]) ?? [])];
-		setState(
-			produce((s: TranscriptState) => {
-				delete s.reasoning[sessionId];
-				delete s.sessions[sessionId];
-				delete s.pendingCorrectionEchoes[sessionId];
-				delete s.goals[sessionId];
-				delete s.turnHasReply[sessionId];
-				delete s.retries[sessionId];
-				delete s.replayComplete[sessionId];
-				delete s.replayHasCommittedReply[sessionId];
-				delete s.terminals[sessionId];
-			}),
-		);
-		return removed;
-	},
+		/** Forget everything. Tests only. */
+		reset(): void {
+			setState({
+				reasoning: {},
+				sessions: {},
+				titles: {},
+				usage: {},
+				turnHasReply: {},
+				retries: {},
+				goals: {},
+				replayComplete: {},
+				replayHasCommittedReply: {},
+				terminals: {},
+				nextId: 1,
+			});
+		},
 
-	/**
-	 * Put back a transcript `clear` removed, for a load that never happened.
-	 *
-	 * Replaces rather than merges, and does nothing for an empty list: the only
-	 * caller is undoing its own `clear`, so anything now under that session id
-	 * arrived after the failure and is fresher than what is being restored.
-	 */
-	restore(sessionId: AcpSessionId, entries: AcpTranscriptEntry[], goal?: AcpGoal | null): void {
-		if (entries.length === 0 && !goal) return;
-		setState(
-			produce((s: TranscriptState) => {
-				if (entries.length > 0) s.sessions[sessionId] = entries;
-				if (goal && !s.goals[sessionId]) s.goals[sessionId] = goal;
-			}),
-		);
-	},
+		/**
+		 * Drop one session's transcript and hand back what was dropped.
+		 *
+		 * Called before a `session/load`, which replays the whole history: without
+		 * it the replay lands under what is already there and every message appears
+		 * twice. The return value is what makes that safe to do *before* the load —
+		 * a load that is refused leaves the panel live on a session whose
+		 * conversation has been erased, and only the caller knows the request failed.
+		 */
+		clear(sessionId: AcpSessionId): AcpTranscriptEntry[] {
+			// Unwrapped and copied: what comes back has to outlive the store node it
+			// came from, and handing back a live proxy to an array this call is about
+			// to delete is how a restore puts back an empty transcript.
+			const removed = [...(unwrap(state.sessions[sessionId]) ?? [])];
+			setState(
+				produce((s: TranscriptState) => {
+					delete s.reasoning[sessionId];
+					delete s.sessions[sessionId];
+					delete s.pendingCorrectionEchoes[sessionId];
+					delete s.goals[sessionId];
+					delete s.turnHasReply[sessionId];
+					delete s.retries[sessionId];
+					delete s.replayComplete[sessionId];
+					delete s.replayHasCommittedReply[sessionId];
+					delete s.terminals[sessionId];
+				}),
+			);
+			return removed;
+		},
 
-	/**
-	 * Read one frame for the conversation it belongs to.
-	 *
-	 * A frame with no session — a connection-level state change, a gap — is not
-	 * part of any conversation and is dropped here; `acpStore` is where those
-	 * are held.
-	 */
-	applyFrame(frame: AcpStreamFrame): void {
-		if (frame.kind !== "event" || !frame.sessionId) return;
-		const sessionId = frame.sessionId;
-		const event = frame.event;
-		if (
-			((event.kind === "turnSettled" && event.stopReason === "end_turn" && state.turnHasReply[sessionId]) ||
-				(event.kind === "sessionUpdate" &&
-					event.update.sessionUpdate === "replay_complete" &&
-					state.replayHasCommittedReply[sessionId])) &&
-			!hasSuccessfulReply()
-		) {
-			setHasSuccessfulReply(true);
-			try {
-				localStorage.setItem(FIRST_REPLY_KEY, "1");
-			} catch {
-				// The in-memory receipt still works when storage is disabled.
+		/**
+		 * Put back a transcript `clear` removed, for a load that never happened.
+		 *
+		 * Replaces rather than merges, and does nothing for an empty list: the only
+		 * caller is undoing its own `clear`, so anything now under that session id
+		 * arrived after the failure and is fresher than what is being restored.
+		 */
+		restore(sessionId: AcpSessionId, entries: AcpTranscriptEntry[], goal?: AcpGoal | null): void {
+			if (entries.length === 0 && !goal) return;
+			setState(
+				produce((s: TranscriptState) => {
+					if (entries.length > 0) s.sessions[sessionId] = entries;
+					if (goal && !s.goals[sessionId]) s.goals[sessionId] = goal;
+				}),
+			);
+		},
+
+		/**
+		 * Read one frame for the conversation it belongs to.
+		 *
+		 * A frame with no session — a connection-level state change, a gap — is not
+		 * part of any conversation and is dropped here; `acpStore` is where those
+		 * are held.
+		 */
+		applyFrame(frame: AcpStreamFrame): void {
+			if (frame.kind !== "event" || !frame.sessionId) return;
+			const sessionId = frame.sessionId;
+			const event = frame.event;
+			if (
+				((event.kind === "turnSettled" && event.stopReason === "end_turn" && state.turnHasReply[sessionId]) ||
+					(event.kind === "sessionUpdate" &&
+						event.update.sessionUpdate === "replay_complete" &&
+						state.replayHasCommittedReply[sessionId])) &&
+				!hasSuccessfulReply()
+			) {
+				setHasSuccessfulReply(true);
+				try {
+					localStorage.setItem(FIRST_REPLY_KEY, "1");
+				} catch {
+					// The in-memory receipt still works when storage is disabled.
+				}
 			}
-		}
-		setState(
-			produce((s: TranscriptState) => {
-				reduceReasoning(s, frame);
-				const entries = (s.sessions[sessionId] ??= []);
-				if (event.kind === "turnStarted") {
-					s.turnHasReply[sessionId] = false;
-					return;
-				}
-				if (event.kind === "promptAccepted" && event.duringTurn) {
-					const row = entries.find((entry) => entry.kind === "user" && entry.messageId === event.messageId);
-					if (row?.kind === "user") row.acceptedDuringTurn = true;
-					else {
-						const pending = (s.pendingCorrectionEchoes[sessionId] ??= []);
-						if (!pending.includes(event.messageId)) pending.push(event.messageId);
-						if (pending.length > 100) pending.shift();
+			setState(
+				produce((s: TranscriptState) => {
+					reduceReasoning(s, frame);
+					const entries = (s.sessions[sessionId] ??= []);
+					if (event.kind === "turnStarted") {
+						s.turnHasReply[sessionId] = false;
+						return;
 					}
-					return;
-				}
-				if (event.kind === "sessionUpdate") {
-					reduceUpdate(s, sessionId, entries, event.update);
-					const update = event.update;
-					if (update.sessionUpdate === "user_message" || update.sessionUpdate === "user_message_chunk") {
-						const pending = s.pendingCorrectionEchoes[sessionId];
-						const index = typeof update.messageId === "string" ? (pending?.indexOf(update.messageId) ?? -1) : -1;
-						if (pending && index >= 0) {
-							const row = entries.find((entry) => entry.kind === "user" && entry.messageId === update.messageId);
-							if (row?.kind === "user") {
-								row.acceptedDuringTurn = true;
-								pending.splice(index, 1);
+					if (event.kind === "promptAccepted" && event.duringTurn) {
+						const row = entries.find((entry) => entry.kind === "user" && entry.messageId === event.messageId);
+						if (row?.kind === "user") row.acceptedDuringTurn = true;
+						else {
+							const pending = (s.pendingCorrectionEchoes[sessionId] ??= []);
+							if (!pending.includes(event.messageId)) pending.push(event.messageId);
+							if (pending.length > 100) pending.shift();
+						}
+						return;
+					}
+					if (event.kind === "sessionUpdate") {
+						reduceUpdate(s, sessionId, entries, event.update);
+						const update = event.update;
+						if (update.sessionUpdate === "user_message" || update.sessionUpdate === "user_message_chunk") {
+							const pending = s.pendingCorrectionEchoes[sessionId];
+							const index = typeof update.messageId === "string" ? (pending?.indexOf(update.messageId) ?? -1) : -1;
+							if (pending && index >= 0) {
+								const row = entries.find((entry) => entry.kind === "user" && entry.messageId === update.messageId);
+								if (row?.kind === "user") {
+									row.acceptedDuringTurn = true;
+									pending.splice(index, 1);
+								}
 							}
 						}
+						return;
 					}
-					return;
-				}
-				// A prompt sent into a running turn that the agent did not insert:
-				// say so, and leave the turn and its tools alone.
-				if (event.kind === "promptRefused") {
-					entries.push({ id: `e${s.nextId}`, kind: "failed", message: event.message });
+					// A prompt sent into a running turn that the agent did not insert:
+					// say so, and leave the turn and its tools alone.
+					if (event.kind === "promptRefused") {
+						entries.push({ id: `e${s.nextId}`, kind: "failed", message: event.message });
+						s.nextId += 1;
+						return;
+					}
+					if (event.kind === "turnFailed") {
+						delete s.retries[sessionId];
+						settleToolCalls(entries, "failed");
+						entries.push({
+							id: `e${s.nextId}`,
+							kind: "failed",
+							message: event.message,
+							...(isEgoProviderFailure(event.code, event.data) && { providerFailure: true as const }),
+						});
+						s.nextId += 1;
+						return;
+					}
+					if (event.kind === "turnSettled") {
+						delete s.retries[sessionId];
+						settleToolCalls(entries, event.stopReason === "end_turn" ? "completed" : "failed");
+					}
+					if (
+						event.kind === "turnSettled" &&
+						(event.stopReason !== "end_turn" || !(s.turnHasReply[sessionId] || answeredByCompaction(entries)))
+					) {
+						// A turn that ended because it was cancelled, refused or ran
+						// out of room ended without answering, and a transcript that
+						// just stops there reads as the agent falling silent.
+						entries.push({
+							id: `e${s.nextId}`,
+							kind: "settled",
+							stopReason: s.turnHasReply[sessionId]
+								? event.stopReason
+								: event.stopReason === "end_turn"
+									? "empty"
+									: event.stopReason,
+						});
+						s.nextId += 1;
+					}
+				}),
+			);
+		},
+
+		/** Insert host history metadata without starting a new transcript identity. */
+		noteHistory(sessionId: AcpSessionId, text: string): void {
+			setState(
+				produce((s: TranscriptState) => {
+					(s.sessions[sessionId] ??= []).push({ id: `e${s.nextId}`, kind: "historyMarker", text });
 					s.nextId += 1;
-					return;
-				}
-				if (event.kind === "turnFailed") {
-					delete s.retries[sessionId];
-					settleToolCalls(entries, "failed");
-					entries.push({ id: `e${s.nextId}`, kind: "failed", message: event.message });
-					s.nextId += 1;
-					return;
-				}
-				if (event.kind === "turnSettled") {
-					delete s.retries[sessionId];
-					settleToolCalls(entries, event.stopReason === "end_turn" ? "completed" : "failed");
-				}
-				if (event.kind === "turnSettled" && (event.stopReason !== "end_turn" || !s.turnHasReply[sessionId])) {
-					// A turn that ended because it was cancelled, refused or ran
-					// out of room ended without answering, and a transcript that
-					// just stops there reads as the agent falling silent.
+				}),
+			);
+		},
+
+		/** A replay ended in a failure before `replay_complete`: tell the person the history is short. */
+		noteTruncatedReplay(sessionId: AcpSessionId): void {
+			setState(
+				produce((s: TranscriptState) => {
+					if (s.replayComplete[sessionId]) return;
+					const entries = (s.sessions[sessionId] ??= []);
 					entries.push({
 						id: `e${s.nextId}`,
-						kind: "settled",
-						stopReason: s.turnHasReply[sessionId]
-							? event.stopReason
-							: event.stopReason === "end_turn"
-								? "empty"
-								: event.stopReason,
+						kind: "notice",
+						text: "The conversation history may be incomplete: the replay ended before it finished.",
 					});
 					s.nextId += 1;
-				}
-			}),
-		);
-	},
+				}),
+			);
+		},
 
-	/** Insert host history metadata without starting a new transcript identity. */
-	noteHistory(sessionId: AcpSessionId, text: string): void {
-		setState(
-			produce((s: TranscriptState) => {
-				(s.sessions[sessionId] ??= []).push({ id: `e${s.nextId}`, kind: "historyMarker", text });
-				s.nextId += 1;
-			}),
-		);
-	},
+		/**
+		 * Mark where this window lost part of a conversation it shows: the stream
+		 * fell behind the journal, and reading on starts at the oldest event the
+		 * host still holds. A session this window never showed has no hole to mark.
+		 */
+		noteMissed(sessionId: AcpSessionId): void {
+			setState(
+				produce((s: TranscriptState) => {
+					const entries = s.sessions[sessionId];
+					if (!entries) return;
+					entries.push({
+						id: `e${s.nextId}`,
+						kind: "notice",
+						text: "Part of this conversation did not reach this window; the updates below continue from the oldest one the host still holds.",
+					});
+					s.nextId += 1;
+				}),
+			);
+		},
 
-	/** A replay ended in a failure before `replay_complete`: tell the person the history is short. */
-	noteTruncatedReplay(sessionId: AcpSessionId): void {
-		setState(
-			produce((s: TranscriptState) => {
-				if (s.replayComplete[sessionId]) return;
-				const entries = (s.sessions[sessionId] ??= []);
-				entries.push({
-					id: `e${s.nextId}`,
-					kind: "notice",
-					text: "The conversation history may be incomplete: the replay ended before it finished.",
-				});
-				s.nextId += 1;
-			}),
-		);
-	},
+		/**
+		 * Settle the calls a replayed history left unfinished.
+		 *
+		 * A session that ended mid-call — a permission never answered, a crashed
+		 * process — has `tool_call` and `in_progress` in its journal and nothing
+		 * after, so no `turnSettled` ever arrives to close them. `failed` because
+		 * ACP has no "unknown" status and the call did not complete; it is the status
+		 * `settleToolCalls` already gives a turn that did not end. ego does not say
+		 * on `session/load` whether a turn is still running, so this is a reading of
+		 * the journal, not of the session: a live call's next update overwrites it.
+		 */
+		settleReplayed(sessionId: AcpSessionId): void {
+			setState(
+				produce((s: TranscriptState) => {
+					const entries = s.sessions[sessionId];
+					if (entries) settleToolCalls(entries, "failed");
+				}),
+			);
+		},
 
-	/**
-	 * Mark where this window lost part of a conversation it shows: the stream
-	 * fell behind the journal, and reading on starts at the oldest event the
-	 * host still holds. A session this window never showed has no hole to mark.
-	 */
-	noteMissed(sessionId: AcpSessionId): void {
-		setState(
-			produce((s: TranscriptState) => {
-				const entries = s.sessions[sessionId];
-				if (!entries) return;
-				entries.push({
-					id: `e${s.nextId}`,
-					kind: "notice",
-					text: "Part of this conversation did not reach this window; the updates below continue from the oldest one the host still holds.",
-				});
-				s.nextId += 1;
-			}),
-		);
-	},
+		/**
+		 * What the user typed, shown before the agent has echoed it back.
+		 *
+		 * Returns the entry's id so the caller can take it back. The message is put
+		 * on screen before the prompt is sent — that is the point of it — so a prompt
+		 * the backend refuses would otherwise leave a turn the agent never received
+		 * sitting in the conversation, indistinguishable from one it ignored.
+		 */
+		noteUserMessage(sessionId: AcpSessionId, text: string): string {
+			const id = `e${state.nextId}`;
+			setState(
+				produce((s: TranscriptState) => {
+					const entries = (s.sessions[sessionId] ??= []);
+					entries.push({ id, kind: "user", text });
+					s.nextId += 1;
+				}),
+			);
+			return id;
+		},
 
-	/**
-	 * Settle the calls a replayed history left unfinished.
-	 *
-	 * A session that ended mid-call — a permission never answered, a crashed
-	 * process — has `tool_call` and `in_progress` in its journal and nothing
-	 * after, so no `turnSettled` ever arrives to close them. `failed` because
-	 * ACP has no "unknown" status and the call did not complete; it is the status
-	 * `settleToolCalls` already gives a turn that did not end. ego does not say
-	 * on `session/load` whether a turn is still running, so this is a reading of
-	 * the journal, not of the session: a live call's next update overwrites it.
-	 */
-	settleReplayed(sessionId: AcpSessionId): void {
-		setState(
-			produce((s: TranscriptState) => {
-				const entries = s.sessions[sessionId];
-				if (entries) settleToolCalls(entries, "failed");
-			}),
-		);
-	},
+		/**
+		 * Take back an entry that turned out not to have happened.
+		 *
+		 * By id rather than by position: frames keep arriving while a prompt is in
+		 * flight, so "the last entry" is not reliably the one being withdrawn.
+		 */
+		dropEntry(sessionId: AcpSessionId, entryId: string): void {
+			setState(
+				produce((s: TranscriptState) => {
+					const entries = s.sessions[sessionId];
+					if (!entries) return;
+					const index = entries.findIndex((entry) => entry.id === entryId);
+					if (index >= 0) entries.splice(index, 1);
+				}),
+			);
+		},
 
-	/**
-	 * What the user typed, shown before the agent has echoed it back.
-	 *
-	 * Returns the entry's id so the caller can take it back. The message is put
-	 * on screen before the prompt is sent — that is the point of it — so a prompt
-	 * the backend refuses would otherwise leave a turn the agent never received
-	 * sitting in the conversation, indistinguishable from one it ignored.
-	 */
-	noteUserMessage(sessionId: AcpSessionId, text: string): string {
-		const id = `e${state.nextId}`;
-		setState(
-			produce((s: TranscriptState) => {
-				const entries = (s.sessions[sessionId] ??= []);
-				entries.push({ id, kind: "user", text });
-				s.nextId += 1;
-			}),
-		);
-		return id;
-	},
+		/** Hide presentation on stream teardown while retaining every transcript entry. */
+		stopReasoning(connectionId: AcpConnectionId, sessionId?: AcpSessionId): void {
+			setState(
+				produce((s: TranscriptState) => {
+					for (const [session, current] of Object.entries(s.reasoning)) {
+						if (current.connectionId === connectionId && (!sessionId || session === sessionId)) current.text = null;
+					}
+				}),
+			);
+		},
 
-	/**
-	 * Take back an entry that turned out not to have happened.
-	 *
-	 * By id rather than by position: frames keep arriving while a prompt is in
-	 * flight, so "the last entry" is not reliably the one being withdrawn.
-	 */
-	dropEntry(sessionId: AcpSessionId, entryId: string): void {
-		setState(
-			produce((s: TranscriptState) => {
-				const entries = s.sessions[sessionId];
-				if (!entries) return;
-				const index = entries.findIndex((entry) => entry.id === entryId);
-				if (index >= 0) entries.splice(index, 1);
-			}),
-		);
-	},
+		/** Empty text means an accepted turn is waiting for its first public thought. */
+		reasoning(sessionId: AcpSessionId, connectionId: AcpConnectionId): string | null {
+			const current = state.reasoning[sessionId];
+			return current?.connectionId === connectionId ? current.text : null;
+		},
 
-	/** Hide presentation on stream teardown while retaining every transcript entry. */
-	stopReasoning(connectionId: AcpConnectionId, sessionId?: AcpSessionId): void {
-		setState(
-			produce((s: TranscriptState) => {
-				for (const [session, current] of Object.entries(s.reasoning)) {
-					if (current.connectionId === connectionId && (!sessionId || session === sessionId)) current.text = null;
-				}
-			}),
-		);
-	},
+		entries(sessionId: AcpSessionId): AcpTranscriptEntry[] {
+			return state.sessions[sessionId] ?? [];
+		},
 
-	/** Empty text means an accepted turn is waiting for its first public thought. */
-	reasoning(sessionId: AcpSessionId, connectionId: AcpConnectionId): string | null {
-		const current = state.reasoning[sessionId];
-		return current?.connectionId === connectionId ? current.text : null;
-	},
+		/** The ACP v2 terminals of one session, by terminal id. */
+		terminals(sessionId: AcpSessionId): Record<string, AcpTerminal> {
+			return state.terminals[sessionId] ?? {};
+		},
 
-	entries(sessionId: AcpSessionId): AcpTranscriptEntry[] {
-		return state.sessions[sessionId] ?? [];
-	},
+		title(sessionId: AcpSessionId): string | null {
+			return state.titles[sessionId] ?? null;
+		},
 
-	/** The ACP v2 terminals of one session, by terminal id. */
-	terminals(sessionId: AcpSessionId): Record<string, AcpTerminal> {
-		return state.terminals[sessionId] ?? {};
-	},
+		goal(sessionId: AcpSessionId): AcpGoal | null {
+			return state.goals[sessionId] ?? null;
+		},
 
-	title(sessionId: AcpSessionId): string | null {
-		return state.titles[sessionId] ?? null;
-	},
+		/** ego's provider-retry line for a turn waiting to retry, or null. */
+		retry(sessionId: AcpSessionId): AcpProviderRetry | null {
+			return state.retries[sessionId] ?? null;
+		},
 
-	goal(sessionId: AcpSessionId): AcpGoal | null {
-		return state.goals[sessionId] ?? null;
-	},
+		usage(sessionId: AcpSessionId): { used: number; size: number; cost?: { amount: number; currency: string } } | null {
+			return state.usage[sessionId] ?? null;
+		},
+	};
+}
 
-	/** ego's provider-retry line for a turn waiting to retry, or null. */
-	retry(sessionId: AcpSessionId): AcpProviderRetry | null {
-		return state.retries[sessionId] ?? null;
-	},
-
-	usage(sessionId: AcpSessionId): { used: number; size: number; cost?: { amount: number; currency: string } } | null {
-		return state.usage[sessionId] ?? null;
-	},
-};
+export const acpTranscript = createAcpTranscript();

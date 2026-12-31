@@ -60,6 +60,7 @@ export const PanelOrchestrator: Component<PanelOrchestratorProps> = (props) => {
 	const filesVisible = () => uiStore.state.fileBrowserPanelVisible && !manualWorkspaceActive();
 	const gitVisible = () => uiStore.state.gitPanelVisible && !manualWorkspaceActive();
 	const [retainFiles, setRetainFiles] = createSignal(false);
+	const [retainNotes, setRetainNotes] = createSignal(false);
 	const [retainGit, setRetainGit] = createSignal(false);
 	let fileView: FileBrowserView | undefined;
 	let gitView: GitPanelView | undefined;
@@ -80,7 +81,7 @@ export const PanelOrchestrator: Component<PanelOrchestratorProps> = (props) => {
 	return (
 		<>
 			<AutomationsHost />
-			<Show when={uiStore.state.inboxPanelVisible}>
+			<Show when={uiStore.state.inboxPanelVisible && !uiStore.isDetached("inbox")}>
 				<InboxPanel onOpenSettings={props.onOpenSettings} onClose={() => uiStore.setInboxPanelVisible(false)} />
 			</Show>
 			<Show when={!uiStore.isDetached("file-browser")}>
@@ -110,13 +111,16 @@ export const PanelOrchestrator: Component<PanelOrchestratorProps> = (props) => {
 			</Show>
 
 			<Show when={!uiStore.isDetached("notes")}>
-				<IdeasPanel
-					visible={uiStore.state.ideasPanelVisible}
-					repoPath={props.repoPath}
-					onClose={() => uiStore.toggleIdeasPanel()}
-					onSendToTerminal={(text) => sendTextToActiveTerminal(text)}
-					onQueueToTerminal={canQueueToActiveTerminal() ? (text) => queueTextToActiveTerminal(text) : undefined}
-				/>
+				<RetainedPanel visible={uiStore.state.ideasPanelVisible} retain={retainNotes()}>
+					<IdeasPanel
+						onRetainChange={setRetainNotes}
+						visible={uiStore.state.ideasPanelVisible}
+						repoPath={props.repoPath}
+						onClose={() => uiStore.toggleIdeasPanel()}
+						onSendToTerminal={(text) => sendTextToActiveTerminal(text)}
+						onQueueToTerminal={canQueueToActiveTerminal() ? (text) => queueTextToActiveTerminal(text) : undefined}
+					/>
+				</RetainedPanel>
 			</Show>
 
 			<Show when={!uiStore.isDetached("outline") && uiStore.state.outlinePanelVisible}>

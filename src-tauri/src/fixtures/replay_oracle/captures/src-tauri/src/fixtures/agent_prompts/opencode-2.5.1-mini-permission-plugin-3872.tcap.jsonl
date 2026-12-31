@@ -1,0 +1,10 @@
+{"fixture":"src-tauri/src/fixtures/agent_prompts/opencode-2.5.1-mini-permission-plugin-3872.tcap","agent":"opencode","geometry":[40,100]}
+{"record":11,"state":{"shell":0,"agent":"starting","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":73,"event":{"type":"shell-state","state":"busy","agent_type":"opencode"}}
+{"record":73,"state":{"shell":1,"agent":"working","awaiting":false,"question":null,"confident":false,"last_question":null,"choice_sig":null,"fullscreen":false}}
+{"record":75,"event":{"type":"user-input","content":"","line":-1,"_turn_epoch":0}}
+{"record":81,"event":{"type":"question","prompt_text":"","confident":true,"_turn_epoch":0}}
+{"record":81,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"","confident":true,"last_question":"","choice_sig":null,"fullscreen":false}}
+{"record":85,"event":{"type":"question","prompt_text":"Permission required\n# Shell command\n$ echo done > out.txt","confident":true,"_turn_epoch":0}}
+{"record":85,"state":{"shell":1,"agent":"awaiting_input","awaiting":true,"question":"Permission required\n# Shell command\n$ echo done > out.txt","confident":true,"last_question":"Permission required\n# Shell command\n$ echo done > out.txt","choice_sig":null,"fullscreen":false}}
+{"ring_len":14427}

@@ -25,12 +25,15 @@ use crate::acp::{
     AcpAttachKind, AcpAttachmentSnapshot, AcpClientError, AcpConnectRequest, AcpConnectionId,
     AcpConnectionSettlement, AcpConnectionSnapshot, AcpDetachKind, AcpHostRequestId,
     AcpInteractionSettlement, AcpPendingInteraction, AcpReconnectRequest, AcpSessionAuthority,
-    AcpTurnId, EgoAcpConfig, EgoCompactResponse, EgoHoldRequest, EgoHoldResponse,
+    AcpTurnId, EgoAcpConfig, EgoHoldRequest, EgoHoldResponse,
 };
 #[cfg(feature = "desktop")]
 use crate::acp::{AcpEventStream, AcpStreamFrame};
 
-/// The one executable this host may launch for ACP, as configured right now.
+/// The explicitly configured executable for direct ego ACP connections.
+///
+/// AI Chat and bots detect ego on this host when the setting is empty; this
+/// direct-connection path still requires an explicit setting.
 ///
 /// Read per call rather than remembered, so a person who corrects the setting
 /// does not have to restart the app to have the correction take effect. An
@@ -423,40 +426,76 @@ pub(crate) async fn acp_session_prompt(
     suggestion: Option<crate::acp::AcpSuggestedReply>,
     steer_turn_id: Option<AcpTurnId>,
 ) -> Result<AcpTurnId, AcpClientError> {
-    if let Some(turn_id) = steer_turn_id {
+    submit_prompt(
+        &state,
+        connection_id,
+        session_id,
+        prompt,
+        viewed_repo,
+        idempotency_key,
+        suggestion,
+        steer_turn_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // The shared service preserves the flat IPC/HTTP request.
+pub(crate) async fn submit_prompt(
+    state: &Arc<AppState>,
+    connection_id: AcpConnectionId,
+    session_id: acp::SessionId,
+    prompt: Vec<acp::ContentBlock>,
+    viewed_repo: Option<String>,
+    idempotency_key: Option<String>,
+    suggestion: Option<crate::acp::AcpSuggestedReply>,
+    steer_turn_id: Option<AcpTurnId>,
+) -> Result<AcpTurnId, AcpClientError> {
+    let result = if let Some(turn_id) = steer_turn_id {
         if suggestion.is_some() {
             return Err(AcpClientError::invalid_input(
                 "A suggested reply cannot steer a turn",
             ));
         }
-        return state
+        state
             .acp
             .steer_submission(
                 connection_id,
-                session_id,
+                session_id.clone(),
                 turn_id,
                 prompt,
                 viewed_repo,
                 idempotency_key,
             )
-            .await;
-    }
-    if let Some(suggestion) = suggestion {
-        return state
+            .await
+    } else if let Some(suggestion) = suggestion {
+        state
             .acp
-            .choose_suggested_reply(connection_id, session_id, prompt, viewed_repo, suggestion)
-            .await;
+            .choose_suggested_reply(
+                connection_id,
+                session_id.clone(),
+                prompt,
+                viewed_repo,
+                suggestion,
+            )
+            .await
+    } else {
+        state
+            .acp
+            .prompt_submission(
+                connection_id,
+                session_id.clone(),
+                prompt,
+                viewed_repo,
+                idempotency_key,
+            )
+            .await
+    };
+    if result.is_ok()
+        && let Some(peer) = state.acp.conversation_peer(connection_id, &session_id)
+    {
+        crate::progress::answer_from_user(state, &peer);
     }
-    state
-        .acp
-        .prompt_submission(
-            connection_id,
-            session_id,
-            prompt,
-            viewed_repo,
-            idempotency_key,
-        )
-        .await
+    result
 }
 
 #[cfg(feature = "desktop")]
@@ -558,7 +597,7 @@ pub(crate) async fn acp_session_compact(
     connection_id: AcpConnectionId,
     session_id: acp::SessionId,
     request_id: uuid::Uuid,
-) -> Result<EgoCompactResponse, AcpClientError> {
+) -> Result<crate::acp::AcpCompactReceipt, AcpClientError> {
     crate::acp_chat::compact(&state, connection_id, session_id, request_id).await
 }
 

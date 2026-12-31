@@ -85,6 +85,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
 	{ tab: "telegram", section: "Chat access", label: "Add chat by ID" },
 	{ tab: "telegram", section: "Chat access", label: "Link a chat" },
 	{ tab: "telegram", section: "Agent registration", label: "Registered agent" },
+	{ tab: "vault", section: "Vault" },
 	{ tab: "general", section: "General" },
 	{ tab: "general", section: "Local tools", platform: "desktop" },
 	{ tab: "general", section: "ego", sectionKey: "general.heading.ego" },

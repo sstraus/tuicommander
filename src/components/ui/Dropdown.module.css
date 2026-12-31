@@ -58,7 +58,7 @@
   margin: 4px 0;
 }
 
-@media (pointer: coarse) {
+@media (pointer: coarse), (max-width: 600px) {
   .item { min-height: 44px; box-sizing: border-box; }
 }
 
@@ -71,7 +71,8 @@
 }
 
 /* A portaled (anchored) menu lives at the end of <body>, so it must stack above fixed panels
- * (the sidebar GitHub panel is 201) and dialogs (1000-1100), and stay below toasts. */
+ * (the sidebar GitHub panel is 201), dialogs (1000-1100) and toasts (9999): the user opened the
+ * menu, and a toast that arrives later must not take its clicks. */
 .anchored {
-  z-index: 1500;
+  z-index: 10000;
 }

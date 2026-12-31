@@ -15,8 +15,8 @@
 
 use tuicommander_lib::acp::schema as acp;
 use tuicommander_lib::acp::{
-    AcpAttachmentState, AcpClientErrorCode, AcpClientEvent, AcpEventEnvelope, AcpHoldState,
-    AcpTargetPublication, EgoCompactRequest, EgoHoldRequest,
+    AcpAttachmentState, AcpClientErrorCode, AcpClientEvent, AcpCompactReceipt, AcpEventEnvelope,
+    AcpHoldState, AcpTargetPublication, EgoCompactRequest, EgoHoldRequest,
 };
 
 use crate::acp_support;
@@ -302,6 +302,9 @@ async fn a_published_compaction_keeps_the_session_and_is_never_retry_safe() {
         )
         .await
         .expect("_it.straus.ego/compact");
+    let AcpCompactReceipt::Extension(receipt) = receipt else {
+        panic!("ego compacts with its extension: {receipt:?}");
+    };
 
     assert_eq!(receipt.session_id, session_id);
     assert_eq!(receipt.source_seq, 27);

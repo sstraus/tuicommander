@@ -3,7 +3,7 @@
 use super::neutral_effects::{EffectObservation, EffectOutcome, NeutralEffect};
 use super::neutral_execution::{NeutralResult, NeutralStatus};
 use super::neutral_github_review::{self as github, Operation};
-use super::pr_review_workflow_tests::fixture;
+use super::pr_review_workflow_tests::current_fixture;
 use crate::github_pr_api::PrApi;
 use crate::github_pr_api::test_support::GatewayApi;
 use crate::provider_gateway::contracts::Origin;
@@ -14,7 +14,7 @@ const PR: &str = "/repos/octo-org/example/pulls/1347";
 
 /// The snapshot and review effects of one run that published on head `a`.
 async fn effects() -> (NeutralEffect, NeutralEffect) {
-    let f = fixture();
+    let f = current_fixture();
     let run = f.poll(Some('a'))[0].run_id.clone().unwrap();
     assert_eq!(
         f.drive(&run).await,
@@ -110,7 +110,9 @@ async fn review_probe_reads_a_moved_head_past_a_primed_cache_and_never_posts() {
         .await;
     let moved = primed_then_moved(&mut server, &api, &review, &"b".repeat(40)).await;
 
-    let observation = github::execute(&api, REPO, &review).await.unwrap();
+    let observation = github::execute(&api, REPO, &review, &|| Ok(()))
+        .await
+        .unwrap();
 
     assert_eq!(outcome(&observation), "stale");
     moved.assert_async().await;
@@ -149,7 +151,9 @@ async fn snapshot_reads_the_admitted_head_past_a_primed_cache_of_the_old_head() 
         .create_async()
         .await;
 
-    let observation = github::execute(&api, REPO, &snapshot).await.unwrap();
+    let observation = github::execute(&api, REPO, &snapshot, &|| Ok(()))
+        .await
+        .unwrap();
 
     assert_eq!(outcome(&observation), "ok");
     current.assert_async().await;
@@ -179,7 +183,7 @@ async fn post_answered(status: usize, body: &str) -> Result<EffectObservation, S
         .expect(1)
         .create_async()
         .await;
-    let observed = github::execute(&api, REPO, &review).await;
+    let observed = github::execute(&api, REPO, &review, &|| Ok(())).await;
     post.assert_async().await;
     observed
 }
@@ -229,7 +233,7 @@ async fn review_post_answered_with_5xx_stays_uncertain() {
 // deadline instead of ending it.
 #[tokio::test]
 async fn a_refused_review_ends_the_run_promptly() {
-    let f = fixture();
+    let f = current_fixture();
     f.github.state.lock().review_refusal = Some(crate::github::http_error_message(
         reqwest::StatusCode::UNPROCESSABLE_ENTITY,
         br#"{"message":"Unprocessable Entity","errors":["Review Can not request changes on your own pull request"]}"#,
@@ -367,7 +371,9 @@ mod check_gate {
             heads: Mutex::new(heads.iter().copied().collect()),
             pages: Mutex::new(pages.into()),
         };
-        let observed = github::execute(&api, "curl/curl", effect).await.unwrap();
+        let observed = github::execute(&api, "curl/curl", effect, &|| Ok(()))
+            .await
+            .unwrap();
         assert!(api.heads.into_inner().unwrap().is_empty());
         assert!(api.pages.into_inner().unwrap().is_empty());
         // Check the serialized observation used by the run effect ledger.

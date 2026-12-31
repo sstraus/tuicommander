@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::git::{BlameLine, BranchDetail, CommitLogEntry, DiffStats};
 use crate::git_graph::RawCommit;
+use tuic_ipc::paths::CanonicalPath as _;
 
 /// Staged / changed working-tree counts derived from `status --porcelain=v2`.
 /// `status` is "clean" | "dirty" | "conflict". Untracked entries count toward
@@ -364,15 +365,22 @@ impl GixGitReads {
     /// (per the porting plan), so those defer to the CLI. Shared by
     /// `gix_status_counts` and `gix_diff_stats_worktree`.
     fn gix_repo_unsupported(grepo: &gix::Repository) -> bool {
+        Self::is_sparse(grepo) || Self::has_submodules(grepo)
+    }
+
+    fn is_sparse(grepo: &gix::Repository) -> bool {
         grepo
             .config_snapshot()
             .boolean("core.sparseCheckout")
             .unwrap_or(false)
-            || grepo
-                .submodules()
-                .ok()
-                .flatten()
-                .is_some_and(|mut it| it.next().is_some())
+    }
+
+    fn has_submodules(grepo: &gix::Repository) -> bool {
+        grepo
+            .submodules()
+            .ok()
+            .flatten()
+            .is_some_and(|mut it| it.next().is_some())
     }
 
     fn gix_status_counts(&self, repo: &Path) -> Option<StatusCounts> {
@@ -864,7 +872,7 @@ impl GitReads for GixGitReads {
             });
         }
 
-        crate::git::apply_base_ahead_behind_and_sort(repo, &mut branches);
+        crate::git::apply_base_ahead_behind_and_sort(repo, &mut branches)?;
         Ok(branches)
     }
 
@@ -1270,7 +1278,10 @@ impl GitReadsRouter {
         (diff, dirty)
     }
 
-    /// Only a complete supported gix pass may become a reusable monitoring snapshot.
+    /// The last value says whether the result may become a reusable monitoring
+    /// snapshot: a complete gix pass, or git's own answer for a checkout with
+    /// submodules. `monitoring_status_signature` decides if such a checkout can
+    /// be watched at all.
     pub fn monitoring_status_with_cacheability(
         &self,
         repo: &Path,
@@ -1284,6 +1295,18 @@ impl GitReadsRouter {
                 dirty
                     .map(Ok)
                     .unwrap_or_else(|| crate::worktree::dirty_files_at(repo)),
+                complete,
+            );
+        }
+        let with_submodules = self.gix.repo(repo).is_ok_and(|grepo| {
+            !GixGitReads::is_sparse(&grepo) && GixGitReads::has_submodules(&grepo)
+        });
+        if with_submodules {
+            let diff = crate::git::diff_stats_cli(repo, None);
+            let complete = diff.is_some();
+            return (
+                diff.unwrap_or_default(),
+                crate::worktree::dirty_files_at(repo),
                 complete,
             );
         }
@@ -1309,12 +1332,79 @@ pub(crate) fn cached_repo(repo: &Path) -> Result<gix::Repository, String> {
     git_reads().gix.repo(repo)
 }
 
-/// Cheap status dependencies; unsupported repositories never authorize snapshot reuse.
+/// State of the submodules that decides the parent's status, without a git
+/// process. `None` when a change could happen where the checkout's watch does
+/// not look: a submodule's git folder must be inside the checkout or in the
+/// `modules` folder of the checkout's own git folder. Nested submodules and
+/// configuration that points to other files are not followed either.
+fn submodules_signature(
+    grepo: &gix::Repository,
+    checkout: &Path,
+    hash: &mut impl std::hash::Hasher,
+) -> Option<()> {
+    use std::hash::Hash;
+    let checkout = checkout.canonicalize_verbatim().ok()?;
+    let modules = grepo
+        .git_dir()
+        .canonicalize_verbatim()
+        .ok()?
+        .join("modules");
+    for submodule in grepo.submodules().ok()?? {
+        let path = gix::path::from_bstr(submodule.path().ok()?)
+            .ok()?
+            .into_owned();
+        path.hash(hash);
+        let root = checkout.join(&path);
+        if !root.join(".git").exists() {
+            false.hash(hash); // Not checked out: only the parent's index counts.
+            continue;
+        }
+        if root.canonicalize_verbatim().ok()? != root || root.join(".gitmodules").exists() {
+            return None;
+        }
+        let git_dir = crate::git::resolve_git_dir(&root)?
+            .canonicalize_verbatim()
+            .ok()?;
+        if !git_dir.starts_with(&modules) && git_dir != root.join(".git") {
+            return None;
+        }
+        // A linked worktree of the submodule keeps its refs in another folder.
+        if git_dir.join("commondir").exists() {
+            return None;
+        }
+        let config = std::fs::read_to_string(git_dir.join("config"))
+            .ok()?
+            .to_ascii_lowercase();
+        if [
+            "include",
+            "excludesfile",
+            "attributesfile",
+            "worktreeconfig",
+        ]
+        .iter()
+        .any(|key| config.contains(key))
+        {
+            return None;
+        }
+        config.hash(hash);
+        let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+        for name in ["index", "packed-refs", "info/exclude", "info/attributes"] {
+            config_signature(&git_dir.join(name)).hash(hash);
+        }
+        if let Some(branch) = head.strip_prefix("ref: ") {
+            std::fs::read(git_dir.join(branch.trim())).ok().hash(hash);
+        }
+        head.hash(hash);
+    }
+    Some(())
+}
+
+/// Cheap status dependencies; repositories without a signature never authorize snapshot reuse.
 pub fn monitoring_status_signature(path: &Path) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let router = git_reads();
     let repo = router.gix.repo(path).ok()?;
-    if GixGitReads::gix_repo_unsupported(&repo) {
+    if GixGitReads::is_sparse(&repo) {
         return None;
     }
     let cached = router.gix.handles.get(path)?;
@@ -1322,6 +1412,9 @@ pub fn monitoring_status_signature(path: &Path) -> Option<u64> {
         return None;
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
+    if GixGitReads::has_submodules(&repo) {
+        submodules_signature(&repo, path, &mut hash)?;
+    }
     cached.config_files.hash(&mut hash);
     config_signature(&repo.git_dir().join("index")).hash(&mut hash);
     config_signature(&repo.git_dir().join("HEAD")).hash(&mut hash);
@@ -1535,6 +1628,38 @@ mod tests {
             !b.unwrap().iter().any(|br| br.is_current),
             "no current branch when detached"
         );
+
+        // The tracking ref may be unresolved while the raw upstream remains
+        // configured. Push must not replace it by adding --set-upstream.
+        let url = format!("file://{}", repo.display());
+        for (name, remote) in [("local-work", "."), ("url-work", url.as_str())] {
+            run_git(&repo, &["branch", name, "main"]);
+            run_git(&repo, &["config", &format!("branch.{name}.remote"), remote]);
+            run_git(
+                &repo,
+                &["config", &format!("branch.{name}.merge"), "refs/heads/main"],
+            );
+        }
+        for reads in [&CliGitReads as &dyn GitReads, &gix as &dyn GitReads] {
+            let branches = reads
+                .branches_detail(&repo)
+                .expect("branches with configured upstreams");
+            for (name, remote) in [("local-work", "."), ("url-work", url.as_str())] {
+                let branch = branches
+                    .iter()
+                    .find(|branch| branch.name == name)
+                    .expect(name);
+                assert_eq!(
+                    (
+                        branch.push_remote.as_deref(),
+                        branch.fetch_remote.as_deref(),
+                        branch.fetch_ref.as_deref()
+                    ),
+                    (Some(remote), Some(remote), Some("refs/heads/main")),
+                    "configured upstream for {name}"
+                );
+            }
+        }
     }
 
     /// `branches_detail` asks ahead/behind once per branch; a branch level with

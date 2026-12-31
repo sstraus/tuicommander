@@ -8,7 +8,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOL = Path.home() / 'Gits/personal/orchestrator/tools/release/snapshot.py'
+TOOL = Path(os.environ.get('SNAPSHOT_TOOL', str(Path.home() /
+            'Gits/personal/orchestrator/tools/release/snapshot.py')))
 
 
 class ReleaseTargets(unittest.TestCase):
@@ -28,7 +29,20 @@ class ReleaseTargets(unittest.TestCase):
         shutil.copy(ROOT / 'Makefile', self.repo)
         (self.repo / 'scripts').mkdir()
         if (ROOT / 'scripts/publish-snapshot.py').exists():
-            shutil.copy(ROOT / 'scripts/publish-snapshot.py', self.repo / 'scripts')
+            shutil.copy(os.environ.get('PUBLISH_SNAPSHOT_WRAPPER', ROOT / 'scripts/publish-snapshot.py'),
+                        self.repo / 'scripts/publish-snapshot.py')
+        # These tests cover publication, not dependency installation or a real VM.
+        fixture_tools = self.base / 'tools'
+        shutil.copytree(TOOL.parents[1], fixture_tools, ignore=shutil.ignore_patterns('__pycache__'))
+        self.tool = fixture_tools / 'release/snapshot.py'
+        (fixture_tools / 'vm/tuic-winlab.py').write_text('import sys\nassert "--tuic-filter" in sys.argv\n')
+        (self.repo / 'scripts/release-fast.sh').write_text('[ "$1" = frontend ]\n')
+        (self.repo / 'scripts/release-fast-nextest-filter.txt').write_text('kind(lib)\n')
+        executable = self.base / 'bin/pnpm'
+        executable.parent.mkdir()
+        executable.write_text('#!/bin/sh\n[ "$*" = "install --frozen-lockfile --prefer-offline" ]\n')
+        executable.chmod(0o755)
+        self.env = dict(os.environ, TUIC_SESSION='', PATH=str(executable.parent) + os.pathsep + os.environ['PATH'])
         (self.repo / 'src-tauri').mkdir()
         (self.repo / 'src-tauri/Cargo.toml').write_text('[workspace.package]\nversion = "2.0.1"\n')
         (self.repo / 'src-tauri/tauri.conf.json').write_text('{"version":"2.0.1"}')
@@ -48,7 +62,8 @@ class ReleaseTargets(unittest.TestCase):
         self.notes.write_text(json.dumps({'Fixes': ['Preserve saved preferences']}))
 
     def run_cmd(self, *args, ok=True):
-        result = subprocess.run(args, cwd=self.repo, text=True, capture_output=True)
+        result = subprocess.run(args, cwd=self.repo, text=True, capture_output=True,
+                                env=getattr(self, 'env', None))
         if ok:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
@@ -60,7 +75,7 @@ class ReleaseTargets(unittest.TestCase):
         return self.git('ls-remote', 'origin', name).split()[0]
 
     def make(self, target, *args, ok=True):
-        return self.run_cmd('make', target, f'SNAPSHOT_TOOL={TOOL}',
+        return self.run_cmd('make', target, f'SNAPSHOT_TOOL={self.tool}',
                             f'RELEASE_NOTES={self.notes}', *args, ok=ok)
 
     def assert_snapshot(self, commit, parent):
@@ -111,6 +126,8 @@ class ReleaseTargets(unittest.TestCase):
                          'release: tuicommander 2.0.1\n\nFixes: Preserve saved preferences')
 
     def candidate(self):
+        self.git('update-ref', 'refs/remotes/private/master', self.private)
+        self.git('update-ref', 'refs/remotes/private/release/2.0.1', self.private)
         output = self.make('github-release', 'RELEASE_PHASE=prepare').stdout
         return json.loads(output)
 
@@ -144,9 +161,9 @@ class ReleaseTargets(unittest.TestCase):
         # and push still run against the disposable bare remote.
         adapter.write_text(
             'import pathlib, sys\n'
-            f'sys.path.insert(0, {str(TOOL.parent)!r})\n'
+            f'sys.path.insert(0, {str(self.tool.parent)!r})\n'
             'import snapshot\n'
-            'def check_ci(repo, commit):\n'
+            'def check_ci(repo, commit, branch):\n'
             f' assert commit == {commit!r}, commit\n'
             f' if not pathlib.Path({str(green)!r}).exists(): raise ValueError("public CI is not green")\n'
             ' return 42\n'
@@ -181,11 +198,13 @@ class ReleaseTargets(unittest.TestCase):
                 # Inject only a creation fault; the real shared guard and push run.
                 adapter.write_text(
                     'import json, subprocess, sys\n'
-                    "if sys.argv[1] in ('snapshot', 'nightly'):\n"
+                    "if sys.argv[1] == 'freeze': print(json.dumps({'number': 1}))\n"
+                    "elif sys.argv[1] == 'preflight': pass\n"
+                    "elif sys.argv[1] in ('export', 'nightly'):\n"
                     f" print(json.dumps({{'commit': '{candidate}', 'ref': "
                     f"'refs/heads/{'nightly' if target == 'nightly' else 'release/2.0.1'}'}}))\n"
                     'else:\n'
-                    f' sys.exit(subprocess.call([sys.executable, {str(TOOL)!r}, *sys.argv[1:]]))\n')
+                    f' sys.exit(subprocess.call([sys.executable, {str(self.tool)!r}, *sys.argv[1:]]))\n')
                 before = self.git('ls-remote', 'origin')
                 phase = ('RELEASE_PHASE=prepare',) if target == 'github-release' else ()
                 result = self.make(target, f'SNAPSHOT_TOOL={adapter}', *phase, ok=False)
@@ -198,6 +217,8 @@ class ReleaseTargets(unittest.TestCase):
         (self.repo / 'leak.txt').write_text('-----BEGIN ' + 'PRIVATE KEY-----\n')
         self.git('add', '.')
         self.git('commit', '-m', 'unsafe content')
+        self.git('update-ref', 'refs/remotes/private/master', 'HEAD')
+        self.git('update-ref', 'refs/remotes/private/release/2.0.1', 'HEAD')
         before = self.git('ls-remote', 'origin')
         for target in ('nightly', 'github-release'):
             with self.subTest(target=target):

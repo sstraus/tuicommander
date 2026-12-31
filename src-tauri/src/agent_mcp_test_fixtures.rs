@@ -10,7 +10,7 @@ pub(super) fn copy_native_executable(destination: &std::path::Path) {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("destination has a UTF-8 file name");
-        tuic_test_support::install_identity_probe(dir, name);
+        tuic_test_support::copy_identity_probe(dir, name);
     }
     #[cfg(windows)]
     {

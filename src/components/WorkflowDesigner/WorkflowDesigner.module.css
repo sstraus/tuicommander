@@ -1,6 +1,6 @@
 .designer { display: flex; flex-direction: column; min-height: 0; flex: 1; color: var(--fg-primary); background: var(--bg-secondary); }
 .header {
-  composes: toolbar from "../ui/FormControls.module.css"; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  composes: toolbar from "../ui/FormControls.module.css"; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; background: var(--bg-tertiary); border-bottom: 1px solid var(--border); }
 .titleGroup { display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; }
 .titleGroup > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nameField { flex: 0 1 260px; min-width: 120px; }
@@ -10,7 +10,7 @@
 .switcherPopover { composes: toolbar from "../ui/FormControls.module.css"; position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; display: flex; flex-direction: column; gap: 2px; width: 340px; max-height: 420px; overflow: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-secondary); box-shadow: var(--shadow-dropdown); }
 .switcherPopover h4 { margin: 10px 4px 2px; color: var(--fg-muted); font-size: var(--font-xs); text-transform: uppercase; letter-spacing: .05em; }
 .switcherPopover p { margin: 6px 4px 0; }
-.header h3 { margin: 2px 0 0; font-size: var(--font-lg); }
+.header h2 { margin: 0 6px 0 0; font-size: var(--font-lg); white-space: nowrap; }
 .eyebrow, .canvasTitle small, .muted { color: var(--fg-muted); font-size: var(--font-xs); }
 .eyebrow { text-transform: uppercase; letter-spacing: .05em; }
 .actions { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -24,6 +24,7 @@
 .sidebar h4:not(:first-child) { margin-top: 16px; }
 .sectionHeading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .sidebar .sectionHeading h4 { margin: 0; }
+.controlGrid + .sectionHeading { margin-top: 8px; }
 .controlGrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
 .subflowRow { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; padding: 4px 0; }
 .subflowRow span { display: flex; flex-direction: column; min-width: 0; }
@@ -31,6 +32,9 @@
 /* Descriptions wrap to two lines: one line cut most catalog purposes mid-word. */
 .draft small { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .subflowRow small { color: var(--fg-muted); font-size: var(--font-xs); }
+.subflowRow.unusable { grid-template-columns: minmax(0, 1fr); }
+.subflowRow.unusable strong, .subflowRow.unusable small { white-space: normal; overflow-wrap: anywhere; }
+.subflowRow.unusable small { color: var(--error); }
 button.draft[data-control-layout="row"] { display: flex; flex-direction: column; gap: 3px; width: 100%; border: 1px solid transparent; border-radius: var(--radius-sm); padding: 8px; background: transparent; color: var(--fg-primary); text-align: left; cursor: pointer; }
 button.draft[data-control-layout="row"][aria-current="true"] { background: var(--bg-highlight); border-color: var(--accent); }
 .draft small { color: var(--fg-muted); font-size: var(--font-xs); }
@@ -148,8 +152,9 @@ button[data-control-layout="row"].runRow[aria-pressed="true"] { background: var(
 .runDot[data-status="failed"] { background: var(--error); }
 .runDot[data-status="ended"] { background: var(--fg-muted); }
 
+/* Both split views (runs, advanced) fill the panel: height and margin cancel its 16px padding. */
 /* Preview & runs: run list on the left, the selected run or a start/dry-run form on the right. */
-.runsSplit { display: grid; grid-template-columns: 320px minmax(0, 1fr); height: 100%; min-height: 0; margin: -16px; }
+.runsSplit { display: grid; grid-template-columns: 320px minmax(0, 1fr); height: calc(100% + 32px); min-height: 0; margin: -16px; }
 .runsAside { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); }
 .runsTop { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-bottom: 1px solid var(--border); }
 .runsActions { display: flex; gap: 6px; }
@@ -176,10 +181,6 @@ button[data-control-layout="row"].runRow[aria-pressed="true"] { background: var(
 .runGraphToolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px; }
 .runGraphViewport { overflow: auto; max-height: 70vh; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-primary); touch-action: none; user-select: none; cursor: grab; }
 .runGraphViewport[data-panning="true"] { cursor: grabbing; }
-.runGraphViewport::-webkit-scrollbar { width: 10px; height: 10px; }
-.runGraphViewport::-webkit-scrollbar-track { background: var(--bg-secondary); }
-.runGraphViewport::-webkit-scrollbar-thumb { background: var(--fg-muted); border-radius: var(--radius-md); }
-.runGraphViewport::-webkit-scrollbar-thumb:hover { background: var(--fg-primary); }
 .runGraphViewport svg { display: block; max-width: none; margin-inline: auto; }
 .runGraphViewport[data-fit="true"] svg { max-width: 100%; height: auto; max-height: min(480px, 65vh); }
 .runEdge { color: var(--fg-secondary); font-size: 13px; }
@@ -198,8 +199,6 @@ button[data-control-layout="row"].runRow[aria-pressed="true"] { background: var(
 .runNode[data-state="waiting"] rect { stroke: var(--warning); stroke-width: 3; stroke-dasharray: 6 3; }
 .runNode[data-state="completed"] rect { stroke: var(--success); stroke-width: 2; }
 .runNode[data-state="failed"] rect { stroke: var(--error); stroke-width: 3; }
-
-.approvalInbox { position: fixed; right: 16px; bottom: calc(80px + env(safe-area-inset-bottom, 0px)); z-index: 900; }
 
 .runNode[data-state="resource_wait"] rect { stroke: var(--warning); stroke-width: 3; stroke-dasharray: 3 3; }
 
@@ -251,7 +250,7 @@ button[data-control-layout="row"].runRow[aria-pressed="true"] { background: var(
 }
 
 /* Advanced: one section at a time behind a section nav; the JSON editor takes the full height. */
-.advancedSplit { display: grid; grid-template-columns: 200px minmax(0, 1fr); height: 100%; min-height: 0; margin: -16px; }
+.advancedSplit { display: grid; grid-template-columns: 200px minmax(0, 1fr); height: calc(100% + 32px); min-height: 0; margin: -16px; }
 .advancedNav { display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; border-right: 1px solid var(--border); }
 .advancedNavItem { justify-content: flex-start; }
 .advancedNavItem[aria-current="true"] { background: var(--bg-highlight); color: var(--fg-primary); }

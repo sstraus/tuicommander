@@ -21,6 +21,8 @@ include!("lifecycle_tests.rs");
 include!("screen_tests.rs");
 include!("injection_tests.rs");
 include!("managed_trust_tests.rs");
+include!("first_turn_tests.rs");
+include!("dialog_answer_tests.rs");
 
 include!("codex_binding_tests.rs");
 
@@ -28,6 +30,7 @@ include!("question_parity_tests.rs");
 
 include!("grok_question_parity_tests.rs");
 include!("agy_capture_tests.rs");
+include!("opencode_capture_tests.rs");
 include!("grok_hook_test_support.rs");
 include!("grok_hook_tests.rs");
 include!("hook_side_channel_tests.rs");
@@ -42,9 +45,12 @@ include!("codex_tool_capture_tests.rs");
 include!("claude_hook_test_support.rs");
 include!("claude_hook_tests.rs");
 include!("claude_interrupt_tests.rs");
+include!("login_refusal_tests.rs");
+include!("claude_turn_end_tests.rs");
 include!("tool_readout_tests.rs");
 
 include!("ego_events_tests.rs");
+include!("writer_tests.rs");
 include!("session_inputs_tests.rs");
 include!("codex_stop_hook_tests.rs");
 include!("program_status_tests.rs");

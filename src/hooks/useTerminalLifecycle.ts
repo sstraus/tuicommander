@@ -18,6 +18,7 @@ import { markdownDocumentPanelId } from "../utils/markdownDocumentPanelId";
 import { navigateToTerminal } from "../utils/navigateToTerminal";
 import { assignTabToActiveGroup } from "../utils/paneTabAssign";
 import { isPaneTabLive } from "../utils/paneTabLiveness";
+import { forgetSavedTerminal } from "../utils/savedTabs";
 import { filterValidTerminals } from "../utils/terminalFilter";
 import { clampFontSize, FONT_STEP } from "../utils/terminalZoom";
 
@@ -158,7 +159,9 @@ export function useTerminalLifecycle(deps: TerminalLifecycleDeps) {
 					appLogger.warn("app", "Failed to close detached Markdown window", error);
 				}
 			}
-			selectAfterNonTerminalClose(mdTabsStore, id);
+			if (mdTabsStore.state.activeId === id || !mdTabsStore.get(id)) {
+				selectAfterNonTerminalClose(mdTabsStore, id);
+			}
 			mdTabsStore.remove(id);
 			removeTabFromPane(id);
 			return;
@@ -231,6 +234,7 @@ export function useTerminalLifecycle(deps: TerminalLifecycleDeps) {
 		const termTab = activeGroup?.tabs.find((t) => t.type === "terminal");
 		if (termTab) survivorId = termTab.id;
 
+		forgetSavedTerminal(id);
 		const owner = repositoriesStore.findOwnerForTerminal(id);
 		if (owner) {
 			repositoriesStore.removeTerminalFromWorkspace(owner.repoPath, owner.workspaceId, id);

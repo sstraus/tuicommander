@@ -13,7 +13,7 @@ export const DraftCommentView: Component<{ draft: DraftComment; onRemove: () => 
 				{props.draft.path}:{props.draft.line}
 			</span>
 			<span class={s.badge}>{t("prDiff.pending", "Pending comment")}</span>
-			<Button type="button" onClick={props.onRemove}>
+			<Button type="button" size="compact" onClick={props.onRemove}>
 				{t("prDiff.discard", "Discard")}
 			</Button>
 		</header>
@@ -35,11 +35,12 @@ export const NewDraftForm: Component<{ disabled: boolean; onAdd: (body: string) 
 				onInput={(e) => setBody(e.currentTarget.value)}
 			/>
 			<div class={s.row}>
-				<Button type="button" onClick={props.onClose}>
+				<Button type="button" size="compact" onClick={props.onClose}>
 					{t("prDiff.cancel", "Cancel")}
 				</Button>
 				<Button
 					type="button"
+					size="compact"
 					variant="primary"
 					disabled={props.disabled || !body().trim()}
 					onClick={() => {

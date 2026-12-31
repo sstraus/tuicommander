@@ -873,7 +873,7 @@ It touches no network, credentials, filesystem or subprocesses. It is a developm
 provider, not a fixture proving GitHub/Jira/GitLab API compatibility. Its search is
 literal text; sort supports key/title/updatedAt. Its cursor expires on mutation.
 
-Optional provider listBoards(signal) discovers read-only boards on view opening; GitHub needs read:project.
+Optional provider listBoards(signal) discovers read-only boards on view opening; GitHub needs read:project. Optional boardDiscovery={concept, owners} supplies the provider concept and actual owners searched by the last successful listBoards. Core reads it after discovery resolves (getters are supported); the empty card offers Provider settings.
 
 ## Tasks core UX contracts
 

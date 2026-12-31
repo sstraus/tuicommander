@@ -1,5 +1,6 @@
 import { AGENT_TYPES, type AgentType } from "../../agents";
 import type { SessionInfo } from "../useSessions";
+import { phonePresentation } from "./deriveStatus";
 
 /**
  * An agent type this build still knows about.
@@ -37,6 +38,7 @@ export function isPtySession(session: SessionInfo): boolean {
  */
 export function ptysLast(sessions: SessionInfo[]): SessionInfo[] {
 	// Stable per spec, so equal keys keep the backend's ordering.
-	const priority = (session: SessionInfo) => (session.state?.awaiting_input ? 0 : isPtySession(session) ? 2 : 1);
+	const priority = (session: SessionInfo) =>
+		phonePresentation(session.state).needsYou ? 0 : isPtySession(session) ? 2 : 1;
 	return sessions.toSorted((a, b) => priority(a) - priority(b));
 }

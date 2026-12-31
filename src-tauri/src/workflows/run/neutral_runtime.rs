@@ -206,6 +206,55 @@ impl RuntimeOwner {
         }
     }
 
+    /// An error says that another try can still save the result. A result that the
+    /// rules of the run refuse, or that `retries_used` could not save, leaves an
+    /// explicit uncertainty; the real result always goes first.
+    fn save_neutral_observation(
+        &self,
+        id: &str,
+        key: &EffectKey,
+        observation: EffectObservation,
+        generation: u32,
+        retries_used: bool,
+    ) -> Result<(), String> {
+        let save = |observation| {
+            let command = EffectCommand::Observe {
+                key: key.clone(),
+                observation,
+            };
+            self.neutral_effect_command_for_generation(id, command.clone(), Some(generation))
+                .map(|_| ())
+                .map_err(|error| {
+                    let refused = self
+                        .store
+                        .current_neutral_execution(id)
+                        .is_ok_and(|run| run.decide_effect(&command, now_ms()).is_err());
+                    (error, refused)
+                })
+        };
+        let Err((error, refused)) = save(observation) else {
+            return Ok(());
+        };
+        if !refused && !retries_used {
+            return Err(error);
+        }
+        // Malformed/lost completion is not proof that a write did not occur.
+        // Keep ownership and an explicit uncertainty.
+        match save(EffectObservation {
+            outcome: EffectOutcome::Uncertain {
+                diagnostic: format!("neutral effect observation refused: {error}"),
+            },
+            stopped: false,
+        }) {
+            Ok(()) => Ok(()),
+            Err((error, true)) if refused => {
+                tracing::warn!(source = "workflows", run = %id, %error, "Neutral observation refused");
+                Ok(())
+            }
+            Err((error, _)) => Err(error),
+        }
+    }
+
     pub(super) fn drive_neutral_turn(&self, id: &str) -> Result<(NeutralExecution, bool), String> {
         for _ in 0..32 {
             let snapshot = self.store.neutral_projection(&self.store.connect()?, id)?;
@@ -261,10 +310,22 @@ impl RuntimeOwner {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(super) fn dispatch_neutral(
         self: &Arc<Self>,
         snapshot: &NeutralExecution,
         notify: &Arc<Notify>,
+    ) -> Result<bool, String> {
+        self.dispatch_neutral_or_ask(snapshot, notify, false)
+    }
+
+    /// `retries_used` says that the backoff of the actor reached its limit. A
+    /// step that still cannot start then waits for the operator.
+    fn dispatch_neutral_or_ask(
+        self: &Arc<Self>,
+        snapshot: &NeutralExecution,
+        notify: &Arc<Notify>,
+        retries_used: bool,
     ) -> Result<bool, String> {
         let host = self.neutral_host.lock().clone();
         for (activity, attempt) in snapshot.pending_invocations() {
@@ -371,12 +432,17 @@ impl RuntimeOwner {
                 )?;
                 return Ok(true);
             }
+            // A write behind an unsettled issue publication waits. The event that
+            // settles the publication wakes this run.
+            if super::native_issue_publication::admit_mutation(snapshot, &effect).is_err() {
+                continue;
+            }
             let dispatch_id = if effect.reruns > 0 {
                 format!("effect-dispatch:{}:{}", effect.key.digest, effect.reruns)
             } else {
                 format!("effect-dispatch:{}", effect.key.digest)
             };
-            let claimed = self.neutral_command(
+            let claimed = match self.neutral_command(
                 &snapshot.run.id,
                 &dispatch_id,
                 sequence,
@@ -385,7 +451,30 @@ impl RuntimeOwner {
                         key: effect.key.clone(),
                     },
                 },
-            )?;
+            ) {
+                Ok(claimed) => claimed,
+                // Without a saved claim the adapter was not entered, so another
+                // try and an abandon are both safe.
+                Err(error)
+                    if retries_used
+                        && existing.is_some()
+                        && !crate::workflows::neutral_api::refusal::is_sequence_changed(&error) =>
+                {
+                    let id = &effect.invocation.descriptor.id;
+                    let activation = effect.key.fence.activation;
+                    tracing::warn!(source = "workflows", run = %snapshot.run.id, activation, %error, "Neutral dispatch asks the operator");
+                    self.ask_operator(
+                        snapshot,
+                        &effect,
+                        format!(
+                            "{}.{} could not start: {error}. Try again, or abandon the activity?",
+                            id.namespace, id.name
+                        ),
+                    )?;
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
             if claimed.effect(&effect.key)?.resource_wait.is_some() {
                 if claimed.sequence > snapshot.sequence {
                     return Ok(true);
@@ -453,42 +542,37 @@ impl RuntimeOwner {
                     outcome: EffectOutcome::Uncertain { diagnostic },
                     stopped: false,
                 });
-            if let Some(owner) = owner.upgrade() {
-                let worker = owner.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                if let Err(error) = worker.neutral_effect_command_for_generation(
-                    &run,
-                    EffectCommand::Observe {
-                        key: key.clone(),
+            let mut retry_ms = FIRST_RETRY_MS;
+            // Only this task has the result. Nobody else can save it later.
+            while let Some(worker) = owner.upgrade() {
+                let (run_id, key, observation) = (run.clone(), key.clone(), observation.clone());
+                let saved = tokio::task::spawn_blocking(move || {
+                    let retries_used = retry_ms >= MAX_RETRY_MS;
+                    worker.save_neutral_observation(
+                        &run_id,
+                        &key,
                         observation,
-                    },
-                    Some(generation),
-                ) {
-                    // Malformed/lost completion is not proof that a write did
-                    // not occur. Keep ownership and an explicit uncertainty.
-                    let uncertain = EffectObservation {
-                        outcome: EffectOutcome::Uncertain {
-                            diagnostic: format!("neutral effect observation refused: {error}"),
-                        },
-                        stopped: false,
-                    };
-                    if let Err(error) = worker.neutral_effect_command_for_generation(
-                        &run,
-                        EffectCommand::Observe {
-                            key,
-                            observation: uncertain,
-                        },
-                        Some(generation),
-                    ) {
-                        tracing::warn!(source = "workflows", %run, %error, "Neutral observation unavailable");
+                        generation,
+                        retries_used,
+                    )
+                })
+                .await;
+                match saved {
+                    Ok(Ok(())) => break,
+                    Ok(Err(error)) => {
+                        tracing::warn!(source = "workflows", %run, %error, "Neutral observation not saved");
+                    }
+                    Err(error) => {
+                        tracing::warn!(source = "workflows", %run, %error, "Neutral observation worker unavailable");
+                        break;
                     }
                 }
-                worker.neutral_effect_calls.lock().remove(&call);
-                worker.neutral_effect_tasks.lock().remove(&call);
-                }).await;
-                if let Err(error) = result {
-                    tracing::warn!(source = "workflows", %error, "Neutral observation worker unavailable");
-                }
+                tokio::time::sleep(std::time::Duration::from_millis(retry_ms)).await;
+                retry_ms = (retry_ms * 2).min(MAX_RETRY_MS);
+            }
+            if let Some(owner) = owner.upgrade() {
+                owner.neutral_effect_calls.lock().remove(&call);
+                owner.neutral_effect_tasks.lock().remove(&call);
             }
             notify.notify_one();
         });
@@ -497,7 +581,7 @@ impl RuntimeOwner {
         self.neutral_effect_observers.lock().push(task);
     }
 
-    /// One new question revision on the effect: run again, or abandon.
+    /// One new question revision on the effect: start it (again), or abandon.
     fn ask_operator(
         &self,
         snapshot: &NeutralExecution,
@@ -679,12 +763,14 @@ enum ActorTurn {
 }
 
 /// The whole database/reducer/effect-preparation turn stays off Tokio workers.
+/// An error goes to the backoff of `actor`: nothing else wakes this run for it.
 fn actor_turn(
     current: &Arc<RuntimeOwner>,
     id: &str,
     notify: &Arc<Notify>,
     observed: &mut Vec<EffectKey>,
     reconciliation_tick: &mut i64,
+    retries_used: bool,
 ) -> Result<ActorTurn, String> {
     let (snapshot, yielded) = current.drive_neutral_turn(id)?;
     let host = current.neutral_host.lock().clone();
@@ -731,7 +817,7 @@ fn actor_turn(
             .and_then(|host| host.reconciliation_interval_ms())
             .map_or(now, |interval| now.saturating_add(interval));
     }
-    match current
+    let recovery = current
         .recover_neutral_effects(&snapshot, notify, observed)
         .and_then(|acted| {
             if acted {
@@ -739,14 +825,14 @@ fn actor_turn(
             } else {
                 current.ask_script_rerun(&snapshot)
             }
-        }) {
-        Ok(true) => return Ok(ActorTurn::Continue),
-        Err(error) => {
-            tracing::warn!(source = "workflows", %id, %error, "Neutral reconciliation unavailable")
-        }
-        Ok(false) => {}
+        })
+        .map_err(|error| format!("neutral reconciliation unavailable: {error}"));
+    if matches!(recovery, Ok(true)) {
+        return Ok(ActorTurn::Continue);
     }
     if snapshot.status != NeutralStatus::Running {
+        // A cancel that could not be saved was not sent: the step may still run.
+        recovery?;
         if snapshot.effects.values().any(|effect| {
             periodic(effect)
                 && current
@@ -770,7 +856,7 @@ fn actor_turn(
     if yielded {
         return Ok(ActorTurn::Continue);
     }
-    match current.dispatch_neutral(&snapshot, notify) {
+    match current.dispatch_neutral_or_ask(&snapshot, notify, retries_used) {
         Ok(true) => {
             let retained = current
                 .store
@@ -788,9 +874,11 @@ fn actor_turn(
         Err(error) if crate::workflows::neutral_api::refusal::is_sequence_changed(&error) => {
             return Ok(ActorTurn::Continue);
         }
-        Err(error) => tracing::warn!(source = "workflows", %id, %error, "Neutral dispatch failed"),
+        Err(error) => return Err(format!("neutral dispatch failed: {error}")),
         Ok(false) => {}
     }
+    // Reported only now: a failed recovery does not hold back the other steps.
+    recovery?;
     let mut due = snapshot
         .wait_due_ms
         .unwrap_or(snapshot.deadline_ms)
@@ -823,10 +911,13 @@ fn actor_turn(
     )))
 }
 
+const FIRST_RETRY_MS: u64 = 100;
+const MAX_RETRY_MS: u64 = 5_000;
+
 pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Notify>) {
     let mut observed = Vec::new();
     let mut reconciliation_tick = 0;
-    let mut retry_ms = 100u64;
+    let mut retry_ms = FIRST_RETRY_MS;
     loop {
         let Some(current) = owner.upgrade() else {
             return;
@@ -842,6 +933,7 @@ pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Noti
                 &mailbox,
                 &mut observations,
                 &mut reconciliation_tick,
+                retry >= MAX_RETRY_MS,
             );
             let retry = if turn.is_err() {
                 current
@@ -882,7 +974,7 @@ pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Noti
         };
         let (turn, retry) = turn;
         if turn.is_ok() {
-            retry_ms = 100;
+            retry_ms = FIRST_RETRY_MS;
         }
         match turn {
             Ok(ActorTurn::Stop) => return,
@@ -898,7 +990,7 @@ pub(super) async fn actor(owner: Weak<RuntimeOwner>, id: &str, notify: &Arc<Noti
                     _ = notify.notified() => {},
                     _ = tokio::time::sleep(std::time::Duration::from_millis(retry)) => {},
                 }
-                retry_ms = (retry_ms * 2).min(5_000);
+                retry_ms = (retry_ms * 2).min(MAX_RETRY_MS);
             }
         }
     }

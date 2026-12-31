@@ -16,11 +16,6 @@ export function AutomationCard(props: {
 	onOpenRun: (id: string) => void;
 }) {
 	const definition = () => props.item.definition;
-	const upcoming = () => props.item.upcoming_run_ms ?? (props.item.next_run_ms == null ? [] : [props.item.next_run_ms]);
-	const last = () => props.item.last_run;
-	const status = () => last()?.status ?? props.item.last_status;
-	const hasRunError = () => status() === "failed" || status() === "timed_out" || status() === "interrupted";
-	const runForDetails = () => (hasRunError() ? last()?.id : undefined);
 	return (
 		<div class={s.itemGroup}>
 			<button
@@ -45,73 +40,42 @@ export function AutomationCard(props: {
 						? `${t("automations.once", "Once")} ${definition().once_local}`
 						: scheduleLabel(definition().cron)}
 				</span>
-				<Show when={definition().once_local == null && scheduleLabel(definition().cron) !== definition().cron}>
-					<code class={s.cron}>{definition().cron}</code>
+				<Show when={props.item.next_run_ms != null}>
+					<time>
+						{t("automations.nextRunAt", "Next: {time}", {
+							time: zonedTime(props.item.next_run_ms!, definition().timezone),
+						})}
+					</time>
 				</Show>
-				<Show
-					when={upcoming().length}
-					fallback={
-						<span>
-							{definition().enabled
-								? t("automations.noUpcoming", "No upcoming run")
-								: t("automations.schedulePaused", "Schedule paused")}
-						</span>
-					}
+				<Show when={props.item.run_config_error}>
+					<span class={s.error}>{t("automations.configUnavailable", "Saved run configuration unavailable")}</span>
+				</Show>
+				<Show when={props.item.last_run?.presentation?.cause}>
+					<span>{props.item.last_run?.presentation?.cause}</span>
+				</Show>
+				<div
+					class={s.outcomeStrip}
+					aria-label={t("automations.recentOutcomes", "Last seven recorded outcomes, newest first")}
 				>
-					<For each={upcoming()}>
-						{(instant, index) => (
-							<time dateTime={new Date(instant).toISOString()}>
-								{index() === 0
-									? t("automations.nextRunAt", "Next: {time}", { time: zonedTime(instant, definition().timezone) })
-									: t("automations.thenRunAt", "Then: {time}", { time: zonedTime(instant, definition().timezone) })}
-							</time>
+					<For each={props.item.recent_statuses ?? []}>
+						{(status) => (
+							<span
+								data-status={status}
+								role="img"
+								aria-label={runOutcome(status, false)}
+								title={runOutcome(status, false)}
+							/>
 						)}
 					</For>
-				</Show>
-				<span>
-					{definition().timezone} · {t("automations.outputDestination", "Output: saved run")}
-				</span>
-				<Show when={status()} fallback={<span>{t("automations.neverRun", "No run recorded")}</span>}>
-					{(current) => (
-						<strong>
-							{t("automations.lastOutcome", "Last:")}{" "}
-							{last() ? `${zonedTime(last()!.at_ms, definition().timezone)} · ` : ""}
-							{runOutcome(current())}
-						</strong>
-					)}
-				</Show>
-				<Show when={hasRunError() && !last()?.reason}>
-					<span>{t("automations.reasonUnavailable", "No reason recorded")}</span>
-				</Show>
-				<Show when={hasRunError() && !runForDetails()}>
-					<span>{t("automations.runUnavailable", "Saved run unavailable")}</span>
-				</Show>
-				<Show when={last()?.reason && last()?.status !== "completed"}>
-					<span>{last()?.reason}</span>
-				</Show>
-				<Show when={last()?.channels.length}>
-					<span>
-						{t("automations.notifiedVia", "Notified via: {channels}", {
-							channels:
-								last()
-									?.channels.map((channel) =>
-										channel === "telegram"
-											? "Telegram"
-											: channel === "push"
-												? t("automations.mobilePush", "Mobile push")
-												: t("automations.bell", "In-app bell"),
-									)
-									.join(", ") ?? "",
-						})}
-					</span>
+				</div>
+				<Show when={!props.item.last_status}>
+					<span>{t("automations.neverRun", "No run recorded")}</span>
 				</Show>
 			</button>
-			<Show when={runForDetails()}>
-				{(id) => (
-					<Button type="button" disabled={props.disabled} onClick={() => props.onOpenRun(id())}>
-						{t("automations.openRun", "Open run")}
-					</Button>
-				)}
+			<Show when={props.item.last_run && (props.item.health === "attention" || props.item.health === "overdue")}>
+				<Button type="button" disabled={props.disabled} onClick={() => props.onOpenRun(props.item.last_run!.id)}>
+					{t("automations.openRun", "Open run")}
+				</Button>
 			</Show>
 		</div>
 	);

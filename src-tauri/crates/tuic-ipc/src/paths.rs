@@ -17,8 +17,8 @@ pub fn canonical_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     dunce::canonicalize(path)
 }
 
-/// Convert an already resolved path for an external program, without a second
-/// filesystem lookup. Keep the original spelling for persisted identity keys.
+/// Convert an already resolved or stored path for an external program, without a
+/// second filesystem lookup. Keep the original spelling for persisted identity keys.
 pub fn program_path(resolved: &Path) -> &Path {
     dunce::simplified(resolved)
 }

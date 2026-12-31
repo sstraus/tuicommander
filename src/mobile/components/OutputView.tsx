@@ -7,10 +7,11 @@ import {
 	planSuggestOverlay,
 } from "../../components/Terminal/suggestOverlay";
 import { appLogger } from "../../stores/appLogger";
-import { type PtySubscription, subscribePty } from "../../transport";
+import { HttpRpcError, type PtySubscription, readLogWindow, subscribePty } from "../../transport";
 import { mobileFontSizes } from "../mobileFontSize";
 import { recordMobileSocketState } from "../resumeTrail";
 import {
+	displayIndent,
 	groupLineBlocks,
 	type LogLine,
 	lineMatchesNeedle,
@@ -148,19 +149,7 @@ export function OutputView(props: OutputViewProps) {
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), 5_000);
 		try {
-			const resp = await fetch(`/sessions/${props.sessionId}/output?format=log&limit=${INITIAL_FETCH_LIMIT}`, {
-				signal: controller.signal,
-			});
-			if (!resp.ok) {
-				appLogger.warn("terminal", "fetchInitialOutput non-ok response, will rely on WS", { status: resp.status });
-				return 0;
-			}
-			const json = (await resp.json()) as {
-				lines: unknown[];
-				total_lines: number;
-				offset?: number;
-				screen?: string[];
-			};
+			const json = await readLogWindow(props.sessionId, { limit: INITIAL_FETCH_LIMIT }, controller.signal);
 			const total = json.total_lines ?? 0;
 			// The backend reports where the returned window actually starts. Deriving it
 			// from lines.length would drift: chrome lines (agent prompt box, footer)
@@ -172,13 +161,10 @@ export function OutputView(props: OutputViewProps) {
 				sourceChunks = [{ count: json.lines.length, start: windowStart, end: total }];
 			}
 			if (json.screen && json.screen.length > 0) {
-				reconcileScreenRows(json.screen as unknown[]);
+				reconcileScreenRows(json.screen);
 			}
 			// Sync initial input_line from HTTP response
-			if (props.onInputLine) {
-				const il = (json as Record<string, unknown>).input_line;
-				props.onInputLine(typeof il === "string" ? il : null);
-			}
+			props.onInputLine?.(json.input_line ?? null);
 			oldestLoadedOffset = windowStart;
 			scrollToBottom(true);
 			return total;
@@ -197,15 +183,7 @@ export function OutputView(props: OutputViewProps) {
 		try {
 			const fetchOffset = Math.max(0, oldestLoadedOffset - SCROLL_CHUNK_SIZE);
 			const fetchLimit = oldestLoadedOffset - fetchOffset;
-			const resp = await fetch(
-				`/sessions/${props.sessionId}/output?format=log&offset=${fetchOffset}&limit=${fetchLimit}`,
-			);
-			if (!resp.ok) {
-				appLogger.warn("terminal", "fetchOlderLines HTTP error", { status: resp.status });
-				oldestLoadedOffset = 0; // prevent retry storm
-				return;
-			}
-			const json = (await resp.json()) as { lines: unknown[] };
+			const json = await readLogWindow(props.sessionId, { offset: fetchOffset, limit: fetchLimit });
 			if (!json.lines || json.lines.length === 0) {
 				oldestLoadedOffset = 0;
 				return;
@@ -229,6 +207,7 @@ export function OutputView(props: OutputViewProps) {
 			});
 		} catch (err) {
 			appLogger.warn("terminal", "fetchOlderLines failed", { error: err });
+			if (err instanceof HttpRpcError) oldestLoadedOffset = 0; // prevent retry storm
 		} finally {
 			setLoadingOlder(false);
 		}
@@ -539,15 +518,7 @@ export function OutputView(props: OutputViewProps) {
 
 	function renderLine(line: LogLine) {
 		const text = line.spans.map((span) => span.text).join("");
-		let indent = 0;
-		// Count the dot's cell as indentation in both ON and blank OFF frames,
-		// so their continuations use the same width and start after the dot slot.
-		const indentText = text.replace(/^⏺\uFE0E?(?=[ \t])/, " ");
-		for (const char of indentText) {
-			if (char === " ") indent++;
-			else if (char === "\t") indent += 8 - (indent % 8);
-			else break;
-		}
+		const indent = displayIndent(text);
 		// VS15 is display-only but still occupies a UTF-16 offset in styledRange.
 		const anchor = INTENT_HIGHLIGHT_RE.exec(text.replaceAll("\uFE0E", " "));
 		const boundary = anchor ? intentTitleEnd(text.slice(anchor[0].length)) : undefined;

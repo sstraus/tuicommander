@@ -20,6 +20,38 @@ pub(crate) enum CloseAction {
     ConfirmQuit,
 }
 
+#[cfg(any(feature = "desktop", test))]
+pub(crate) fn close_sessions_for_quit(state: &crate::AppState) {
+    let ids: Vec<String> = state
+        .session_maps
+        .sessions
+        .iter()
+        .map(|s| s.key().clone())
+        .collect();
+    for id in ids {
+        // Keep backend tab metadata until beforeunload saves it.
+        crate::pty::close_pty_core_with_reason(state, &id, false, "app_quit");
+    }
+    // Headless workers may have no saved terminal record to restore at startup.
+    let path = crate::db::path(crate::db::TUIC_DB);
+    let bots = crate::bots::list_at(&path, false).unwrap_or_else(|error| {
+        tracing::warn!(%error, "Cannot list interrupted bot work at quit");
+        Vec::new()
+    });
+    for bot in bots {
+        let workers = crate::agent_health::interrupted_workers(state, &bot.id);
+        if let Err(error) = crate::bots::history::interrupted_at(
+            &path,
+            &bot.id,
+            "TUIC",
+            &workers,
+            crate::db::retention::now_ms(),
+        ) {
+            tracing::warn!(%error, bot_id = %bot.id, "Cannot record interrupted bot work at quit");
+        }
+    }
+}
+
 pub(crate) fn decide(behavior: CloseBehavior, sessions: usize, confirm: bool) -> CloseAction {
     match behavior {
         CloseBehavior::Background => CloseAction::Hide,

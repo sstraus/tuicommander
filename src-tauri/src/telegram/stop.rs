@@ -91,6 +91,8 @@ impl Runtime {
             }
             return Ok(false);
         };
+        let transaction = self.state.input_transaction(&active.pty);
+        let _input = transaction.lock();
         let writer = self.state.pty_writer(&active.pty).ok_or(Error::State)?;
         let mut writer = writer.lock();
         if !self.live(&active.peer, &active.pty, active.epoch) {
@@ -123,10 +125,27 @@ impl Runtime {
         if let Some(silence) = self.state.session_maps.silence_states.get(&active.pty) {
             silence.lock().note_interrupt_requested();
         }
-        writer
+        self.state
+            .session_maps
+            .composer_revisions
+            .entry(active.pty.clone())
+            .or_insert((0, true))
+            .0 += 1;
+        if writer
             .write_all(b"\x1b")
             .and_then(|()| writer.flush())
-            .map_err(|_| Error::Transport)?;
+            .is_err()
+        {
+            if let Some(mut revision) = self
+                .state
+                .session_maps
+                .composer_revisions
+                .get_mut(&active.pty)
+            {
+                revision.1 = false;
+            }
+            return Err(Error::Transport);
+        }
         crate::pty_capture::record_input(&active.pty, b"\x1b");
         Ok(true)
     }

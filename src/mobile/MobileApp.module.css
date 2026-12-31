@@ -33,7 +33,7 @@
 .sessionPane {
   display: flex;
   flex: 1;
-  min-height: 0;
+  min-height: min-content;
 }
 
 .sessionPaneHidden {
