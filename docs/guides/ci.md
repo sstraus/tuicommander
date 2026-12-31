@@ -542,7 +542,10 @@ one. Pass evidence skips the compile, so on the default branch the `rust`,
 (`operation: probe`, a lookup-only restore) and force the job to run while the
 seed is missing (runs 50426273067 and 50606165249 reused candidate evidence on
 every native job and saved no macOS or Windows seed). A seed that does not fit
-the budget logs a `::warning::` instead of failing silently. A seed key contains OS, runner
+the budget logs a `::warning::` instead of failing silently. A CI job that fails
+before its compile is complete does not save a seed, because a saved seed is never
+replaced: the macOS and Windows lanes need a successful job, and the Linux jobs
+need the nextest report, which exists only after every test binary compiled. A seed key contains OS, runner
 architecture, one fixed lane and the pinned Rust version, not a commit, branch,
 lockfile hash or run ID. Candidates and PRs only restore. The
 [GitHub cache reference](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
@@ -550,17 +553,38 @@ explains the default-branch fallback: sibling candidate caches are not readable
 merely because their keys match. Checking out main from a tag run does not
 change its cache scope.
 
-The local store is a sibling of the checkout and sccache targets 500 MiB.
-Before a save, the server stops and `scripts/ci/compiler_cache.py` rejects empty
-stores and stores larger than 512 MiB. Six CI lanes, four desktop targets and
-four daemon targets give fourteen immutable slots per pinned compiler:
-`14 * 536870912 = 7516192768` bytes (7.52 decimal GB), before compression. New
-source commits do not add slots. This leaves 2.48 GB of the 10 GB budget for
-other workflows and migration overlap; total repository usage still needs the
-hosted measurement below. Old-generation/legacy entries can cause one migration
-or toolchain-bump eviction wave; these workflows do not create new candidate
-copies on every run. No live cache deletion or permission change is part of
-this cache layout.
+The local store is a sibling of the checkout. `scripts/ci/compiler_cache.py` holds
+the sccache cap of each lane: 900 MiB for `ci-tests`, 600 for `ci-checks`, 1200 for
+`ci-linux`, 700 for `ci-headless`, and 500 for each desktop and daemon target.
+The cache action applies the cap after a restore and before the sccache server
+starts. Before a save, the server stops and the script rejects an empty store and
+a store more than 12 MiB over its cap. Six CI seeds and eight package seeds total
+at most 9508487168 bytes (9.51 decimal GB); the six CI seeds alone, the only ones
+that main CI saves, total at most 5.21 GB. New source commits do not add slots.
+Total repository usage still needs the hosted measurement below. Old-generation
+entries can cause one eviction wave after a key or toolchain change; these
+workflows do not create new candidate copies on every run. No live cache deletion
+or permission change is part of this cache layout.
+
+Three rules keep a seed useful (story 4012-18b9, measured 2026-12-31):
+
+- **One build must fit in the cap.** sccache evicts the least recently used
+  object. A build requests objects in about the same order each time, so with a
+  store smaller than the build, each new write evicts the seed objects that the
+  build needs next. Candidate and main runs restored full 500 MiB seeds and got
+  2 hits of 1416 (Windows archive) and 8 of 3338 (Linux). The keys were not the
+  cause: main run `50131952491` got 442 hits of 444 on Windows Clippy when a
+  target cache left few units to compile. The Rust libraries of one macOS test
+  build are 724 MiB after compression. A replay of that build gives 0 hits of 715
+  third-party units with a 500 MiB store, and 715 with 1000 MiB.
+- **A restored seed is read-only** (`SCCACHE_LOCAL_RW_MODE=READ_ONLY`). It is never
+  saved again, so writes can only evict. If a lane outgrows its cap, the objects
+  in the seed still hit.
+- **The preprocessor store is off** (`SCCACHE_DIRECT=false`). It is outside the
+  sccache cap but counts towards the saved size: about 198 KB for each C/C++
+  object with clang, about 85 MB for the 442 objects of the macOS archive. The
+  macOS archive of main run `52871375936` passed, but its store did not fit the
+  512 MiB limit and no seed was saved.
 
 Public main CI is the validation-cache warmer. After a release, ensure a main
 push has populated the six native validation slots. If a warmer is necessary,
@@ -591,7 +615,7 @@ a blocker on private implementation/review. Do not change the active 2.1.5
 candidate or claim a hit rate from static checks.
 
 1. Record the default-branch seed run IDs. On the next candidate, record a
-   restored `tuic-compiler-v2-*` key and sccache hits/misses per rebuilt job.
+   restored `tuic-compiler-v3-*` key and sccache hits/misses per rebuilt job.
    The existing greater-than-70-percent target remains unproven until measured.
 2. Make a second candidate with a narrow platform input change. Record the
    unchanged jobs' source run IDs and absence of compile/test steps, and the

@@ -14,16 +14,31 @@ other workflows are in [Continuous Integration](ci.md).
 | `Rust (macOS-ARM Clippy)`, `Rust (Windows-x64 Clippy)` | desktop embedding check, Windows library compile check, Clippy |
 | `Rust (macOS-ARM archive)`, `Rust (Windows-x64 archive)` | one `cargo nextest archive` of the whole workspace, the built fixture executables and the real relay, uploaded as an artifact |
 | `Native tests (<OS> <n>/4)` | restores the archive on the same OS and runs `--partition hash:<n>/4`; no toolchain is installed |
-| `Rust (macOS-ARM)`, `Rust (Windows-x64)` | the required check names. Each fails unless every lane and partition passed and all four partitions saw the same suite |
+| `Rust (macOS-ARM)`, `Rust (Windows-x64)` | the required check names. Each fails unless every lane and partition of its OS passed and all four partitions saw the same suite |
 
 The first partition lists the unpartitioned selection from the extracted archive.
 Each partition uploads the tests it ran in nextest's JUnit format, even when a
 test fails. The result job compares the four reports to the listing by binary ID
 and test name before it checks the lane and partition results. The comparison
 fails on a missing or repeated test, even if the total has not changed. It
-excludes ignored tests and setup scripts. A failed lane or partition still fails
-both `Rust (macOS-ARM)` and `Rust (Windows-x64)` (a job result cannot name one
-matrix leg); the lane and partition jobs say which OS broke.
+excludes ignored tests and setup scripts. A failed lane or partition fails the
+required check of its own OS.
+
+Each OS has its own lane, partition and result jobs in `ci.yml`; the step lists are
+YAML aliases, so an edit reaches both. When one matrix held both systems, `needs`
+made the Windows partitions wait for the macOS lanes: 35 to 95 minutes in 12 of
+the 21 baseline runs with a passing Windows archive (2026-12-31).
+
+On a pull request, the `Change plan` job skips the Rust jobs when every changed
+path is one that no Rust build, test or job script reads. The rules are the lists in
+`scripts/ci/change_plan.py`: root documents, `assets/`, `docs/` (except the page that
+a Rust test embeds), `ideas/`, `website/`, the workflow contract tests, and `.tsx`,
+`.css` and `.test.ts` files under `src/`. Any other path, an empty diff or a failed
+plan runs everything. Pushes to `main` and `release/**` ignore the plan, so `main`
+always runs the full suite. A skipped `Rust (Linux-x64)` still reports its name, and
+GitHub counts it as passed; the macOS and Windows checks run and accept skipped lanes
+only when the plan says so. `scripts/ci/tests/test_change_plan.py` fails when a Rust
+source names a file that a rule ignores.
 
 If a partition is interrupted, rerun only that job: it downloads the original
 archive (retained 7 days) and does not rebuild. If the archive expired, rerun the
@@ -84,7 +99,7 @@ Decisions:
 - Pass artifacts can restore an unchanged native archive or a passing partition's
   JUnit inventory across SHAs. Aggregates still validate the current results.
 - Compiler stores stay outside the source checkout. Each default-branch lane
-  seeds one immutable local sccache blob, with a checked 512 MiB ceiling.
+  seeds one immutable local sccache blob, with a checked size limit per lane.
   Cargo target directories, registry archives and per-object GHA stores are not
   retained. Candidates restore the default-branch seed but never save a copy.
   A default-branch job without an existing seed attempts to save after success
@@ -92,7 +107,7 @@ Decisions:
   This is a compiler-only seed, separate from the nextest test archive. There
   is no `rust-cache` target-directory cache or `cache-on-failure` option in this
   layout. Missing compiler seeds rebuild normally and do not skip any check.
-- The six CI slots and eight package/daemon slots total at most 7.52 decimal GB
+- The six CI slots and eight package/daemon slots total at most 9.51 decimal GB
   per compiler generation. Other workflows and old generations must be included
   in the hosted repository-usage measurement.
 - See [Progressive successful-job reuse](ci.md#progressive-successful-job-reuse)
@@ -147,6 +162,15 @@ lib test) took 73 minutes of the 83:55 build. A compiler seed can only save the
 first part, because the root crate changes with every commit. The archive build
 passes `--timings` and the macOS job uploads `cargo-timings-macos` (7 days) so a
 hosted run can show what dominates those units.
+
+The first timings artifact (run `52906680940`) shows the library and its
+unit-test build running together for 58 minutes on a 7 GB runner. Measured alone
+on an M4 Max, the library compile peaks at 12.3 GiB and the unit-test compile
+at 17.6 GiB (peak footprint); the largest step is the collection of generic
+instances, before code generation, so profile settings do not lower it. The
+macOS lane therefore builds the library, binaries and integration tests first,
+and the unchanged archive command then compiles the unit tests alone. The two
+timings reports in the artifact belong to these two steps.
 
 The two Clippy jobs in that run took **36:14** (macOS) and **41:06** (Windows):
 removing them from the candidate saves **77:20 job-minutes** at that workload,

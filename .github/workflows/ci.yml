@@ -40,8 +40,8 @@ env:
   # GHA objects. The compiler seed is separate from the nextest test archive.
   SCCACHE_GHA_ENABLED: "false"
   # Keep the compiler store outside the source checkout (tests inspect repos).
+  # The compiler-cache action sets its size per lane.
   SCCACHE_DIR: ${{ github.workspace }}-sccache
-  SCCACHE_CACHE_SIZE: "500M"
   RUST_VERSION: "1.99.1"
   # Archive producers and partition runners must use one nextest.
   NEXTEST_VERSION: "0.9.140"
@@ -88,6 +88,25 @@ jobs:
 
       - name: Scan cargo fetch through Socket Firewall
         run: cd src-tauri && sfw cargo fetch
+
+  # Pull requests only: skip the Rust jobs when no changed path can affect them
+  # (rules: scripts/ci/change_plan.py). A failed or skipped plan runs everything.
+  changes:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    name: Change plan
+    runs-on: ubuntu-22.04
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # The merge commit and its base.
+          fetch-depth: 2
+      - id: plan
+        run: python3 scripts/ci/change_plan.py
 
   gitlink:
     permissions:
@@ -184,6 +203,7 @@ jobs:
         run: |
           bash scripts/with-test-tmp.sh python3 scripts/ci/tests/test_job_evidence.py
           bash scripts/with-test-tmp.sh python3 scripts/ci/tests/test_compiler_cache.py
+          python3 scripts/ci/tests/test_change_plan.py
 
       - name: Release body size workflow contracts
         if: ${{ steps.reuse.outputs.restored != 'true' }}
@@ -352,8 +372,10 @@ jobs:
           TESTS_RESULT: ${{ needs.frontend-tests.result }}
         run: test "$CHECKS_RESULT" = success && test "$TESTS_RESULT" = success
 
-  # Always runs: clippy + tests on Linux (fastest, catches most issues)
+  # Clippy + tests on Linux (fastest, catches most issues)
   rust:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     permissions:
       contents: read
       packages: read
@@ -573,12 +595,17 @@ jobs:
         with:
           operation: save
           slot: ci-linux
+          # Nextest writes this report only after every test binary compiled, so
+          # a failed test still saves the seed and a failed compile does not.
+          complete: ${{ job.status == 'success' || hashFiles('src-tauri/target/nextest/ci/junit.xml') != '' }}
 
   # Verify tuic-remote compiles without the desktop feature (catches missing cfg
   # gates) AND run the headless test suite. The `#[cfg(not(feature = "desktop"))]`
   # tests — headless router refusals and the named-instance CLI contract — exist
   # only in this configuration, so nothing else in CI ever executes them.
   check-remote:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     permissions:
       contents: read
       packages: read
@@ -713,20 +740,28 @@ jobs:
         with:
           operation: save
           slot: ci-headless
+          # As in the Linux lane: the report exists only after a full compile.
+          complete: ${{ job.status == 'success' || hashFiles('src-tauri/target/nextest/ci/junit.xml') != '' }}
 
   # macOS and Windows build once and test in parallel:
   # - `checks` lanes run the compile checks and Clippy.
   # - `tests` lanes build one nextest archive and upload it.
-  # - rust-native-tests runs four partitions of that archive on the same OS.
-  # - rust-native keeps the required check names Rust (macOS-ARM) and
-  #   Rust (Windows-x64): it fails unless every lane and partition passed and
-  #   all four partitions saw the same suite size.
+  # - native-tests-* run four partitions of that archive on the same OS.
+  # - rust-native-* keep the required check names Rust (macOS-ARM) and
+  #   Rust (Windows-x64): each fails unless every lane and partition of its OS
+  #   passed and all four partitions saw the same suite size.
   # Layout, cache and sccache decisions: docs/guides/ci-native-rust.md.
   # GPU notes:
   # - macOS: whisper-rs compiled with Metal (target-specific dep) — always GPU.
   # - Windows: this compile check is CPU-only; releases add --features vulkan.
   #   CUDA support is optional (add Jimver/cuda-toolkit + --features cuda if needed).
-  rust-cross:
+  #
+  # Each OS owns its lanes, partitions and gate. A single matrix made the Windows
+  # partitions wait for the macOS lanes (35-95 minutes in most measured runs).
+  # The step lists are YAML aliases, so both systems run the same steps.
+  rust-macos:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     permissions:
       contents: read
       packages: read
@@ -734,34 +769,29 @@ jobs:
     # 3345-c950: the cold ARM archive hit 120:27 in run 50396112241/1.
     # 180m leaves 59:33 beyond that observed cancellation; completion still
     # needs hosted evidence. A cache miss must not force a 93:09 retry.
-    timeout-minutes: ${{ matrix.lane == 'tests' && (matrix.platform == 'macos-latest' && 180 || 120) || (matrix.platform == 'macos-latest' && 60 || 75) }}
+    timeout-minutes: ${{ matrix.lane == 'tests' && 180 || 60 }}
     name: Rust (${{ matrix.label }} ${{ matrix.lane == 'tests' && 'archive' || 'Clippy' }})
     # Runs on pull_request too, not just push. Gating it on push meant macOS and
     # Windows breakage was only ever discovered after a merge to main.
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos-latest, windows-latest]
+        platform: [macos-latest]
+        label: [macOS-ARM]
         # Candidate archives compile native tests; standalone lint lanes add
         # no release artifact. Keep Clippy on PR/main and the explicit
         # full-selection control, not on the publication critical path.
         lane: ${{ fromJSON(startsWith(github.ref, 'refs/heads/release/') && inputs.full_selection != true && '["tests"]' || '["tests","checks"]') }}
-        include:
-          - platform: macos-latest
-            label: macOS-ARM
-          - platform: windows-latest
-            label: Windows-x64
-
     runs-on: ${{ matrix.platform }}
     # One bounded compiler seed per lane (3400). The old GHA object backend
     # measured 0.14% (macOS) and 1.88% (Windows) hits in run 47536246755.
-    env:
+    env: &native-lane-env
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: '0'
       # Git Bash converts /Z7 into a Windows path before native Cargo.
       CMAKE_C_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || '-Z7' }}
       CMAKE_CXX_FLAGS: ${{ matrix.platform == 'macos-latest' && '-march=armv8.4-a' || '-Z7' }}
-    steps:
+    steps: &native-lane-steps
       # Git for Windows defaults to core.autocrlf=true, which rewrites every
       # checked-out file to CRLF. The suite compares file bytes it wrote itself
       # against bytes git handed back, so that default made the Windows leg
@@ -958,6 +988,14 @@ jobs:
             find "$target/" -maxdepth 4 -type d \( -path '*/build/whisper-rs-sys-*' -o -path '*/.fingerprint/whisper-rs-sys-*' \) \
               -prune -print -exec rm -rf {} +
           fi
+          # The library and its unit-test build each need more memory than the
+          # 7 GB macOS runner has, and Cargo starts them together. Build what
+          # needs the library first; the archive command below then reuses it
+          # and compiles the unit tests alone. It still selects every test.
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            bash ../scripts/with-test-tmp.sh cargo test --no-run --locked --workspace \
+              --features dictation,test-fixtures --bins --test '*' --timings
+          fi
           # --timings: per-unit wall times for the macOS archive (3345-c950).
           bash ../scripts/with-test-tmp.sh cargo nextest archive --locked --workspace \
             --features dictation,test-fixtures --profile ci --timings \
@@ -1031,29 +1069,45 @@ jobs:
         with:
           operation: save
           slot: ci-${{ matrix.lane }}
+          complete: ${{ job.status == 'success' }}
 
-  rust-native-tests:
+  rust-windows:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    timeout-minutes: ${{ matrix.lane == 'tests' && 120 || 75 }}
+    name: Rust (${{ matrix.label }} ${{ matrix.lane == 'tests' && 'archive' || 'Clippy' }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-latest]
+        label: [Windows-x64]
+        lane: ${{ fromJSON(startsWith(github.ref, 'refs/heads/release/') && inputs.full_selection != true && '["tests"]' || '["tests","checks"]') }}
+    runs-on: ${{ matrix.platform }}
+    env: *native-lane-env
+    steps: *native-lane-steps
+
+  native-tests-macos:
     permissions:
       contents: read
       packages: read
       actions: read
     timeout-minutes: 45
     name: Native tests (${{ matrix.label }} ${{ matrix.partition }}/4)
-    needs: rust-cross
+    needs: [changes, rust-macos]
     # A failed Clippy lane must not hide test results: run whenever the run lives.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     strategy:
       fail-fast: false
       matrix:
-        label: [macOS-ARM, Windows-x64]
+        platform: [macos-latest]
+        label: [macOS-ARM]
         partition: [1, 2, 3, 4]
-        include:
-          - label: macOS-ARM
-            platform: macos-latest
-          - label: Windows-x64
-            platform: windows-latest
     runs-on: ${{ matrix.platform }}
-    steps:
+    steps: &native-test-steps
       - name: Keep line endings verbatim (Windows)
         if: matrix.platform == 'windows-latest'
         shell: bash
@@ -1174,37 +1228,71 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-  # Required check names stay Rust (macOS-ARM) and Rust (Windows-x64). A failed,
-  # cancelled or skipped lane or partition fails both: attribution is in the
-  # lane and partition jobs themselves.
-  rust-native:
-    timeout-minutes: 5
-    name: Rust (${{ matrix.label }})
-    needs: [rust-cross, rust-native-tests]
-    if: always()
-    runs-on: ubuntu-22.04
+  native-tests-windows:
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    timeout-minutes: 45
+    name: Native tests (${{ matrix.label }} ${{ matrix.partition }}/4)
+    needs: [changes, rust-windows]
+    # A failed Clippy lane must not hide test results: run whenever the run lives.
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     strategy:
-      # An incomplete inventory on one OS must not cancel the other comparison.
       fail-fast: false
       matrix:
-        label: [macOS-ARM, Windows-x64]
-    steps:
+        platform: [windows-latest]
+        label: [Windows-x64]
+        partition: [1, 2, 3, 4]
+    runs-on: ${{ matrix.platform }}
+    steps: *native-test-steps
+
+  # Required check names stay Rust (macOS-ARM) and Rust (Windows-x64). A failed,
+  # cancelled or skipped lane or partition fails the gate of its own system.
+  rust-native-macos:
+    timeout-minutes: 5
+    name: Rust (${{ matrix.label }})
+    needs: [changes, rust-macos, native-tests-macos]
+    if: always()
+    runs-on: ubuntu-22.04
+    env:
+      LANES: ${{ needs.rust-macos.result }}
+      TESTS: ${{ needs.native-tests-macos.result }}
+    strategy:
+      matrix:
+        label: [macOS-ARM]
+    steps: &native-gate-steps
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.rust != 'false'
         with:
           pattern: native-inventory-${{ matrix.label }}-*
           merge-multiple: true
           path: inventory
 
       - name: Verify the partitions ran the whole selection exactly once
+        if: needs.changes.outputs.rust != 'false'
         run: python3 .github/workflows/check-native-test-inventory.py inventory
 
       - name: Require every lane and partition
         if: ${{ !cancelled() }}
         env:
-          LANES_RESULT: ${{ needs.rust-cross.result }}
-          TESTS_RESULT: ${{ needs.rust-native-tests.result }}
-        run: test "$LANES_RESULT" = success && test "$TESTS_RESULT" = success
+          RUST: ${{ needs.changes.outputs.rust }}
+        run: want=success; if [[ "$RUST" == false ]]; then want=skipped; fi; test "$LANES $TESTS" = "$want $want"
+
+  rust-native-windows:
+    timeout-minutes: 5
+    name: Rust (${{ matrix.label }})
+    needs: [changes, rust-windows, native-tests-windows]
+    if: always()
+    runs-on: ubuntu-22.04
+    env:
+      LANES: ${{ needs.rust-windows.result }}
+      TESTS: ${{ needs.native-tests-windows.result }}
+    strategy:
+      matrix:
+        label: [Windows-x64]
+    steps: *native-gate-steps
 
   release-candidate:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')

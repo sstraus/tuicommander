@@ -7,6 +7,9 @@ inputs:
   slot:
     description: Stable lane name, independent of branch and source hash
     required: true
+  complete:
+    description: For save, whether this job compiled everything its seed must hold
+    default: 'true'
 outputs:
   hit:
     description: Whether the compiler seed was restored
@@ -24,7 +27,15 @@ runs:
       with:
         lookup-only: ${{ inputs.operation == 'probe' }}
         path: ${{ env.SCCACHE_DIR }}
-        key: tuic-compiler-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.slot }}-${{ env.RUST_VERSION }}
+        key: tuic-compiler-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.slot }}-${{ env.RUST_VERSION }}
+    # Before the sccache server starts: it reads these once, at start.
+    - name: Configure compiler cache for this lane
+      if: inputs.operation == 'restore'
+      shell: bash
+      env:
+        SLOT: ${{ inputs.slot }}
+        HIT: ${{ steps.restore.outputs.cache-hit }}
+      run: python3 scripts/ci/compiler_cache.py configure --slot "$SLOT" --hit "$HIT"
     - name: Stop compiler cache before saving
       if: inputs.operation == 'save' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
       shell: bash
@@ -33,10 +44,13 @@ runs:
       id: budget
       if: inputs.operation == 'save' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
       shell: bash
-      run: python3 scripts/ci/compiler_cache.py
+      env:
+        SLOT: ${{ inputs.slot }}
+        COMPLETE: ${{ inputs.complete }}
+      run: python3 scripts/ci/compiler_cache.py budget --slot "$SLOT" --complete "$COMPLETE"
     - name: Save default branch seed
       if: inputs.operation == 'save' && steps.budget.outputs.fits == 'true'
       uses: actions/cache/save@v4
       with:
         path: ${{ env.SCCACHE_DIR }}
-        key: tuic-compiler-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.slot }}-${{ env.RUST_VERSION }}
+        key: tuic-compiler-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.slot }}-${{ env.RUST_VERSION }}
